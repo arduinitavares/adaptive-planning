@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "include": [
+    "adaptive_planning/*.py",
+    "scripts/*.py",
+    "tests/*.py",
+    "tests/*.js",
+    "assets/dashboard/*.js",
+    "assets/dashboard/*.html",
+    "assets/dashboard/*.css",
+    "SKILL.md",
+    "references/*.md",
+    "pyproject.toml",
+    "Dockerfile",
+    "compose*.yaml",
+    ".github/workflows/*.yml"
+  ],
+  "exclude": [
+    "tests/fixtures/*",
+    "*/node_modules/*",
+    "*/__pycache__/*"
+  ],
+  "context": [
+    "README.md",
+    "SKILL.md"
+  ],
+  "comments": "trusted",
+  "ci": "ci.yml",
+  "rules": "Check that plan-only, first-step and complete-task permissions remain distinct. Verify that replanning preserves the objective, blocked work stays visible and completion requires evidence. Check revision ordering, plan ownership, recovery, dashboard updates and the opt-in nature of LAN access. Suggest focused regression tests with isolated local data."
+}
