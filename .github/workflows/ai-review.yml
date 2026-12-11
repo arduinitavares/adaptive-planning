@@ -1,0 +1,45 @@
+name: AI review
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open PR number (same repository, drafts allowed)
+        required: true
+        type: number
+      dry_run:
+        description: Preview scope only, without calling OpenAI or posting
+        type: boolean
+        default: true
+      mode:
+        description: Review or offer one-click edits
+        type: choice
+        options: [review, suggest]
+        default: review
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  advisory:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request_target' &&
+        !endsWith(github.actor, '[bot]') &&
+        vars.AI_REVIEW_ENABLED == 'true' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        !github.event.pull_request.draft))
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    uses: arduinitavares/ai-workflows/.github/workflows/pr-review.yml@5b07890a8e7645e85d05a060b4ff52ba899f4434
+    with:
+      pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+      mode: ${{ inputs.mode || 'review' }}
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
