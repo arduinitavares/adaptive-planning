@@ -36,9 +36,9 @@ jobs:
       actions: read
       contents: read
       pull-requests: write
-    uses: arduinitavares/ai-workflows/.github/workflows/pr-review.yml@5b07890a8e7645e85d05a060b4ff52ba899f4434
+    uses: arduinitavares/ai-workflows/.github/workflows/pr-review.yml@d0edcdb1b36981fe669dea1c10859674ae649d45
     with:
-      pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+      pr_number: ${{ fromJSON(format('{0}', inputs.pr_number || github.event.pull_request.number || 0)) }}
       mode: ${{ inputs.mode || 'review' }}
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     secrets:
