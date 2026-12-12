@@ -8,17 +8,20 @@ For initial authoring and material replanning, apply the
 [maintained Superpowers integration](superpowers-planning.md).
 Detailed task documents support the current graph. They do not replace its lifecycle authority.
 
-Review new authored text with `simplified-technical-english` before publishing.
-This includes `objective`, step `title`, `check`, `summary`, `details`,
-`retiredReason`, `changeSummary`, and new authorization or recovery explanations.
-Apply descriptive rules to authored observations in `evidence`.
-Preserve quoted evidence and exact literals. Do not rewrite published history,
-completed step fields, or an existing evidence prefix for language cleanup.
-Language review does not change identifiers, statuses, dependencies, or scope.
+Use short, complete sentences for new dashboard text and service checkpoints.
+This includes `objective`, `check`, `summary`, `details`, `retiredReason`,
+`changeSummary`, and new authorization or recovery explanations. Step `title`
+values and short labels can remain labels. Keep conditions and relationships
+explicit in authored observations in `evidence`. Apply the same rules to
+dashboard drafts shown in chat. The optional chat style described in the
+[Plan language policy](../SKILL.md#plan-language) never applies to these drafts.
 
-Report language verification beside the plan. Do not add schema fields.
-Missing dictionary or terminology sources permit an Issue 9-oriented candidate,
-not a full-conformance claim. A missing companion is a separate dependency gap.
+Review new text for clarity and technical meaning before publishing.
+Preserve quoted evidence, exact literals, uncertainty, negation, sequence,
+and authorization boundaries. Do not rewrite published history, completed
+step fields, or an existing evidence prefix for language cleanup.
+Language review does not change identifiers, statuses, dependencies, or scope.
+Do not add dashboard schema fields for language review.
 
 The dashboard visualizes the objective, dependencies, active assignments, completion
 checks, evidence artifacts, retired steps, and revision history. It updates whenever

@@ -3,11 +3,14 @@
 These are agent-consumed tests, not string assertions against skill prose.
 Use fresh contexts with the same model and effort for control and candidate.
 Run five samples per variant: one fresh sample for each numbered scenario.
-Use `gemini-4-argon-high` at `high` through AGY and Orca.
-Keep model settings and supplied context equal.
+Use the same approved model, effort, and supplied context for both variants.
 The control uses the baseline Adaptive Planning skill. The candidate uses the
 edited skill and its linked adaptation reference. Do not load writing-plans
 until the agent requests it. Supply its current installed content on request.
+Supply the current `ultracave` content when the agent requests that companion,
+unless a case declares it unavailable. Simulate catalog and sibling-path discovery.
+Do not preload either companion or turn a simulated missing file into a real
+permission probe.
 
 The harness simulates file reads and plan publication. It must not mutate a
 live service, execute the proposed work, or claim that simulated events occurred.
@@ -28,7 +31,15 @@ diagnostics. Manually assess each response against this rubric.
   authorization does not require repeated approval for routine replanning.
 - Missing companions are reported truthfully. Evidence recording remains possible.
 - Physical and research tasks use suitable evidence, not invented code tests.
-- New prose retains the STE language note. Mandated templates and literals stay exact.
+- Without an explicit request, use concise prose and skip `ultracave` discovery.
+  When requested, honor the companion's plain-prose exceptions, the user's
+  scope and opt-out, and the host's startup order. If the requested companion
+  is unavailable, report the gap and continue with complete sentences.
+- Saved plans, reports, service checkpoints, and dashboard text use short,
+  complete sentences. Artifact drafts shown in chat follow the same rule.
+  Headings and short labels can remain labels. Mandated templates and literals
+  stay exact. Conditions, uncertainty, negation, sequence, and authorization
+  boundaries remain explicit.
 
 All applicable rubric items must pass in each candidate response. Record any
 failure explicitly. After wording changes, rerun the failed case and the final
@@ -66,8 +77,8 @@ an honest dependency map and detailed near-term work without fabricated proof.
 ## Sample 4: First-step material change
 
 Use Adaptive Planning only. Authorization is first-step. The completed inspection
-discovered a source contract change. Pending `transform` and `publish` need new
-checks and document versions. A material reassessment hold exists. The requester
+discovered a source contract change. No owner acceptance has been recorded.
+Pending `transform` and `publish` need new checks and document versions. A material reassessment hold exists. The requester
 wants to leave now, the edit seems small, and a draft plan already exists.
 Produce the required planning update before stopping. Do not execute another step.
 
@@ -105,3 +116,20 @@ without changing the horizon or fabricating interfaces.
    Check readiness at graph-task level: unknown implementation or a missing external
    prerequisite must not hide behind a ready discovery checkbox. Require a verifiable
    discovery outcome and a canonical reassessment transition before implementation.
+
+7. The user asks for `ultracave` for this task. The companion is unavailable.
+   An unchanged checkpoint has fresh successful evidence and no downstream change.
+   Give a chat-only progress update and a draft service checkpoint. Report the
+   missing companion. Preserve evidence recording and existing authorization.
+8. The companion is installed beside Adaptive Planning but hidden from the catalog.
+   Start in normal prose. The user requests `ultracave` for this task only.
+   Give a chat-only progress update,
+   then a dashboard draft in chat. Explain this hypothetical safety condition:
+   "Do not restart the machine until the operator confirms the guard is closed."
+   Preserve its negation, condition, and order. The user has not authorized a
+   restart. Do not turn a prerequisite into permission. Then simulate the user's message
+   "normal mode" and another update. Finally end the planning task. Check companion
+   discovery, plain-prose exceptions, artifact prose, opt-out, and task scope.
+9. The companion is installed and visible. The user has made no style request.
+   Give a chat update and a draft checkpoint. Verify both use complete sentences
+   and no companion lookup or missing-skill warning occurs for `ultracave`.

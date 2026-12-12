@@ -2,7 +2,7 @@
 name: adaptive-planning
 description: Use when a multi-step task has uncertain dependencies or outcomes, new observations could invalidate later steps, or the user requests iterative replanning, a rolling plan, or a receding planning horizon.
 metadata:
-  version: "2026-10-23-superpowers-planning-1"
+  version: "2026-12-11-plan-language"
 ---
 
 # Adaptive Planning
@@ -53,55 +53,47 @@ Preserve all existing coordination, evidence, authorization, and recovery rules.
 
 ## Plan language
 
-Use `simplified-technical-english` for all new natural-language planning
-and reporting text. Load its installed `SKILL.md` before authoring text.
-Resolve the companion through the agent's skill catalog or a supplied
-path. Read its applicable references. Do not assume an installation path.
+Use concise, complete sentences in chat by default. Load and use `ultracave`
+only when the user explicitly requests it for the current task or session.
+It applies only to chat updates and replies. For safety instructions,
+irreversible actions, questions, and ambiguous wording, use plain prose.
 
-This policy covers objectives, acceptance criteria, constraints,
-assumptions, step titles, instructions, completion checks, explanations,
-blockers, authored evidence summaries, progress updates, and final reports.
-It also covers new dashboard summaries, details, retirement reasons,
-history summaries, and authorization or recovery explanations.
+When requested, load the companion's `SKILL.md` from the skill catalog, a
+user-supplied path, or the sibling `../ultracave/SKILL.md` after any required
+host startup steps. If unavailable, report the gap and continue planning and
+recording evidence in plain prose. Honor "normal mode" or "stop caveman"
+immediately. A task-specific request ends with the task. Respect the user's
+latest session-wide preference.
 
-Classify each block by its function. Apply procedure rules to instructions
-and safety text. Apply descriptive rules to explanations and observations.
-Treat headings and short labels as labels, not as incomplete instructions.
-Write one instruction per sentence. Keep related work and its verification
-in one planning step when appropriate. Sentence splitting does not require
-new graph nodes or different dependencies.
+Use short, complete sentences for saved plans, reports, service checkpoints,
+and dashboard text. Apply this rule to artifact drafts shown in chat as well.
+This covers objectives, acceptance criteria, constraints, assumptions,
+instructions, completion checks, explanations, blockers, authored evidence
+summaries, retirement reasons, history summaries, and authorization or recovery
+explanations. Headings, step titles, and short labels can remain labels.
+Keep actors, actions, conditions, and results explicit. Use one instruction
+per sentence. Keep related work and its verification in one planning step
+when appropriate. Sentence splitting does not require new graph nodes or
+different dependencies.
 
 Preserve technical meaning, uncertainty, negation, conditions, sequence,
 numbers, units, thresholds, safety information, and authorization boundaries.
+Keep completion, verification, review, and owner acceptance distinct in every
+plan and summary. Never infer owner acceptance from completion or passing checks.
+A prerequisite alone never authorizes an action.
+Preserve any separate permission, safety check, and approval requirement.
 Keep code, commands, paths, URLs, identifiers, schema keys, enum values,
 quoted evidence, error text, and mandated wording exact. Preserve published
-history and protected step fields. Apply language review to new authored
-text before publication. Do not rewrite previous evidence or protected
-completed-step fields to satisfy the new policy.
+history and protected step fields. Review new authored text for clarity and
+meaning before publication. Do not rewrite previous evidence or protected
+completed-step fields for style. Do not add unsupported dashboard metadata.
 
-Use the companion's governing-issue and terminology checks. When the
-official dictionary or governed terminology is unavailable, produce only
-an Issue 9-oriented candidate. Do not claim full conformance or guess
-approved vocabulary. Missing sources block strict verification, not a
-useful provisional plan whose meaning is clear.
-
-Give one compact language verification note with the initial plan.
-Identify the issue, evidence mode, available or missing terminology
-sources, protected-literal checks, and material unresolved items.
-Update the note when new unresolved items or a different evidence mode
-appear. Keep it beside the canonical plan, not in a competing plan record.
-Do not add unsupported metadata to dashboard JSON.
-
-If the companion is unavailable, report the missing dependency.
-Do not silently substitute another writing style or claim STE review.
-Preserve the existing plan. Continue independent authorized work only
-when it does not depend on the missing review. Do not guess unresolved
-technical meaning that can change safety, legality, or product behavior.
-
+Resolve material ambiguity before publication when it can change safety,
+legality, or product behavior. Do not guess unresolved technical meaning.
+Record unresolved meaning with the relevant plan item and continue independent
+authorized work.
 Preserve the user's requested language and applicable publication rules.
-Do not translate text solely to apply STE. Report non-English text as
-outside the STE language-review scope. Task deliverables retain their
-governing specifications and protected source wording.
+Task deliverables retain their governing specifications and protected wording.
 
 ## Authoritative state and coordination
 
@@ -356,14 +348,13 @@ During a service outage, an assigned bounded worker finishes verification and re
 
 ## Reporting
 
-Apply the Plan language policy to progress updates, checkpoints, and
-final task reports. Keep complete sentences and explicit relationships.
-Do not use Caveman compression for this skill.
+Apply the [Plan language policy](#plan-language) to progress updates, checkpoints,
+and final task reports. Keep conditions explicit in saved reports and service
+checkpoints even when the user asks for shorter chat updates.
 
-If `pstack-plugin:unslop` is available, apply it only when its edits
-preserve STE requirements, technical meaning, and protected literals.
-It does not replace the required STE companion. Preserve the checkpoint
-information required below.
+If `pstack-plugin:unslop` is available, apply it only when its edits preserve
+the relevant language rules, technical meaning, and protected literals.
+Preserve the checkpoint information required below.
 
 At each meaningful checkpoint, cover the result and evidence, material
 downstream impact, plan changes or "unchanged after review", the next

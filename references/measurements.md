@@ -93,4 +93,4 @@ Compare operational cases with similar scope, versions, model settings and cover
 
 `measurements.sqlite` is independent of canonical `planning.sqlite` schema 2. The same container volume retains both. Rolling the image back leaves the measurement file in place and the old server ignores it. Existing canonical backup/restore commands cover the planning store only; they do not archive or restore measurements. After a canonical restore, the new epoch isolates historical measurement rows. Treat trace loss or collection errors as missing coverage, never zero. `collection_health` reports dropped automatic traces since the current process started.
 
-Language check: STE Issue 9-oriented candidate; full dictionary conformance is not claimed.
+Apply the Plan language policy in [SKILL.md](../SKILL.md#plan-language) to new measurement reports.
