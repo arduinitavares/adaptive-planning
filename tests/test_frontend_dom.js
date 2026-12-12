@@ -30,6 +30,12 @@ class Element {
     if (child.parent) child.parent.removeChild(child);
     child.parent = this; this.childNodes.push(child); return child;
   }
+  insertBefore(child, reference) {
+    if (child.parent) child.parent.removeChild(child);
+    const index = this.childNodes.indexOf(reference);
+    if (index < 0) throw new Error('Reference child is not attached');
+    child.parent = this; this.childNodes.splice(index, 0, child); return child;
+  }
   removeChild(child) {
     const index = this.childNodes.indexOf(child);
     if (index < 0) throw new Error('Child is not attached');
@@ -39,6 +45,16 @@ class Element {
   getAttribute(key) { return key === 'title' ? this.title : this.attributes[key]; }
   addEventListener(name, fn) { this.listeners[name] = fn; }
   remove() { if (this.parent) this.parent.removeChild(this); }
+  contains(node) { return node === this || !!node && this.contains(node.parent); }
+  closest(selector) {
+    const matches = selector.startsWith('.') ? this.classList.contains(selector.slice(1)) : this.tagName === selector;
+    return matches ? this : this.parent?.closest(selector) || null;
+  }
+  focus() {
+    let root = this;
+    while (root.parent) root = root.parent;
+    if (root.ownerDocument) root.ownerDocument.activeElement = this;
+  }
   querySelectorAll(selector) {
     const matches = child => selector.startsWith('.') ? child.classList.contains(selector.slice(1)) : child.tagName === selector;
     return this.children.flatMap(child => [...(matches(child) ? [child] : []), ...child.querySelectorAll(selector)]);
@@ -225,7 +241,7 @@ function serviceHarness(responder, {index = false, warnings = null, date = Date,
   let active = 0, maximumActive = 0;
   const context = {
     document: {body, readyState: 'complete', getElementById: el, createElement: tag => new Element(tag),
-      createElementNS: (_, tag) => new Element(tag)},
+      createElementNS: (_, tag) => new Element(tag), createTextNode: text => ({nodeType: 3, textContent: text, parent: null})},
     EventSource: class {constructor() {assert.fail('Service mode must not subscribe to legacy SSE');}},
     Date: date, URLSearchParams, encodeURIComponent,
     fetch: async (url, options) => {
@@ -1475,7 +1491,282 @@ async function testCompactIndexLimit(plansUrl, limit) {
   console.log('Compact plan index limit ' + limit + ' boundary and atomic rejection passed');
 }
 
+function managedIndexFixture({tab = 'open', hostname = 'localhost', owner = true, dialogSupport = true, cursor = ''} = {}) {
+  const plansUrl = `/api/plan-index?tab=${tab}&limit=2${cursor}`;
+  const ordinary = {
+    plan_id: 'plan-one', objective: 'Inspect <script> data', status: 'running', revision: 3,
+    published_at: publishedAt, dashboard_url: 'http://foreign.example.com/plan-one',
+    ownership_version: 2, generation: 'generation-one', paused: false
+  };
+  const plans = tab === 'open' ? [ordinary, {
+    ...ordinary, plan_id: 'plan-two', objective: 'Review results', status: 'stopped', paused: true, generation: 'generation-two'
+  }] : [{...ordinary, status: 'complete'}];
+  const state = {page: {
+    plans, tab, counts: {open: 14, completed: 20, archived: 5}, next_cursor: 'older/page', previous_cursor: null,
+    epoch: 'installation-epoch', collection_fence: {count: 39, max_rowid: 40}, store_sequence: 10
+  }, http: 200};
+  const posts = [];
+  const windowListeners = new Map();
+  let nextKey = 0;
+  let detachedFocus = null;
+  const h = serviceHarness(url => {
+    assert.equal(url, plansUrl);
+    return response(state.page, state.http);
+  }, {plansUrl, setup: ({el, body, context}) => {
+    const doc = context.document;
+    body.ownerDocument = doc;
+    Object.assign(body.dataset, {planTab: tab, ownerControls: String(owner)});
+    context.location = {protocol: 'http:', hostname};
+    context.crypto = {randomUUID: () => 'e33ba6d9-20f4-4a4c-a25c-' + String(++nextKey).padStart(12, '0')};
+    context.AbortSignal = AbortSignal;
+    context.window = {
+      addEventListener: (event, listener) => windowListeners.set(event, listener),
+      removeEventListener: event => windowListeners.delete(event)
+    };
+    const create = doc.createElement;
+    doc.createElement = tag => {
+      const node = create(tag);
+      if (tag === 'input') node.value = '';
+      if (tag === 'dialog' && dialogSupport) {
+        node.showModal = () => { node.open = true; };
+        node.close = () => { node.open = false; node.listeners.close(); };
+      }
+      return node;
+    };
+    const read = context.fetch;
+    context.fetch = (url, options) => {
+      if (options.method !== 'POST') return read(url, options);
+      assert.equal(url, '/api/plan-actions');
+      assert.equal(options.cache, 'no-store');
+      assert.equal(options.credentials, 'omit');
+      assert.equal(options.redirect, 'error');
+      assert.equal(options.mode, 'same-origin');
+      assert.equal(options.headers['Content-Type'], 'application/json');
+      assert.equal(options.headers.Authorization, 'Bearer fixture-service');
+      posts.push(JSON.parse(options.body));
+      return state.post();
+    };
+    const header = new Element('header');
+    const banner = el('reconnect-banner');
+    banner.appendChild(el('reconnect-text'));
+    header.appendChild(banner);
+    body.appendChild(header);
+    const tabs = el('plan-tabs');
+    tabs.tagName = 'nav';
+    for (const [id, label] of [['open', 'Open'], ['completed', 'Completed'], ['archived', 'Archived']]) {
+      const anchor = new Element('a');
+      anchor.setAttribute('data-tab', id);
+      anchor.setAttribute('href', '/?tab=' + id);
+      if (id === tab) anchor.setAttribute('aria-current', 'page');
+      anchor.textContent = label + ' ';
+      const count = new Element('span');
+      count.setAttribute('data-count', id);
+      count.textContent = '0';
+      anchor.appendChild(count);
+      tabs.appendChild(anchor);
+    }
+    body.appendChild(tabs);
+    body.appendChild(el('plan-actions'));
+    const list = el('plan-list');
+    // Mimic a browser dropping focus when a focused card is moved.
+    const remove = list.removeChild.bind(list);
+    list.removeChild = child => {
+      if (child.contains(doc.activeElement)) {
+        detachedFocus = doc.activeElement;
+        doc.activeElement = body;
+      }
+      return remove(child);
+    };
+    for (const plan of plans) list.appendChild(createSSRCard(plan));
+    body.appendChild(list);
+  }});
+  return {h, state, posts, detachedFocus: () => detachedFocus, windowListeners};
+}
+
+const visiblePlanActions = card => card.querySelectorAll('button').filter(button => !button.hidden);
+const findButton = (node, text) => node.querySelectorAll('button').find(button => button.textContent === text);
+function fillPlanCredentials(dialog) {
+  const passwords = dialog.querySelectorAll('input');
+  passwords.forEach((input, index) => {
+    assert.equal(input.type, 'password');
+    assert.equal(input.autocomplete, 'off');
+    assert.equal(input.getAttribute('name'), undefined);
+    input.value = index === 0 ? 'fixture-service' : `fixture-owner-${index}`;
+  });
+  return passwords;
+}
+
+async function testManagedPlanIndex() {
+  const {h, state, posts, detachedFocus, windowListeners} = managedIndexFixture();
+  await h.settle();
+  const list = h.el('plan-list');
+  const [one, two] = list.children;
+  const tabs = h.el('plan-tabs');
+  assert.deepEqual(tabs.children.map(link => link.textContent), ['Open 14', 'Completed 20', 'Archived 5']);
+  assert.equal(tabs.children[1].getAttribute('href'), '/?tab=completed&limit=2');
+  assert.equal(tabs.children[0].getAttribute('aria-current'), 'page');
+  assert.equal(one.querySelector('a').getAttribute('href'), '/plans/plan-one');
+  assert.equal(visibleNoticeText(h), '');
+  assert.equal(one.querySelector('script'), null);
+  assert.deepEqual(visiblePlanActions(one).map(button => button.textContent), ['Mark as finished', 'Pause', 'Archive']);
+  assert.deepEqual(visiblePlanActions(two).map(button => button.textContent), ['Mark as finished', 'Resume', 'Archive']);
+  assert.equal(two.querySelector('.plan-card-meta').textContent, 'stopped · Rev #3 · Paused');
+  assert.match(h.body.querySelector('.index-chart-strip').textContent, /1 Running 50%1 Stopped 50%/);
+  assert.equal(h.body.querySelector('.plan-index-nav').querySelector('a').getAttribute('href'), '/?tab=open&after=older%2Fpage&limit=2');
+
+  const archiveOne = findButton(one, 'Archive');
+  const menu = one.querySelector('details');
+  menu.open = true;
+  archiveOne.focus();
+  one.querySelector('input').checked = true;
+  one.querySelector('input').listeners.change();
+  const actions = h.el('plan-actions');
+  assert.match(actions.textContent, /1 selected/);
+  const selectPage = actions.querySelector('input');
+  assert.equal(selectPage.indeterminate, true);
+  state.page.plans.reverse();
+  await h.tick();
+  assert.equal(list.children[1], one);
+  assert.equal(menu.open, true);
+  assert.equal(detachedFocus(), archiveOne);
+  assert.equal(h.context.document.activeElement, archiveOne);
+  assert.equal(one.querySelector('input').checked, true);
+
+  archiveOne.listeners.click();
+  let dialog = h.body.querySelector('dialog');
+  assert.equal(dialog.open, true);
+  assert.ok(findButton(dialog, 'Confirm archive'));
+  assert.equal(posts.length, 0);
+  let passwords = fillPlanCredentials(dialog);
+  windowListeners.get('pagehide')();
+  assert.ok(passwords.every(input => input.value === ''));
+  passwords = fillPlanCredentials(dialog);
+  findButton(dialog, 'Cancel').listeners.click();
+  assert.ok(passwords.every(input => input.value === ''));
+  assert.equal(h.body.querySelector('dialog'), null);
+  assert.equal(h.context.document.activeElement, archiveOne);
+  assert.equal(posts.length, 0);
+
+  selectPage.checked = true;
+  selectPage.listeners.change();
+  findButton(actions, 'Archive selected').listeners.click();
+  dialog = h.body.querySelector('dialog');
+  assert.match(dialog.textContent, /Archive 2 plans/);
+  assert.match(dialog.textContent, /plan-one · Rev #3/);
+  passwords = fillPlanCredentials(dialog);
+  passwords[1].focus();
+  const form = dialog.querySelector('form');
+  const submit = () => form.listeners.submit({preventDefault() {}});
+  state.page.plans = [{...state.page.plans[1], revision: 4, ownership_version: 3, status: 'blocked'}];
+  state.page.counts.open--;
+  state.page.counts.completed++;
+  await h.tick();
+  assert.equal(list.children[0], one);
+  assert.equal(h.context.document.activeElement, passwords[1]);
+  assert.equal(h.body.querySelector('dialog'), dialog);
+  assert.equal(passwords[1].value, 'fixture-owner-1');
+  assert.match(actions.textContent, /1 selected/);
+  assert.equal(tabs.children[1].textContent, 'Completed 21');
+  assert.match(h.body.querySelector('.index-chart-strip').textContent, /1 Blocked 100%/);
+  assert.match(dialog.textContent, /plan-one · Rev #3/);
+
+  state.post = () => Promise.reject(new Error('Lost connection'));
+  await submit();
+  assert.match(dialog.textContent, /No result was confirmed/);
+  assert.ok(findButton(dialog, 'Retry request'));
+  assert.ok(passwords.every(input => input.value === ''));
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].action, 'archive');
+  assert.deepEqual(posts[0].targets, [
+    {plan_id: 'plan-two', epoch: state.page.epoch, generation: 'generation-two', revision: 3, ownership_version: 2,
+      key: 'e33ba6d9-20f4-4a4c-a25c-000000000002', orchestrator_token: 'fixture-owner-1'},
+    {plan_id: 'plan-one', epoch: state.page.epoch, generation: 'generation-one', revision: 3, ownership_version: 2,
+      key: 'e33ba6d9-20f4-4a4c-a25c-000000000003', orchestrator_token: 'fixture-owner-2'}
+  ]);
+  fillPlanCredentials(dialog);
+  state.post = () => response({results: [
+    {plan_id: 'plan-two', ok: true, action: 'archive', status: 'stopped', archived: true, revision: 4, replayed: true},
+    {plan_id: 'plan-one', ok: false, code: 'conflict', message: '<script> Current revision is 4.'}
+  ]});
+  await submit();
+  assert.deepEqual(posts[1], posts[0]);
+  assert.match(dialog.textContent, /1 of 2 updated/);
+  assert.match(dialog.textContent, /Archived \(previous request\)/);
+  assert.match(dialog.textContent, /Skipped — <script> Current revision is 4/);
+  assert.equal(dialog.querySelector('script'), null);
+  assert.ok(passwords.every(input => input.value === ''));
+  findButton(dialog, 'Done').listeners.click();
+  assert.equal(h.context.document.activeElement, findButton(actions, 'Archive selected'));
+  await h.settle();
+
+  state.page = {...state.page, counts: {...state.page.counts, open: 0}, plans: [], next_cursor: null};
+  await h.tick();
+  assert.match(list.textContent, /No open plans/);
+  assert.equal(h.body.querySelector('.index-chart-strip').hidden, true);
+  assert.equal(actions.hidden, true);
+  assert.equal(h.context.document.activeElement, tabs.children[0]);
+  assert.deepEqual(h.errors, []);
+}
+
+async function testManagedPlanIndexBoundaries() {
+  for (const options of [{hostname: '192.168.1.10'}, {hostname: 'localhost.example'}, {owner: false}, {dialogSupport: false}]) {
+    const {h, posts} = managedIndexFixture({...options, tab: 'completed'});
+    await h.settle();
+    assert.equal(h.el('conn-label').textContent, 'Connected');
+    assert.equal(h.el('plan-list').querySelector('button'), null);
+    assert.equal(h.el('plan-list').querySelector('input'), null);
+    assert.equal(posts.length, 0);
+  }
+
+  const {h, state, posts} = managedIndexFixture({tab: 'archived', hostname: '[::1]', cursor: '&before=old'});
+  await h.settle();
+  const card = h.el('plan-list').children[0];
+  assert.deepEqual(visiblePlanActions(card).map(button => button.textContent), ['Restore']);
+  assert.equal(card.querySelector('input'), null);
+  assert.equal(h.el('plan-actions').children.length, 0);
+  const button = findButton(card, 'Restore');
+  button.listeners.click();
+  const dialog = h.body.querySelector('dialog');
+  assert.match(dialog.textContent, /Starting work is a separate step/);
+  const passwords = fillPlanCredentials(dialog);
+  const submit = () => dialog.querySelector('form').listeners.submit({preventDefault() {}});
+  h.context.location.hostname = '127.0.0.1.example';
+  await submit();
+  assert.equal(posts.length, 0);
+  assert.ok(passwords.every(input => input.value === ''));
+  h.context.location.hostname = '127.0.0.1';
+  fillPlanCredentials(dialog);
+  state.post = () => response({error: {code: 'unauthorized', message: 'Owner credentials were rejected.'}}, 401);
+  await submit();
+  assert.match(dialog.textContent, /Owner credentials were rejected/);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].action, 'restore');
+  assert.ok(passwords.every(input => input.value === ''));
+  findButton(dialog, 'Cancel').listeners.click();
+
+  const cardBefore = snapshotTree(card);
+  state.page.tab = 'completed';
+  await h.tick();
+  assert.equal(h.el('conn-label').textContent, 'Offline');
+  assertSameTree(card, cardBefore, 'A mismatched tab must retain the last confirmed page');
+  state.http = 409;
+  await h.tick();
+  const first = h.body.querySelector('.plan-index-nav').children[0];
+  assert.equal(first.getAttribute('href'), '/?tab=archived&limit=2');
+  const noticeLink = h.body.querySelector('.index-notice').querySelector('a');
+  noticeLink.focus();
+  await h.tick();
+  assert.equal(h.body.querySelector('.index-notice').querySelector('a') === noticeLink, true, 'Keep the recovery link across polls');
+  assert.equal(h.context.document.activeElement === noticeLink, true);
+  assert.ok(h.calls.every(url => url === '/api/plan-index?tab=archived&limit=2&before=old'));
+}
+
 (async () => {
+  if (process.argv[2] === '--case' && process.argv[3] === 'plan-management') {
+    assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
+    await testManagedPlanIndex();
+    return testManagedPlanIndexBoundaries();
+  }
   if (process.argv[2] === '--case' && process.argv[3] === 'stable-publication') {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
     await testStablePublication();
@@ -1521,4 +1812,6 @@ async function testCompactIndexLimit(plansUrl, limit) {
   await testCompactIndexStatuses();
   await testCompactIndexLimit('/api/plan-index', 25);
   await testCompactIndexLimit('/api/plan-index?limit=100', 100);
+  await testManagedPlanIndex();
+  await testManagedPlanIndexBoundaries();
 })().catch(error => {console.error(error); process.exitCode = 1;});

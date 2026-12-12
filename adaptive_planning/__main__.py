@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import stat
 import sys
 from datetime import datetime, timezone
@@ -15,7 +16,7 @@ import uvicorn
 
 from adaptive_planning.admin import initialize_installation
 from adaptive_planning.app import PlanningService, build_app
-from adaptive_planning.config import Config, load_config
+from adaptive_planning.config import Config, LAN_CONTAINER_PORT, load_config
 from adaptive_planning.core import MAX_FILE_BYTES
 from adaptive_planning.plans import to_jsonable
 from adaptive_planning.store import Store
@@ -92,7 +93,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             server = build_server(config)
             try:
-                server.run()
+                if config.loopback_published and config.lan_base_url:
+                    with socket.create_server(("0.0.0.0", server.config.port)) as local, \
+                            socket.create_server(("0.0.0.0", LAN_CONTAINER_PORT)) as lan:
+                        server.run(sockets=[local, lan])
+                else:
+                    server.run()
             finally:
                 server.config.app.state.close()
     except DomainError as error:

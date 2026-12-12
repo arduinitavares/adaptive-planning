@@ -52,6 +52,41 @@ layers, Compose environment variables, or the URL. Configure trusted MCP clients
 with the existing credential through a private local channel; do not print it or
 put it in logs, shell history, source files, or shared client configuration.
 
+## Managing plans
+
+Open the [local dashboard](http://127.0.0.1:8790/) on the service host. **Open**
+includes paused and blocked work. **Completed** updates automatically as plans
+meet the service's completion rules. **Archived** takes precedence over the
+other views. Each count covers the entire view, including later pages.
+
+Use **Actions** on a plan card. Enter the installation's service token and
+the current plan owner's grant in the local dialog. The grant is the private
+`orchestrator_token` issued when that owner created or took over the plan.
+The owner name and plan ID are public and confer no access. If the grant is
+unavailable, contact the current orchestrator through a private channel.
+Taking over changes ownership and invalidates the prior grant. The dashboard
+never does this automatically. Keep credentials out of chat and URLs. The
+dashboard clears the fields on submission or dismissal.
+
+- **Mark as finished** checks the recorded work and reports what remains.
+  It can clear a pause when all other requirements are met. It cannot approve
+  evidence, waive a hold or complete individual steps.
+- **Pause** prevents new dispatch. Existing assignments and reservations
+  remain in place. **Resume** clears the stop and preserves other blocks.
+- **Archive** removes a plan from the working views without awarding
+  completion credit. Select several cards on one page and choose **Archive
+  selected** to review them together. Confirm the selection. Each plan is
+  checked independently against the current owner, revision, workers,
+  reservations and holds. The dialog reports which plans were skipped and why.
+- **Restore** returns a completed plan to Completed. Unfinished work returns
+  to Open paused. Resume it separately when ready.
+
+Plan URLs, evidence, event history and measurements survive archiving.
+The service records archive and restore events in its existing database.
+An older image cannot enforce archive restrictions. Before rolling back
+after owners have archived plans, keep writers offline until the service
+can honor those restrictions again.
+
 ## Independent deployments
 
 Each instance owns a separate database and installation credential.
@@ -81,6 +116,13 @@ that exact address on port 8790 alongside the existing `127.0.0.1:8790:8790`
 mapping. Any device on that trusted LAN can read the dashboard at the chosen
 `http://<host-private-IP>:8790/` URL. MCP at the same base URL plus `/mcp` and
 mutations require the service bearer.
+Dashboard actions are local only. The overlay publishes the LAN address
+on host port 8790 to **container port 8791**, separate from the loopback
+publication on container port 8790. Use the matching service image and
+Compose files together. Set `ADAPTIVE_PLANNING_LOOPBACK_PUBLISHED=true`
+only on a trusted, isolated Docker network where container port 8790
+is published exclusively to loopback. The default outside Compose
+requires both endpoints of the connection to be on loopback.
 Plain HTTP is a trusted-LAN-only mode, not internet exposure. Do not publish
 the port on a global host address or forward it from the internet. Clients
 connect directly over the LAN; Jump Desktop is not the transport.

@@ -1219,9 +1219,14 @@
       bodyData.plansUrl.split(/[?#]/)[0] === '/api/plan-index' ? bodyData.plansUrl : null;
     const compactIndexQuery = compactIndexUrl === null ? null :
       new URLSearchParams((compactIndexUrl.split('?')[1] || '').split('#')[0]);
+    const planTabs = ['open', 'completed', 'archived'];
+    const compactIndexTab = compactIndexUrl !== null && planTabs.includes(bodyData.planTab)
+      ? bodyData.planTab : null;
+    const planTabNav = compactIndexTab && document.getElementById('plan-tabs');
     const compactIndexLimit = compactIndexQuery && compactIndexQuery.has('limit') ? compactIndexQuery.get('limit') : '25';
     const compactIndexLimitQuery = 'limit=' + encodeURIComponent(compactIndexLimit);
-    const compactIndexFirstHref = '/?' + compactIndexLimitQuery;
+    const compactIndexTabHref = '/?' + (compactIndexTab === null ? '' : 'tab=' + compactIndexTab + '&');
+    const compactIndexFirstHref = compactIndexTabHref + compactIndexLimitQuery;
     const compactIndexContinuation = compactIndexQuery && (compactIndexQuery.has('after') || compactIndexQuery.has('before'));
     let compactIndexNav = null;
     let compactIndexNotice = null;
@@ -1240,36 +1245,52 @@
         expected.every(key => Object.prototype.hasOwnProperty.call(item, key));
       const nonempty = item => typeof item === 'string' && item.trim().length > 0;
       const cursor = item => item === null || (typeof item === 'string' && item.length > 0 && item.length <= 1024);
+      const pageKeys = ['plans', 'next_cursor', 'previous_cursor', 'epoch', 'collection_fence', 'store_sequence'];
+      const itemKeys = ['plan_id', 'objective', 'status', 'revision', 'published_at', 'dashboard_url'];
+      if (compactIndexTab !== null) {
+        pageKeys.push('tab', 'counts');
+        itemKeys.push('generation', 'ownership_version', 'paused');
+      }
       if (!Number.isInteger(limit) || limit < 1 || limit > 100 || String(limit) !== compactIndexLimit ||
-          !keys(value, ['plans', 'next_cursor', 'previous_cursor', 'epoch', 'collection_fence', 'store_sequence']) ||
+          !keys(value, pageKeys) ||
           !Array.isArray(value.plans) || value.plans.length > limit || !nonempty(value.epoch) ||
           !cursor(value.next_cursor) || !cursor(value.previous_cursor) ||
           !keys(value.collection_fence, ['count', 'max_rowid']) ||
           !Number.isInteger(value.collection_fence.count) || value.collection_fence.count < 0 ||
           !Number.isInteger(value.collection_fence.max_rowid) || value.collection_fence.max_rowid < 0 ||
           !Number.isSafeInteger(value.store_sequence) || value.store_sequence < 0) throw compactIndexUnavailable();
+      if (compactIndexTab !== null && (value.tab !== compactIndexTab || !keys(value.counts, planTabs) ||
+          !Object.values(value.counts).every(count => Number.isSafeInteger(count) && count >= 0))) {
+        throw compactIndexUnavailable();
+      }
       const seen = new Set();
       for (const plan of value.plans) {
-        if (!keys(plan, ['plan_id', 'objective', 'status', 'revision', 'published_at', 'dashboard_url']) ||
+        if (!keys(plan, itemKeys) ||
             !nonempty(plan.plan_id) || typeof plan.objective !== 'string' ||
             !['planning', 'running', 'blocked', 'stopped', 'complete'].includes(plan.status) ||
             !Number.isSafeInteger(plan.revision) || plan.revision < 1 ||
-            awareMicros(plan.published_at) === null || !nonempty(plan.dashboard_url) || seen.has(plan.plan_id)) {
+            awareMicros(plan.published_at) === null || !nonempty(plan.dashboard_url) || seen.has(plan.plan_id) ||
+            (compactIndexTab !== null && (!nonempty(plan.generation) || typeof plan.paused !== 'boolean' ||
+              !Number.isSafeInteger(plan.ownership_version) || plan.ownership_version < 0))) {
           throw compactIndexUnavailable();
         }
         seen.add(plan.plan_id);
       }
       // Prepare every relative href before any card, navigation or accepted content changes.
       return {
+        epoch: value.epoch,
+        counts: value.counts,
         plans: value.plans.map(plan => ({summary: plan, href: '/plans/' + encodeURIComponent(plan.plan_id)})),
         navigation: [
           ['first', 'First', compactIndexContinuation || value.previous_cursor !== null ? compactIndexFirstHref : null],
           ['newer', 'Newer', value.previous_cursor === null ? null :
-            '/?before=' + encodeURIComponent(value.previous_cursor) + '&' + compactIndexLimitQuery],
+            compactIndexTabHref + 'before=' + encodeURIComponent(value.previous_cursor) + '&' + compactIndexLimitQuery],
           ['older', 'Older', value.next_cursor === null ? null :
-            '/?after=' + encodeURIComponent(value.next_cursor) + '&' + compactIndexLimitQuery]
+            compactIndexTabHref + 'after=' + encodeURIComponent(value.next_cursor) + '&' + compactIndexLimitQuery]
         ],
-        emptyText: value.collection_fence.count === 0 ? 'No committed plans.' : 'No plans on this page.'
+        emptyText: compactIndexTab === null
+          ? (value.collection_fence.count === 0 ? 'No committed plans.' : 'No plans on this page.')
+          : (value.counts[compactIndexTab] === 0 ? `No ${compactIndexTab} plans.` : 'No plans on this page.')
       };
     }
 
@@ -1345,7 +1366,8 @@
       const caveman = cavemanUltra(plan.objective);
       if (link.getAttribute('data-caveman') !== caveman) link.setAttribute('data-caveman', caveman);
       if (card.getAttribute('data-full-objective') !== plan.objective) card.setAttribute('data-full-objective', plan.objective);
-      setText(meta, `${plan.status} · Rev #${plan.revision}`);
+      const paused = compactIndexTab !== null && plan.paused;
+      setText(meta, `${plan.status} · Rev #${plan.revision}${paused ? ' · Paused' : ''}`);
       setText(time, plan.published_at);
       if (time.getAttribute('datetime') !== plan.published_at) time.setAttribute('datetime', plan.published_at);
       setText(code, plan.plan_id);
@@ -1364,6 +1386,9 @@
 
     function renderCompactIndex(page) {
       const list = document.getElementById('plan-list');
+      const focused = compactIndexTab !== null ? document.activeElement : null;
+      const nav = compactIndexNavigation();
+      const keepFocus = focused && (list.contains(focused) || nav.contains(focused) || ownerToolbar?.region.contains(focused));
       const cards = new Map();
       for (const card of Array.from(list.children)) {
         if (!card.classList.contains('plan-card')) continue;
@@ -1371,23 +1396,415 @@
         if (!cards.has(id)) cards.set(id, card);
       }
       const nodes = page.plans.map(item => compactIndexCard(cards.get(item.summary.plan_id), item.summary, item.href));
+      if (compactIndexTab !== null) {
+        renderPlanTabCounts(page.counts);
+        renderPlanIndexChart(page.plans);
+        renderOwnerPage(page, nodes);
+      }
       if (!nodes.length) {
         const empty = list.querySelector('.empty-message') || textElement('p', 'empty-message', '');
         setText(empty, page.emptyText);
         nodes.push(empty);
       }
       syncServiceChildren(list, nodes);
-      const nav = compactIndexNavigation();
       const anchors = page.navigation.filter(item => item[2] !== null).map(item => compactIndexAnchor(nav, ...item));
       syncServiceChildren(nav, anchors);
+      if (keepFocus && (document.activeElement !== focused || !planIndexFocusAvailable(focused))) restorePlanIndexFocus(focused);
+    }
+
+    function renderPlanTabCounts(counts) {
+      if (!planTabNav) return;
+      for (const link of planTabNav.querySelectorAll('a')) {
+        const tab = link.getAttribute('data-tab');
+        if (!planTabs.includes(tab)) continue;
+        const href = '/?tab=' + tab + (compactIndexQuery.has('limit') ? '&limit=' + compactIndexLimit : '');
+        if (link.getAttribute('href') !== href) link.setAttribute('href', href);
+        const count = Array.from(link.querySelectorAll('span')).find(span => span.getAttribute('data-count') === tab);
+        setText(count, counts[tab]);
+      }
+    }
+
+    let chartSignature;
+    function renderPlanIndexChart(items) {
+      const header = reconnectBanner.parentNode;
+      if (!header) return;
+      const labels = {complete: 'Complete', running: 'Running', planning: 'Planning', blocked: 'Blocked', stopped: 'Stopped'};
+      const counts = new Map(Object.keys(labels).map(status => [status, 0]));
+      for (const {summary} of items) counts.set(summary.status, counts.get(summary.status) + 1);
+      const signature = Array.from(counts.values()).join(',');
+      if (chartSignature === signature) return;
+      chartSignature = signature;
+      let strip = header.querySelector('.index-chart-strip');
+      if (!items.length) {
+        if (strip) strip.hidden = true;
+        return;
+      }
+      if (!strip) {
+        strip = textElement('div', 'index-chart-strip', '');
+        header.insertBefore(strip, reconnectBanner);
+      }
+      strip.hidden = false;
+      strip.setAttribute('role', 'group');
+      strip.setAttribute('aria-label', 'Plan status on this page');
+      const chips = textElement('div', 'chart-chips', '');
+      const bar = document.createElementNS(SVG_NS, 'svg');
+      bar.setAttribute('class', 'status-bar-svg');
+      bar.setAttribute('viewBox', '0 0 1000 10');
+      bar.setAttribute('preserveAspectRatio', 'none');
+      bar.setAttribute('aria-hidden', 'true');
+      const present = Array.from(counts).filter(([, count]) => count > 0);
+      const width = 1000 - 4 * (present.length - 1);
+      let offset = 0;
+      for (const [status, count] of present) {
+        const fraction = count / items.length;
+        const chip = textElement('span', 'chart-chip chart-chip--' + status, '');
+        chip.appendChild(textElement('b', '', count));
+        chip.appendChild(document.createTextNode(' ' + labels[status] + ' '));
+        chip.appendChild(textElement('small', '', Math.round(100 * fraction) + '%'));
+        chips.appendChild(chip);
+        const segment = document.createElementNS(SVG_NS, 'rect');
+        segment.setAttribute('class', 'chart-seg chart-seg--' + status);
+        segment.setAttribute('x', String(offset));
+        segment.setAttribute('width', String(width * fraction));
+        segment.setAttribute('height', '10');
+        segment.setAttribute('rx', '4');
+        bar.appendChild(segment);
+        offset += width * fraction + 4;
+      }
+      strip.textContent = '';
+      strip.appendChild(chips);
+      strip.appendChild(bar);
+    }
+
+    function planIndexFocusAvailable(node) {
+      return !node.disabled && !node.hidden && !(ownerToolbar?.region.hidden && ownerToolbar.region.contains(node));
+    }
+
+    function restorePlanIndexFocus(node) {
+      const attached = node && document.body.contains(node);
+      if (attached && planIndexFocusAvailable(node)) {
+        node.focus({preventScroll: true});
+        return;
+      }
+      const menu = attached && node.closest('.plan-card-actions');
+      const activeTab = planTabNav && Array.from(planTabNav.querySelectorAll('a')).find(link =>
+        link.getAttribute('data-tab') === compactIndexTab);
+      const fallback = (menu && menu.querySelector('summary')) || activeTab;
+      if (fallback) fallback.focus({preventScroll: true});
+    }
+
+    const planActionLabels = {finish: 'Mark as finished', pause: 'Pause', resume: 'Resume', archive: 'Archive', restore: 'Restore'};
+    const planActionDescriptions = {
+      finish: 'The service checks completion requirements before marking this plan finished.',
+      pause: 'Prevent new assignments. Existing assignments stay in place.',
+      resume: 'Allow new assignments once any remaining blocks are cleared.',
+      archive: 'Each plan is checked for active workers and unresolved resource use. Archived plans retain their history and can be restored.',
+      restore: 'Return this plan to Open or Completed. Starting work is a separate step.'
+    };
+    const planActionSuccess = {finish: 'Marked as finished', pause: 'Paused', resume: 'Resumed', archive: 'Archived', restore: 'Restored'};
+    let ownerEntries = new Map();
+    let ownerEpoch;
+    let ownerToolbar;
+    let ownerControlsReady;
+    let ownerActionDialog;
+
+    function ownerControlsAllowed() {
+      return bodyData.ownerControls === 'true' && typeof location !== 'undefined' &&
+        ['http:', 'https:'].includes(location.protocol) && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+    }
+
+    function eligiblePlanActions(plan) {
+      if (compactIndexTab === 'archived') return ['restore'];
+      if (plan.status === 'complete') return ['archive'];
+      return ['finish', plan.paused ? 'resume' : 'pause', 'archive'];
+    }
+
+    function planActionButton(label, className = 'plan-action-button') {
+      const button = textElement('button', className, label);
+      button.type = 'button';
+      return button;
+    }
+
+    function selectedOwnerPlans() {
+      return Array.from(ownerEntries.values()).filter(entry => entry.checkbox && entry.checkbox.checked);
+    }
+
+    function updateOwnerSelection() {
+      if (!ownerToolbar) return;
+      const size = ownerEntries.size;
+      const count = selectedOwnerPlans().length;
+      setText(ownerToolbar.count, `${count} selected`);
+      ownerToolbar.select.checked = size > 0 && count === size;
+      ownerToolbar.select.indeterminate = count > 0 && count < size;
+      ownerToolbar.archive.disabled = count === 0;
+      ownerToolbar.region.hidden = size === 0;
+    }
+
+    function setupOwnerToolbar(region) {
+      const select = document.createElement('input');
+      select.type = 'checkbox';
+      const label = textElement('label', 'plan-select-label', '');
+      label.appendChild(select);
+      label.appendChild(textElement('span', '', 'Select this page'));
+      const count = textElement('span', 'plan-selection-count', '');
+      count.setAttribute('role', 'status');
+      const archive = planActionButton('Archive selected');
+      select.addEventListener('change', () => {
+        for (const entry of ownerEntries.values()) entry.checkbox.checked = select.checked;
+        updateOwnerSelection();
+      });
+      archive.addEventListener('click', () => openPlanAction('archive', selectedOwnerPlans(), archive));
+      region.appendChild(label);
+      region.appendChild(count);
+      region.appendChild(archive);
+      return {region, select, count, archive};
+    }
+
+    function createOwnerCard(card, planId) {
+      const controls = textElement('div', 'plan-card-actions', '');
+      let checkbox;
+      if (compactIndexTab !== 'archived') {
+        checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.addEventListener('change', updateOwnerSelection);
+        const label = textElement('label', 'plan-select-label', '');
+        label.appendChild(checkbox);
+        label.appendChild(textElement('span', '', 'Select'));
+        controls.appendChild(label);
+      }
+      const menu = textElement('details', 'plan-card-menu', '');
+      const summary = textElement('summary', 'plan-action-button', 'Actions');
+      const options = textElement('div', 'plan-card-options', '');
+      const buttons = new Map(Object.entries(planActionLabels).map(([action, label]) => {
+        const button = planActionButton(label);
+        button.addEventListener('click', () => {
+          const entry = ownerEntries.get(planId);
+          if (entry) openPlanAction(action, [entry], button);
+        });
+        options.appendChild(button);
+        return [action, button];
+      }));
+      menu.appendChild(summary);
+      menu.appendChild(options);
+      controls.appendChild(menu);
+      card.appendChild(controls);
+      return {card, checkbox, summary, buttons};
+    }
+
+    function renderOwnerPage(page, cards) {
+      if (!ownerControlsAllowed()) return;
+      const region = document.getElementById('plan-actions');
+      if (!region) return;
+      if (ownerControlsReady === undefined) {
+        const dialog = document.createElement('dialog');
+        ownerControlsReady = typeof dialog.showModal === 'function' && typeof crypto !== 'undefined' &&
+          typeof crypto.randomUUID === 'function';
+        if (!ownerControlsReady) {
+          setText(region, 'Plan actions require a browser with secure dialogs and request IDs.');
+        } else if (compactIndexTab !== 'archived') {
+          ownerToolbar = setupOwnerToolbar(region);
+        }
+      }
+      if (!ownerControlsReady) return;
+      const nextEntries = new Map();
+      page.plans.forEach(({summary: plan}, index) => {
+        const card = cards[index];
+        const previous = ownerEntries.get(plan.plan_id);
+        const entry = previous && previous.card === card ? previous : createOwnerCard(card, plan.plan_id);
+        if (entry.checkbox) {
+          entry.checkbox.setAttribute('aria-label', 'Select ' + (plan.objective || plan.plan_id));
+          if (ownerEpoch !== page.epoch || entry.plan?.generation !== plan.generation) entry.checkbox.checked = false;
+        }
+        entry.summary.setAttribute('aria-label', 'Actions for ' + (plan.objective || plan.plan_id));
+        const eligible = eligiblePlanActions(plan);
+        for (const [action, button] of entry.buttons) button.hidden = !eligible.includes(action);
+        entry.plan = plan;
+        nextEntries.set(plan.plan_id, entry);
+      });
+      ownerEpoch = page.epoch;
+      ownerEntries = nextEntries;
+      updateOwnerSelection();
+    }
+
+    function planCredentialField(container, label, description) {
+      const field = textElement('label', 'plan-credential-field', '');
+      field.appendChild(textElement('span', '', label));
+      if (description) field.appendChild(textElement('small', '', description));
+      const input = document.createElement('input');
+      input.type = 'password';
+      input.required = true;
+      input.autocomplete = 'off';
+      field.appendChild(input);
+      container.appendChild(field);
+      return input;
+    }
+
+    function renderPlanActionResults(list, targets, results, action) {
+      results.forEach((result, index) => {
+        const row = textElement('li', '', '');
+        const {objective, target} = targets[index];
+        row.appendChild(textElement('strong', '', objective || target.plan_id));
+        if (objective) row.appendChild(textElement('small', '', target.plan_id));
+        const message = result.ok ? planActionSuccess[action] + (result.replayed ? ' (previous request)' : '')
+          : (action === 'archive' ? 'Skipped' : 'Could not apply action') + ' — ' + result.message;
+        row.appendChild(textElement('span', result.ok ? 'plan-result-ok' : 'plan-result-error', message));
+        list.appendChild(row);
+      });
+      list.hidden = false;
+    }
+
+    async function submitPlanAction(action, targets, grants, token) {
+      // Forbid redirects and cross-origin delivery even when the page is served on loopback.
+      const response = await fetch('/api/plan-actions', {
+        method: 'POST', cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error',
+        headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + token},
+        body: JSON.stringify({action, targets: targets.map(({target}, index) => ({...target, orchestrator_token: grants[index]}))}),
+        signal: AbortSignal.timeout?.(30000)
+      });
+      const value = await response.json();
+      if (response.status !== 200 && typeof value?.error?.message === 'string') return {message: value.error.message};
+      if (response.status !== 200 || !Array.isArray(value?.results) || value.results.length !== targets.length ||
+          !value.results.every((result, index) => result?.plan_id === targets[index].target.plan_id &&
+            (result.ok === true ? result.action === action : result.ok === false && typeof result.message === 'string'))) {
+        throw new Error('Invalid plan action response');
+      }
+      return {results: value.results};
+    }
+
+    function openPlanAction(action, entries, trigger) {
+      if (!ownerControlsAllowed() || !ownerControlsReady || ownerActionDialog || !entries.length || entries.length > 100 ||
+          entries.some(({plan}) => !eligiblePlanActions(plan).includes(action))) return;
+
+      // A reopened confirmation uses the current page. A retry reuses this exact snapshot and its keys.
+      const targets = entries.map(({plan}) => ({objective: plan.objective, target: {
+        plan_id: plan.plan_id, epoch: ownerEpoch, generation: plan.generation, revision: plan.revision,
+        ownership_version: plan.ownership_version, key: crypto.randomUUID()
+      }}));
+      const dialog = textElement('dialog', 'plan-action-dialog', '');
+      dialog.setAttribute('aria-labelledby', 'plan-action-title');
+      dialog.setAttribute('aria-describedby', 'plan-action-description');
+      const form = textElement('form', 'plan-action-form', '');
+      form.autocomplete = 'off';
+      const label = planActionLabels[action];
+      const title = textElement('h2', '', `${label} ${targets.length} ${targets.length === 1 ? 'plan' : 'plans'}`);
+      title.setAttribute('id', 'plan-action-title');
+      title.tabIndex = -1;
+      const description = textElement('p', 'plan-action-description', planActionDescriptions[action]);
+      description.setAttribute('id', 'plan-action-description');
+      form.appendChild(title);
+      form.appendChild(description);
+
+      const fields = textElement('div', 'plan-credential-fields', '');
+      const help = textElement('details', 'plan-action-description', '');
+      help.appendChild(textElement('summary', '', 'Where do I find these credentials?'));
+      help.appendChild(textElement('p', '',
+        'Use the service token from your local installation and the private orchestrator_token from each plan’s creation or latest takeover receipt. Keep both out of chat. These fields clear when you submit or close this dialog.'));
+      fields.appendChild(help);
+      const serviceToken = planCredentialField(fields, 'Service token');
+      const grants = targets.map(({objective, target}) => planCredentialField(fields,
+        'Owner grant for ' + (objective || target.plan_id),
+        `${target.plan_id} · Rev #${target.revision}`));
+      form.appendChild(fields);
+      const status = textElement('p', 'plan-action-status', '');
+      status.setAttribute('role', 'status');
+      form.appendChild(status);
+      const results = textElement('ul', 'plan-action-results', '');
+      results.hidden = true;
+      form.appendChild(results);
+      const footer = textElement('div', 'plan-action-footer', '');
+      const cancel = planActionButton('Cancel');
+      const confirm = planActionButton(action === 'archive' ? 'Confirm archive' : label, 'plan-action-button plan-action-primary');
+      confirm.type = 'submit';
+      footer.appendChild(cancel);
+      footer.appendChild(confirm);
+      form.appendChild(footer);
+      dialog.appendChild(form);
+
+      let pending = false;
+      function clearCredentials() {
+        serviceToken.value = '';
+        for (const input of grants) input.value = '';
+      }
+      function setPending(value) {
+        pending = value;
+        for (const input of [serviceToken, ...grants]) input.readOnly = value;
+        confirm.setAttribute('aria-disabled', String(value));
+        cancel.setAttribute('aria-disabled', String(value));
+      }
+      cancel.addEventListener('click', () => { if (!pending) dialog.close(); });
+      dialog.addEventListener('cancel', event => { if (pending) event.preventDefault(); });
+      dialog.addEventListener('close', () => {
+        clearCredentials();
+        window.removeEventListener('pagehide', clearCredentials);
+        ownerActionDialog = null;
+        dialog.remove();
+        restorePlanIndexFocus(trigger);
+      });
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (pending || confirm.hidden) return;
+        if (!ownerControlsAllowed()) {
+          clearCredentials();
+          setText(status, 'Plan actions are only available on the local service.');
+          return;
+        }
+        const token = serviceToken.value.trim();
+        const values = grants.map(input => input.value.trim());
+        const missing = [token, ...values].indexOf('');
+        if (missing !== -1) {
+          setText(status, 'Enter the service token and each plan’s owner grant.');
+          [serviceToken, ...grants][missing].focus();
+          return;
+        }
+        clearCredentials();
+        setPending(true);
+        setText(status, 'Submitting…');
+        try {
+          const outcome = await submitPlanAction(action, targets, values, token);
+          if (outcome.results) {
+            const updated = outcome.results.filter(result => result.ok).length;
+            fields.hidden = true;
+            confirm.hidden = true;
+            setText(cancel, 'Done');
+            setText(status, `${updated} of ${targets.length} updated.`);
+            renderPlanActionResults(results, targets, outcome.results, action);
+            for (const result of outcome.results) {
+              const entry = ownerEntries.get(result.plan_id);
+              if (result.ok && entry?.checkbox) entry.checkbox.checked = false;
+            }
+            updateOwnerSelection();
+            cancel.focus();
+            pollService();
+          } else {
+            setText(status, outcome.message);
+            serviceToken.focus();
+          }
+        } catch {
+          setText(status, 'No result was confirmed. Re-enter the credentials to retry the same request.');
+          setText(confirm, 'Retry request');
+          serviceToken.focus();
+        } finally {
+          setPending(false);
+        }
+      });
+
+      ownerActionDialog = dialog;
+      window.addEventListener('pagehide', clearCredentials);
+      document.body.appendChild(dialog);
+      dialog.showModal();
+      title.focus();
     }
 
     function setCompactIndexNotice(message, restart) {
+      if (compactIndexTab !== null && compactIndexNotice?.querySelector('span').textContent === message &&
+          Boolean(compactIndexNotice.querySelector('a')) === restart) return;
       if (compactIndexNotice) {
         compactIndexNotice.remove();
         compactIndexNotice = null;
       }
       if (message === null) return;
+      const list = document.getElementById('plan-list');
+      if (compactIndexTab !== null && restart && list.querySelector('.index-notice')) return;
       compactIndexNotice = textElement('p', 'index-notice', '');
       compactIndexNotice.setAttribute('role', 'alert');
       compactIndexNotice.appendChild(textElement('span', '', message));
@@ -1397,7 +1814,6 @@
         compactIndexNotice.appendChild(textElement('span', '', ' '));
         compactIndexNotice.appendChild(first);
       }
-      const list = document.getElementById('plan-list');
       (list.parentNode || document.body).appendChild(compactIndexNotice);
     }
 
@@ -1810,7 +2226,7 @@
       document.addEventListener('click', function (e) {
         const target = e && e.target;
         if (!target || typeof target.closest !== 'function') return;
-        if (target.closest('a')) return;
+        if (target.closest('a') || target.closest('.plan-card-actions')) return;
         const card = target.closest('.plan-card');
         if (card && card.classList) {
           card.classList.toggle('is-expanded');

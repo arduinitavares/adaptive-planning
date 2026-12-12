@@ -43,7 +43,10 @@ def root_navigation(html):
     page = Page(html)
     hrefs = [attrs["href"] for tag, attrs in page.tags if tag == "a" and "href" in attrs]
     navigation = {"after": [], "before": [], "first": []}
-    for href in hrefs:
+    for tag, attrs in page.tags:
+        if tag != "a" or "href" not in attrs or "data-tab" in attrs:
+            continue
+        href = attrs["href"]
         parts = urlsplit(href)
         if parts.path in ("", "/") and not parts.scheme and not parts.netloc and parts.query:
             query = parse_qs(parts.query, keep_blank_values=True)
@@ -107,7 +110,7 @@ class TestService(unittest.TestCase):
         page = Page(body.decode())
         body_attrs = next(attrs for tag, attrs in page.tags if tag == "body")
         self.assertEqual(body_attrs["data-mode"], "service")
-        self.assertEqual(body_attrs["data-plans-url"], "/api/plan-index")
+        self.assertEqual(body_attrs["data-plans-url"], "/api/plan-index?tab=open")
         links = [attrs.get("href") for tag, attrs in page.tags if tag == "a"]
         self.assertIn("/plans/" + self.plan_id, links)
         self.assertIn("/plans/" + other.current_metadata.plan_id, links)
@@ -481,7 +484,8 @@ class TestService(unittest.TestCase):
             metadata = value["metadata"] if isinstance(value.get("metadata"), dict) else value
             self.assertLessEqual({"epoch", "collection_fence", "store_sequence"}, set(metadata))
             for item in value["plans"]:
-                self.assertEqual(set(item), COMPACT_PLAN_KEYS)
+                extras = {"generation", "ownership_version", "paused"} if "tab" in query else set()
+                self.assertEqual(set(item), COMPACT_PLAN_KEYS | extras)
             return value
 
         def ids(value):
@@ -521,17 +525,22 @@ class TestService(unittest.TestCase):
             for key in ("after", "before", "first"):
                 for link in view[key]:
                     self.assertEqual(parse_qs(link).get("limit"), ["1"])
+                    self.assertEqual(parse_qs(link).get("tab"), ["open"])
             for label, key in (("Older", "after"), ("Newer", "before"), ("First", "first")):
                 if view[key]:
                     self.assertIn(label, view["text"])
             return view
 
+        filtered = [read(tab="open", limit=1)]
+        for _ in expected[1:]:
+            filtered.append(read(tab="open", limit=1, after=filtered[-1]["next_cursor"]))
+        self.assertEqual([ids(page) for page in filtered], [[plan_id] for plan_id in expected])
         views = [root("limit=1")]
         for _ in expected:
             if not views[-1]["after"]:
                 break
             link = views[-1]["after"][0]
-            self.assertEqual(parse_qs(link).get("after"), [forward[len(views) - 1]["next_cursor"]])
+            self.assertEqual(parse_qs(link).get("after"), [filtered[len(views) - 1]["next_cursor"]])
             views.append(root(link))
         else:
             self.fail("Root Older links did not reach the final page")
@@ -544,13 +553,13 @@ class TestService(unittest.TestCase):
             if not walked[-1]["before"]:
                 break
             link = walked[-1]["before"][0]
-            self.assertEqual(parse_qs(link).get("before"), [forward[len(expected) - len(walked)]["previous_cursor"]])
+            self.assertEqual(parse_qs(link).get("before"), [filtered[len(expected) - len(walked)]["previous_cursor"]])
             walked.append(root(link))
         else:
             self.fail("Root Newer links did not reach the first page")
         self.assertEqual([view["plans"] for view in walked], [[plan_id] for plan_id in reversed(expected)])
         first = views[-1]["first"][0]
-        self.assertEqual(parse_qs(first), {"limit": ["1"]})
+        self.assertEqual(parse_qs(first), {"limit": ["1"], "tab": ["open"]})
         self.assertEqual(root(first)["plans"], [third])
         self.assertEqual(dump(self.f.store), stored)
 
@@ -639,7 +648,7 @@ class TestService(unittest.TestCase):
         visible = navigation["text"].lower()
         self.assertTrue("changed" in visible or "restart" in visible, visible)
         self.assertIn("First", navigation["text"])
-        firsts = [link for link in navigation["first"] if parse_qs(link) == {"limit": ["1"]}]
+        firsts = [link for link in navigation["first"] if parse_qs(link) == {"limit": ["1"], "tab": ["open"]}]
         self.assertEqual(len(firsts), 1)
         status, _, body = self.request("/", query=firsts[0].encode())
         self.assertEqual(status, 200)
@@ -810,7 +819,7 @@ class TestService(unittest.TestCase):
 
     def test_conflicting_root_retains_failed_poll_cursor(self):
         self.f.create(creation_id="conflict-poll-second")
-        status, _, body = self.request("/api/plan-index", query=b"limit=1")
+        status, _, body = self.request("/api/plan-index", query=b"tab=open&limit=1")
         self.assertEqual(status, 200)
         cursor = json.loads(body)["next_cursor"]
         self.assertTrue(cursor)
@@ -820,7 +829,7 @@ class TestService(unittest.TestCase):
         html = body.decode()
         nav = root_navigation(html)
         self.assertIn("First", nav["text"])
-        firsts = [link for link in nav["first"] if parse_qs(link) == {"limit": ["1"]}]
+        firsts = [link for link in nav["first"] if parse_qs(link) == {"limit": ["1"], "tab": ["open"]}]
         self.assertEqual(len(firsts), 1)
         page = Page(html)
         body_attrs = next(attrs for tag, attrs in page.tags if tag == "body")

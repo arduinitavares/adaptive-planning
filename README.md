@@ -190,6 +190,12 @@ The default shared service uses persistent MCP with no per-task server and
 canonical MCP saved state and dashboard URLs; see [docs/operations.md](docs/operations.md)
 and current client docs ([Codex](docs/clients/codex.md), [Antigravity](docs/clients/antigravity.md)).
 
+The shared dashboard opens on **Open**. Completed plans move to **Completed**
+automatically. Use **Archive** for plans you no longer want to pursue. You can
+restore them later with their history intact. The local **Actions** menu also
+lets the current owner pause, resume or validate completion. See
+[Managing plans](docs/operations.md#managing-plans) for access and bulk actions.
+
 ### Isolated legacy compatibility
 
 For isolated legacy compatibility, the standalone server binds to `127.0.0.1` and

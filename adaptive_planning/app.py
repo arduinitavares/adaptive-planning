@@ -15,7 +15,7 @@ from starlette.routing import Mount
 from adaptive_planning.admin import load_service_token,resolve_store_hold
 from adaptive_planning.config import Config, DEFAULT_STALE_SECONDS, RequestBoundary, http_allowlists
 
-from adaptive_planning import attempts, checkpoints, imports, plans, recovery, resources, reviews
+from adaptive_planning import attempts, checkpoints, imports, lifecycle, plans, recovery, resources, reviews
 from adaptive_planning.ownership import command_relay, require_kind_capabilities, require_orchestrator
 from adaptive_planning.store import Store,store_is_held
 from adaptive_planning.types import (
@@ -81,6 +81,9 @@ class PlanningService:
     def execute(self, command: Command) -> MutationReceipt:
         return self._run_write(lambda db: self._execute(db, command))  # type: ignore[return-value]
 
+    def manage_plan(self, action: str, target: dict) -> dict:
+        return self._run_write(lambda db: lifecycle.manage_plan(db, action, target))  # type: ignore[return-value]
+
     def _execute(self, db: sqlite3.Connection, command: Command) -> MutationReceipt:
         epoch = db.execute("SELECT epoch FROM installation WHERE id = 1").fetchone()[0]
         if command.epoch != epoch:
@@ -100,6 +103,8 @@ class PlanningService:
             if replayed is not None:
                 replayed = imports.import_replay(db, command, replayed)
                 return recovery.replacement_replay(db, command, replayed)
+            if command.plan_id is not None and command.kind != "takeover" and lifecycle.is_archived(db, command.plan_id):
+                raise DomainError("held", "Restore the archived plan first")
             receipt = HANDLERS[command.kind](db, command)
         except DomainError as error:
             if error.current_metadata is None and error.code in ("stale", "conflict") and command.plan_id:
@@ -171,7 +176,7 @@ class PlanningService:
 
 
 def build_app(config: Config) -> Starlette:
-    """Compose one service authority, its read-only dashboard and the official MCP app."""
+    """Compose one service authority, its dashboard and the official MCP app."""
     # Credential loading precedes even Store construction: ordinary startup never initializes it.
     token = load_service_token(config)
     clock = lambda: datetime.now(timezone.utc)

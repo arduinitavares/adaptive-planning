@@ -873,7 +873,7 @@ class TestProductionEntry(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertTrue(payload.startswith(b"<!DOCTYPE html>"))
             self.assertIn(b'data-mode="service"', payload)
-            self.assertIn(b'data-plans-url="/api/plan-index"', payload)
+            self.assertIn(b'data-plans-url="/api/plan-index?tab=open"', payload)
             self.assertIn(b'<script src="/app.js"></script>', payload)
             self.assertNotIn(SYNTHETIC_TOKEN.encode(), payload)
             self.assertNotIn(OTHER_TOKEN.encode(), payload)

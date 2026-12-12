@@ -600,6 +600,11 @@ _PUBLIC_REVIEW_TARGET=dict(attempt_id=str,step_id=str,definition_version=str,def
 _PUBLIC_EVENT_SCHEMAS={
     'create_plan':dict(summary=str,authorization_renewed=bool,retired_steps=('list',dict(step_id=str,reason=str)),authorization_note=str,new_plan_intent=str),
     'revise_plan':dict(summary=str,authorization_renewed=bool,retired_steps=('list',dict(step_id=str,reason=str)),authorization_note=str,**_PUBLIC_GRAPH_CHANGE),
+    'finish_plan':dict(summary=str),
+    'pause_plan':dict(summary=str),
+    'resume_plan':dict(summary=str),
+    'archive_plan':dict(summary=str),
+    'restore_plan':dict(summary=str),
     'takeover':dict(summary=str,reason=str,previous_ownership_version=int,ownership_version=int),
     'register_resource':dict(resource_id=str),
     'reconcile_resources':dict(resource_id=str,retired_resource_ids=('list',str),identity_was_attested=bool,physical_key_was_known=bool,external_key_was_known=bool,

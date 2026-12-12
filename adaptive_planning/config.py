@@ -23,6 +23,8 @@ ENV_DATA_DIR = "ADAPTIVE_PLANNING_DATA_DIR"
 ENV_BASE_URL = "ADAPTIVE_PLANNING_BASE_URL"
 ENV_LAN_BASE_URL = "ADAPTIVE_PLANNING_LAN_BASE_URL"
 ENV_DOCKER_HOST_ACCESS = "ADAPTIVE_PLANNING_DOCKER_HOST_ACCESS"
+ENV_LOOPBACK_PUBLISHED = "ADAPTIVE_PLANNING_LOOPBACK_PUBLISHED"
+LAN_CONTAINER_PORT = 8791
 ENV_STALE_SECONDS = "ADAPTIVE_PLANNING_STALE_SECONDS"
 
 _LOG = logging.getLogger("adaptive_planning.http")
@@ -33,6 +35,7 @@ _PUBLIC_MESSAGES = {
     "invalid_origin": "Origin header is not allowed.",
     "forwarded_rejected": "Forwarding headers are not accepted.",
     "unauthorized": "A valid bearer credential is required.",
+    "local_only": "Plan management requires the local dashboard.",
     "internal_error": "The request could not be completed.",
 }
 _BASE_URL = re.compile(r"http://(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})")
@@ -53,6 +56,7 @@ class Config:
     stale_seconds: int = DEFAULT_STALE_SECONDS
     lan_base_url: str | None = None
     docker_host_access: bool = False
+    loopback_published: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.data_dir, Path):
@@ -64,6 +68,9 @@ class Config:
             raise _invalid_config("stale_seconds must be a positive integer.")
         if not isinstance(self.docker_host_access, bool):
             raise _invalid_config("docker_host_access must be a boolean.")
+        if type(self.loopback_published) is not bool or (
+                self.loopback_published and self.lan_base_url and local_port == LAN_CONTAINER_PORT):
+            raise _invalid_config("The loopback publication must use a separate listener.")
 
 
 def _parse_base_url(base_url: object) -> tuple[str, int]:
@@ -86,12 +93,16 @@ def load_config(environment: Mapping[str, str]) -> Config:
     docker_host_access = environment.get(ENV_DOCKER_HOST_ACCESS, "false")
     if docker_host_access not in ("true", "false"):
         raise _invalid_config(f"{ENV_DOCKER_HOST_ACCESS} must be true or false.")
+    published = environment.get(ENV_LOOPBACK_PUBLISHED, "false")
+    if published not in ("true", "false"):
+        raise _invalid_config(f"{ENV_LOOPBACK_PUBLISHED} must be true or false.")
     return Config(
         Path(data_dir),
         environment.get(ENV_BASE_URL, DEFAULT_BASE_URL),
         DEFAULT_STALE_SECONDS if stale is None else int(stale),
         environment.get(ENV_LAN_BASE_URL),
         docker_host_access == "true",
+        published == "true",
     )
 
 
@@ -163,6 +174,9 @@ class RequestBoundary:
             raise _invalid_config("A service credential is required.")
         self._app = app
         self._origins_by_host = dict(http_allowlists(config))
+        self._local_host, self._local_origin = http_allowlist(config)
+        self._local_port = _parse_base_url(config.base_url)[1]
+        self._loopback_published = config.loopback_published
         self._token_digest = _digest(token.encode("utf-8"))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -226,6 +240,18 @@ class RequestBoundary:
             return 403, "invalid_origin"
         if self._needs_bearer(scope, method, kind) and not self._is_authorized(headers.get(b"authorization", [])):
             return 401, "unauthorized"
+        # Docker forwards both host publications from the bridge. Compose maps the
+        # LAN address to a different listener, even if a caller spoofs Host/Origin.
+        server, peer = scope.get("server"), scope.get("client")
+        local = bool(server and peer and server[1] == self._local_port
+                     and hosts[0].decode("ascii").lower() == self._local_host
+                     and (self._loopback_published or server[0] == peer[0] == "127.0.0.1"))
+        scope["owner_controls"] = local
+        if scope.get("path") == "/api/plan-actions" and method == "POST":
+            if not local:
+                return 403, "local_only"
+            if origins != [self._local_origin.encode()]:
+                return 403, "invalid_origin"
         return None
 
     def _is_host(self, value: bytes) -> bool:

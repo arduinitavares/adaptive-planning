@@ -716,8 +716,12 @@ def project_plan(connection: sqlite3.Connection, plan_id: PlanId) -> PlanView:
 
 
 def list_plans(connection: sqlite3.Connection, include_terminal: bool = False) -> tuple[PlanView, ...]:
+    from adaptive_planning.lifecycle import is_archived
+
     views = []
     for (plan_id,) in connection.execute("SELECT plan_id FROM plans ORDER BY created_at, rowid").fetchall():
+        if not include_terminal and is_archived(connection, plan_id):
+            continue
         view = project_plan(connection, plan_id)
         if include_terminal or view.status != "complete":
             views.append(view)
@@ -836,7 +840,11 @@ def read_events(connection: sqlite3.Connection, plan_id: PlanId, after: int, lim
 
 
 def list_ready(connection: sqlite3.Connection, plan_id: PlanId) -> tuple[ReadyStep, ...]:
+    from adaptive_planning.lifecycle import is_archived
+
     plan = _load_plan(connection, plan_id)
+    if is_archived(connection, plan_id):
+        return ()
     agg = _aggregates(connection, plan_id)
     holds, claims = _eligibility_facts(connection, plan)
     ready = []

@@ -9,6 +9,8 @@ services:
     environment:
       ADAPTIVE_PLANNING_DATA_DIR: /data
       ADAPTIVE_PLANNING_BASE_URL: http://127.0.0.1:8790
+      # Only the loopback address may publish container port 8790.
+      ADAPTIVE_PLANNING_LOOPBACK_PUBLISHED: "true"
       ADAPTIVE_PLANNING_DOCKER_HOST_ACCESS: "${ADAPTIVE_PLANNING_DOCKER_HOST_ACCESS:-false}"
     ports:
       - "127.0.0.1:8790:8790"

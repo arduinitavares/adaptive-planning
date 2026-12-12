@@ -1,4 +1,4 @@
-"""Read-only HTML and public JSON over the service's committed projections."""
+"""Dashboard projections and the localhost owner action route."""
 from __future__ import annotations
 
 import re
@@ -14,6 +14,7 @@ from starlette.routing import BaseRoute, Route
 
 from adaptive_planning import plans as projections
 from adaptive_planning.types import DomainError, PlanView
+from adaptive_planning.plan_tabs import TABS, read_tab
 
 if TYPE_CHECKING:
     from adaptive_planning.app import PlanningService
@@ -150,12 +151,27 @@ def render_plan_index(plans: tuple[PlanView, ...]) -> str:
     return _index_document(content, "/api/plans", chart=_status_chart([v.status for v in plans]))
 
 
-def _index_document(content: str, plans_url: str, navigation: str | None = None, chart: str = "") -> str:
+def _index_document(content: str, plans_url: str, navigation: str | None = None, chart: str = "",
+                    *, tab=None, counts=None, owner_controls=False, limit=None) -> str:
+    extra = tabs = ""
+    if tab:
+        extra = f' data-plan-tab="{tab}" data-owner-controls="{str(owner_controls).lower()}"'
+        links = []
+        for name in TABS:
+            href = escape(_index_target("/", limit, tab=name), quote=True)
+            current = ' aria-current="page"' if name == tab else ""
+            count = counts[name] if counts is not None else "–"
+            links.append(f'<a data-tab="{name}" href="{href}"{current}>{name.title()} '
+                         f'<span data-count="{name}">{count}</span></a>')
+        tabs = ('<nav id="plan-tabs" aria-label="Plan views">' + "".join(links) + '</nav>'
+                '<div id="plan-actions"></div>')
+    info = ("Only authenticated plan owners can make changes here." if owner_controls else
+            "This view is read-only. Owners can manage plans on the local dashboard.")
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
         '<title>Shared plans | Adaptive planning</title><link rel="stylesheet" href="/style.css"></head>'
-        '<body data-mode="service" data-plans-url="' + escape(plans_url, quote=True)
+        '<body data-mode="service"' + extra + ' data-plans-url="' + escape(plans_url, quote=True)
         + '"><header class="site-header"><div class="header-inner">'
         '<a class="brand" href="/">Adaptive planning</a>'
         '<nav aria-label="Main navigation"><a href="/" aria-current="page">Plans</a>'
@@ -166,11 +182,11 @@ def _index_document(content: str, plans_url: str, navigation: str | None = None,
         '<div class="app-container">'
         '<header class="app-header app-header--index"><div class="header-top"><div class="index-heading">'
         '<h1>Shared plans</h1>'
-        '<details class="caveman-details"><summary>read-only · click for info</summary>'
-        '<p class="header-subtitle">Read-only dashboard of committed publications. Host edits are not controlled by this service.</p>'
+        '<details class="caveman-details"><summary>About these plans</summary>'
+        '<p class="header-subtitle">' + info + ' Host edits are not controlled by this service.</p>'
         '</details></div></div>' + chart
         + '<div id="reconnect-banner" class="banner banner--warning" hidden role="alert">'
-        '<span id="reconnect-text"></span></div></header>'
+        '<span id="reconnect-text"></span></div></header>' + tabs +
         '<main id="plan-list" class="plan-list" aria-label="Committed plans">' + content + '</main>'
         + (navigation or "") + '</div><script src="/app.js"></script></body></html>')
 
@@ -180,8 +196,10 @@ def _index_query(limit: int | None, cursor: tuple[str, str] | None = None) -> st
     return urlencode(pairs)
 
 
-def _index_target(path: str, limit: int | None, cursor: tuple[str, str] | None = None) -> str:
+def _index_target(path: str, limit: int | None, cursor: tuple[str, str] | None = None, tab=None) -> str:
     query = _index_query(limit, cursor)
+    if tab:
+        query = urlencode({"tab": tab}) + ("&" + query if query else "")
     return path + "?" + query if query else path
 
 
@@ -191,34 +209,36 @@ def _index_navigation(links: list[tuple[str, str, str]]) -> str:
     return '<nav id="plan-index-nav" class="plan-index-nav" aria-label="Plan pages">' + anchors + "</nav>"
 
 
-def render_compact_plan_index(page: dict, limit: int | None = None, cursor: tuple[str, str] | None = None) -> str:
+def render_compact_plan_index(page: dict, limit: int | None = None, cursor: tuple[str, str] | None = None,
+                              *, owner_controls=False) -> str:
     """Root page over one compact index page; navigation sits outside the replaced plan-list region."""
     cards = "".join(
         _plan_card(item["plan_id"], item["objective"], item["status"], item["revision"], item["published_at"],
                    attributes=' data-plan-id="' + escape(item["plan_id"], quote=True) + '"')
         for item in page["plans"])
+    tab = page["tab"]
     if not cards:
-        cards = ('<p class="empty-message">No committed plans.</p>' if page["collection_fence"]["count"] == 0
-                 else '<p class="empty-message">No plans on this page.</p>')
+        cards = f'<p class="empty-message">No {tab} plans.</p>'
     nav_limit = projections.PLAN_INDEX_DEFAULT if limit is None else limit
     links = []
     if page["previous_cursor"] is not None:
-        links.append(("first", "First", _index_target("/", nav_limit)))
-        links.append(("newer", "Newer", _index_target("/", nav_limit, ("before", page["previous_cursor"]))))
+        links.append(("first", "First", _index_target("/", nav_limit, tab=tab)))
+        links.append(("newer", "Newer", _index_target("/", nav_limit, ("before", page["previous_cursor"]), tab)))
     if page["next_cursor"] is not None:
-        links.append(("older", "Older", _index_target("/", nav_limit, ("after", page["next_cursor"]))))
+        links.append(("older", "Older", _index_target("/", nav_limit, ("after", page["next_cursor"]), tab)))
     chart = _status_chart([item["status"] for item in page["plans"]])
-    return _index_document(cards, _index_target("/api/plan-index", limit, cursor), _index_navigation(links), chart=chart)
+    return _index_document(cards, _index_target("/api/plan-index", limit, cursor, tab), _index_navigation(links),
+                           chart=chart, tab=tab, counts=page["counts"], owner_controls=owner_controls, limit=limit)
 
 
-def render_plan_index_restart(limit: int | None = None, cursor: tuple[str, str] | None = None) -> str:
+def render_plan_index_restart(tab: str, limit: int | None = None, cursor: tuple[str, str] | None = None) -> str:
     """Readable root page for a continuation that no longer matches the plan collection."""
     notice = ('<p class="index-notice" role="alert">The plan list changed since this page was opened. '
               "Restart from the first page to continue.</p>")
-    plans_url = _index_target("/api/plan-index", limit, cursor)
+    plans_url = _index_target("/api/plan-index", limit, cursor, tab)
     limit = projections.PLAN_INDEX_DEFAULT if limit is None else limit
     return _index_document(notice, plans_url,
-                           _index_navigation([("first", "First", _index_target("/", limit))]))
+                           _index_navigation([("first", "First", _index_target("/", limit, tab=tab))]), tab=tab, limit=limit)
 
 
 def _bounded_json(value) -> JSONResponse:
@@ -270,6 +290,11 @@ def _plan_index_arguments(values: dict[str, str]) -> tuple[str | None, str | Non
 
 
 def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
+    from adaptive_planning.management import action_endpoint
+
+    def tab_page(tab, after, before, limit):
+        return service._run_read(lambda db: read_tab(db, tab, after, before, limit))
+
     def measurements_page(request):
         def read():
             from adaptive_planning.measurement_dashboard import COHORTS, render_measurements
@@ -288,18 +313,20 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
 
     def index(request):
         def read():
-            values = _query(request, {"limit", "after", "before"})
+            values = _query(request, {"limit", "after", "before", "tab"})
+            tab = values.get("tab", "open")
             after, before, limit = _plan_index_arguments(values)
             chosen = limit if "limit" in values else None
             cursor = ("after", after) if after is not None else ("before", before) if before is not None else None
             try:
-                page = service.read_plan_index(after=after, before=before, limit=limit)
+                page = tab_page(tab, after, before, limit)
             except DomainError as error:
                 if error.code != "conflict":
                     raise
-                return HTMLResponse(render_plan_index_restart(chosen, cursor), status_code=409, headers=HEADERS)
+                return HTMLResponse(render_plan_index_restart(tab, chosen, cursor), status_code=409, headers=HEADERS)
             _bounded_json(page)  # Preserve the public response limit before rendering any subset.
-            return HTMLResponse(render_compact_plan_index(page, chosen, cursor), headers=HEADERS)
+            return HTMLResponse(render_compact_plan_index(
+                page, chosen, cursor, owner_controls=request.scope.get("owner_controls", False)), headers=HEADERS)
         return _public_read(read)
 
     def plan_page(request):
@@ -330,7 +357,10 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
 
     def api_plan_index(request):
         def read():
-            after, before, limit = _plan_index_arguments(_query(request, {"limit", "after", "before"}))
+            values = _query(request, {"limit", "after", "before", "tab"})
+            after, before, limit = _plan_index_arguments(values)
+            if "tab" in values:
+                return _bounded_json(tab_page(values["tab"], after, before, limit))
             return _bounded_json(service.read_plan_index(after=after, before=before, limit=limit))
         return _public_read(read)
 
@@ -373,6 +403,7 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
         return Response(_asset("measurements.css"), media_type="text/css", headers=HEADERS)
 
     return [Route("/", index, methods=["GET", "HEAD"]),
+            Route("/api/plan-actions", action_endpoint(service), methods=["POST"]),
             Route("/measurements", measurements_page, methods=["GET", "HEAD"]),
             Route("/api/measurements", measurements_page, methods=["GET", "HEAD"]),
             Route("/plans/{plan_id}", plan_page, methods=["GET", "HEAD"]),

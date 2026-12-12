@@ -235,6 +235,12 @@ class TestService(unittest.TestCase):
             config = json.loads(run(compose_config, cwd=ROOT, env=compose_env))
             env_file.write_text(f"{host_access}=true\n", encoding="utf-8")
             enabled_config = json.loads(run(compose_config, cwd=ROOT, env=compose_env))
+            lan = json.loads(run([*compose_config[:-3], "-f", str(ROOT / "compose.lan.yaml"),
+                                  *compose_config[-3:]], cwd=ROOT,
+                                 env={**compose_env, "ADAPTIVE_PLANNING_LAN_IP": "192.168.1.10"}))
+            self.assertEqual({(p["host_ip"], str(p["published"]), p["target"])
+                              for p in lan["services"]["adaptive-planning"]["ports"]},
+                             {("127.0.0.1", "8790", 8790), ("192.168.1.10", "8790", 8791)})
 
         self.assertEqual(set(config["services"]), {"adaptive-planning"})
         service = config["services"]["adaptive-planning"]
@@ -244,6 +250,7 @@ class TestService(unittest.TestCase):
         self.assertEqual(service["environment"], {
             "ADAPTIVE_PLANNING_DATA_DIR": "/data",
             "ADAPTIVE_PLANNING_BASE_URL": "http://127.0.0.1:8790",
+            "ADAPTIVE_PLANNING_LOOPBACK_PUBLISHED": "true",
             host_access: "false",
         })
         enabled_service = {**service, "environment": {**service["environment"], host_access: "true"}}
