@@ -9,6 +9,7 @@ import dataclasses
 from dataclasses import dataclass
 from datetime import datetime
 import math
+import re
 from typing import Any, Callable, Literal, Mapping, Sequence, TypedDict, Union
 
 
@@ -335,6 +336,12 @@ class Evidence:
 
 
 @dataclass(frozen=True)
+class DeviceCorrection:
+    expected_identity_digest: str
+    evidence: Evidence
+
+
+@dataclass(frozen=True)
 class HostWork:
     work_id: str
     actor: str
@@ -589,7 +596,11 @@ class RegisterResourcePayload(TypedDict):
     claim: ResourceClaim
 
 
-class ReconcileResourcesPayload(TypedDict):
+class _OptionalDeviceCorrection(TypedDict, total=False):
+    device_correction: DeviceCorrection
+
+
+class ReconcileResourcesPayload(_OptionalDeviceCorrection):
     resource_ids: tuple[ResourceId, ...]
     canonical_claim: ResourceClaim
     reason: str
@@ -784,7 +795,7 @@ _PAYLOAD_ALLOWED_FIELDS: dict[str, set[str]] = {
     "revise_plan": {"draft", "reason", "authorization_change", "retire_steps"},
     "takeover": {"expected_ownership_version", "reason"},
     "register_resource": {"claim"},
-    "reconcile_resources": {"resource_ids", "canonical_claim", "reason"},
+    "reconcile_resources": {"resource_ids", "canonical_claim", "reason", "device_correction"},
     "invalidate_result": {"step_id", "result_version", "reason", "evidence"},
     "resolve_invalidation": {
         "invalidation_id",
@@ -2027,6 +2038,17 @@ def _parse_command_impl(raw: Mapping[str, JSONValue]) -> Command:
             "canonical_claim": canonical_claim,
             "reason": reason,
         }
+        correction = payload.get("device_correction")
+        if correction is not None:
+            if isinstance(correction, DeviceCorrection):
+                correction = {"expected_identity_digest": correction.expected_identity_digest,
+                              "evidence": correction.evidence}
+            if not isinstance(correction, Mapping) or set(correction) != {"expected_identity_digest", "evidence"}:
+                raise DomainError("invalid", "Device correction requires a bound identity and operator evidence")
+            digest = correction["expected_identity_digest"]
+            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise DomainError("invalid", "Device correction identity digest is invalid")
+            validated_payload["device_correction"] = DeviceCorrection(digest, _to_evidence(correction["evidence"]))
 
     elif kind == "invalidate_result":
         step_id = payload.get("step_id")

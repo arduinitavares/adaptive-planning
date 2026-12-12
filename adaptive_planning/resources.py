@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import hashlib
+import hmac
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass, replace
@@ -379,6 +381,8 @@ def reconcile_resources(connection: sqlite3.Connection, command: Command) -> Mut
     claim, attestation = _claim(registry, payload["canonical_claim"])
     if attestation.physical is None and attestation.external_identity is None:
         raise DomainError("invalid", "Reconciliation requires explicit same-physical identity evidence")
+    if payload.get("device_correction") is not None:
+        return _correct_device(connection, command, plan, previous, registry, claim, attestation)
     roots = {registry.resolve(rid) for rid in ids}
     aliases, keys, unknown = registry.matches(claim, attestation)
     if (aliases | keys) - roots:
@@ -408,6 +412,54 @@ def reconcile_resources(connection: sqlite3.Connection, command: Command) -> Mut
                  "physical_key_was_known": previous_attestation is not None and previous_attestation.physical is not None,
                  "external_key_was_known": previous_attestation is not None and previous_attestation.external_identity is not None}
     return _publish(connection, command, plan, previous, committed)
+
+
+def _correct_device(connection, command, plan, previous, registry, claim, attestation):
+    """Operator-only attestation correction. The MCP schema does not expose this input."""
+    ids = command.payload["resource_ids"]
+    correction = command.payload["device_correction"]
+    if len(ids) != 1:
+        raise DomainError("invalid", "Device correction requires one canonical workspace")
+    rid = ids[0]
+    if registry.resolve(rid) != rid or len(registry.members(rid)) != 1 or not registry.supported_history(rid):
+        raise DomainError("held", "Device correction requires supported single-member identity history")
+    row, old = registry.rows[rid], registry.attestations[rid]
+    if row.kind != "workspace" or row.status != "active" or old is None or old.physical is None:
+        raise DomainError("resource_conflict", "Device correction requires a known active workspace")
+    if (claim.kind != row.kind or claim.canonical_path != row.canonical_path or row.canonical_path is None
+            or claim.repository_id != row.repository_id
+            or command.payload["canonical_claim"].repository_id != row.repository_id
+            or registry.parent(rid) != row.repository_id
+            or attestation.inode != old.inode or attestation.case_insensitive != old.case_insensitive
+            or attestation.external_identity != old.external_identity):
+        raise DomainError("resource_conflict", "Device correction must preserve the rest of the identity")
+    if attestation.physical is None or attestation.device == old.device:
+        raise DomainError("invalid", "Device correction requires a different known device")
+    if any(target == rid and path != row.canonical_path for path, target in registry.aliases):
+        raise DomainError("held", "Additional alias paths require separate identity recovery")
+    binding = {"resource_id": row.resource_id, "host_id": row.host_id, "kind": row.kind,
+               "repository_id": row.repository_id, "physical_identity": row.raw,
+               "canonical_path": row.canonical_path, "status": row.status}
+    digest = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":"),
+                                      ensure_ascii=False).encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(digest, correction.expected_identity_digest):
+        raise DomainError("stale", "The recorded resource identity has changed")
+    evidence = correction.evidence
+    artifact = evidence.artifact
+    if (evidence.result != "passed" or evidence.blockers or evidence.workspace_id != rid
+            or not evidence.summary.strip() or not evidence.check.strip() or artifact is None
+            or not artifact.version or not artifact.version.strip()
+            or not isinstance(artifact.digest, str) or re.fullmatch(r"[0-9a-f]{64}", artifact.digest) is None):
+        raise DomainError("invalid", "Device correction requires successful bound operator evidence")
+    aliases, keys, unknown = registry.matches(claim, attestation)
+    if aliases != {rid} or keys or unknown:
+        raise DomainError("resource_conflict", "Device correction has ambiguous or unknown identity matches")
+    if conflicting_uses(connection, (rid,), repository_exclusive=True):
+        raise DomainError("held", "Device correction requires stopped overlapping resource uses")
+    connection.execute("UPDATE resources SET physical_identity=? WHERE resource_id=?", (attestation.encode(), rid))
+    _Registry(connection)
+    return _publish(connection, command, plan, previous,
+                    {"resource_id": rid, "device_corrected": True, "evidence_artifact_digest": artifact.digest})
 
 
 def resolve_context(connection: sqlite3.Connection, context: ExecutionContext) -> tuple[ResourceId, ...]:
