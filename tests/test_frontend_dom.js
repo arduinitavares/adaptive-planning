@@ -457,7 +457,7 @@ async function testRoadmapHostileAndLegacy() {
 }
 
 async function testService() {
-  let view = serviceView(), eventCount = 205;
+  let view = serviceView(), eventCount = 205, writeDuringRead = false;
   let failNext = false, conflictNext = false, pendingResolve = null, deferNext = false;
   const h = serviceHarness(async url => {
     if (failNext) {failNext = false; throw new Error('synthetic disconnect');}
@@ -467,6 +467,7 @@ async function testService() {
       const query = new URLSearchParams(url.split('?')[1]);
       assert.equal(query.get('limit'), '100');
       const after = query.get('after');
+      if (!after && writeDuringRead) view.coordination.store_sequence++;
       if (after === 'page-2' && conflictNext) {
         conflictNext = false;
         view = JSON.parse(JSON.stringify(view));
@@ -534,6 +535,7 @@ async function testService() {
   // A disconnect retains the last complete view; recovery restarts event history from zero.
   failNext = true;
   await h.tick();
+  assert.equal(h.el('conn-label').textContent, 'Offline');
   assert.equal(h.el('reconnect-banner').hidden, false);
   assert.equal(h.el('service-events').children.length, 206);
   const reconnectStart = h.calls.length;
@@ -550,6 +552,24 @@ async function testService() {
   assert.match(h.el('rev-val').textContent, /Rev #2/);
   assert.equal(h.el('coordination-list').children.length, 7);
   assert.equal(h.el('service-events').children.length, 206);
+  assert.equal(h.el('reconnect-banner').hidden, true);
+
+  // Unrelated writes can move the store sequence on both attempts, even with all HTTP 200s.
+  writeDuringRead = true;
+  const busyStart = h.calls.length;
+  await h.tick();
+  assert.equal(h.calls.slice(busyStart).filter(url => url === '/api/plans/service-plan').length, 2);
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('reconnect-banner').hidden, false);
+  assert.match(h.el('reconnect-text').textContent, /refreshing/i);
+  assert.equal(h.el('published-state').dataset.storeSequence, '206', 'Keep the last confirmed view');
+
+  writeDuringRead = false;
+  const quietStart = h.calls.length;
+  await h.tick();
+  assert.ok(h.calls.slice(quietStart).includes('/api/plans/service-plan/events?after=0&limit=100'));
+  assert.equal(h.el('published-state').dataset.storeSequence, '208');
+  assert.equal(h.el('conn-label').textContent, 'Connected');
   assert.equal(h.el('reconnect-banner').hidden, true);
   assert.deepEqual(h.errors, []);
   console.log('Service dashboard safe DOM, two active attempts, all pages, one in-flight, and reconnect/conflict regressions passed');
