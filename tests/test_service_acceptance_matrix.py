@@ -27,6 +27,7 @@ from tests.test_service_http import CapturedLogs
 READS = (
     ("read_service_info", "read_service_info", {}),
     ("list_plans", "list_plans", {}),
+    ("read_plan_index", "read_plan_index", {}),
     ("read_plan", "read_plan", {"plan_id": None}),
     ("read_events", "read_events", {"plan_id": None}),
     ("list_ready", "list_ready", {"plan_id": None}),
@@ -150,13 +151,16 @@ class TestService(unittest.TestCase):
         tools = asyncio.run(server.list_tools())
         # Preserve the original 29-tool contract byte for byte; additions have separate behavioural tests.
         catalog = [tool.model_dump(mode="json", by_alias=True) for tool in sorted(tools, key=lambda tool: tool.name)
-                   if tool.name not in {"read_measurements", "record_measurement"}]
+                   if tool.name not in {"read_measurements", "record_measurement", "read_plan_index"}]
         encoded = json.dumps(catalog, sort_keys=True, separators=(",", ":")).encode()
         # Captured from accepted Task25 with MCP2.3.0/Pydantic2.13.5 before this refactor.
         self.assertEqual(hashlib.sha256(encoded).hexdigest(),
                          "8a6f4dbc21d35917326cea812670d52804fc617dcbe3df10bd4dcfd60f90ce9f")
         self.assertEqual({tool.name for tool in tools}, {*(name for name, _, _ in READS), *MUTATIONS, "read_measurements", "record_measurement"})
-        added = {tool.name: tool for tool in tools if tool.name in {"read_measurements", "record_measurement"}}
+        added = {tool.name: tool for tool in tools if tool.name in
+                 {"read_measurements", "record_measurement", "read_plan_index"}}
+        self.assertTrue(added["read_plan_index"].annotations.read_only_hint)
+        self.assertEqual(added["read_plan_index"].input_schema["properties"]["limit"]["default"], 25)
         self.assertTrue(added["read_measurements"].annotations.read_only_hint)
         self.assertFalse(added["record_measurement"].annotations.read_only_hint)
         self.assertTrue(added["record_measurement"].annotations.idempotent_hint)
@@ -252,7 +256,7 @@ class TestService(unittest.TestCase):
                         self.assertEqual(self.snapshot(), before)
             asyncio.run(exercise())
 
-    def test_six_real_reads_keep_issued_grants_private_and_do_not_mutate(self):
+    def test_planning_reads_keep_issued_grants_private_and_do_not_mutate(self):
         attempt = self.f.assign(self.created)
         self.f.start(self.created, attempt)
         self.f.submit(self.created, attempt)
@@ -275,7 +279,7 @@ class TestService(unittest.TestCase):
             for token in tokens:
                 self.assertNotIn(token, line)
 
-    def test_six_served_reads_reject_nested_typed_private_values_and_receipts(self):
+    def test_planning_reads_reject_nested_typed_private_values_and_receipts(self):
         server = transport.build_mcp(self.f.service)
         metadata = self.f.service.read_plan(self.plan_id).metadata
         forbidden = (PrivateGrant(SENTINEL, SENTINEL),

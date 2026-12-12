@@ -209,6 +209,7 @@ class TestPlanLifecycle(unittest.TestCase):
             archived = self.manage("archive", owner)
             self.assertEqual(archived["status"], "stopped")
             self.assertEqual((await call("list_plans"))["plans"], [])
+            self.assertEqual([p["plan_id"] for p in (await call("read_plan_index"))["plans"]], [plan_id])
             self.assertEqual(len((await call("list_plans", include_terminal=True))["plans"]), 1)
             self.assertEqual((await call("read_plan", plan_id=plan_id))["status"], "stopped")
             self.assertEqual((await call("list_ready", plan_id=plan_id))["steps"], [])

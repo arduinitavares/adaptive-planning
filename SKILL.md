@@ -139,6 +139,11 @@ fields, not new service schema fields. Retain an existing plan's binding
 when a preference changes. An explicit move needs a separate migration
 decision. This workflow does not provide migration or replication.
 
+To discover an ID, use `read_plan_index` when available. It pages through
+all plans, including archived plans, even when `list_plans` exceeds the
+response limit. Pass a non-null `next_cursor` as `after` to continue.
+Restart from the first page on a cursor conflict.
+
 Before resuming, read service identity through the bound connection and read
 the expected `plan_id`. For aliases of one service, compare `(host_id, epoch)`
 through trusted configured connections. A URL or `host_id` alone does not
@@ -307,7 +312,9 @@ Preserve the selected execution workflow and its review gates.
 ## Measurement receipts
 
 Submit receipts as part of normal work. Do not ask the user to fill reports.
-On plan creation or resume, read `read_measurements.receipt_contract`.
+On plan creation or resume, call `read_measurements(plan_id=..., limit=1)`
+with the bound plan ID and read `receipt_contract` from the response.
+The page limit controls the trace. It does not narrow the report scope.
 Use `record_measurement` to report the plan classification, the SHA-256 hash
 of the loaded `SKILL.md` as `skill_version`, client name/OS, and exposed
 client version and workflow/model settings.

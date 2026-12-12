@@ -29,12 +29,14 @@ if TYPE_CHECKING:
     from adaptive_planning.app import PlanningService
 
 _LOG = logging.getLogger("adaptive_planning.transport")
-_READ_NAMES = frozenset({"read_service_info", "list_plans", "read_plan", "read_events", "list_ready", "read_coordination", "read_measurements"})
+_READ_NAMES = frozenset({"read_service_info", "list_plans", "read_plan_index", "read_plan", "read_events",
+                         "list_ready", "read_coordination", "read_measurements"})
 _OBSERVATION_WRITES = frozenset({"record_measurement"})
 _ARGUMENTS = {
     "read_measurements": frozenset({"plan_id", "after", "limit"}),
     "record_measurement": frozenset({"observation"}),
     "read_service_info": frozenset(), "list_plans": frozenset({"include_terminal"}),
+    "read_plan_index": frozenset({"after", "before", "limit"}),
     "read_plan": frozenset({"plan_id"}), "read_events": frozenset({"plan_id", "after", "limit"}),
     "list_ready": frozenset({"plan_id"}), "read_coordination": frozenset({"plan_id", "after", "limit"}),
     "create_plan": frozenset({"command"}), "import_plan": frozenset({"command"}), "revise_plan": frozenset({"command"}), "takeover": frozenset({"command"}),
@@ -915,6 +917,11 @@ def registered_handlers(service: PlanningService) -> Mapping[str, Callable]:
         """List complete public plan views within the public response limit."""
         return {"plans": read_value(lambda: service.list_plans(include_terminal))}
 
+    def read_plan_index(after: str | None = None, before: str | None = None,
+                        limit: StrictInt = plans.PLAN_INDEX_DEFAULT) -> dict[str, Any]:
+        """Page through summaries of all plans, including archived plans, newest first."""
+        return read_value(lambda: service.read_plan_index(after=after, before=before, limit=limit))
+
     def read_plan(plan_id: str) -> dict[str, Any]:
         """Read a public plan, metadata and bounded coordination summary."""
         return read_value(lambda: service.read_plan(plan_id))
@@ -932,7 +939,7 @@ def registered_handlers(service: PlanningService) -> Mapping[str, Callable]:
         return read_value(lambda: service.read_coordination(plan_id, after, limit))
 
     handlers = {
-        "read_service_info": read_service_info, "list_plans": list_plans,
+        "read_service_info": read_service_info, "list_plans": list_plans, "read_plan_index": read_plan_index,
         "read_plan": read_plan, "read_events": read_events,
         "list_ready": list_ready, "read_coordination": read_coordination,
         "read_measurements": read_measurements, "record_measurement": record_measurement,
