@@ -555,6 +555,8 @@ async function testService() {
   assert.equal(h.el('reconnect-banner').hidden, true);
 
   // Unrelated writes can move the store sequence on both attempts, even with all HTTP 200s.
+  const confirmedEvent = h.el('service-events').firstChild;
+  assert.ok(confirmedEvent);
   writeDuringRead = true;
   const busyStart = h.calls.length;
   await h.tick();
@@ -564,6 +566,7 @@ async function testService() {
   assert.match(h.el('reconnect-text').textContent, /refreshing/i);
   assert.equal(h.el('published-state').dataset.storeSequence, '206', 'Keep the last confirmed view');
 
+  assert.strictEqual(h.el('service-events').firstChild, confirmedEvent);
   writeDuringRead = false;
   const quietStart = h.calls.length;
   await h.tick();

@@ -468,7 +468,8 @@ class TestService(unittest.TestCase):
             self.assertFalse(revised.is_error, revised.content)
             self.assertEqual(revised.structured_content["current_metadata"]["revision"], 2)
             for name, arguments in (
-                ("read_service_info", {}), ("list_plans", {}), ("read_plan", {"plan_id": plan_id}),
+                ("read_service_info", {}), ("list_plans", {}), ("read_plan_index", {}),
+                ("read_plan", {"plan_id": plan_id}),
                 ("read_events", {"plan_id": plan_id}), ("list_ready", {"plan_id": plan_id}),
                 ("read_coordination", {"plan_id": plan_id}),
             ):
@@ -590,6 +591,7 @@ class TestService(unittest.TestCase):
         async def index(**arguments):
             result = await server.call_tool("read_plan_index", {"limit": 1, **arguments})
             self.assertFalse(result.is_error, result.structured_content.get("error"))
+            self.assertEqual(result.structured_content, self.f.service.read_plan_index(limit=1, **arguments))
             return result.structured_content
 
         async def exercise():
@@ -610,11 +612,17 @@ class TestService(unittest.TestCase):
                 self.assertEqual(opened.structured_content["plan_id"], item["plan_id"])
 
             self.f.create(creation_id="change-collection")
-            for args, code in (({"before": "bad"}, "invalid"), ({"limit": 0}, "invalid"),
-                               ({"after": first["next_cursor"]}, "conflict")):
-                result = await server.call_tool("read_plan_index", args)
-                self.assertTrue(result.is_error)
-                self.assertEqual(result.structured_content["error"]["code"], code)
+            for args, code in (
+                ({"before": "bad"}, "invalid"), ({"after": "bad"}, "invalid"),
+                ({"limit": 0}, "invalid"), ({"limit": 101}, "invalid"),
+                ({"limit": True}, "invalid"), ({"tab": "open"}, "invalid"),
+                ({"before": first["next_cursor"]}, "invalid"),
+                ({"after": first["next_cursor"]}, "conflict"),
+            ):
+                with self.subTest(args=args):
+                    result = await server.call_tool("read_plan_index", args)
+                    self.assertTrue(result.is_error)
+                    self.assertEqual(result.structured_content["error"]["code"], code)
 
         asyncio.run(exercise())
 
