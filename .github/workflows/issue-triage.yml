@@ -1,0 +1,68 @@
+name: Issue triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  classify:
+    if: >-
+      github.repository == 'arduinitavares/adaptive-planning' &&
+      github.repository_id == '1403641919' &&
+      github.repository_owner_id == '22860948' &&
+      github.actor_id == '22860948' &&
+      github.triggering_actor == github.actor &&
+      github.event.issue.user.id == 22860948 &&
+      github.event.issue.state == 'open' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      category: ${{ steps.prepare.outputs.category }}
+      report: ${{ steps.codex.outputs.final-message }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/issue-triage.mjs prepare
+      - name: Assess readiness
+        if: steps.prepare.outputs.eligible == 'true'
+        id: codex
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          codex-version: '0.172.0'
+          model: gpt-6.2-sol
+          effort: high
+          permission-profile: ':read-only'
+          safety-strategy: drop-sudo
+          prompt-file: ${{ runner.temp }}/triage.txt
+          output-schema-file: .github/issue-triage.schema.json
+
+  # The model never runs on the runner with the issue write token.
+  label:
+    needs: classify
+    if: github.run_attempt == '1' && needs.classify.outputs.report != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Recheck the issue and add labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPARED_CATEGORY: ${{ needs.classify.outputs.category }}
+          REPORT: ${{ needs.classify.outputs.report }}
+        run: node scripts/issue-triage.mjs label

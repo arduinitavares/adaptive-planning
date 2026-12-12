@@ -3,8 +3,10 @@
   "include": [
     "adaptive_planning/*.py",
     "scripts/*.py",
+    "scripts/*.mjs",
     "tests/*.py",
     "tests/*.js",
+    "tests/*.mjs",
     "assets/dashboard/*.js",
     "assets/dashboard/*.html",
     "assets/dashboard/*.css",
@@ -13,6 +15,7 @@
     "pyproject.toml",
     "Dockerfile",
     "compose*.yaml",
+    ".github/issue-triage.schema.json",
     ".github/workflows/*.yml"
   ],
   "exclude": [

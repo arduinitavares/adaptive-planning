@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["category", "state", "reason", "acceptance", "questions"],
+  "properties": {
+    "category": { "type": "string", "enum": ["bug", "enhancement"] },
+    "state": { "type": "string", "enum": ["needs-triage", "needs-info", "ready-for-agent", "ready-for-human"] },
+    "reason": { "type": "string" },
+    "acceptance": { "type": "array", "items": { "type": "string" } },
+    "questions": { "type": "array", "items": { "type": "string" } }
+  }
+}
