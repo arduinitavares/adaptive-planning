@@ -2,7 +2,7 @@
 name: adaptive-planning
 description: Use when a multi-step task has uncertain dependencies or outcomes, new observations could invalidate later steps, or the user requests iterative replanning, a rolling plan, or a receding planning horizon.
 metadata:
-  version: "2026-12-11-plan-language"
+  version: "2026-12-12-visible-roadmap"
 ---
 
 # Adaptive Planning
@@ -14,7 +14,7 @@ throughout the task, not only when first producing a plan.
 
 Use for uncertain multi-step work, not trivial single-action requests.
 
-Maintain up to 10 upcoming steps unless the user specifies another
+Maintain up to 10 upcoming concrete steps unless the user specifies another
 horizon. The horizon is a maximum, not a quota.
 
 Derive execution permission from the user's request:
@@ -40,10 +40,18 @@ Read [the integration contract](references/superpowers-planning.md) before autho
 Apply the companion's task structure and self-review to the current planning horizon.
 Do not copy its templates into this skill or pin a versioned installation path.
 
-Keep full outcome coverage in the plan and its linked roadmap.
-Give ready work concrete actions, artifacts, dependencies, and verification checks.
-Keep distant work provisional until its expansion conditions are met.
-Use the same authoring standard when evidence changes the remaining plan.
+Publish the known route from the first shared-service draft, regardless of authoring tool.
+Put known, verifiable work within the horizon in `draft.steps` with concrete
+actions, artifacts, real dependencies, and verification checks. Put outcomes
+beyond the horizon or awaiting facts in the optional, typed `draft.roadmap`.
+Give each stage its known dependencies and expansion condition. Notes and detailed
+plans alone do not publish the route.
+
+Roadmap stages are provisional and cannot be assigned or counted against the
+executable horizon. Visibility grants no permission to start work.
+A plan with outstanding provisional stages cannot be complete.
+Keep the roadmap synchronized when evidence changes the route. Record why in
+the revision history and preserve completed work and evidence.
 An unchanged reassessment does not require another authoring pass.
 
 If the companion cannot load, report the exact gap.
@@ -200,9 +208,10 @@ Preserve the selected execution workflow and its review gates.
 1. **Publish or resume.**
    - Before initial publication, apply the maintained plan-authoring contract.
      Save detailed plan files only within existing write authorization.
-   - Initial plan: Publish the objective, acceptance criteria, constraints,
-     known facts, assumptions, and bounded steps. Keep stable step IDs, explicit
-     dependencies, and concrete next checks; keep distant steps coarse.
+   - Publish the objective, acceptance criteria, constraints, known facts,
+     assumptions, and the known route. Keep stable IDs, explicit dependencies,
+     and concrete next checks. After publication or revision, reread the published
+     plan with `read_plan` and check that its steps and roadmap cover the known route.
    - Resume existing plan: Read canonical events, unfinished ownership,
      holds, and reviews. Explicitly sweep stale attempts before dispatch
      or recovery. Only an authorized owner invokes `sweep_stale`; a direct worker requests that owner sweep before recovery.

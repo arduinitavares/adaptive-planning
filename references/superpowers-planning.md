@@ -22,7 +22,7 @@ Explicit user instructions retain precedence over both skills.
 2. Use the approved specification when one exists.
    If material design choices remain unresolved, plan the next verifiable discovery or design task.
    Follow the applicable design workflow before treating uncertain implementation work as ready.
-3. Map every requested outcome to a graph task or a provisional outcome in the roadmap.
+3. Map every requested outcome to a concrete graph step or a provisional roadmap stage.
 4. Detail the current horizon with the maintained companion.
 5. Apply its self-review before publishing the plan.
 
@@ -58,18 +58,80 @@ Do not create graph nodes for every sentence, command, or checkbox.
 A milestone can be a graph step when it has a verifiable outcome.
 A display group alone is not executable work. No new milestone schema is required.
 
-The existing horizon remains a maximum, not a task-count target.
-When coverage exceeds that horizon, list later outcomes in the linked roadmap.
-Give each provisional outcome its known prerequisites, uncertainty, and expansion condition.
-Use acceptance criteria and assumptions to retain that coverage when no document is authorized.
-Promote work into the graph within the horizon limit as evidence makes it useful.
-Full outcome coverage does not require speculative implementation detail for distant work.
-
 Save detailed documents only within existing file-write authorization.
 Otherwise return the detail in the requested medium.
 For saved documents, map stable step IDs to the relevant task sections.
 Use existing `DocumentRef` fields for exact path and version information.
 Retain branch and commit references when applicable. Do not invent unpublished commit hashes.
+
+## Publish the known route
+
+Publish the known route in the first shared-service draft regardless of which
+tool authored the plan or whether a detailed document can be saved. Use
+`draft.steps` for known, verifiable work within the horizon, even if real
+dependencies make it ineligible now. A genuinely single-step task can have one
+step. The horizon is a maximum. Do not pad the graph or invent checks or gates.
+
+Use the optional, typed `draft.roadmap` for known outcomes beyond the horizon
+or whose execution details depend on missing facts. Include them in the draft
+even when a document or note already describes them. It is an ordered array
+of strictly provisional, non-executable stages. Each stage has exactly
+`stage_id` and `title` strings, a `dependencies` array of real step IDs or
+earlier provisional stage IDs, and a `condition` string explaining what
+would make expansion possible. Do not attach commands, statuses, or permissions.
+
+In this draft fragment, inspection is the only concrete step. The other stages
+are visible from the first publication.
+
+```json
+{
+  "steps": [
+    {
+      "step_id": "inspect",
+      "title": "Inspect the input data",
+      "dependencies": [],
+      "completion_check": "Record the input format and any missing inputs.",
+      "document": null,
+      "definition_version": "v1",
+      "review_required": false,
+      "final_gate": false
+    }
+  ],
+  "roadmap": [
+    {
+      "stage_id": "prototype",
+      "title": "Build a prototype",
+      "dependencies": ["inspect"],
+      "condition": "Expand when the required inputs and their format are verified."
+    },
+    {
+      "stage_id": "validate",
+      "title": "Validate the prototype",
+      "dependencies": ["prototype"],
+      "condition": "Expand when the prototype and expected results are available."
+    },
+    {
+      "stage_id": "review",
+      "title": "Obtain an independent review",
+      "dependencies": ["validate"],
+      "condition": "Expand when the validated artifact and evidence are ready for review."
+    }
+  ]
+}
+```
+
+If inspection finds a missing input, retain its checkpoint and any accepted
+history. In an authorized revision, add a verifiable recovery step that depends
+on `inspect`, update the provisional `prototype` to depend on that recovery
+step, and record which missing input prompted the change in revision history.
+When the input and its format are verified and the horizon has room, remove
+`prototype` from the roadmap and add the concrete step with the same ID and
+real dependencies in the same authorized revision. Keep validation and review
+visible with their dependencies until they can be expanded.
+
+After each publication, use `read_plan` to check coverage, order, and dependencies
+in the canonical steps and roadmap. Readiness, review, and authorization rules
+still govern execution.
 
 ## Adapt evidence to the domain
 
@@ -95,10 +157,12 @@ Workers record observed evidence and affected work promptly.
 The owner applies the companion before authoring the revised plan or accepting a revision proposal.
 This also applies to corrective or recheck work after result invalidation.
 
-Revise the affected pending tasks and their interfaces.
+Revise the affected pending tasks and their interfaces. Update the roadmap in
+the same revision when stages are added, refined, reordered, promoted, or retired.
 Reassess all remaining horizon steps, including indirect dependencies.
 Preserve unaffected definitions, stable IDs, and accepted history.
-Record why work changed, what evidence caused the change, and what remains provisional.
+Record why work changed, what evidence caused the change, and what remains
+provisional in the revision history.
 Run the companion's self-review against the revised tasks and whole outcome coverage.
 
 Put the actual proposed revision in `proposed_draft` when available.

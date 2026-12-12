@@ -42,6 +42,7 @@ _ITEM_MESSAGES = {
 _REQUIREMENT_MESSAGES = {
     "required plan step": "Add at least one step to the plan.",
     "unfinished step": "Complete or retire the remaining steps.",
+    "provisional stage": "Expand or remove the remaining provisional stages before finishing.",
     "explicit plan block": "Clear the plan's block control.",
     "live attempt": "Resolve active worker attempts.",
     "active reservation": "Release active reservations.",

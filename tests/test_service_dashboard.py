@@ -138,7 +138,7 @@ class TestService(unittest.TestCase):
         attrs = next(attrs for tag, attrs in page.tags if tag == "body")
         self.assertEqual(attrs["data-mode"], "service")
         self.assertEqual(attrs["data-plan-id"], self.plan_id)
-        self.assertEqual(attrs["data-plan-url"], "/api/plans/" + self.plan_id)
+        self.assertEqual(attrs["data-plan-url"], "/api/plans/" + self.plan_id + "?readiness=1")
         self.assertEqual(attrs["data-coordination-url"], "/api/plans/" + self.plan_id + "/coordination")
         self.assertEqual(attrs["data-events-url"], "/api/plans/" + self.plan_id + "/events")
         self.assertEqual(attrs["data-recovery-warnings-url"], "/api/plans/" + self.plan_id + "/recovery-warnings")

@@ -333,7 +333,7 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
         def read():
             view = service.read_plan(request.path_params["plan_id"])
             base = "/api/plans/" + quote(view.plan_id, safe="")
-            attrs = {"mode": "service", "plan-id": view.plan_id, "plan-url": base,
+            attrs = {"mode": "service", "plan-id": view.plan_id, "plan-url": base + "?readiness=1",
                      "coordination-url": base + "/coordination", "events-url": base + "/events",
                      "recovery-warnings-url": base + "/recovery-warnings"}
             body = "<body " + " ".join(f'data-{key}="{escape(value, quote=True)}"'
@@ -366,8 +366,13 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
 
     def api_plan(request):
         def read():
-            _query(request, set())
-            return _bounded_json(service.read_plan(request.path_params["plan_id"]))
+            plan_id = request.path_params["plan_id"]
+            values = _query(request, {"readiness"})
+            if not values:
+                return _bounded_json(service.read_plan(plan_id))
+            if values["readiness"] != "1":
+                raise DomainError("invalid", "Unknown readiness option")
+            return _bounded_json(service._run_read(lambda db: projections.dashboard_plan(db, plan_id)))
         return _public_read(read)
 
     def api_coordination(request):

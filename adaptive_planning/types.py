@@ -256,6 +256,16 @@ class StepDefinition:
 
 
 @dataclass(frozen=True)
+class RoadmapStage:
+    """An outline entry for provisional work outside the executable graph."""
+
+    stage_id: StepId
+    title: str
+    dependencies: tuple[StepId, ...]
+    condition: str
+
+
+@dataclass(frozen=True)
 class Authorization:
     mode: Literal["plan-only", "first-step", "complete-task"]
     interval: str
@@ -376,6 +386,7 @@ class PlanDraft:
     horizon: int = 10
     stop_reason: str | None = None
     block_reason: str | None = None
+    roadmap: tuple[RoadmapStage, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.workflow is not None:
@@ -1416,6 +1427,64 @@ def _to_evidence(val: Any) -> Evidence:
     raise DomainError("invalid", f"Expected Evidence or mapping, got {type(val).__name__}")
 
 
+# Match the ID and text bounds of the step graph in core.py.
+_ROADMAP_ID_MAX_LENGTH = 128
+_ROADMAP_TEXT_MAX_LENGTH = 10000
+_MAX_ROADMAP_STAGES = 200
+_ROADMAP_FIELDS = {"stage_id", "title", "dependencies", "condition"}
+
+
+def _to_roadmap_stage(val: Any) -> RoadmapStage:
+    if isinstance(val, RoadmapStage):
+        stage_id, title, dependencies, condition = val.stage_id, val.title, val.dependencies, val.condition
+    elif isinstance(val, Mapping) and val.keys() == _ROADMAP_FIELDS:
+        stage_id = val["stage_id"]
+        title = val["title"]
+        dependencies = val["dependencies"]
+        condition = val["condition"]
+    else:
+        raise DomainError("invalid", "A roadmap stage requires exactly stage_id, title, dependencies and condition")
+
+    for field, value, limit in (
+        ("stage_id", stage_id, _ROADMAP_ID_MAX_LENGTH),
+        ("title", title, _ROADMAP_TEXT_MAX_LENGTH),
+        ("condition", condition, _ROADMAP_TEXT_MAX_LENGTH),
+    ):
+        if not isinstance(value, str) or len(value) > limit or not value.strip():
+            raise DomainError("invalid", f"Roadmap stage {field} must be a non-empty string of at most {limit} characters")
+    if not isinstance(dependencies, (list, tuple)) or not all(
+        isinstance(dep, str) and len(dep) <= _ROADMAP_ID_MAX_LENGTH and dep.strip()
+        for dep in dependencies
+    ):
+        raise DomainError("invalid", "Roadmap stage dependencies must be an array of valid step or stage IDs")
+    if len(dependencies) != len(set(dependencies)):
+        raise DomainError("invalid", "A roadmap stage cannot repeat a dependency")
+    return RoadmapStage(stage_id, title, tuple(dependencies), condition)
+
+
+def _to_roadmap(val: Any, steps: tuple[StepDefinition, ...]) -> tuple[RoadmapStage, ...]:
+    if not isinstance(val, (list, tuple)):
+        raise DomainError("invalid", "PlanDraft roadmap must be an array when present")
+    if len(val) > _MAX_ROADMAP_STAGES:
+        raise DomainError("limit_exceeded", f"A roadmap may have at most {_MAX_ROADMAP_STAGES} stages")
+
+    available_ids = {step.step_id for step in steps}
+    stages = []
+    for item in val:
+        stage = _to_roadmap_stage(item)
+        if stage.stage_id in available_ids:
+            raise DomainError("invalid", "Roadmap stage IDs must be unique and distinct from step IDs")
+        if not available_ids.issuperset(stage.dependencies):
+            raise DomainError("invalid", "Roadmap dependencies must refer to real steps or earlier roadmap stages")
+        available_ids.add(stage.stage_id)
+        stages.append(stage)
+
+    stage_ids = {stage.stage_id for stage in stages}
+    if any(not stage_ids.isdisjoint(step.dependencies) for step in steps):
+        raise DomainError("invalid", "Concrete steps cannot depend on roadmap stages")
+    return tuple(stages)
+
+
 def _to_plan_draft(val: Any) -> PlanDraft:
     if isinstance(val, PlanDraft):
         if not isinstance(val.objective, str) or not isinstance(val.next_check, str):
@@ -1467,12 +1536,13 @@ def _to_plan_draft(val: Any) -> PlanDraft:
             horizon=val.horizon,
             stop_reason=val.stop_reason,
             block_reason=val.block_reason,
+            roadmap=_to_roadmap(val.roadmap, steps) if val.roadmap is not None else None,
         )
     if isinstance(val, Mapping):
         unknown = set(val.keys()) - {
             "objective", "acceptance_criteria", "constraints", "facts", "assumptions",
             "next_check", "authorization", "steps", "documents", "workspace_refs",
-            "workflow", "horizon", "stop_reason", "block_reason"
+            "workflow", "horizon", "stop_reason", "block_reason", "roadmap"
         }
         if unknown:
             raise DomainError("invalid", f"PlanDraft contains unknown field(s): {sorted(unknown)}")
@@ -1543,6 +1613,7 @@ def _to_plan_draft(val: Any) -> PlanDraft:
             horizon=horizon,
             stop_reason=stop_r,
             block_reason=block_r,
+            roadmap=_to_roadmap(val["roadmap"], steps) if "roadmap" in val else None,
         )
     raise DomainError("invalid", f"Expected PlanDraft or mapping, got {type(val).__name__}")
 

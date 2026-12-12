@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from pathlib import Path
 import unittest
 import uuid
@@ -24,6 +25,36 @@ class TestService(unittest.TestCase):
     def setUp(self):
         self.f = make_service()
         self.addCleanup(self.f.cleanup)
+
+    def test_known_route_is_published_as_typed_roadmap(self):
+        skill = " ".join(Path("SKILL.md").read_text().split())
+        for requirement in (
+            "Publish the known route from the first shared-service draft, regardless of authoring tool.",
+            "Put known, verifiable work within the horizon in `draft.steps`",
+            "optional, typed `draft.roadmap`",
+            "Notes and detailed plans alone do not publish the route.",
+            "Roadmap stages are provisional and cannot be assigned or counted against the executable horizon.",
+            "Visibility grants no permission to start work.",
+            "A plan with outstanding provisional stages cannot be complete.",
+            "reread the published plan with `read_plan`",
+            "Keep the roadmap synchronized when evidence changes the route.",
+        ):
+            self.assertIn(requirement, skill)
+
+        guidance = Path("references/superpowers-planning.md").read_text()
+        example = json.loads(guidance.split("```json\n", 1)[1].split("\n```", 1)[0])
+        self.assertEqual(
+            [(step["step_id"], step["dependencies"]) for step in example["steps"]],
+            [("inspect", [])],
+        )
+        self.assertEqual(
+            [(stage["stage_id"], stage["dependencies"]) for stage in example["roadmap"]],
+            [("prototype", ["inspect"]), ("validate", ["prototype"]), ("review", ["validate"])],
+        )
+        for stage in example["roadmap"]:
+            with self.subTest(stage=stage["stage_id"]):
+                self.assertEqual(set(stage), {"stage_id", "title", "dependencies", "condition"})
+                self.assertTrue(stage["condition"].strip())
 
     def test_material_specification_changes_require_canonical_synchronization(self):
         # These are shared normative contracts, not incidental prose or formatting.

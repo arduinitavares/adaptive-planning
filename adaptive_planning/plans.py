@@ -116,7 +116,12 @@ def _now() -> datetime:
 # --------------------------------------------------------------------------------------
 def to_jsonable(value: Any) -> Any:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {f.name: to_jsonable(getattr(value, f.name)) for f in dataclasses.fields(value)}
+        result = {f.name: to_jsonable(getattr(value, f.name)) for f in dataclasses.fields(value)}
+        # Preserve the exact canonical bytes of old drafts, including drafts
+        # nested in checkpoints, for creation IDs and idempotent command replay.
+        if isinstance(value, PlanDraft) and value.roadmap is None:
+            del result["roadmap"]
+        return result
     if isinstance(value, Mapping):
         return {str(k): to_jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -349,12 +354,13 @@ def _aggregates(connection: sqlite3.Connection, plan_id: PlanId) -> _Aggregates:
     )
 
 
-def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts, has_unresolved_uses, has_plan_holds):
+def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts, has_unresolved_uses,
+                   has_plan_holds, has_roadmap):
     """One pure reduction over full graph/control facts and authoritative scalar inputs."""
     for key in (*_STATUS_FACTS, "attempts", "holds"):
         if type(counts.get(key)) is not int or counts[key] < 0:
             raise DomainError("invalid", f"Derived status requires a nonnegative integer fact: {key}")
-    if any(type(flag) is not bool for flag in (store_hold, has_live_attempts, has_unresolved_uses, has_plan_holds)):
+    if any(type(flag) is not bool for flag in (store_hold, has_live_attempts, has_unresolved_uses, has_plan_holds, has_roadmap)):
         raise DomainError("invalid", "Derived status flags must be authoritative booleans")
     if any(reason is not None and (not isinstance(reason, str) or not reason.strip()) for reason in (stop, block)):
         raise DomainError("invalid", "Derived status controls must be meaningful strings or null")
@@ -378,7 +384,7 @@ def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts
     if block or store_hold or counts["global_holds"]:
         return "blocked"
     if states and all(state in ("complete", "retired") for state in states):
-        if has_live_attempts or has_unresolved_uses or has_plan_holds or counts["owned_nonreleased_uses"]:
+        if has_roadmap or has_live_attempts or has_unresolved_uses or has_plan_holds or counts["owned_nonreleased_uses"]:
             return "blocked"
         return "complete"
     started = counts["recorded_started_attempts"] > 0 or any(state in ("in-progress", "complete") for state in states)
@@ -393,7 +399,7 @@ def _derive_status(plan: _Plan, agg: _Aggregates) -> str:
     return _status_kernel([s.state for s in plan.steps], plan.draft_json.get("stop_reason"),
                           plan.draft_json.get("block_reason"), agg.counts, store_hold=agg.store_hold,
                           has_live_attempts=agg.has_live_attempts, has_unresolved_uses=agg.has_unresolved_uses,
-                          has_plan_holds=agg.has_plan_holds)
+                          has_plan_holds=agg.has_plan_holds, has_roadmap=bool(plan.draft_json.get("roadmap")))
 
 
 def derive_plan_status(view: PlanView) -> Literal["planning", "running", "stopped", "blocked", "complete"]:
@@ -403,7 +409,8 @@ def derive_plan_status(view: PlanView) -> Literal["planning", "running", "stoppe
         coordination = view.coordination
         return _status_kernel(states, view.draft.stop_reason, view.draft.block_reason, coordination.total_counts,
                               store_hold=coordination.store_hold, has_live_attempts=coordination.has_live_attempts,
-                              has_unresolved_uses=coordination.has_unresolved_uses, has_plan_holds=coordination.has_plan_holds)
+                              has_unresolved_uses=coordination.has_unresolved_uses, has_plan_holds=coordination.has_plan_holds,
+                              has_roadmap=bool(view.draft.roadmap))
     except (KeyError, TypeError, AttributeError) as error:
         raise DomainError("invalid", "Derived status requires full graph and authoritative coordination facts") from error
 
@@ -693,7 +700,7 @@ def read_coordination_page(
 # --------------------------------------------------------------------------------------
 # Projection and reads
 # --------------------------------------------------------------------------------------
-def _project(connection: sqlite3.Connection, plan_id: PlanId) -> PlanView:
+def _project(connection: sqlite3.Connection, plan_id: PlanId, *, extra_bytes: int = 0) -> PlanView:
     plan = _load_plan(connection, plan_id)
     agg = _aggregates(connection, plan_id)
     status = _derive_status(plan, agg)
@@ -703,7 +710,7 @@ def _project(connection: sqlite3.Connection, plan_id: PlanId) -> PlanView:
         legacy_publication=_publication(snapshot),
         coordination=_coordination_view(connection, plan, agg, [], None),
         status=status, published_at=snapshot["updatedAt"])
-    base_size = len(canonical_bytes(view))
+    base_size = len(canonical_bytes(view)) + extra_bytes
     if base_size > MAX_PAGE_BYTES:
         raise DomainError("limit_exceeded", "The plan view exceeds the 10MB response limit")
     items, next_cursor = _coordination_page(
@@ -713,6 +720,15 @@ def _project(connection: sqlite3.Connection, plan_id: PlanId) -> PlanView:
 
 def project_plan(connection: sqlite3.Connection, plan_id: PlanId) -> PlanView:
     return _project(connection, plan_id)
+
+
+def dashboard_plan(connection: sqlite3.Connection, plan_id: PlanId) -> dict:
+    """Read the plan and advisory readiness from the very same store snapshot."""
+    ready = [s.step_id for s in list_ready(connection, plan_id) if s.ready]
+    extra = {"ready_step_ids": ready}
+    # Reserve space for the extra field and comma before paging coordination.
+    view = _project(connection, plan_id, extra_bytes=len(canonical_bytes(extra)) - 1)
+    return {**vars(view), **extra}
 
 
 def list_plans(connection: sqlite3.Connection, include_terminal: bool = False) -> tuple[PlanView, ...]:
@@ -1149,6 +1165,12 @@ def _apply_revision_draft(
                                      "use authorization_change to renew it")
     if draft.objective != plan.draft_json["objective"]:
         raise DomainError("invalid", "The plan objective cannot change")
+    if plan.draft_json.get("roadmap") and draft.roadmap is None:
+        raise DomainError("invalid", "Include the existing roadmap or explicitly clear it with an empty array")
+    if draft.roadmap:
+        retired = {s.step_id for s in plan.steps if s.state == "retired"} | set(retiring_step_ids)
+        if any(retired.intersection(stage.dependencies) for stage in draft.roadmap):
+            raise DomainError("invalid", "A provisional stage cannot depend on a retired step")
     existing = {s.step_id: s for s in plan.steps}
     prospective = []
     for definition in draft.steps:
@@ -1159,7 +1181,7 @@ def _apply_revision_draft(
         prospective.append(definition)
     from adaptive_planning.reviews import validate_final_gate
     # Filter only the flag check. Persist and graph-validate the full original draft.
-    validate_final_gate(dataclasses.replace(draft, steps=tuple(prospective)))
+    validate_final_gate(dataclasses.replace(draft, steps=tuple(prospective), roadmap=None))
     _apply_steps(connection, plan, draft)
 
 

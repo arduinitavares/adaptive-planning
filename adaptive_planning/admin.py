@@ -579,10 +579,11 @@ _PUBLIC_EVIDENCE=dict(summary=str,artifact=('optional',_PUBLIC_ARTIFACT),workspa
 _PUBLIC_CONTEXT=dict(kind=str,repository_id=('optional',str),workspace_id=('optional',str),repository_exclusive=bool,
                      external_ids=('list',str),writes=bool,checked_base=('optional',str))
 _PUBLIC_AUTHORIZATION=dict(mode=str,interval=str,since_revision=int,note=str,baseline=('list',str),claimed=('optional',str))
+_PUBLIC_ROADMAP_STAGE=dict(stage_id=str,title=str,dependencies=('list',str),condition=str)
 _PUBLIC_DRAFT=dict(objective=str,acceptance_criteria=('list',str),constraints=('list',str),facts=('list',str),
                    assumptions=('list',str),next_check=str,authorization=_PUBLIC_AUTHORIZATION,steps=('list',_PUBLIC_DEFINITION),
                    documents=('list',_PUBLIC_DOCUMENT),workspace_refs=('list',str),workflow=('optional',('map',str)),
-                   horizon=int,stop_reason=('optional',str),block_reason=('optional',str))
+                   horizon=int,stop_reason=('optional',str),block_reason=('optional',str),roadmap=('list',_PUBLIC_ROADMAP_STAGE))
 _PUBLIC_REASSESSMENT=dict(summary=str,facts=('list',str),assumptions=('list',str),disposition=str,reason=str,
                           affected_steps=('list',str),unbounded=bool,proposed_draft=('optional',_PUBLIC_DRAFT))
 _PUBLIC_CHECKPOINT=dict(outcome=str,check=str,evidence=('list',_PUBLIC_EVIDENCE),reassessment=_PUBLIC_REASSESSMENT,

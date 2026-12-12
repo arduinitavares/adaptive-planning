@@ -61,67 +61,87 @@
     </header>
 
     <main class="dashboard-grid">
-      <!-- Primary: Dependency Map -->
-      <section class="panel panel--graph" aria-label="Step Dependency Map">
+      <section id="roadmap-panel" class="panel panel--roadmap" aria-labelledby="roadmap-title" hidden>
         <div class="panel-header">
-          <h2 class="panel-title">Dependency Map</h2>
-          <div class="legend" aria-label="Legend">
-            <span class="legend-item badge badge--complete">
-              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="status-icon"><path d="m4 8 3 3 5-6"/></svg>
-              <span>Complete</span>
-            </span>
-            <span class="legend-item badge badge--in-progress">
-              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="status-icon"><circle cx="8" cy="8" r="6"/><path d="M8 4v4l3 2"/></svg>
-              <span>Working</span>
-            </span>
-            <span class="legend-item badge badge--blocked">
-              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="status-icon"><path d="m8 2 7 12H1Z"/><path d="M8 6v3m0 2v.1"/></svg>
-              <span>Blocked</span>
-            </span>
-            <span class="legend-item badge badge--pending">
-              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="status-icon"><circle cx="8" cy="8" r="6"/></svg>
-              <span>Pending</span>
-            </span>
-          </div>
+          <h2 id="roadmap-title" class="panel-title">Roadmap</h2>
+          <p id="roadmap-count" class="roadmap-count"></p>
         </div>
-
-        <div class="graph-container" id="graph-container">
-          <div id="graph-empty" class="empty-message">No plan steps published yet. Waiting for initial agent publish.</div>
-          <div id="graph-viewport" class="graph-viewport" hidden>
-            <svg id="graph-svg" class="graph-svg" aria-hidden="true">
-              <defs>
-                <marker id="arrow-default" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#8c827a"></path>
-                </marker>
-                <marker id="arrow-complete" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#166534"></path>
-                </marker>
-                <marker id="arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#92400e"></path>
-                </marker>
-              </defs>
-            </svg>
-            <div id="graph-nodes" class="graph-nodes"></div>
+        <p id="roadmap-change" class="roadmap-change" hidden>
+          <strong id="roadmap-change-revision"></strong>
+          <span id="roadmap-change-reason"></span>
+        </p>
+        <div id="roadmap-scroll" class="roadmap-scroll" role="region" aria-labelledby="roadmap-title" tabindex="0">
+          <ol id="roadmap-list" class="roadmap-list" role="list"></ol>
+          <div id="roadmap-completed" class="roadmap-completed" hidden>
+            <h3 id="roadmap-completed-title">Completed steps</h3>
+            <ol id="roadmap-completed-list" class="roadmap-list" role="list" aria-labelledby="roadmap-completed-title"></ol>
           </div>
-        </div>
-
-        <!-- Retired Steps Collapsible Section -->
-        <div id="retired-section" class="retired-section" hidden>
-          <details id="retired-details" class="retired-details">
-            <summary id="retired-summary" class="retired-summary">
-              <span class="retired-summary-title">Retired (<span id="retired-count">0</span>)</span>
-            </summary>
-            <div id="retired-list" class="retired-list"></div>
-          </details>
         </div>
       </section>
+
+      <details id="dependency-map" class="dependency-map" open>
+        <summary id="dependency-map-toggle" hidden>Executable dependency map</summary>
+        <section class="panel panel--graph" aria-label="Step Dependency Map">
+          <div class="panel-header">
+            <h2 class="panel-title">Dependency Map</h2>
+            <div class="legend" aria-label="Legend">
+              <span class="legend-item badge badge--complete">
+                <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="status-icon"><path d="m4 8 3 3 5-6"/></svg>
+                <span>Complete</span>
+              </span>
+              <span class="legend-item badge badge--in-progress">
+                <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="status-icon"><circle cx="8" cy="8" r="6"/><path d="M8 4v4l3 2"/></svg>
+                <span>Working</span>
+              </span>
+              <span class="legend-item badge badge--blocked">
+                <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="status-icon"><path d="m8 2 7 12H1Z"/><path d="M8 6v3m0 2v.1"/></svg>
+                <span>Blocked</span>
+              </span>
+              <span class="legend-item badge badge--pending">
+                <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="status-icon"><circle cx="8" cy="8" r="6"/></svg>
+                <span>Pending</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="graph-container" id="graph-container">
+            <div id="graph-empty" class="empty-message">No plan steps published yet. Waiting for initial agent publish.</div>
+            <div id="graph-viewport" class="graph-viewport" hidden>
+              <svg id="graph-svg" class="graph-svg" aria-hidden="true">
+                <defs>
+                  <marker id="arrow-default" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#8c827a"></path>
+                  </marker>
+                  <marker id="arrow-complete" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#166534"></path>
+                  </marker>
+                  <marker id="arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#92400e"></path>
+                  </marker>
+                </defs>
+              </svg>
+              <div id="graph-nodes" class="graph-nodes"></div>
+            </div>
+          </div>
+
+          <!-- Retired Steps Collapsible Section -->
+          <div id="retired-section" class="retired-section" hidden>
+            <details id="retired-details" class="retired-details">
+              <summary id="retired-summary" class="retired-summary">
+                <span class="retired-summary-title">Retired (<span id="retired-count">0</span>)</span>
+              </summary>
+              <div id="retired-list" class="retired-list"></div>
+            </details>
+          </div>
+        </section>
+      </details>
 
       <!-- Secondary: Split view for Details and History -->
       <aside class="sidebar-panels">
         <!-- Step details Panel -->
         <section class="panel panel--details" aria-labelledby="details-title">
           <div class="panel-header">
-            <h2 id="details-title" class="panel-title">Step details</h2>
+            <h2 id="details-title" class="panel-title" tabindex="-1">Step details</h2>
           </div>
           <div id="details-container" class="details-body">
             <p class="empty-message">Select a node in the dependency map to view checks and evidence.</p>

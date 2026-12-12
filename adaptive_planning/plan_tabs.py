@@ -35,6 +35,7 @@ def _members(db: sqlite3.Connection):
                     WHEN NOT ? AND t.plan_id IS NOT NULL AND o.plan_id IS NULL
                          AND json_extract(p.payload, '$.draft.stop_reason') IS NULL
                          AND json_extract(p.payload, '$.draft.block_reason') IS NULL
+                         AND COALESCE(json_array_length(p.payload, '$.draft.roadmap'), 0) = 0
                     THEN 'completed'
                     ELSE 'open' END
         FROM plans p

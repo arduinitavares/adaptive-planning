@@ -91,6 +91,7 @@ def _finish(db, plan, agg, status) -> None:
     requirements = [
         (int(not plan.steps), "required plan step"),
         (unfinished, "unfinished step"),
+        (len(plan.draft_json.get("roadmap") or ()), "provisional stage"),
         (agg.counts["explicit_block_controls"], "explicit plan block"),
         *_obligations(db, plan.plan_id, agg),
     ]

@@ -611,11 +611,12 @@ _PUBLIC_DTOS = {
     domain.ArtifactRef: ("kind", "identity", "version", "digest", "summary"),
     domain.DocumentRef: ("path", "branch", "commit", "version", "task_id"),
     domain.StepDefinition: ("step_id", "title", "dependencies", "completion_check", "document", "definition_version", "review_required", "final_gate"),
+    domain.RoadmapStage: ("stage_id", "title", "dependencies", "condition"),
     domain.Authorization: ("mode", "interval", "since_revision", "note", "baseline", "claimed"),
     domain.ReservationView: ("use_id", "plan_id", "attempt_id", "absent_work_id", "resource_ids", "actor", "writer_active", "unresolved", "repository_exclusive"),
     domain.ExecutionContext: ("kind", "repository_id", "workspace_id", "repository_exclusive", "external_ids", "writes", "checked_base"),
     domain.Evidence: ("summary", "artifact", "workspace_id", "check", "result", "limitations", "blockers"),
-    domain.PlanDraft: ("objective", "acceptance_criteria", "constraints", "facts", "assumptions", "next_check", "authorization", "steps", "documents", "workspace_refs", "workflow", "horizon", "stop_reason", "block_reason"),
+    domain.PlanDraft: ("objective", "acceptance_criteria", "constraints", "facts", "assumptions", "next_check", "authorization", "steps", "documents", "workspace_refs", "workflow", "horizon", "stop_reason", "block_reason", "roadmap"),
     domain.Reassessment: ("summary", "facts", "assumptions", "disposition", "reason", "affected_steps", "unbounded", "proposed_draft"),
     domain.Checkpoint: ("outcome", "check", "evidence", "reassessment", "origin_worker", "relay", "artifact"),
     domain.Review: ("reviewer", "artifact", "verdict", "findings", "evidence", "verification_use_id"),
@@ -662,7 +663,11 @@ def _public_json(value: Any) -> Any:
             if fields is not None:
                 if set(vars(item)) != set(fields):
                     reject()
-                return {field: convert(getattr(item, field)) for field in fields}
+                return {
+                    field: convert(getattr(item, field))
+                    for field in fields
+                    if item_type is not domain.PlanDraft or field != "roadmap" or item.roadmap is not None
+                }
             if isinstance(item, Mapping):
                 result = {}
                 for key, child in item.items():

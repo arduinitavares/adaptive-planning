@@ -23,10 +23,24 @@ step fields, or an existing evidence prefix for language cleanup.
 Language review does not change identifiers, statuses, dependencies, or scope.
 Do not add dashboard schema fields for language review.
 
-The dashboard visualizes the objective, dependencies, active assignments, completion
-checks, evidence artifacts, retired steps, and revision history. It updates whenever
-a mutation is committed through the service. It does not observe hidden agent activity
-or authorize work.
+The dashboard shows concrete steps and provisional roadmap stages with their
+known dependencies and expansion conditions. It also shows the objective, active
+assignments, checks, evidence, retired steps, and revision history. It updates when
+the service commits a mutation.
+
+Publish the known route with the first draft. Provisional stages are visible on
+the plan page and never count toward the executable horizon or appear in
+`list_ready` or assignments. Visibility grants no execution permission. A plan
+with outstanding provisional stages cannot be complete, even when all concrete
+steps are terminal.
+
+Keep the entire `draft.roadmap` current across authorized revisions and record
+the reason for material changes in history. Synchronize those changes before a
+`first-step` stop or further dispatch. After publishing, reread the plan with
+`read_plan` to verify route coverage. If the current roadmap is nonempty, send
+the updated array or send `[]` to clear it. Omitting it in that case is rejected.
+For drafts without a roadmap, omission preserves the legacy wire shape and
+canonical hashes.
 
 ## Service mode default and per-task server policy
 
@@ -204,7 +218,8 @@ shared MCP service:
 ## Standalone file mode (legacy compatibility)
 
 For environments without the shared service, standalone file-based publishing is retained
-for backward compatibility using Python 3.10+ standard library.
+for backward compatibility using Python 3.10+ standard library. The schema v2
+snapshot has no roadmap field.
 
 ```powershell
 python scripts/live_plan.py serve --state-dir work/live-plan --port 0 --ready-file work/live-plan/server.json

@@ -268,6 +268,194 @@ function serviceHarness(responder, {index = false, warnings = null, date = Date,
 }
 const response = (value, status = 200) => ({ok: status >= 200 && status < 300, status, json: async () => JSON.parse(JSON.stringify(value))});
 
+function roadmapFixture(view, readiness = true) {
+  const planUrl = '/api/plans/service-plan' + (readiness ? '?readiness=1' : '');
+  view.coordination.store_sequence = 1;
+  view.coordination.store_hold = false;
+  view.coordination.has_live_attempts = false;
+  view.coordination.has_unresolved_uses = false;
+  view.coordination.has_plan_holds = false;
+  view.coordination.total_counts = {attempts: 0, reservations: 0, holds: 0, reviews: 0, invalidations: 0, orphan_uses: 0};
+  const state = {view, confirmation: null, events: [{...event(1), kind: 'create_plan', payload: {}}]};
+  let confirm = false;
+  const h = serviceHarness(url => {
+    if (url === planUrl) {
+      const read = confirm && state.confirmation ? state.confirmation : state.view;
+      confirm = false;
+      return response(read);
+    }
+    if (url === '/api/plans/service-plan/coordination?limit=100') {
+      return response({plan_id: state.view.plan_id, revision: state.view.metadata.revision,
+        store_sequence: state.view.coordination.store_sequence, total_counts: state.view.coordination.total_counts,
+        items: [], next_cursor: null});
+    }
+    assert.ok(url.startsWith('/api/plans/service-plan/events?'));
+    const query = new URLSearchParams(url.split('?')[1]);
+    confirm = true;
+    return response({events: state.events.filter(item => item.sequence > Number(query.get('after')))});
+  }, {setup: ({el, body, context}) => {
+    body.dataset.planUrl = planUrl;
+    body.ownerDocument = context.document;
+    body.appendChild(el('roadmap-panel')).hidden = true;
+    const scroll = el('roadmap-panel').appendChild(el('roadmap-scroll'));
+    scroll.appendChild(el('roadmap-list'));
+    scroll.appendChild(el('roadmap-completed')).appendChild(el('roadmap-completed-list'));
+    body.appendChild(el('dependency-map')).open = true;
+    el('dependency-map').appendChild(el('dependency-map-toggle')).hidden = true;
+    body.appendChild(el('details-title'));
+  }});
+  return {h, state, planUrl};
+}
+
+function roadmapStep(id, title, status, dependsOn = []) {
+  return {...serviceStep(id, status), title, dependsOn, evidence: []};
+}
+
+function roadmapScope(view, steps, roadmap, next) {
+  view.legacy_snapshot.steps = steps;
+  view.legacy_snapshot.nextStepId = next;
+  view.draft.steps = steps.filter(step => step.status !== 'retired').map(step => ({
+    step_id: step.id, title: step.title, dependencies: step.dependsOn, completion_check: step.check,
+    document: null, definition_version: 'v1', review_required: false, final_gate: false
+  }));
+  if (roadmap !== undefined) view.draft.roadmap = roadmap;
+}
+
+const roadmapRows = (h, list = 'roadmap-list') => h.el(list).children.map(row =>
+  [row.querySelector('.roadmap-stage-title').textContent, row.querySelector('.badge').textContent]);
+
+async function testRoadmapRevision() {
+  const initial = serviceView();
+  initial.status = initial.legacy_snapshot.status = 'running';
+  const inspect = roadmapStep('inspect', 'Inspect input data', 'pending');
+  const build = roadmapStep('build', 'Build the prototype', 'pending', ['inspect']);
+  const outline = [
+    {stage_id: 'validate', title: 'Validate the prototype', dependencies: ['build'], condition: 'The prototype can run against the input.'},
+    {stage_id: 'review', title: 'Obtain independent review', dependencies: ['validate'], condition: 'Validation evidence is available.'}
+  ];
+  roadmapScope(initial, [inspect, build], outline, 'build');
+  initial.ready_step_ids = ['inspect'];
+  const {h, state, planUrl} = roadmapFixture(initial);
+  await h.settle();
+  const firstRows = [
+    [inspect.title, 'Ready'], [build.title, 'Waiting'], [outline[0].title, 'Provisional'], [outline[1].title, 'Provisional']
+  ];
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('roadmap-panel').hidden, false);
+  assert.equal(h.el('roadmap-count').textContent, '4 stages · 2 provisional');
+  assert.equal(h.el('roadmap-change').hidden, true);
+  assert.equal(h.el('roadmap-completed').hidden, true);
+  assert.deepEqual(roadmapRows(h), firstRows);
+  const list = h.el('roadmap-list');
+  assert.equal(list.children[1].querySelector('dd').textContent, inspect.title);
+  assert.deepEqual(list.children[2].querySelectorAll('dd').map(dd => dd.textContent), [build.title, outline[0].condition]);
+  assert.deepEqual(list.children[3].querySelectorAll('dd').map(dd => dd.textContent), [outline[0].title, outline[1].condition]);
+  assert.equal(list.querySelectorAll('button').length, 2);
+  assert.equal(h.el('graph-nodes').children.length, 2);
+  assert.equal(h.el('next-step-meta').hidden, true);
+  assert.ok(h.el('graph-nodes').querySelectorAll('.node-next-badge').every(badge => badge.hidden));
+  assert.equal(h.el('dependency-map-toggle').hidden, false);
+  assert.equal(h.el('dependency-map').open, false);
+  assert.deepEqual(h.calls, [planUrl, '/api/plans/service-plan/coordination?limit=100',
+    '/api/plans/service-plan/events?after=0&limit=100', planUrl]);
+
+  const revised = JSON.parse(JSON.stringify(initial));
+  const reason = 'Inspection found a missing calibration file.';
+  const recovery = roadmapStep('recover', 'Recover the calibration file', 'in-progress', ['inspect']);
+  revised.metadata.revision = revised.legacy_snapshot.revision = revised.coordination.store_sequence = 2;
+  revised.legacy_snapshot.changeSummary = reason;
+  revised.legacy_snapshot.history.push({revision: 2, timestamp: publishedAt, summary: reason, recoveryNote: 'Obtain the source file.'});
+  revised.ready_step_ids = [];
+  roadmapScope(revised, [
+    {...build, status: 'blocked', dependsOn: ['recover']},
+    {...inspect, status: 'complete', evidence: ['Recorded input inventory']},
+    recovery,
+    {...roadmapStep('obsolete', 'Obsolete approach', 'retired'), retiredReason: 'Superseded'}
+  ], outline, 'build');
+  state.view = revised;
+  state.events.push({...event(2), plan_revision: 2, kind: 'resolve_reassessment', payload: {decision: 'apply', reason}});
+  state.confirmation = initial;
+  const initialRow = list.children[0];
+  h.el('dependency-map').open = true;
+  await h.tick();
+  assert.equal(list.children[0], initialRow, 'An unconfirmed revision must not replace the displayed roadmap');
+  assert.deepEqual(roadmapRows(h), firstRows);
+  state.confirmation = null;
+  await h.tick();
+  assert.deepEqual(roadmapRows(h), [[recovery.title, 'In progress'], [build.title, 'Blocked'],
+    [outline[0].title, 'Provisional'], [outline[1].title, 'Provisional']]);
+  assert.equal(list.children[0].querySelector('dd').textContent, inspect.title);
+  assert.equal(list.children[1].querySelector('dd').textContent, recovery.title);
+  assert.deepEqual(roadmapRows(h, 'roadmap-completed-list'), [[inspect.title, 'Complete']]);
+  assert.equal(h.el('roadmap-count').textContent, '5 stages · 2 provisional');
+  assert.equal(h.el('roadmap-change').hidden, false);
+  assert.equal(h.el('roadmap-change-revision').textContent, 'Latest plan change · Rev #2');
+  assert.equal(h.el('roadmap-change-reason').textContent, reason);
+  assert.equal(h.el('graph-nodes').children.length, 3);
+  assert.equal(h.el('retired-count').textContent, '1');
+  assert.equal(h.el('dependency-map').open, true, 'A revision preserves the user’s open dependency map');
+  assert.match(h.el('history-list').children[0].textContent, /missing calibration file.*Obtain the source file/);
+  assert.match(h.el('history-list').children[1].textContent, /Committed creation/);
+  assert.match(h.el('service-events').children[1].textContent, /resolve_reassessment/);
+  h.el('roadmap-completed-list').querySelector('button').listeners.click();
+  assert.match(h.el('details-container').textContent, /Recorded input inventory/);
+  assert.equal(h.context.document.activeElement, h.el('details-title'));
+
+  await h.tick();
+  const focused = list.children[0].querySelector('button');
+  focused.focus();
+  revised.ready_step_ids = ['build'];
+  revised.legacy_snapshot.steps[0].status = 'pending';
+  revised.coordination.store_sequence = 3;
+  await h.tick();
+  assert.equal(roadmapRows(h)[1][1], 'Ready');
+  assert.equal(revised.metadata.revision, 2);
+  const versionWithReadiness = list.children[0];
+  assert.equal(h.context.document.activeElement, versionWithReadiness.querySelector('button'));
+  await h.tick();
+  assert.equal(list.children[0], versionWithReadiness, 'An unchanged poll keeps roadmap nodes attached');
+
+  revised.metadata.revision = revised.legacy_snapshot.revision = revised.coordination.store_sequence = 4;
+  roadmapScope(revised, [...revised.legacy_snapshot.steps,
+    roadmapStep('validate', outline[0].title, 'pending', ['build'])], [], 'validate');
+  await h.tick();
+  assert.deepEqual(roadmapRows(h), [[recovery.title, 'In progress'], [build.title, 'Ready'],
+    [outline[0].title, 'Waiting']]);
+  assert.equal(list.children[2].querySelector('dd').textContent, build.title);
+  assert.equal(h.el('roadmap-count').textContent, '4 stages');
+  assert.equal(h.el('graph-nodes').children.length, 4);
+  assert.deepEqual(h.errors, []);
+}
+
+async function testRoadmapHostileAndLegacy() {
+  const view = serviceView();
+  const completed = Array.from({length: 10}, (_, i) => roadmapStep('past-' + i, 'Completed work ' + i, 'complete'));
+  const current = roadmapStep('current', hostile, 'pending', [completed.at(-1).id]);
+  const {h, state} = roadmapFixture(view, false);
+  await h.settle();
+  assert.equal(h.el('roadmap-panel').hidden, true);
+  assert.equal(h.el('dependency-map-toggle').hidden, true);
+  assert.equal(h.el('dependency-map').open, true);
+  assert.equal(h.el('graph-nodes').children.length, 3);
+  assert.ok(h.el('graph-nodes').querySelectorAll('.node-next-badge').every(badge => badge.hidden));
+
+  const longTitle = '<img onerror="globalThis.executed=true">' + 'X'.repeat(9950);
+  roadmapScope(state.view, [...completed, current], [
+    {stage_id: 'follow-up', title: longTitle, dependencies: ['current'], condition: hostile},
+    {stage_id: 'review', title: 'Review changes', dependencies: ['follow-up'], condition: 'Evidence is available.'}
+  ], 'current');
+  await h.tick();
+  const list = h.el('roadmap-list');
+  assert.deepEqual(roadmapRows(h), [[hostile, 'Waiting'], [longTitle, 'Provisional'], ['Review changes', 'Provisional']]);
+  assert.equal(h.el('roadmap-completed-list').children.length, 10);
+  assert.deepEqual(list.children[1].querySelectorAll('dd').map(dd => dd.textContent), [hostile, hostile]);
+  assert.equal(list.children[2].querySelector('dd').textContent, 'follow-up');
+  assert.equal(list.querySelectorAll('img').length, 0);
+  assert.equal(list.querySelectorAll('script').length, 0);
+  assert.equal(h.context.executed, undefined);
+  assert.deepEqual(h.errors, []);
+}
+
 async function testService() {
   let view = serviceView(), eventCount = 205;
   let failNext = false, conflictNext = false, pendingResolve = null, deferNext = false;
@@ -1762,6 +1950,13 @@ async function testManagedPlanIndexBoundaries() {
 }
 
 (async () => {
+  if (process.argv[2] === '--case' && process.argv[3] === 'roadmap') {
+    assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
+    await testRoadmapRevision();
+    await testRoadmapHostileAndLegacy();
+    console.log('Service roadmap regressions passed');
+    return;
+  }
   if (process.argv[2] === '--case' && process.argv[3] === 'plan-management') {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
     await testManagedPlanIndex();
@@ -1801,6 +1996,8 @@ async function testManagedPlanIndexBoundaries() {
   testLegacy(); // Absent body mode remains legacy.
   testLegacy('legacy');
   await testService();
+  await testRoadmapRevision();
+  await testRoadmapHostileAndLegacy();
   await testServiceIndex();
   await testExpandedDetailsUnchanged();
   await testExpandedDetailsUnrelatedAddition();

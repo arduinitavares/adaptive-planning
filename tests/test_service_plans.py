@@ -105,7 +105,11 @@ def table_rows(store, *tables: str) -> list:
 
 def wire_bytes(dto) -> int:
     """Size of a returned DTO in canonical JSON, measured independently of the production serializer."""
-    return len(json.dumps(dataclasses.asdict(dto), sort_keys=True, separators=(",", ":"),
+    value = dataclasses.asdict(dto)
+    if "draft" in value and value["draft"]["roadmap"] is None:
+        # Legacy drafts omit this optional field. An explicit empty array is retained.
+        del value["draft"]["roadmap"]
+    return len(json.dumps(value, sort_keys=True, separators=(",", ":"),
                           ensure_ascii=False, allow_nan=False).encode("utf-8"))
 
 

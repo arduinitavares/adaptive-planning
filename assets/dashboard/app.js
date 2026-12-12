@@ -171,6 +171,14 @@
     const reconnectBanner = document.getElementById('reconnect-banner');
     const reconnectText = document.getElementById('reconnect-text');
 
+    const roadmapPanel = document.getElementById('roadmap-panel');
+    const roadmapList = document.getElementById('roadmap-list');
+    const roadmapCount = document.getElementById('roadmap-count');
+    const roadmapCompleted = document.getElementById('roadmap-completed');
+    const roadmapCompletedList = document.getElementById('roadmap-completed-list');
+    const dependencyMap = document.getElementById('dependency-map');
+    const dependencyMapToggle = document.getElementById('dependency-map-toggle');
+
     const graphEmpty = document.getElementById('graph-empty');
     const graphViewport = document.getElementById('graph-viewport');
     const graphSvg = document.getElementById('graph-svg');
@@ -194,6 +202,7 @@
     let availabilityWarning = false;
     let consistencyWarning = false;
     let renderedPublicationIdentity = null;
+    let renderedRoadmapContent = null;
     let renderedGraphContent = null;
     let renderedDetailsContent = null;
     let renderedHistoryContent = null;
@@ -403,7 +412,7 @@
 
       // Next step indicator
       if (nextStepMeta) {
-        if (plan.nextStepId) {
+        if (!serviceMode && plan.nextStepId) {
           nextStepMeta.hidden = false;
           setText(nextStepVal, plan.nextStepId);
         } else {
@@ -626,7 +635,7 @@
         titleEl.setAttribute('aria-label', step.title);
         titleEl.setAttribute('data-caveman', cavemanUltra(step.title, 6));
 
-        const isNext = plan && plan.nextStepId === step.id && step.status !== 'complete' && step.status !== 'retired';
+        const isNext = !serviceMode && plan.nextStepId === step.id && step.status !== 'complete' && step.status !== 'retired';
         if (nextBadge) {
           nextBadge.hidden = !isNext;
         }
@@ -1064,7 +1073,7 @@
       renderAcceptedPlan(decision.plan, rawText);
     }
 
-    function renderAcceptedPlan(plan, rawText, publicationIdentity) {
+    function renderAcceptedPlan(plan, rawText, publicationIdentity, readySteps) {
       const identityChanged = currentPlan && (currentPlan.taskId !== plan.taskId ||
         (currentPlan.schemaVersion === 2 && plan.generation !== currentPlan.generation) ||
         (publicationIdentity !== undefined && publicationIdentity !== renderedPublicationIdentity));
@@ -1088,10 +1097,11 @@
         const inProg = steps.find(s => s.status === 'in-progress');
         if (inProg) {
           selectedStepId = inProg.id;
-        } else if (currentPlan.nextStepId && stepIds.has(currentPlan.nextStepId)) {
+        } else if (!serviceMode && currentPlan.nextStepId && stepIds.has(currentPlan.nextStepId)) {
           selectedStepId = currentPlan.nextStepId;
         } else if (steps.length > 0) {
-          const firstIncomplete = steps.find(s => s.status !== 'complete' && s.status !== 'retired');
+          const firstIncomplete = steps.find(s => readySteps?.has(s.id) && s.status === 'pending') ||
+            steps.find(s => s.status !== 'complete' && s.status !== 'retired');
           selectedStepId = firstIncomplete ? firstIncomplete.id : steps[0].id;
         } else {
           selectedStepId = null;
@@ -1099,7 +1109,7 @@
       }
 
       const graphContent = JSON.stringify([
-        currentPlan.nextStepId,
+        serviceMode ? null : currentPlan.nextStepId,
         steps.map(step => step.status === 'retired'
           ? [step.id, step.title, step.status, step.retiredReason || '']
           : [step.id, step.title, step.status, step.dependsOn || []])
@@ -1117,6 +1127,110 @@
       node.className = className;
       setText(node, text);
       return node;
+    }
+
+    function roadmapStages(plan, outline, readySteps) {
+      const concrete = new Map(plan.steps.filter(step => step.status !== 'retired').map(step => [step.id, step]));
+      const titles = new Map(plan.steps.map(step => [step.id, step.title]));
+      for (const stage of outline) titles.set(stage.stage_id, stage.title);
+      const prerequisites = ids => ids.map(id => {
+        const title = titles.get(id);
+        return title && title.length <= 72 ? title : id;
+      });
+      const stages = [], visited = new Set();
+      // Visit concrete prerequisites before each published step.
+      function visit(step) {
+        if (visited.has(step.id)) return;
+        visited.add(step.id);
+        for (const id of step.dependsOn) {
+          const dependency = concrete.get(id);
+          if (dependency) visit(dependency);
+        }
+        const status = step.status === 'pending' && readySteps?.has(step.id) ? 'ready' : step.status;
+        stages.push({id: step.id, title: step.title, status, prerequisites: prerequisites(step.dependsOn)});
+      }
+      for (const step of concrete.values()) visit(step);
+      for (const stage of outline) {
+        stages.push({id: stage.stage_id, title: stage.title, status: 'provisional',
+          prerequisites: prerequisites(stage.dependencies), condition: stage.condition});
+      }
+      return stages;
+    }
+
+    function renderRoadmap(plan, outline, readySteps, identity, events) {
+      if (!roadmapPanel || !roadmapList || !roadmapCompleted || !roadmapCompletedList) return;
+      // Later worker activity must not displace the reason for the last replan.
+      const change = document.getElementById('roadmap-change');
+      if (change) {
+        const revision = events.findLast(event => event.kind === 'revise_plan' ||
+          (event.kind === 'resolve_reassessment' && event.payload?.decision === 'apply'));
+        const reason = revision?.payload?.summary || revision?.payload?.reason;
+        change.hidden = typeof reason !== 'string' || !reason.trim();
+        setText(document.getElementById('roadmap-change-revision'),
+          change.hidden ? '' : 'Latest plan change · Rev #' + revision.plan_revision);
+        setText(document.getElementById('roadmap-change-reason'), change.hidden ? '' : reason);
+      }
+      const stages = outline.length || readySteps !== null ? roadmapStages(plan, outline, readySteps) : [];
+      const content = stages.length ? JSON.stringify([identity, stages]) : null;
+      if (content === renderedRoadmapContent) return;
+      const previousFocus = document.activeElement;
+      const focusedStage = roadmapPanel.contains(previousFocus) ? previousFocus.dataset.stepId : null;
+      const visible = content !== null;
+      if (visible !== (renderedRoadmapContent !== null)) {
+        roadmapPanel.hidden = !visible;
+        if (dependencyMap && dependencyMapToggle) {
+          dependencyMap.open = !visible || dependencyMap.contains(previousFocus);
+          dependencyMapToggle.hidden = !visible;
+        }
+      }
+      renderedRoadmapContent = content;
+      roadmapList.textContent = '';
+      roadmapCompletedList.textContent = '';
+      const completed = stages.filter(stage => stage.status === 'complete').length;
+      roadmapCompleted.hidden = completed === 0;
+      roadmapList.hidden = stages.length === completed;
+      setText(roadmapCount, `${stages.length} ${stages.length === 1 ? 'stage' : 'stages'}` +
+        (outline.length ? ` · ${outline.length} provisional` : ''));
+
+      const labels = { 'in-progress': 'In progress', ready: 'Ready', pending: 'Waiting',
+        blocked: 'Blocked', complete: 'Complete', provisional: 'Provisional' };
+      let restoredFocus = null;
+      for (const stage of stages) {
+        const row = textElement('li', `roadmap-stage roadmap-stage--${stage.status}`, '');
+        const badge = stage.status === 'provisional' ? 'planning' : stage.status;
+        row.appendChild(textElement('span', `badge badge--${badge}`, labels[stage.status]));
+        const title = textElement('h3', 'roadmap-stage-title', '');
+        if (stage.status === 'provisional') {
+          setText(title, stage.title);
+        } else {
+          const button = textElement('button', 'roadmap-step-title', stage.title);
+          button.type = 'button';
+          button.dataset.stepId = stage.id;
+          button.setAttribute('aria-controls', 'details-container');
+          button.addEventListener('click', () => {
+            selectStep(stage.id);
+            document.getElementById('details-title')?.focus();
+          });
+          if (stage.id === focusedStage) restoredFocus = button;
+          title.appendChild(button);
+        }
+        row.appendChild(title);
+        const information = textElement('dl', 'roadmap-stage-information', '');
+        if (stage.prerequisites.length) {
+          information.appendChild(textElement('dt', '', 'Prerequisites'));
+          information.appendChild(textElement('dd', '', stage.prerequisites.join(', ')));
+        }
+        if (stage.condition !== undefined) {
+          information.appendChild(textElement('dt', '', 'What’s needed'));
+          information.appendChild(textElement('dd', '', stage.condition));
+        }
+        if (information.firstChild) row.appendChild(information);
+        (stage.status === 'complete' ? roadmapCompletedList : roadmapList).appendChild(row);
+      }
+      if (focusedStage) {
+        const focus = restoredFocus || document.getElementById(visible ? 'roadmap-scroll' : 'details-title');
+        focus?.focus({preventScroll: true});
+      }
     }
 
     function formatCardTime(isoString) {
@@ -2060,7 +2174,7 @@
 
     async function readServicePublication() {
       const view = await fetchPublic(bodyData.planUrl);
-      const plan = serviceSnapshot(view);
+      serviceSnapshot(view);
       if (view.plan_id !== bodyData.planId) throw new Error('Unexpected public plan identity');
       const identity = JSON.stringify([view.metadata.epoch, view.plan_id, view.metadata.generation]);
       const warningPublication = JSON.stringify([view.metadata, view.coordination.store_sequence]);
@@ -2106,12 +2220,20 @@
       // A final public read fences the independently read pages. A write during
       // the drain causes a restart rather than a mixed view or fabricated freshness.
       const confirmed = await fetchPublic(bodyData.planUrl);
-      serviceSnapshot(confirmed);
+      const plan = serviceSnapshot(confirmed);
       if (confirmed.plan_id !== view.plan_id || confirmed.metadata.epoch !== view.metadata.epoch ||
           confirmed.metadata.generation !== view.metadata.generation || confirmed.metadata.revision !== view.metadata.revision ||
           confirmed.metadata.ownership_version !== view.metadata.ownership_version ||
           confirmed.coordination.store_sequence !== view.coordination.store_sequence) throw cursorConflict();
-      return {view, plan, items, events, sequence, identity, warnings, warningPublication};
+      const outline = confirmed.draft.roadmap ?? [];
+      if (!Array.isArray(outline) || !outline.every(stage => stage &&
+          typeof stage.stage_id === 'string' && typeof stage.title === 'string' && typeof stage.condition === 'string' &&
+          Array.isArray(stage.dependencies) && stage.dependencies.every(id => typeof id === 'string'))) {
+        throw new Error('Invalid public roadmap');
+      }
+      const readyIds = confirmed.ready_step_ids;
+      const readySteps = Array.isArray(readyIds) && readyIds.every(id => typeof id === 'string') ? new Set(readyIds) : null;
+      return {view: confirmed, plan, outline, readySteps, items, events, sequence, identity, warnings, warningPublication};
     }
 
     async function pollService() {
@@ -2146,7 +2268,8 @@
           try {
             if (bodyData.planId) {
               const state = await readServicePublication();
-              renderAcceptedPlan(state.plan, JSON.stringify(state.plan), state.identity);
+              renderAcceptedPlan(state.plan, JSON.stringify(state.plan), state.identity, state.readySteps);
+              renderRoadmap(state.plan, state.outline, state.readySteps, state.identity, state.events);
               renderServiceState(state.view, state.items, state.events, state.sequence);
               renderServiceWarnings(state.warnings);
               serviceWarningPublication = state.warningPublication;

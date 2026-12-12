@@ -4,9 +4,9 @@ An agent skill for tasks where each result can change what should happen next.
 Keep the objective stable, execute one meaningful step, verify the result,
 and reassess the remaining plan before continuing.
 
-The skill includes an optional local dashboard that shows dependencies,
-current work, evidence, retired steps, and revision history. Updates arrive
-through a live event stream whenever the agent publishes a new snapshot.
+The skill includes an optional dashboard that shows current work, upcoming
+provisional stages, dependencies, evidence, retired steps, and revision history.
+Updates arrive through a live event stream whenever the agent publishes a new snapshot.
 
 ## How it works
 
@@ -103,10 +103,13 @@ models, dispatch, or Superpowers methodology; the agent follows its chosen
 workflow and records checkpoints and feedback.
 
 The agent uses maintained Superpowers guidance to write detailed near-term tasks.
-Adaptive Planning keeps the bounded horizon, dependencies, evidence, reviews,
-and explicit owner acceptance. Later outcomes remain visible in the roadmap with
-their prerequisites and expansion conditions. Material discoveries trigger the
-same authoring standard for affected work. An unchanged checkpoint keeps its plan.
+The first shared plan shows the known route to the goal. Concrete steps fit
+within the horizon. Stages beyond the horizon or awaiting facts appear in the
+provisional roadmap with known dependencies and expansion conditions. Visibility
+grants no permission to start work. Readiness, required review, and owner acceptance
+still apply.
+The agent updates the roadmap when evidence changes the route, records why in
+revision history, and rereads the published plan to verify coverage.
 See [the integration contract](references/superpowers-planning.md).
 
 For a candidate checkout, give the agent that checkout's `SKILL.md` path and ask
@@ -190,9 +193,10 @@ The default shared service uses persistent MCP with no per-task server and
 canonical MCP saved state and dashboard URLs; see [docs/operations.md](docs/operations.md)
 and current client docs ([Codex](docs/clients/codex.md), [Antigravity](docs/clients/antigravity.md)).
 
-The shared dashboard opens on **Open**. Completed plans move to **Completed**
-automatically. Use **Archive** for plans you no longer want to pursue. You can
-restore them later with their history intact. The local **Actions** menu also
+The shared dashboard opens on **Open**. A plan with any remaining provisional
+stages cannot be complete. Completed plans move to **Completed** automatically.
+Use **Archive** for plans you no longer want to pursue. You can restore them
+later with their history intact. The local **Actions** menu also
 lets the current owner pause, resume or validate completion. See
 [Managing plans](docs/operations.md#managing-plans) for access and bulk actions.
 
@@ -203,10 +207,10 @@ serves a read-only view. Keep its state in the current task's directory, outside
 the shared skill installation. Publish updates through `scripts/live_plan.py`;
 do not edit canonical state by hand.
 
-Schema v2 checks dependency order, generation and revision conflicts,
-append-only evidence, retirement, and execution scope. A first-step interval
-retains its claimed step even if that attempt becomes blocked. Scope changes
-require a recorded authorization note grounded in the user's instructions.
+Schema v2 has no roadmap field. It checks dependency order, generation and
+revision conflicts, append-only evidence, retirement, and execution scope.
+A first-step interval retains its claimed step even if that attempt becomes blocked.
+Scope changes require a recorded authorization note grounded in the user's instructions.
 
 The publisher checks consistency. The agent remains responsible for whether
 permission was actually given and whether evidence proves a result. Evidence
