@@ -64,11 +64,9 @@ plans and material replanning. It does not bundle a copy or pin an installation 
 If the companion cannot load, the agent reports the gap and labels the plan
 provisional. Existing Adaptive Planning coordination remains available.
 
-Install `simplified-technical-english` as a separate companion skill.
-The agent must be able to discover or read its `SKILL.md` and references.
-Adaptive planning loads this companion for new plan and report text.
-It does not silently substitute another writing style if the companion
-is unavailable.
+The optional `ultracave` skill shortens chat updates and replies only on
+explicit request. Adaptive Planning works without it. See the
+[Plan language policy](SKILL.md#plan-language) for scope and exceptions.
 
 Ordinary planning composes these Markdown instructions. The shared planning
 service defaults to persistent MCP; see [docs/operations.md](docs/operations.md).
@@ -115,23 +113,21 @@ For a candidate checkout, give the agent that checkout's `SKILL.md` path and ask
 it to use the relative references there. This permits branch testing without
 replacing the installed skill or changing the running service.
 
-Plans and reports use `simplified-technical-english` for new human-readable
-text. Instructions and explanations follow their respective language rules.
-The policy covers plan fields, completion checks, checkpoints, final reports,
-and new dashboard descriptions and history summaries. One instruction per
-sentence does not require one graph node per sentence.
+Chat updates use concise prose by default. Saved plans, reports, service
+checkpoints, and dashboard text use short, complete sentences with explicit
+conditions and relationships.
+Artifact drafts shown in chat use the saved-text rules. Headings, step titles,
+and short labels can remain labels. One instruction per sentence does not
+require one graph node per sentence.
 
-Caveman compression is no longer part of this skill. The optional
-`pstack-plugin:unslop` skill can remove filler only when its edits preserve
-STE requirements. Preserve exact literals, quoted evidence, published
-history, protected completed-step fields, and existing evidence prefixes.
-Pending steps can still change within the planning and publisher rules.
-The requested language and governing publication rules remain authoritative.
+The optional `pstack-plugin:unslop` skill can remove filler when it preserves
+these rules and technical meaning. Preserve exact literals, quoted evidence,
+published history, protected completed-step fields, and existing evidence
+prefixes. Pending steps can still change within the planning and publisher
+rules. Preserve uncertainty, negation, sequence, and authorization boundaries.
+Review new text for clarity before publication. The requested language and
+governing publication rules remain authoritative.
 
-Without the official dictionary and governed terminology, the output is
-an Issue 9-oriented candidate. Full conformance is not verified.
-The initial plan includes a compact language verification note.
-Later updates report new unresolved items or changes in the evidence mode.
 For clients on a trusted local network, see [optional LAN access](docs/operations.md#optional-trusted-lan-access).
 Choose the Docker host's private address in a private `.env` using [.env.example](.env.example),
 preserve the existing deployment's Compose project, and give clients the resulting server URL.

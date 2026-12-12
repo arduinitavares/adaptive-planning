@@ -143,9 +143,12 @@ First-step work stops after verification, reassessment, and required synchroniza
 Changes to the objective, relaxed acceptance criteria, and additional scope require their own authorization.
 Planned implementation, commit, publication, and external actions retain their applicable permission boundaries.
 
-Superpowers supplies the plan structure. STE governs new natural-language prose.
+Superpowers supplies the plan structure. Follow the
+[Plan language policy](../SKILL.md#plan-language). Use short, complete
+sentences for saved plans, reports, and dashboard text.
+Artifact drafts shown in chat use the saved-text rules.
 Preserve mandated template wording, code, identifiers, paths, and other protected literals.
-Retain the existing language verification note and its evidence limitations.
+Preserve published evidence and its stated limitations.
 
 ## Handle an unavailable companion
 
