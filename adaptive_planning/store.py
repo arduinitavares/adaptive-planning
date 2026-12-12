@@ -184,7 +184,11 @@ def inspect_image(path: Path, *, versions: tuple[int, ...] = (SCHEMA_VERSION,),
 class Store:
     """Atomic SQLite planning authority, epochs, and event projection."""
 
-    def __init__(self, path: Path | str, clock: Clock, host_id: str | None = None) -> None:
+    def __init__(self, path: Path | str, clock: Clock, host_id: str | None = None, *,
+                 require_existing: bool = False) -> None:
+        if type(require_existing) is not bool:
+            raise DomainError("invalid", "Existing authority selection must be boolean")
+        self._require_existing = require_existing
         if Path(path).is_symlink():
             raise DomainError("invalid", "Installation main image cannot be a symlink")
         self.path = Path(path).resolve()
@@ -200,6 +204,8 @@ class Store:
         self._birth_pid = os.getpid()
         self._lease_fd = None
         if not self.path.parent.exists():
+            if require_existing:
+                raise DomainError("not_initialized", "An existing installation is required")
             self.path.parent.mkdir(mode=0o700, parents=True)
         try:
             # Bootstrap is serialized on the existing directory inode. Refuse
@@ -260,6 +266,8 @@ class Store:
             raise DomainError("invalid", "Installation main image cannot be a symlink")
         if self.path.exists():
             inspect_image(self.path, host_id=self._requested_host_id)
+        elif self._require_existing:
+            raise DomainError("not_initialized", "An existing installation is required")
         elif any(Path(str(self.path) + suffix).is_symlink() or Path(str(self.path) + suffix).exists()
                  for suffix in ("-wal", "-shm", "-journal")):
             raise DomainError("invalid", "Installation main image is missing")
@@ -367,7 +375,10 @@ class Store:
         with _UMASK_LOCK:
             old_umask = os.umask(0o077)
             try:
-                conn = sqlite3.connect(str(self.path), timeout=2.0, isolation_level=None)
+                target = self.path.as_uri() + "?mode=rw" if self._require_existing else str(self.path)
+                conn = sqlite3.connect(target, uri=self._require_existing, timeout=2.0, isolation_level=None)
+                if self._require_existing and conn.execute("SELECT 1 FROM installation WHERE id=1").fetchone() is None:
+                    raise DomainError("not_initialized", "An existing authority singleton is required")
                 conn.execute("PRAGMA foreign_keys = ON")
                 conn.execute("PRAGMA busy_timeout = 2000")
                 conn.execute("PRAGMA journal_mode = WAL")

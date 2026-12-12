@@ -468,6 +468,35 @@ directory (database, sidecars, credential, manifest and recorded images), and
 have the installation owner explicitly select a verified image and manual offline
 reconstruction procedure. Do not delete sidecars or initialize over the evidence.
 
+## Correct a workspace device number
+
+Use the local `adaptive-planning repair-resource-device` command only after
+verifying that a stopped workspace has a different device number but the same
+path, inode, case policy, host, and repository parent. Check for overlapping
+uses across the repository first. Redirects, extra aliases, ambiguous keys,
+and active or unresolved overlapping uses prevent correction.
+
+Select the existing installation with `ADAPTIVE_PLANNING_DATA_DIR`. Supply one
+authenticated `reconcile_resources` JSON command on standard input. Keep the
+owner grant and the command private. The MCP tool rejects `device_correction`.
+
+- Set `resource_ids` to the single canonical workspace ID. Include the updated
+  `canonical_claim` and a reason.
+- Set `device_correction.expected_identity_digest` to the lowercase SHA-256 of
+  the recorded row encoded as compact, sorted UTF-8 JSON without ASCII escaping.
+  Include exactly `resource_id`, `host_id`, `kind`, `repository_id`,
+  `physical_identity`, `canonical_path`, and `status`. Preserve the raw stored
+  values, including the original physical identity string.
+- Supply `device_correction.evidence` with the same workspace ID, the check,
+  a summary, a `passed` result, no blockers, and a versioned artifact with a
+  64-character lowercase hexadecimal digest. The operator verifies the
+  filesystem identity.
+
+Check the returned resource ID and confirm that ordinary registration of the
+updated claim returns that ID. The public event and export retain the resource
+ID, `device_corrected`, and `evidence_artifact_digest`. If the command reports
+`resource_conflict`, recheck the identity and competing claims before retrying.
+
 ## Restored inventory and ownership reconciliation
 
 A current owner first rereads service epoch and plan generation, then takes over

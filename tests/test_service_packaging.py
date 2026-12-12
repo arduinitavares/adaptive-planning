@@ -154,7 +154,16 @@ class TestService(unittest.TestCase):
                       str(ROOT), str(target), json.dumps(self.expected)], cwd=work, env=env)
         self.assertIn("import safety passed", result)
         help_output = run([str(executable), "-I", "-B", "-m", "adaptive_planning", "--help"], cwd=work, env=env)
-        self.assertIn("{init,serve}", help_output)
+        for command in ("init", "serve", "repair-resource-device"):
+            self.assertIn(command, help_output)
+        # The installed operator route must reject invalid stdin without creating authority.
+        operator_env = {**env, "ADAPTIVE_PLANNING_DATA_DIR": str(work / "operator-missing")}
+        rejected = subprocess.run(
+            [str(executable), "-I", "-B", "-m", "adaptive_planning", "repair-resource-device"],
+            input="{}", cwd=work, env=operator_env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("Resource correction failed: invalid.", rejected.stderr)
+        self.assertFalse((work / "operator-missing").exists())
 
     def test_wheel_assets_and_import_safety(self):
         # Omitting wheel resource inclusion must fail without checkout fallback.
