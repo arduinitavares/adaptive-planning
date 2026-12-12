@@ -212,12 +212,13 @@ def install_holds(connection: sqlite3.Connection, plan_id: PlanId, checkpoint_id
                            (str(uuid.uuid4()), plan_id, json.dumps(reason, sort_keys=True, ensure_ascii=False), ts))
 
 
-def _classification_only(previous: Checkpoint, current: Checkpoint) -> bool:
+def _classification_only(previous: Checkpoint, current: Checkpoint, *, material_classified: bool = False) -> bool:
     """Retain the entire passing publication except explicit observation-to-passed results."""
     reassessment = previous.reassessment
     if (previous.outcome != "passed" or previous != replace(current, evidence=previous.evidence)
-            or reassessment.disposition != "unchanged" or reassessment.proposed_draft is not None
-            or reassessment.affected_steps or reassessment.unbounded
+            or reassessment.disposition not in ("unchanged", "material")
+            or (reassessment.disposition == "material" and not material_classified)
+            or reassessment.proposed_draft is not None or reassessment.unbounded
             or len(previous.evidence) != len(current.evidence)
             or not any(item.result == "passed" and item.check == previous.check
                        and item.artifact == previous.artifact for item in previous.evidence)
@@ -233,6 +234,28 @@ def _classification_only(previous: Checkpoint, current: Checkpoint) -> bool:
             return False
         changed = True
     return changed
+
+
+def _material_correction_classified(connection, plan_id, sequence) -> bool:
+    """Require the latest exact owner classification and its still-retained bounded holds."""
+    source = str(sequence)
+    for (raw,) in connection.execute(
+            "SELECT payload FROM events WHERE plan_id=? AND kind='resolve_reassessment' ORDER BY sequence DESC",
+            (plan_id,)):
+        event = attempts._object(raw, "reassessment classification event")
+        if event.get("checkpoint_id") != source:
+            continue
+        residual = event.get("residual_steps")
+        if (event.get("decision") != "hold" or event.get("unbounded") is not False
+                or not isinstance(residual, list) or not residual
+                or any(not attempts._nonblank(sid) for sid in residual)
+                or len(set(residual)) != len(residual)):
+            return False
+        holds = _source_holds(connection, plan_id, "reassessment", source)
+        return (len(holds) == len(residual)
+                and all(len(_source_holds(connection, plan_id, "reassessment", source, sid)) == 1
+                        for sid in residual))
+    return False
 
 
 def _exact_reopen(connection, plan_id, sequence, active_target) -> bool:
@@ -281,7 +304,9 @@ def _require_new_artifact_version(connection, plan_id, attempt_id, artifact, *, 
         if previous.artifact is not None:
             if attempts._artifact(previous.artifact).version == artifact.version:
                 if (checkpoint is not None and active_target is not None and sequence == sequences[-1]
-                        and _classification_only(previous, checkpoint)
+                        and _classification_only(previous, checkpoint, material_classified=(
+                            previous.reassessment.disposition == "material"
+                            and _material_correction_classified(connection, plan_id, sequence)))
                         and _exact_reopen(connection, plan_id, sequence, active_target)):
                     attempts._require_execution_resources(connection, plan_id, attempt_id,
                                                          _to_execution_context(active_target[1]["context"]))

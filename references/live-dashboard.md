@@ -123,6 +123,25 @@ The service enforces declared coordination and capability fences; it does not en
 Workers and operators remain responsible for actual isolation, resource declarations,
 and supported stopped-use evidence.
 
+### Correct an evidence classification
+
+After `reopen_attempt`, you can resubmit the latest passing checkpoint with
+the same artifact version if the only change is correcting one or more
+`observation` results to `passed`. Verify that the original evidence already
+proves those checks. Keep the evidence order, text, artifact, attribution,
+and reassessment identical. A later checkpoint for the same step, including
+a recovery checkpoint, rules out this correction.
+
+The reassessment must be unchanged or have bounded material effects with
+no proposed draft. For material effects, the owner's latest decision must
+be `hold` and the exact residual holds must still be active. An `apply` or
+`reject` decision does not qualify.
+
+The service records a new checkpoint and preserves the original history.
+Review the new submission again when review is required. A material
+correction creates its own holds. Resolve them separately and check all
+remaining holds before acceptance.
+
 ## Outage policy and unavailable behavior
 
 When the shared service or Docker daemon is temporarily unavailable (e.g., host reboot,
