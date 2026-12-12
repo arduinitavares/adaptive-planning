@@ -533,15 +533,27 @@ def _details(data, query, cohort, plans):
             '<details><summary>Raw report · all cohorts in the report scope</summary>' + _raw(data) + '</details></section>')
 
 
-def render_measurement_limit(selected: bool) -> str:
-    """Use the existing paginated plan picker without reporting a partial aggregate."""
+_PAGE_START = (
+    '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    '<title>Measurements | Adaptive planning</title><link rel="stylesheet" href="/measurements.css">'
+    '</head><body><a class="skip-link" href="#main">Skip to measurements</a>'
+    '<header class="site-header"><div class="header-inner"><a class="brand" href="/">Adaptive planning</a>'
+    '<nav aria-label="Main navigation"><a href="/">Plans</a><a href="/measurements" aria-current="page">Measurements</a></nav>'
+    '</div></header><main id="main" class="workspace">'
+)
+
+
+def render_measurement_limit(selected: bool, tabs: tuple[str, ...]) -> str:
+    """Offer the paginated plan lists without reporting a partial aggregate."""
     message = ("The selected plan exceeds the report limit. No measurements are shown." if selected else
-               "The overview exceeds the report limit. Open a plan and select Measurements to see its report.")
-    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>Measurements | Adaptive planning</title><link rel="stylesheet" href="/measurements.css">'
-            '</head><body><main class="workspace"><h1>Planning measurements</h1>'
-            f'<p>{message}</p><a href="/">Choose a plan</a></main></body></html>')
+               "The overview exceeds the report limit.")
+    links = "".join(f'<a href="/?tab={quote(tab, safe="")}">{_e(tab.title())} plans</a>' for tab in tabs)
+    return (_PAGE_START +
+            '<div class="page-heading"><div><h1>Planning measurements</h1>'
+            f'<p>{message}</p><p><a href="/">Choose a plan</a>, then select Measurements on its page.</p>'
+            '</div></div>'
+            f'<nav class="cohorts" aria-label="Plan views">{links}</nav></main></body></html>')
 
 
 def render_measurements(data: dict, cohort: str = "operational", query: dict[str, str] | None = None) -> str:
@@ -564,13 +576,7 @@ def render_measurements(data: dict, cohort: str = "operational", query: dict[str
     api_query = {key: value for key, value in query.items() if key in ("plan_id", "after", "limit")}
     scope = 'Selected plan' if query.get("plan_id") else 'All plans'
     scope_link = '<a href="/measurements">Clear plan selection</a>' if query.get("plan_id") else ""
-    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>Measurements | Adaptive planning</title><link rel="stylesheet" href="/measurements.css">'
-            '</head><body><a class="skip-link" href="#main">Skip to measurements</a>'
-            '<header class="site-header"><div class="header-inner"><a class="brand" href="/">Adaptive planning</a>'
-            '<nav aria-label="Main navigation"><a href="/">Plans</a><a href="/measurements" aria-current="page">Measurements</a></nav>'
-            '</div></header><main id="main" class="workspace">'
+    return (_PAGE_START +
             '<div class="top-command-bar">'
             '<div class="page-heading"><div><h1>Planning measurements</h1>'
             '<details class="caveman-details"><summary>Rich description</summary>'
