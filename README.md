@@ -136,6 +136,29 @@ For clients on a trusted local network, see [optional LAN access](docs/operation
 Choose the Docker host's private address in a private `.env` using [.env.example](.env.example),
 preserve the existing deployment's Compose project, and give clients the resulting server URL.
 
+For a client in a Docker Desktop container on the same Mac, enable the Docker host
+endpoint by setting this value in the private `.env` used by the deployment's
+existing `--env-file` option:
+
+```dotenv
+ADAPTIVE_PLANNING_DOCKER_HOST_ACCESS=true
+```
+
+For a service started without Compose, set the same variable in its process
+environment. The service accepts only exact `true` or `false`; an absent variable
+means `false`, and other values are rejected. Compose defaults this option to
+`false` when the interpolation variable is unset or empty. See Docker's
+[interpolation rules](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/).
+
+The container client can use `http://host.docker.internal:8790/mcp` with the
+existing bearer credential. If the local service uses another port, use that
+same port. This option adds only the `host.docker.internal:<local-port>` Host
+and matching `http://host.docker.internal:<local-port>` Origin pair. Local
+loopback and optional LAN access remain available. Advertised service and plan
+dashboard URLs retain the existing local or LAN identity. Keep the deployment's
+existing Compose project, data volume and LAN overlay when applying the option.
+Set the option to `false` to disable the Docker host identity.
+
 Checkpoints use concise prose; ASCII dependency maps are provided only on
 explicit request.
 

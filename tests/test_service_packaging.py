@@ -216,8 +216,17 @@ class TestService(unittest.TestCase):
         # A widened port/mount/credential boundary must fail before container activation.
         self.assertTrue((ROOT / "compose.yaml").is_file(), "Persistent loopback Compose configuration is missing")
         self.assertTrue((ROOT / "Dockerfile").is_file(), "Non-root container definition is missing")
-        config = json.loads(run(["docker", "compose", "-f", str(ROOT / "compose.yaml"),
-                                 "config", "--format", "json"], cwd=ROOT))
+        host_access = "ADAPTIVE_PLANNING_DOCKER_HOST_ACCESS"
+        with TemporaryDirectory(prefix="adaptive-planning-compose-") as directory:
+            env_file = Path(directory) / "compose.env"
+            env_file.write_text("", encoding="utf-8")
+            compose_config = ["docker", "compose", "--env-file", str(env_file),
+                              "-f", str(ROOT / "compose.yaml"), "config", "--format", "json"]
+            compose_env = environment()
+            config = json.loads(run(compose_config, cwd=ROOT, env=compose_env))
+            env_file.write_text(f"{host_access}=true\n", encoding="utf-8")
+            enabled_config = json.loads(run(compose_config, cwd=ROOT, env=compose_env))
+
         self.assertEqual(set(config["services"]), {"adaptive-planning"})
         service = config["services"]["adaptive-planning"]
         self.assertEqual(service["user"], "10001:10001")
@@ -226,7 +235,10 @@ class TestService(unittest.TestCase):
         self.assertEqual(service["environment"], {
             "ADAPTIVE_PLANNING_DATA_DIR": "/data",
             "ADAPTIVE_PLANNING_BASE_URL": "http://127.0.0.1:8790",
+            host_access: "false",
         })
+        enabled_service = {**service, "environment": {**service["environment"], host_access: "true"}}
+        self.assertEqual(enabled_config["services"], {"adaptive-planning": enabled_service})
         self.assertFalse(service.get("env_file"))
         ports = service["ports"]
         self.assertEqual(len(ports), 1)

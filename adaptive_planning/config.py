@@ -22,6 +22,7 @@ DEFAULT_STALE_SECONDS = 900
 ENV_DATA_DIR = "ADAPTIVE_PLANNING_DATA_DIR"
 ENV_BASE_URL = "ADAPTIVE_PLANNING_BASE_URL"
 ENV_LAN_BASE_URL = "ADAPTIVE_PLANNING_LAN_BASE_URL"
+ENV_DOCKER_HOST_ACCESS = "ADAPTIVE_PLANNING_DOCKER_HOST_ACCESS"
 ENV_STALE_SECONDS = "ADAPTIVE_PLANNING_STALE_SECONDS"
 
 _LOG = logging.getLogger("adaptive_planning.http")
@@ -51,6 +52,7 @@ class Config:
     base_url: str = DEFAULT_BASE_URL
     stale_seconds: int = DEFAULT_STALE_SECONDS
     lan_base_url: str | None = None
+    docker_host_access: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.data_dir, Path):
@@ -60,6 +62,8 @@ class Config:
             _parse_lan_base_url(self.lan_base_url, local_port)
         if isinstance(self.stale_seconds, bool) or not isinstance(self.stale_seconds, int) or self.stale_seconds < 1:
             raise _invalid_config("stale_seconds must be a positive integer.")
+        if not isinstance(self.docker_host_access, bool):
+            raise _invalid_config("docker_host_access must be a boolean.")
 
 
 def _parse_base_url(base_url: object) -> tuple[str, int]:
@@ -79,11 +83,15 @@ def load_config(environment: Mapping[str, str]) -> Config:
     stale = environment.get(ENV_STALE_SECONDS)
     if stale is not None and _POSITIVE_INTEGER.fullmatch(stale) is None:
         raise _invalid_config(f"{ENV_STALE_SECONDS} must be a positive integer.")
+    docker_host_access = environment.get(ENV_DOCKER_HOST_ACCESS, "false")
+    if docker_host_access not in ("true", "false"):
+        raise _invalid_config(f"{ENV_DOCKER_HOST_ACCESS} must be true or false.")
     return Config(
         Path(data_dir),
         environment.get(ENV_BASE_URL, DEFAULT_BASE_URL),
         DEFAULT_STALE_SECONDS if stale is None else int(stale),
         environment.get(ENV_LAN_BASE_URL),
+        docker_host_access == "true",
     )
 
 
@@ -111,13 +119,16 @@ def _parse_lan_base_url(base_url: object, local_port: int) -> tuple[str, int]:
 
 
 def http_allowlists(config: Config) -> tuple[tuple[str, str], ...]:
-    """Return exact matched Host/Origin pairs for local and optional LAN access."""
-    local = http_allowlist(config)
-    if config.lan_base_url is None:
-        return (local,)
+    """Return exact matched Host/Origin pairs for local, LAN and Docker host access."""
+    pairs = (http_allowlist(config),)
     _, local_port = _parse_base_url(config.base_url)
-    hostname, port = _parse_lan_base_url(config.lan_base_url, local_port)
-    return local, (f"{hostname}:{port}", f"http://{hostname}:{port}")
+    if config.lan_base_url is not None:
+        hostname, port = _parse_lan_base_url(config.lan_base_url, local_port)
+        pairs += ((f"{hostname}:{port}", f"http://{hostname}:{port}"),)
+    if config.docker_host_access:
+        host = f"host.docker.internal:{local_port}"
+        pairs += ((host, f"http://{host}"),)
+    return pairs
 
 
 def _digest(value: bytes) -> bytes:
