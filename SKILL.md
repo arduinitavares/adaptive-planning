@@ -312,7 +312,9 @@ Preserve the selected execution workflow and its review gates.
 ## Measurement receipts
 
 Submit receipts as part of normal work. Do not ask the user to fill reports.
-On plan creation or resume, read `read_measurements.receipt_contract`.
+On plan creation or resume, call `read_measurements(plan_id=..., limit=1)`
+with the bound plan ID and read `receipt_contract` from the response.
+The page limit controls the trace. It does not narrow the report scope.
 Use `record_measurement` to report the plan classification, the SHA-256 hash
 of the loaded `SKILL.md` as `skill_version`, client name/OS, and exposed
 client version and workflow/model settings.

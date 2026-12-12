@@ -131,6 +131,51 @@ class TestService(unittest.TestCase):
         self.assertEqual(len([attrs for _, attrs in page.tags if attrs.get("class") == "workflow-info"]), 1)
         self.assertNotIn(self.p.private.orchestrator_token, html)
 
+    def test_measurements_overview_recovers_via_paged_plans_and_scoped_report(self):
+        for n in range(99):
+            self.f.create(creation_id=f"report-{n}")
+        status, _, body = self.request("/measurements")
+        self.assertEqual(status, 200)
+        self.assertIn(b"All plans \xc2\xb7 100 in report", body)
+        newest = self.f.create(creation_id="report-101").current_metadata.plan_id
+        for query in (b"", b"limit=1", b"cohort=operational"):
+            status, headers, body = self.request("/measurements", query=query)
+            self.assertEqual(status, 200)
+            self.assertIn("text/html", dict(headers)["content-type"])
+            self.assertIn(b'<a href="/">Choose a plan</a>', body)
+            self.assertNotIn(b"in report", body)
+        status, _, body = self.request("/api/measurements", query=b"limit=1")
+        self.assertEqual(status, 413)
+        self.assertEqual(json.loads(body)["error"]["code"], "limit_exceeded")
+
+        index = root_navigation(self.request("/")[2].decode())
+        self.assertEqual(len(index["plans"]), plans.PLAN_INDEX_DEFAULT)
+        self.assertIn(newest, index["plans"])
+        page = Page(self.request("/plans/" + newest)[2].decode())
+        link = next(a["href"] for t, a in page.tags if t == "a" and a.get("id") == "measurements-link")
+        self.assertEqual(link, "/measurements?" + urlencode({"plan_id": newest}))
+        status, _, body = self.request("/measurements", query=urlsplit(link).query.encode())
+        self.assertEqual(status, 200)
+        self.assertIn(b"Selected plan \xc2\xb7 1 in report", body)
+        self.assertIn("receipt_contract", self.f.service.read_measurements(newest, limit=1))
+
+    def test_single_plan_observation_limit_remains_explicit(self):
+        from adaptive_planning import measurement_service, measurements
+        self.assertEqual(measurements.MAX_ROWS, 20000)
+        with measurement_service.ledger(self.f.service)._connect() as db:
+            db.executemany("INSERT INTO observations(epoch,plan_id,source_record_id,digest,payload) "
+                           "VALUES(?,?,?,'unused','{}')",
+                           ((self.p.current_metadata.epoch, self.plan_id, str(n)) for n in range(20001)))
+        query = urlencode({"plan_id": self.plan_id, "limit": 1}).encode()
+        status, _, body = self.request("/api/measurements", query=query)
+        self.assertEqual(status, 413)
+        self.assertEqual(json.loads(body)["error"]["code"], "limit_exceeded")
+        status, headers, body = self.request("/measurements", query=query)
+        self.assertEqual(status, 413)
+        self.assertIn("text/html", dict(headers)["content-type"])
+        self.assertIn(b"selected plan", body)
+        self.assertNotIn(b"in report", body)
+
     def test_plan_page_uses_external_assets_and_public_attribute_configuration(self):
         status, headers, body = self.request("/plans/" + self.plan_id)
         self.assertEqual(status, 200)

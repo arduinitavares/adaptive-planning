@@ -4,6 +4,13 @@ Use the same Mac MCP service and planning records. The service derives lifecycle
 
 ## Collection during normal planning
 
+When you know the plan ID, call `read_measurements(plan_id=..., limit=1)`
+for the receipt contract. On the dashboard, open the plan and select
+**Measurements** to see its report. If the overview is too large, follow
+**Choose a plan** to the paginated plan list. Trace pagination and cohort
+filters cannot reduce the aggregation scope. Even one plan can exceed the
+20,000-observation limit. An unavailable report does not imply zero activity.
+
 On creation or resume, submit a context receipt without asking the user. Set `skill_version` to `sha256:<SHA-256 of the SKILL.md actually loaded>`. If the file cannot be inspected, omit the hash rather than guessing it. This edition is `adaptive-planning/2026-10-18-receipts-1`, with workflow receipt contract `adaptive-planning/receipts-v1`. The edition label does not replace a content hash: Windows and Mac can retain different prior planning instructions. Classify real project work as `operational`, deliberately synthetic acceptance work as `fixture`, and uncertain cases as `unknown`. Preserve an existing explicit classification unless new evidence warrants a change. Report model/provider/effort only when exposed. Settings in a default config do not prove the effective model after an override.
 
 Include `client_name` as the actual Codex or AGY surface, `client_os` as `windows` or `macos`, and exposed `client_version` and `collector_version` when available. These are client attestations, not authenticated identity. Keep session paths, prompts and credentials private.

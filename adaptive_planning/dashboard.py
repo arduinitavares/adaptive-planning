@@ -297,15 +297,22 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
 
     def measurements_page(request):
         def read():
-            from adaptive_planning.measurement_dashboard import COHORTS, render_measurements
+            from adaptive_planning.measurement_dashboard import COHORTS, render_measurement_limit, render_measurements
             is_api = request.url.path == "/api/measurements"
             allowed = {"plan_id", "after", "limit"} | (set() if is_api else {"cohort"})
             values = _query(request, allowed)
             cohort = values.get("cohort", "all" if values.get("plan_id") else "operational")
             if cohort not in COHORTS:
                 raise DomainError("invalid", "Unsupported measurement cohort")
-            data = service.read_measurements(values.get("plan_id"), _integer(values, "after", 0), _integer(values, "limit", 100))
-            response = _bounded_json(data)  # Bound the full report before cohort filtering.
+            plan_id = values.get("plan_id")
+            try:
+                data = service.read_measurements(plan_id, _integer(values, "after", 0), _integer(values, "limit", 100))
+                response = _bounded_json(data)  # Bound the full report before cohort filtering.
+            except DomainError as error:
+                if is_api or error.code != "limit_exceeded":
+                    raise
+                return HTMLResponse(render_measurement_limit(bool(plan_id)), status_code=413 if plan_id else 200,
+                                    headers=HEADERS)
             if is_api:
                 return response
             return HTMLResponse(render_measurements(data, cohort, values), headers=HEADERS)
@@ -339,6 +346,8 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             body = "<body " + " ".join(f'data-{key}="{escape(value, quote=True)}"'
                                           for key, value in attrs.items()) + ">"
             template = _asset("index.html").decode("utf-8")
+            report = "/measurements?" + urlencode({"plan_id": view.plan_id})
+            template = template.replace('href="/measurements"', f'href="{escape(report, quote=True)}"', 1)
             if '<body data-mode="legacy">' not in template:
                 raise RuntimeError("Packaged dashboard body marker is missing")
             marker = '<p id="recovery-state"></p>'
