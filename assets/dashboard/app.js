@@ -337,7 +337,9 @@
 
     function updateBanner() {
       if (consistencyWarning) {
-        setText(reconnectText, 'Plan consistency conflict: unexpected rollback or modified revision bytes. Retaining last confirmed state.');
+        setText(reconnectText, serviceMode
+          ? 'Refreshing plan… Waiting for a consistent view.'
+          : 'Plan consistency conflict: unexpected rollback or modified revision bytes. Retaining last confirmed state.');
         reconnectBanner.hidden = false;
       } else if (availabilityWarning) {
         setText(reconnectText, 'Published plan unavailable or invalid. Retaining last confirmed state.');
@@ -2290,9 +2292,12 @@
           } catch (error) {
             renderServiceWarnings(null);
             serviceNeedsFullRead = true;
-            if (error.code === 'conflict' && attempt === 0) continue;
-            availabilityWarning = true;
-            setTransportStatus('offline');
+            const conflict = error?.code === 'conflict';
+            if (conflict && attempt === 0) continue;
+            // A busy store can change during both reads without losing the connection.
+            consistencyWarning = conflict && Boolean(bodyData.planId);
+            availabilityWarning = !consistencyWarning;
+            setTransportStatus(consistencyWarning ? 'connected' : 'offline');
             break;
           }
         }
