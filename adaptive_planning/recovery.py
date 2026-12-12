@@ -843,6 +843,8 @@ def _resolve_logical(connection, plan, command):
             "use_id": use_id, "resource_ids": (rid,), "stopped": True, "reason": payload["reason"]}, row=row))
     previous = plans.project_plan(connection, plan.plan_id)
     if payload["next_step_state"] == "retired":
+        if any(step.step_id in stage.dependencies for stage in previous.draft.roadmap or ()):
+            raise DomainError("invalid", "Revise the provisional stage dependencies before retiring this step")
         # Retirement itself cancels while the live in-progress claim still exists.
         plans.retire_step(connection, plan.plan_id, RetirementRequest(step.step_id, payload["reason"]), command.actor)
         if step.state == "in-progress":

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from adaptive_planning import checkpoints
 from adaptive_planning.app import PlanningService
-from adaptive_planning.types import DomainError, Evidence, ResourceClaim, Review
+from adaptive_planning.types import DomainError, Evidence, ResourceClaim, Review, RoadmapStage
 from tests.service_fixtures import checkpoint, context, make_service, step, workspace
 
 
@@ -688,6 +688,19 @@ class TestService(unittest.TestCase):
         active = self.stale()
         self.refused(self.resolve_command(active, "release", next_step_state="retired"), "invalid")
         self.assertTrue(self.f.submit(self.p, active, checkpoint()).committed["recovery_only"])
+
+    def test_recovery_cannot_retire_a_provisional_stage_prerequisite(self):
+        self.p = self.f.create(steps=(step("a"),), creation_id="roadmap-recovery")
+        self.plan_id = self.p.current_metadata.plan_id
+        stage = RoadmapStage("prototype", "Build a prototype", ("a",), "The inputs are known.")
+        self.f.service.execute(self.command("revise_plan", {
+            "draft": replace(self.view().draft, roadmap=(stage,)), "reason": "Plan the prototype.",
+            "retire_steps": (), "authorization_change": None,
+        }))
+        active = self.stale()
+        self.refused(self.resolve_command(active, "release", next_step_state="retired"), "invalid")
+        self.f.service.execute(self.resolve_command(active, "release", next_step_state="pending"))
+        self.assertEqual(self.view().draft.roadmap, (stage,))
 
     def test_final_replacement_failure_rolls_back_real_release_assignment_and_grant(self):
         from adaptive_planning import checkpoints
