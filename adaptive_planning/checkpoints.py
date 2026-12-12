@@ -1,6 +1,7 @@
 """Attributed safe-boundary checkpoints and provisional reassessment holds."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import json
 import re
@@ -211,15 +212,105 @@ def install_holds(connection: sqlite3.Connection, plan_id: PlanId, checkpoint_id
                            (str(uuid.uuid4()), plan_id, json.dumps(reason, sort_keys=True, ensure_ascii=False), ts))
 
 
-def _require_new_artifact_version(connection, plan_id, attempt_id, artifact):
-    """NEW publication changes the latest explicit version, looking past artifact-less cycles."""
+def _classification_only(previous: Checkpoint, current: Checkpoint, *, material_classified: bool = False) -> bool:
+    """Retain the entire passing publication except explicit observation-to-passed results."""
+    reassessment = previous.reassessment
+    if (previous.outcome != "passed" or previous != replace(current, evidence=previous.evidence)
+            or reassessment.disposition not in ("unchanged", "material")
+            or (reassessment.disposition == "material" and not material_classified)
+            or reassessment.proposed_draft is not None or reassessment.unbounded
+            or len(previous.evidence) != len(current.evidence)
+            or not any(item.result == "passed" and item.check == previous.check
+                       and item.artifact == previous.artifact for item in previous.evidence)
+            or any(item.result not in ("passed", "observation") or item.blockers
+                   or (item.artifact is not None and item.artifact != previous.artifact)
+                   for item in previous.evidence)):
+        return False
+    changed = False
+    for old, new in zip(previous.evidence, current.evidence):
+        if old == new:
+            continue
+        if old.result != "observation" or new.result != "passed" or replace(old, result="passed") != new:
+            return False
+        changed = True
+    return changed
+
+
+def _material_correction_classified(connection, plan_id, sequence) -> bool:
+    """Require the latest exact owner classification and its still-retained bounded holds."""
+    source = str(sequence)
+    for (raw,) in connection.execute(
+            "SELECT payload FROM events WHERE plan_id=? AND kind='resolve_reassessment' ORDER BY sequence DESC",
+            (plan_id,)):
+        event = attempts._object(raw, "reassessment classification event")
+        if event.get("checkpoint_id") != source:
+            continue
+        residual = event.get("residual_steps")
+        if (event.get("decision") != "hold" or event.get("unbounded") is not False
+                or not isinstance(residual, list) or not residual
+                or any(not attempts._nonblank(sid) for sid in residual)
+                or len(set(residual)) != len(residual)):
+            return False
+        holds = _source_holds(connection, plan_id, "reassessment", source)
+        return (len(holds) == len(residual)
+                and all(len(_source_holds(connection, plan_id, "reassessment", source, sid)) == 1
+                        for sid in residual))
+    return False
+
+
+def _exact_reopen(connection, plan_id, sequence, active_target) -> bool:
+    """Require one coherent ended submission, with no intervening publication or recovery."""
+    row, data, step = active_target
+    raw = connection.execute("SELECT payload FROM events WHERE plan_id=? AND sequence=?",
+                             (plan_id, sequence)).fetchone()
+    previous = attempts._object(raw[0], "checkpoint event")
+    candidates = []
+    for kind, raw in connection.execute(
+            "SELECT kind,payload FROM events WHERE plan_id=? AND sequence>? "
+            "AND kind IN ('reopen_attempt','record_checkpoint','recovery_checkpoint') ORDER BY sequence",
+            (plan_id, sequence)):
+        event = attempts._object(raw, "checkpoint continuation event")
+        ended = event.get("ended_cycle")
+        if (event.get("attempt_id") != row[0] and event.get("step_id") != step.step_id
+                and not (isinstance(ended, dict) and ended.get("attempt_id") == row[0])):
+            continue
+        if kind != "reopen_attempt":
+            return False
+        candidates.append(event)
+    if len(candidates) != 1:
+        return False
+    event = candidates[0]
+    cycle = {"kind": "submission", "plan_id": plan_id, "step_id": step.step_id, "attempt_id": row[0],
+             "definition_version": row[5], "checkpoint_sequence": sequence}
+    expected = {"attempt_id": row[0], "step_id": step.step_id, "definition_version": row[5],
+                "definition": data["definition"], "checkpoint_sequence": sequence, "ended_cycle": cycle}
+    # Canonical JSON distinguishes booleans from integers in the immutable links and definition.
+    if any(plans.canonical_bytes(event.get(key)) != plans.canonical_bytes(value)
+           for key, value in expected.items()):
+        return False
+    versions = (previous.get("version"), event.get("before_version"), event.get("version"), row[4])
+    return (all(type(version) is int for version in versions)
+            and 0 < versions[0] <= versions[1] < versions[2] <= versions[3])
+
+
+def _require_new_artifact_version(connection, plan_id, attempt_id, artifact, *, checkpoint=None, active_target=None):
+    """Change explicit versions, except an exact reopened evidence classification correction."""
     if artifact is None:
         return
     from adaptive_planning.reviews import _checkpoint_sequences
-    for sequence in reversed(_checkpoint_sequences(connection, plan_id, attempt_id)):
+    sequences = _checkpoint_sequences(connection, plan_id, attempt_id)
+    for sequence in reversed(sequences):
         previous, _ = _linked_checkpoint(connection, plan_id, str(sequence))
         if previous.artifact is not None:
             if attempts._artifact(previous.artifact).version == artifact.version:
+                if (checkpoint is not None and active_target is not None and sequence == sequences[-1]
+                        and _classification_only(previous, checkpoint, material_classified=(
+                            previous.reassessment.disposition == "material"
+                            and _material_correction_classified(connection, plan_id, sequence)))
+                        and _exact_reopen(connection, plan_id, sequence, active_target)):
+                    attempts._require_execution_resources(connection, plan_id, attempt_id,
+                                                         _to_execution_context(active_target[1]["context"]))
+                    return
                 raise DomainError("invalid", "A new explicit checkpoint artifact must change its previous explicit version")
             return
 
@@ -236,7 +327,8 @@ def record_checkpoint(connection: sqlite3.Connection, command: Command) -> Mutat
     previous = plans.project_plan(connection, plan.plan_id)
     value = _to_checkpoint(command.payload["checkpoint"])
     evidence = _validate_checkpoint(value, previous.legacy_snapshot, step.evidence)
-    _require_new_artifact_version(connection, plan.plan_id, row[0], value.artifact)
+    _require_new_artifact_version(connection, plan.plan_id, row[0], value.artifact,
+                                  checkpoint=value, active_target=(row, data, step))
     _require_consistent_checkpoint_reassessment(value.reassessment)
     version, revision = row[4] + 1, plan.revision + 1
     activity_ts, ts = plans._timestamp(data["last_activity"]), plans._timestamp(plan.updated_at)

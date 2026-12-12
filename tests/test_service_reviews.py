@@ -277,6 +277,56 @@ class TestService(unittest.TestCase):
         self.review(value=checkpoint(artifact_version="v2"))
         self.assertTrue(self.satisfied(checkpoint(artifact_version="v2").artifact))
 
+    def test_same_artifact_evidence_correction_requires_fresh_review(self):
+        # A rejected unchanged-version correction strands a real reopened worker.
+        passed = self.value.evidence[0]
+        retained = replace(passed, check="Verify retained failure history",
+                           summary="Earlier failed verification remains retained as failed",
+                           result="observation")
+        self.value = replace(self.value, evidence=(passed, retained))
+        original = self.live()
+        original_id = int(original.committed["checkpoint_id"])
+        original_event = next(e for e in self.f.service.read_events(self.plan_id)
+                              if e.sequence == original_id)
+        original_review = self.review(evidence=(passed,))
+        self.f.clock.advance(1)
+        self.f.service.execute(self.command("report_activity", {
+            "origin_worker": "worker-a", "relay": None,
+            "observed_activity": "Inspect retained evidence before reopen"}, attempt=self.a))
+        self.reopen()
+        self.f.clock.advance(1)
+        self.f.service.execute(self.command("report_activity", {
+            "origin_worker": "worker-a", "relay": None,
+            "observed_activity": "Confirm only the retention result needs correction"}, attempt=self.a))
+        corrected = replace(self.value, evidence=(passed, replace(retained, result="passed")))
+        command = self.command("record_checkpoint", {"checkpoint": corrected}, attempt=self.a)
+        try:
+            submitted = self.f.service.execute(command)
+        except DomainError as error:
+            self.fail(f"A reopened same-artifact evidence correction was refused: {error.code}: {error}")
+        self.assertNotEqual(submitted.committed["checkpoint_id"], original.committed["checkpoint_id"])
+        self.assertEqual(corrected.artifact, self.value.artifact)
+        self.assertEqual(next(e for e in self.f.service.read_events(self.plan_id)
+                              if e.sequence == original_id), original_event)
+        self.assertIn(original_review.committed["review_id"],
+                      [e.payload["review_id"] for e in self.f.service.read_events(self.plan_id)
+                       if e.kind == "record_review"])
+        replay = self.f.service.execute(command)
+        self.assertTrue(replay.replayed)
+        self.assertEqual(replay.committed, submitted.committed)
+        self.assertFalse(self.satisfied())
+        acceptance = lambda: self.f.service.execute(self.command("accept_step", {
+            "step_id": "a", "artifact": corrected.artifact,
+            "stopped_resource_ids": (), "stopped_reason": None}, attempt=self.a))
+        self.refused(acceptance)
+        self.review(value=corrected, evidence=corrected.evidence)
+        self.assertTrue(self.satisfied())
+        accepted = acceptance()
+        self.assertTrue(accepted.committed["result_version"])
+        self.assertEqual(self.view().coordination.attempts[0].state, "accepted")
+        self.assertEqual(corrected.evidence[1].summary,
+                         "Earlier failed verification remains retained as failed")
+
     def test_new_same_artifact_version_rejected_in_domain_and_service(self):
         self.live()
         self.reopen()
@@ -285,6 +335,304 @@ class TestService(unittest.TestCase):
         command = self.command("record_checkpoint", {"checkpoint": changed}, attempt=self.a)
         self.refused(lambda: self.f.service.execute(command))
         self.refused(lambda: self.f.service._run_write(lambda db: checkpoints.record_checkpoint(db, command)))
+
+    def correction_target(self, *, value=None, execution=None):
+        passed = self.value.evidence[0]
+        observed = replace(passed, check="Verify retained failure history", result="observation",
+                           summary="Earlier failed verification remains retained as failed")
+        self.value = value or replace(self.value, evidence=(passed, observed))
+        original = self.live(execution)
+        self.reopen()
+        corrected = replace(self.value, evidence=tuple(
+            replace(item, result="passed") if item.result == "observation" else item
+            for item in self.value.evidence))
+        return original, corrected
+
+    def test_correction_rejects_every_other_checkpoint_or_evidence_change(self):
+        _, corrected = self.correction_target()
+        observed = corrected.evidence[1]
+        variants = [self.value, replace(corrected, evidence=corrected.evidence[:1]),
+                    replace(corrected, evidence=(*corrected.evidence, observed)),
+                    replace(corrected, evidence=tuple(reversed(corrected.evidence))),
+                    replace(corrected, check="Changed aggregate check", evidence=(
+                        replace(corrected.evidence[0], check="Changed aggregate check"), observed)),
+                    replace(corrected, reassessment=replace(corrected.reassessment, reason="Changed reason"))]
+        for field, changed in (("kind", "document"), ("identity", "another-artifact"),
+                               ("digest", "another-digest"), ("summary", "Changed summary")):
+            artifact = replace(corrected.artifact, **{field: changed})
+            variants.append(replace(corrected, artifact=artifact, evidence=tuple(
+                replace(item, artifact=artifact) for item in corrected.evidence)))
+        for field, changed in (("summary", "Changed evidence"), ("check", "Changed detail check"),
+                               ("workspace_id", "another-workspace"), ("artifact", None),
+                               ("limitations", ("Changed limitation",)), ("blockers", ("New blocker",))):
+            variants.append(replace(corrected, evidence=(corrected.evidence[0], replace(observed, **{field: changed}))))
+        for index, value in enumerate(variants):
+            with self.subTest(variant=index):
+                self.refused(lambda: self.f.submit(self.p, self.a, value))
+        # The artifact-only private helper remains strict even in an eligible reopened cycle.
+        self.refused(lambda: self.f.service._run_write(lambda db: checkpoints._require_new_artifact_version(
+            db, self.plan_id, self.a.committed["attempt_id"], corrected.artifact)))
+
+    def test_correction_requires_one_complete_exact_reopen_proof(self):
+        original, corrected = self.correction_target()
+        event = next(e for e in self.f.service.read_events(self.plan_id) if e.kind == "reopen_attempt")
+        original_payload = event.payload
+        mutations = [(field, "foreign") for field in ("attempt_id", "step_id", "definition_version")]
+        mutations += [("definition", {**original_payload["definition"], "title": "Changed definition"}),
+                      ("checkpoint_sequence", int(original.committed["checkpoint_id"]) - 1),
+                      ("checkpoint_sequence", True), ("ended_cycle", {}),
+                      ("before_version", True), ("before_version", 0),
+                      ("before_version", original_payload["version"]), ("version", True),
+                      ("version", original_payload["before_version"]), ("version", 10000)]
+        for field, changed in mutations:
+            with self.subTest(field=field, changed=changed):
+                altered = {**original_payload, field: changed}
+                self.f.store.write(lambda db: db.execute("UPDATE events SET payload=? WHERE sequence=?",
+                    (json.dumps(altered), event.sequence)))
+                self.refused(lambda: self.f.submit(self.p, self.a, corrected))
+        for field in original_payload["ended_cycle"]:
+            altered = {**original_payload, "ended_cycle": {**original_payload["ended_cycle"], field: "foreign"}}
+            self.f.store.write(lambda db: db.execute("UPDATE events SET payload=? WHERE sequence=?",
+                (json.dumps(altered), event.sequence)))
+            with self.subTest(ended_cycle=field):
+                self.refused(lambda: self.f.submit(self.p, self.a, corrected))
+        self.f.store.write(lambda db: db.execute("UPDATE events SET payload=? WHERE sequence=?",
+            (json.dumps(original_payload), event.sequence)))
+        self.f.store.write(lambda db: db.execute("UPDATE events SET kind='historical_note' WHERE sequence=?",
+            (event.sequence,)))
+        self.refused(lambda: self.f.submit(self.p, self.a, corrected))
+        self.f.store.write(lambda db: db.execute("UPDATE events SET kind='reopen_attempt' WHERE sequence=?",
+            (event.sequence,)))
+        self.f.store.write(lambda db: plans._insert_event(db, self.plan_id, None, "reopen_attempt", "owner",
+            self.f.clock().isoformat(), original_payload))
+        self.refused(lambda: self.f.submit(self.p, self.a, corrected))
+
+    def test_correction_rejects_intervening_artifactless_and_recovery_publications(self):
+        _, corrected = self.correction_target()
+        artifactless = replace(self.value, artifact=None, evidence=tuple(
+            replace(item, artifact=None) for item in self.value.evidence))
+        self.f.submit(self.p, self.a, artifactless)
+        self.reopen()
+        self.refused(lambda: self.f.submit(self.p, self.a, corrected))
+
+    def test_correction_rejects_later_real_recovery_checkpoint(self):
+        _, corrected = self.correction_target()
+        self.f.clock.advance(901)
+        self.f.service.execute(self.command("sweep_stale", {}))
+        recovery = self.f.submit(self.p, self.a, self.value)
+        self.assertTrue(recovery.committed["recovery_only"])
+        self.f.service.execute(self.command("resolve_attempt", {
+            "resolution": "confirm-owner", "reason": "Confirmed the same actual worker",
+            "next_step_state": "pending", "stopped_resource_ids": (), "replacement_assignee": None,
+            "replacement_context": None, "attached_context": None}, attempt=self.a))
+        self.assertEqual(self.view().coordination.attempts[0].state, "active")
+        self.refused(lambda: self.f.submit(self.p, self.a, corrected))
+
+    def test_correction_cannot_repeat_material_holds(self):
+        self.value = checkpoint(affected=("b",))
+        _, corrected = self.correction_target()
+        self.refused(lambda: self.f.submit(self.p, self.a, corrected))
+
+    def test_material_evidence_correction_preserves_classified_and_independent_holds(self):
+        historical = seed_accepted_result(self.f, self.plan_id, "b", self.value.artifact)
+        invalidated = self.f.service.execute(self.command("invalidate_result", {
+            "step_id": "b", "result_version": historical.result_version,
+            "reason": "Independent historical result still needs corrective proof",
+            "evidence": self.value.evidence,
+        })).committed["invalidation_id"]
+        value = checkpoint(affected=("a",))
+        passed = value.evidence[0]
+        observed = replace(passed, check="Verify stopped producer use", result="observation",
+                           summary="The producer has stopped using its exact workspace")
+        self.value = replace(value, evidence=(passed, observed))
+        rid = self.f.register(workspace("/synthetic/material-correction", 930), self.p)
+        original = self.live(context(rid))
+        original_use = self.original().use_id
+        source = original.committed["checkpoint_id"]
+        original_event = next(e for e in self.f.service.read_events(self.plan_id)
+                              if str(e.sequence) == source)
+        self.f.service.execute(self.command("resolve_reassessment", {
+            "checkpoint_id": source, "decision": "hold", "reason": "Keep only future delivery held",
+            "affected_steps": ("c",), "unbounded": False, "draft": None,
+        }))
+        self.review(evidence=(passed,))
+        retained_holds = self.view().coordination.holds
+        self.assertEqual({(h.kind, h.source_id, h.step_id) for h in retained_holds}, {
+            ("invalidation", invalidated, "b"), ("reassessment", source, "c"),
+        })
+        self.reopen()
+        self.assertEqual(self.original().use_id, original_use)
+        corrected = replace(self.value, evidence=(passed, replace(observed, result="passed")))
+        command = self.command("record_checkpoint", {"checkpoint": corrected}, attempt=self.a)
+        try:
+            submitted = self.f.service.execute(command)
+        except DomainError as error:
+            self.fail(f"Exact evidence correction after owner-classified material hold failed: {error.code}: {error}")
+        correction = submitted.committed["checkpoint_id"]
+        self.assertNotEqual(correction, source)
+        self.assertEqual(next(e for e in self.f.service.read_events(self.plan_id)
+                              if str(e.sequence) == source), original_event)
+        self.assertEqual(self.value.artifact, corrected.artifact)
+        self.assertTrue(set(retained_holds) <= set(self.view().coordination.holds))
+        self.assertEqual({(h.source_id, h.step_id) for h in self.view().coordination.holds}, {
+            (invalidated, "b"), (source, "c"), (correction, "a"), (correction, "c"),
+        })
+        replay = self.f.service.execute(command)
+        self.assertTrue(replay.replayed)
+        self.assertEqual(replay.committed, submitted.committed)
+        self.assertFalse(self.satisfied())
+        acceptance = lambda: self.f.service.execute(self.command("accept_step", {
+            "step_id": "a", "artifact": corrected.artifact,
+            "stopped_resource_ids": (rid,), "stopped_reason": "Confirmed synthetic producer stopped",
+        }, attempt=self.a))
+        self.refused(acceptance, "held")
+        self.f.service.execute(self.command("resolve_reassessment", {
+            "checkpoint_id": correction, "decision": "hold", "reason": "Retain the corrected source's future effects",
+            "affected_steps": ("c",), "unbounded": False, "draft": None,
+        }))
+        self.refused(acceptance)
+        self.review(value=corrected)
+        accepted = acceptance()
+        self.assertTrue(accepted.committed["result_version"])
+        self.assertEqual(next(a for a in self.view().coordination.attempts
+                              if a.attempt_id == self.a.committed["attempt_id"]).state, "accepted")
+        self.assertEqual({(h.source_id, h.step_id) for h in self.view().coordination.holds}, {
+            (invalidated, "b"), (source, "c"), (correction, "c"),
+        })
+        self.assertFalse(next(x for x in self.f.service.list_ready(self.plan_id) if x.step_id == "c").ready)
+        self.assertEqual(self.original().use_id, original_use)
+        self.assertFalse(self.original().writer_active)
+
+    def test_material_correction_cannot_change_proof_or_reassessment(self):
+        value = checkpoint(affected=("c",))
+        observed = replace(value.evidence[0], check="Verify stopped producer use", result="observation")
+        self.value = replace(value, evidence=(*value.evidence, observed))
+        source = self.live().committed["checkpoint_id"]
+        self.f.service.execute(self.command("resolve_reassessment", {
+            "checkpoint_id": source, "decision": "hold", "reason": "Retain future effects",
+            "affected_steps": ("c",), "unbounded": False, "draft": None,
+        }))
+        self.reopen()
+        corrected = replace(self.value, evidence=(value.evidence[0], replace(observed, result="passed")))
+        variants = [
+            replace(corrected, reassessment=replace(corrected.reassessment, disposition="unchanged", affected_steps=())),
+            replace(corrected, reassessment=replace(corrected.reassessment, reason="Different material reason")),
+            replace(corrected, reassessment=replace(corrected.reassessment, affected_steps=("b",))),
+            replace(corrected, evidence=(corrected.evidence[0], replace(corrected.evidence[1], summary="Different proof"))),
+            replace(corrected, evidence=(corrected.evidence[0], replace(corrected.evidence[1], limitations=("New limit",)))),
+        ]
+        for index, changed in enumerate(variants):
+            with self.subTest(variant=index):
+                self.refused(lambda: self.f.submit(self.p, self.a, changed))
+
+    def test_material_correction_requires_current_hold_classification(self):
+        value = checkpoint(affected=("c",))
+        observed = replace(value.evidence[0], check="Verify stopped producer use", result="observation")
+        self.value = replace(value, evidence=(*value.evidence, observed))
+        source = self.live().committed["checkpoint_id"]
+        self.f.service.execute(self.command("resolve_reassessment", {
+            "checkpoint_id": source, "decision": "hold", "reason": "Initially retain future effects",
+            "affected_steps": ("c",), "unbounded": False, "draft": None,
+        }))
+        self.f.service.execute(self.command("resolve_reassessment", {
+            "checkpoint_id": source, "decision": "reject", "reason": "Later owner disposition supersedes hold",
+            "affected_steps": (), "unbounded": False, "draft": None,
+        }))
+        self.reopen()
+        corrected = replace(self.value, evidence=(value.evidence[0], replace(observed, result="passed")))
+        self.refused(lambda: self.f.submit(self.p, self.a, corrected))
+
+    def test_material_correction_after_same_owner_recovery_without_recovery_checkpoint(self):
+        value = checkpoint(affected=("c",))
+        observed = replace(value.evidence[0], check="Verify stopped producer use", result="observation")
+        self.value = replace(value, evidence=(*value.evidence, observed))
+        source = self.live().committed["checkpoint_id"]
+        self.f.service.execute(self.command("resolve_reassessment", {
+            "checkpoint_id": source, "decision": "hold", "reason": "Retain future delivery effects",
+            "affected_steps": ("c",), "unbounded": False, "draft": None,
+        }))
+        self.f.clock.advance(901)
+        self.f.service.execute(self.command("sweep_stale", {}))
+        self.f.service.execute(self.command("resolve_attempt", {
+            "resolution": "confirm-owner", "reason": "The same original owner retains this stopped producer",
+            "next_step_state": "pending", "stopped_resource_ids": (), "replacement_assignee": None,
+            "replacement_context": None, "attached_context": None,
+        }, attempt=self.a))
+        current = next(a for a in self.view().coordination.attempts
+                       if a.attempt_id == self.a.committed["attempt_id"])
+        self.assertEqual(current.state, "submitted")
+        self.reopen()
+        corrected = replace(self.value, evidence=(value.evidence[0], replace(observed, result="passed")))
+        receipt = self.f.submit(self.p, self.a, corrected)
+        self.assertNotEqual(receipt.committed["checkpoint_id"], source)
+        self.assertEqual(corrected.artifact, self.value.artifact)
+        self.assertFalse(any(e.kind == "recovery_checkpoint" for e in self.f.service.read_events(self.plan_id)))
+        self.assertEqual({h.source_id for h in self.view().coordination.holds}, {
+            source, receipt.committed["checkpoint_id"],
+        })
+
+    def test_correction_cannot_reclassify_failed_checkpoint(self):
+        self.value = checkpoint("failed")
+        self.live()
+        self.reopen()
+        self.refused(lambda: self.f.submit(self.p, self.a, checkpoint()))
+
+    def test_correction_cannot_reclassify_blocked_checkpoint(self):
+        self.value = checkpoint("blocked")
+        self.live()
+        self.reopen()
+        self.refused(lambda: self.f.submit(self.p, self.a, checkpoint()))
+
+    def test_correction_preserves_cumulative_evidence_limit(self):
+        passed = self.value.evidence[0]
+        observations = tuple(replace(passed, result="observation", check=f"Retained check {i}") for i in range(25))
+        _, corrected = self.correction_target(value=replace(self.value, evidence=(passed, *observations)))
+        self.refused(lambda: self.f.submit(self.p, self.a, corrected), "limit_exceeded")
+
+    def test_multiple_corrections_fit_exact_cumulative_evidence_bound(self):
+        passed = self.value.evidence[0]
+        observations = tuple(replace(passed, result="observation", check=f"Retained check {i}") for i in range(24))
+        _, corrected = self.correction_target(value=replace(self.value, evidence=(passed, *observations)))
+        self.f.submit(self.p, self.a, corrected)
+        self.assertEqual(len(self.view().legacy_snapshot["steps"][0]["evidence"]), 50)
+        self.assertTrue(all(item.result == "passed" for item in corrected.evidence))
+
+    def test_correction_preserves_worker_and_currentness_fences(self):
+        _, corrected = self.correction_target()
+        command = self.command("record_checkpoint", {"checkpoint": corrected}, attempt=self.a)
+        for field, changed, code in (("attempt_token", "foreign", "forbidden"),
+                                     ("epoch", "foreign", "stale_epoch"), ("generation", "foreign", "stale"),
+                                     ("attempt_version", command.attempt_version - 1, "stale"),
+                                     ("definition_version", "foreign", "stale")):
+            with self.subTest(field=field):
+                self.refused(lambda: self.f.service.execute(replace(command, key=uuid.uuid4().hex,
+                    **{field: changed})), code)
+        self.refused(lambda: self.f.submit(self.p, self.a, replace(corrected, origin_worker="foreign")), "forbidden")
+        relayed = replace(corrected, relay="synthetic-orchestrator")
+        relay_command = replace(self.command("record_checkpoint", {"checkpoint": relayed}, attempt=self.a),
+                                actor="synthetic-orchestrator")
+        self.refused(lambda: self.f.service.execute(relay_command))
+        self.f.clock.advance(901)
+        self.refused(lambda: self.f.submit(self.p, self.a, corrected), "stale")
+
+    def test_correction_cannot_reactivate_released_writer(self):
+        rid = self.f.register(workspace("/synthetic/correction", 920), self.p)
+        _, corrected = self.correction_target(execution=context(rid))
+        self.release(self.original().use_id, (rid,))
+        self.refused(lambda: self.f.submit(self.p, self.a, corrected), "resource_conflict")
+
+    def test_correction_through_real_mcp_keeps_fresh_review_gate(self):
+        from adaptive_planning.transport import build_mcp
+        _, corrected = self.correction_target()
+        async def run():
+            server = build_mcp(self.f.service)
+            command = self.command("record_checkpoint", {"checkpoint": corrected}, attempt=self.a)
+            result = await server.call_tool("record_checkpoint", {"command": plans.to_jsonable(command)})
+            self.assertFalse(result.is_error)
+        asyncio.run(run())
+        self.assertFalse(self.satisfied())
+        self.review(value=corrected)
+        self.f.accept(self.p, self.a, corrected)
 
     def test_version_guard_looks_past_artifactless_cycles_and_allows_adjacent_reuse(self):
         self.live()
