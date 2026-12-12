@@ -495,7 +495,7 @@ class TestService(unittest.TestCase):
         from adaptive_planning.app import HANDLERS
         from adaptive_planning.transport import build_mcp
         names = asyncio.run(list_tool_names(build_mcp(self.f.service)))
-        self.assertEqual(set(names), {"read_service_info", "list_plans", "read_plan", "read_events",
+        self.assertEqual(set(names), {"read_service_info", "list_plans", "read_plan_index", "read_plan", "read_events",
                                   "list_ready", "read_coordination", "read_measurements", "record_measurement", *HANDLERS})
         self.assertIn("assign_step", names)
         planning = self.f.create("plan-only", creation_id="planning-only")
@@ -576,6 +576,47 @@ class TestService(unittest.TestCase):
             rejected = asyncio.run(server.call_tool("list_plans", {}))
             self.assertTrue(rejected.is_error)
             self.assertEqual(rejected.structured_content["error"]["code"], "limit_exceeded")
+
+    def test_compact_index_discovers_plans_when_full_listing_exceeds_limit(self):
+        from adaptive_planning.transport import build_mcp
+        ids = []
+        for n in range(2):
+            large = replace(draft(), objective=f"Capacity {n}", facts=("x" * 10000,) * 600)
+            receipt = self.f.service.execute(self.f.command("create_plan", {
+                "creation_id": f"capacity-{n}", "draft": large, "new_plan_intent": "Separate capacity plan"}))
+            ids.append(receipt.current_metadata.plan_id)
+        server = build_mcp(self.f.service)
+
+        async def index(**arguments):
+            result = await server.call_tool("read_plan_index", {"limit": 1, **arguments})
+            self.assertFalse(result.is_error, result.structured_content.get("error"))
+            return result.structured_content
+
+        async def exercise():
+            full = await server.call_tool("list_plans", {})
+            self.assertTrue(full.is_error)
+            self.assertEqual(full.structured_content["error"]["code"], "limit_exceeded")
+            first = await index()
+            second = await index(after=first["next_cursor"])
+            self.assertIsNone(second["next_cursor"])
+            self.assertEqual(await index(before=second["previous_cursor"]), first)
+            summaries = first["plans"] + second["plans"]
+            self.assertEqual([item["plan_id"] for item in summaries], ids[::-1])
+            for item in summaries:
+                self.assertEqual(set(item), {"plan_id", "objective", "revision", "status",
+                                             "published_at", "dashboard_url"})
+                opened = await server.call_tool("read_plan", {"plan_id": item["plan_id"]})
+                self.assertFalse(opened.is_error)
+                self.assertEqual(opened.structured_content["plan_id"], item["plan_id"])
+
+            self.f.create(creation_id="change-collection")
+            for args, code in (({"before": "bad"}, "invalid"), ({"limit": 0}, "invalid"),
+                               ({"after": first["next_cursor"]}, "conflict")):
+                result = await server.call_tool("read_plan_index", args)
+                self.assertTrue(result.is_error)
+                self.assertEqual(result.structured_content["error"]["code"], code)
+
+        asyncio.run(exercise())
 
     def test_duplicate_plan_error_keeps_public_code_and_does_not_mutate(self):
         from adaptive_planning.transport import build_mcp
@@ -820,7 +861,8 @@ class TestService(unittest.TestCase):
                             revised = await client.call_tool("revise_plan", {"command": revision})
                             self.assertFalse(revised.is_error, revised.content)
                             self.assertEqual(revised.structured_content["current_metadata"]["revision"], 2)
-                            for name, arguments in (("list_plans", {}), ("read_plan", {"plan_id": plan_id}),
+                            for name, arguments in (("list_plans", {}), ("read_plan_index", {"limit": 1}),
+                                                    ("read_plan", {"plan_id": plan_id}),
                                                     ("read_events", {"plan_id": plan_id}), ("list_ready", {"plan_id": plan_id}),
                                                     ("read_coordination", {"plan_id": plan_id})):
                                 public = await client.call_tool(name, arguments)

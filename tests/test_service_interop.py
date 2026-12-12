@@ -41,7 +41,7 @@ from tests.test_service_http import CapturedLogs, SYNTHETIC_TOKEN
 
 
 PLANNING_FACTS = ("Creator SDK planning fact", "Second SDK planning fact", "Third SDK planning fact")
-PLANNING_TOOLS = {"read_service_info", "list_plans", "read_plan", "read_events", "list_ready",
+PLANNING_TOOLS = {"read_service_info", "list_plans", "read_plan_index", "read_plan", "read_events", "list_ready",
                   "read_coordination", "create_plan", "import_plan", "revise_plan", "takeover",
                   "read_measurements", "record_measurement"}
 WORKER_TOOLS = PLANNING_TOOLS | {
@@ -78,7 +78,8 @@ class _WorkerWire:
         result = await client.call_tool(name, arguments)
         value = result.structured_content
         assert not result.is_error and isinstance(value, dict), f"The synthetic SDK {name} call failed"
-        if name in {"read_service_info", "list_plans", "read_plan", "read_events", "list_ready", "read_coordination"}:
+        if name in {"read_service_info", "list_plans", "read_plan_index", "read_plan", "read_events",
+                    "list_ready", "read_coordination"}:
             self.public(value)
         return value
 

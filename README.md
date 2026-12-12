@@ -172,6 +172,15 @@ selection before choosing another instance. Discover links with
 `read_service_info` and `dashboard_url` through that selected connection.
 See the [selection and resume rules](SKILL.md#select-and-retain-one-instance).
 
+To find a plan ID, call the read-only MCP tool `read_plan_index(limit=25)`.
+It lists compact summaries of all plans, including archived plans, newest
+first. Use a limit from 1 to 100. Pass `next_cursor` as `after` or
+`previous_cursor` as `before`, one at a time. Stop at a null cursor.
+Restart on `conflict` if a plan was added or the service epoch changed.
+Open a selected ID with `read_plan(plan_id=...)`. This also works when
+`list_plans()` exceeds the 10 MiB response limit. The full list still
+excludes terminal plans by default and never returns a truncated result.
+
 Clients of one instance share its saved state. Independent instances have
 separate databases and credentials. They do not synchronize plans, grants,
 events, or resource reservations. Operators must coordinate resources that
