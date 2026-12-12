@@ -131,6 +131,17 @@ class TestService(unittest.TestCase):
         self.assertEqual(len([attrs for _, attrs in page.tags if attrs.get("class") == "workflow-info"]), 1)
         self.assertNotIn(self.p.private.orchestrator_token, html)
 
+    def assert_measurement_recovery(self, headers, body):
+        self.assertEqual(dict(headers)["cache-control"], "no-store")
+        self.assertIn("content-security-policy", dict(headers))
+        html = body.decode()
+        page = Page(html)
+        self.assertIn(("main", {"id": "main", "class": "workspace"}), page.tags)
+        self.assertIn(("a", {"class": "skip-link", "href": "#main"}), page.tags)
+        self.assertIn(("a", {"href": "/measurements", "aria-current": "page"}), page.tags)
+        for tab in ("open", "completed", "archived"):
+            self.assertIn(f'<a href="/?tab={tab}">{tab.title()} plans</a>', html)
+
     def test_measurements_overview_recovers_via_paged_plans_and_scoped_report(self):
         for n in range(99):
             self.f.create(creation_id=f"report-{n}")
@@ -143,20 +154,28 @@ class TestService(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn("text/html", dict(headers)["content-type"])
             self.assertIn(b'<a href="/">Choose a plan</a>', body)
+            self.assert_measurement_recovery(headers, body)
             self.assertNotIn(b"in report", body)
         status, _, body = self.request("/api/measurements", query=b"limit=1")
         self.assertEqual(status, 413)
         self.assertEqual(json.loads(body)["error"]["code"], "limit_exceeded")
 
+        for tab in ("open", "completed", "archived"):
+            status, _, listing = self.request("/", query=f"tab={tab}".encode())
+            self.assertEqual(status, 200)
+            self.assertIn(f'data-plan-tab="{tab}"', listing.decode())
         index = root_navigation(self.request("/")[2].decode())
         self.assertEqual(len(index["plans"]), plans.PLAN_INDEX_DEFAULT)
+        self.assertTrue(index["after"])
         self.assertIn(newest, index["plans"])
         page = Page(self.request("/plans/" + newest)[2].decode())
-        link = next(a["href"] for t, a in page.tags if t == "a" and a.get("id") == "measurements-link")
+        link, = [a["href"] for t, a in page.tags if t == "a" and a.get("id") == "measurements-link"]
         self.assertEqual(link, "/measurements?" + urlencode({"plan_id": newest}))
         status, _, body = self.request("/measurements", query=urlsplit(link).query.encode())
         self.assertEqual(status, 200)
         self.assertIn(b"Selected plan \xc2\xb7 1 in report", body)
+        self.assertIn(newest.encode(), body)
+        self.assertNotIn(self.plan_id.encode(), body)
         self.assertIn("receipt_contract", self.f.service.read_measurements(newest, limit=1))
 
     def test_single_plan_observation_limit_remains_explicit(self):
@@ -173,6 +192,7 @@ class TestService(unittest.TestCase):
         status, headers, body = self.request("/measurements", query=query)
         self.assertEqual(status, 413)
         self.assertIn("text/html", dict(headers)["content-type"])
+        self.assert_measurement_recovery(headers, body)
         self.assertIn(b"selected plan", body)
         self.assertNotIn(b"in report", body)
 
