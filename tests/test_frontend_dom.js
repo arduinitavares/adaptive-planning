@@ -3431,6 +3431,34 @@ async function testServiceEventsWindowingAndReuse() {
     return {h, state, droppedFocus: () => droppedFocus, resetDroppedFocus: () => { droppedFocus = null; }};
   }
 
+  // Reading an open event temporarily extends the default window.
+  {
+    const {h, state, droppedFocus} = focusDropEventsFixture(600);
+    await h.settle();
+    const list = h.el('service-events');
+    const row = list.children[1];
+    const details = eventDetails(h, 501);
+    const summary = details.querySelector('summary');
+    details.open = true;
+    summary.focus();
+    state.eventCount = state.view.coordination.store_sequence = 601;
+    await h.tick();
+    assert.ok(list.children[1] === row, 'An open event must stay attached as new events arrive');
+    assert.equal(list.children[101].dataset.eventSequence, '601');
+    assert.equal(details.open, true);
+    assert.equal(h.context.document.activeElement, summary);
+    assert.equal(droppedFocus(), null);
+    details.open = false;
+    state.eventCount = state.view.coordination.store_sequence = 602;
+    await h.tick();
+    assert.equal(row.parent, null);
+    assert.equal(list.children.length, 101);
+    assert.equal(list.children[1].dataset.eventSequence, '503');
+    assert.equal(list.children[100].dataset.eventSequence, '602');
+    assert.equal(h.context.document.activeElement, list.querySelector('button'));
+    assert.deepEqual(h.errors, []);
+  }
+
   // A partially expanded window keeps its oldest event across a multi-page append.
   {
     const {h, state, droppedFocus} = focusDropEventsFixture(305);
@@ -3439,7 +3467,7 @@ async function testServiceEventsWindowingAndReuse() {
     const button = list.querySelector('button');
     button.listeners.click();
     const edge = eventDetails(h, 106);
-    edge.open = true;
+    // Explicit expansion alone keeps the boundary, even without an open disclosure.
     const summary = edge.querySelector('summary');
     summary.focus();
     state.eventCount = state.view.coordination.store_sequence = 410;
@@ -3448,7 +3476,7 @@ async function testServiceEventsWindowingAndReuse() {
     assert.equal(list.children[1].dataset.eventSequence, '106');
     assert.equal(list.children[305].dataset.eventSequence, '410');
     assert.equal(eventDetails(h, 106), edge);
-    assert.equal(edge.open, true);
+    assert.equal(edge.open, false);
     assert.equal(droppedFocus(), null);
     assert.equal(h.context.document.activeElement, summary);
     button.listeners.click();

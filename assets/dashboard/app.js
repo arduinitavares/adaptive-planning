@@ -463,7 +463,6 @@
     let roadmapChangeScannedLen = 0;
     let roadmapChangeLastEvent = null;
     let roadmapChangeRevision = null;
-    let serviceEventsWindowIdentity = null;
     let oldestRevealedSequence = null;
     const serviceEventRowMap = new Map(); // event.sequence -> { li, details, summary, pre, event }
     let serviceEventsLoadMoreRow = null; // { li, btn }
@@ -3282,6 +3281,19 @@
       return target ? target.summary : null;
     }
 
+    function firstVisibleEventIndex(events) {
+      if (events.length <= SERVICE_EVENTS_WINDOW_THRESHOLD) return 0;
+      // Keep one continuous range from the earliest event the reader needs.
+      // Opening a payload extends it only while that disclosure is open.
+      let earliest = oldestRevealedSequence ?? Infinity;
+      for (const [seq, row] of serviceEventRowMap) {
+        if (row.details.open && seq < earliest) earliest = seq;
+      }
+      let start = events.length - SERVICE_EVENTS_WINDOW_SIZE;
+      while (start > 0 && events[start - 1].sequence >= earliest) start--;
+      return start;
+    }
+
     function renderServiceEventsList(events, sequence, identityPrefix) {
       const eventList = document.getElementById('service-events');
       const activeEl = document.activeElement;
@@ -3299,18 +3311,13 @@
         }
       }
 
-      if (serviceEventsWindowIdentity !== identityPrefix) {
-        serviceEventsWindowIdentity = identityPrefix;
+      if (serviceEventsLastRender?.identityPrefix !== identityPrefix) {
         oldestRevealedSequence = null;
         serviceEventRowMap.clear();
       }
 
       const totalCount = events.length;
-      let startIndex = totalCount > SERVICE_EVENTS_WINDOW_THRESHOLD ? totalCount - SERVICE_EVENTS_WINDOW_SIZE : 0;
-      // The default window slides. After expansion, keep the reader's place as events arrive.
-      if (oldestRevealedSequence !== null) {
-        while (startIndex > 0 && events[startIndex - 1].sequence >= oldestRevealedSequence) startIndex--;
-      }
+      const startIndex = firstVisibleEventIndex(events);
       serviceEventsLastRender = { events, sequence, identityPrefix, startIndex };
       const visibleCount = totalCount - startIndex;
       const hiddenCount = startIndex;
