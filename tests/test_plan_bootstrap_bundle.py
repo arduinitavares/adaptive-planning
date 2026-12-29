@@ -446,6 +446,209 @@ class TestPlanBootstrapBundle(unittest.TestCase):
         self.assertEqual(s5, 413)
         self.assertEqual(json.loads(b5)["error"]["code"], "limit_exceeded")
 
+    def test_bundle_exact_max_page_bytes_continuation_and_event_streaming(self):
+        # Populate a plan with coordination items + 25 events.
+        p = self.f.create(steps=tuple(step(f"e{i}") for i in range(6)), creation_id="exact-fit-plan")
+        pid = p.current_metadata.plan_id
+        cp = checkpoint()
+        latest = p
+        for i in range(6):
+            a = self.f.assign(latest, f"e{i}")
+            st = self.f.start(latest, a)
+            latest = self.f.submit(st, st, cp)
+            rev = Review(f"rev-{i}", cp.artifact, "passed", (f"Detail {'Y' * 200}",), cp.evidence, None)
+            latest = self.f.service.execute(
+                self.f.command("record_review", {"step_id": f"e{i}", "review": rev}, receipt=latest)
+            )
+
+        full = json.loads(self.request("/api/plans/" + pid + "/bundle")[2])
+        start_cursor = plans.encode_cursor(
+            full["plan"]["metadata"]["epoch"],
+            pid,
+            full["plan"]["metadata"]["revision"],
+            full["plan"]["coordination"]["store_sequence"],
+            plans._START_KEY,
+        )
+        exact_min_envelope = {
+            "plan": full["plan"],
+            "coordination": {**full["coordination"], "items": [], "next_cursor": start_cursor},
+            "events": {"events": [], "has_more": True, "next_after": 0},
+            "recovery_warnings": None,
+        }
+        exact_min_bytes = len(
+            json.dumps(exact_min_envelope, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        )
+
+        # At EXACT MAX_PAGE_BYTES (including _START_KEY cursor + has_more:true + warnings:None),
+        # the bundle MUST succeed with HTTP 200 and exact byte length (never falsely 413!).
+        with mock.patch.object(plans, "MAX_PAGE_BYTES", exact_min_bytes):
+            s_exact, _, b_exact = self.request("/api/plans/" + pid + "/bundle")
+        self.assertEqual(s_exact, 200)
+        self.assertEqual(len(b_exact), exact_min_bytes)
+        d_exact = json.loads(b_exact)
+        self.assertEqual(d_exact["coordination"]["items"], [])
+        self.assertEqual(d_exact["coordination"]["next_cursor"], start_cursor)
+        self.assertEqual(d_exact["events"], {"events": [], "has_more": True, "next_after": 0})
+        self.assertIsNone(d_exact["recovery_warnings"])
+
+        # Draining both overflow streams from the exact-fit bundle recovers 100% of items and events.
+        drained_coord = json.loads(
+            self.request(
+                "/api/plans/" + pid + "/coordination",
+                query=urlencode({"after": d_exact["coordination"]["next_cursor"], "limit": 500}).encode(),
+            )[2]
+        )["items"]
+        drained_events = json.loads(
+            self.request("/api/plans/" + pid + "/events", query=b"after=0&limit=1000")[2]
+        )["events"]
+        self.assertEqual(drained_coord, full["coordination"]["items"])
+        self.assertEqual(drained_events, full["events"]["events"])
+
+        # 1 byte smaller genuinely cannot fit the minimal continuation envelope -> HTTP 413.
+        with mock.patch.object(plans, "MAX_PAGE_BYTES", exact_min_bytes - 1):
+            s_under, _, b_under = self.request("/api/plans/" + pid + "/bundle")
+        self.assertEqual(s_under, 413)
+        self.assertEqual(json.loads(b_under)["error"]["code"], "limit_exceeded")
+
+        # When a plan has 0 coordination rows, recovery_warnings is preserved down to exact MAX_PAGE_BYTES.
+        no_coord_bundle = json.loads(self.request("/api/plans/" + self.plan_id + "/bundle")[2])
+        self.assertEqual(no_coord_bundle["coordination"]["items"], [])
+        exact_no_coord_envelope = {
+            "plan": no_coord_bundle["plan"],
+            "coordination": {**no_coord_bundle["coordination"], "items": [], "next_cursor": None},
+            "events": {"events": [], "has_more": True, "next_after": 0},
+            "recovery_warnings": no_coord_bundle["recovery_warnings"],
+        }
+        exact_no_coord_bytes = len(
+            json.dumps(exact_no_coord_envelope, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+                "utf-8"
+            )
+        )
+        with mock.patch.object(plans, "MAX_PAGE_BYTES", exact_no_coord_bytes):
+            s_nc, _, b_nc = self.request("/api/plans/" + self.plan_id + "/bundle")
+        self.assertEqual(s_nc, 200)
+        self.assertEqual(len(b_nc), exact_no_coord_bytes)
+        d_nc = json.loads(b_nc)
+        self.assertIsNotNone(d_nc["recovery_warnings"])
+        self.assertIsNone(d_nc["coordination"]["next_cursor"])
+        self.assertEqual(d_nc["events"], {"events": [], "has_more": True, "next_after": 0})
+
+        # Verify event streaming stops immediately at the byte ceiling instead of decoding all 25 rows.
+        first_two_events_bytes = len(
+            json.dumps(full["events"]["events"][:2], separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+                "utf-8"
+            )
+        )
+        plan_coord_envelope = {
+            "plan": full["plan"],
+            "coordination": full["coordination"],
+            "events": {"events": [], "has_more": True, "next_after": full["events"]["events"][1]["sequence"]},
+            "recovery_warnings": full["recovery_warnings"],
+        }
+        budget_two_events = (
+            len(
+                json.dumps(plan_coord_envelope, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+                    "utf-8"
+                )
+            )
+            + first_two_events_bytes
+            - 2  # replace empty [] inside wrapper
+        )
+        decoded_event_payloads = 0
+        real_loads = json.loads
+
+        def counting_loads(text, *args, **kwargs):
+            nonlocal decoded_event_payloads
+            obj = real_loads(text, *args, **kwargs)
+            if isinstance(obj, dict) and ("checkpoint" in obj or "review_id" in obj or "summary" in obj):
+                decoded_event_payloads += 1
+            return obj
+
+        with (
+            mock.patch.object(plans, "MAX_PAGE_BYTES", budget_two_events),
+            mock.patch.object(plans.json, "loads", side_effect=counting_loads),
+        ):
+            s_stream, _, b_stream = self.request("/api/plans/" + pid + "/bundle")
+        self.assertEqual(s_stream, 200)
+        d_stream = json.loads(b_stream)
+        self.assertEqual(len(d_stream["events"]["events"]), 2)
+        self.assertTrue(d_stream["events"]["has_more"])
+        # _history() decodes 25 rows for snapshot history; the bundle event stream should only decode
+        # 3 rows (the 2 included + 1 over-budget boundary row), far fewer than 25 + 25 = 50.
+        self.assertLess(decoded_event_payloads, 35)
+
+    def test_bundle_fence_endpoint_validation_single_read_and_large_plan_safety(self):
+        assigned = self.f.assign(self.p, "a")
+        self.f.start(self.p, assigned)
+
+        read_calls = 0
+        orig_read = Store.read
+
+        def counting_read(store_self, operation):
+            nonlocal read_calls
+            read_calls += 1
+            return orig_read(store_self, operation)
+
+        with mock.patch.object(Store, "read", autospec=True, side_effect=counting_read):
+            status, headers, body = self.request("/api/plans/" + self.plan_id + "/bundle", query=b"fence=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(read_calls, 1)
+        self.assertLess(len(body), 512)
+        header_map = dict(headers)
+        self.assertEqual(header_map["cache-control"], "no-store")
+        self.assertEqual(header_map["x-content-type-options"], "nosniff")
+        self.assertEqual(header_map["x-frame-options"], "DENY")
+
+        fence = json.loads(body)
+        bundle = json.loads(self.request("/api/plans/" + self.plan_id + "/bundle")[2])
+        self.assertEqual(
+            fence,
+            {
+                "epoch": bundle["plan"]["metadata"]["epoch"],
+                "plan_id": self.plan_id,
+                "generation": bundle["plan"]["metadata"]["generation"],
+                "revision": bundle["plan"]["metadata"]["revision"],
+                "ownership_version": bundle["plan"]["metadata"]["ownership_version"],
+                "updated_at": bundle["plan"]["published_at"],
+                "store_sequence": bundle["plan"]["coordination"]["store_sequence"],
+            },
+        )
+
+        # HEAD ?fence=1 returns 200 empty body with matching Content-Length
+        h_status, h_headers, h_body = self.request(
+            "/api/plans/" + self.plan_id + "/bundle", query=b"fence=1", method="HEAD"
+        )
+        self.assertEqual((h_status, h_body), (200, b""))
+        self.assertEqual(int(dict(h_headers)["content-length"]), len(body))
+
+        # Invalid fence query parameters -> 400 invalid; missing plan -> 404 not_found
+        for bad_q in (b"fence=0", b"fence=2", b"fence=true", b"fence=1&events_limit=10", b"fence=1&coordination_limit=10"):
+            with self.subTest(query=bad_q):
+                s_bad, _, b_bad = self.request("/api/plans/" + self.plan_id + "/bundle", query=bad_q)
+                self.assertEqual(s_bad, 400)
+                self.assertEqual(json.loads(b_bad)["error"]["code"], "invalid")
+        s_miss, _, b_miss = self.request("/api/plans/missing-plan/bundle", query=b"fence=1")
+        self.assertEqual(s_miss, 404)
+        self.assertEqual(json.loads(b_miss)["error"]["code"], "not_found")
+
+        # Large-plan safety: when ?readiness=1 exceeds MAX_PAGE_BYTES due to legacy_publication duplication,
+        # BOTH /bundle AND /bundle?fence=1 still succeed cleanly with HTTP 200!
+        # Use a clean planning-state plan where legacy_publication is a full duplicate of legacy_snapshot.
+        clean = self.f.create(steps=tuple(step(f"p{i}") for i in range(15)), creation_id="large-fence-plan")
+        cpid = clean.current_metadata.plan_id
+        readiness_bytes = len(self.request("/api/plans/" + cpid, query=b"readiness=1")[2])
+        bundle_bytes = len(self.request("/api/plans/" + cpid + "/bundle")[2])
+        self.assertLess(bundle_bytes, readiness_bytes)
+        between_limit = (bundle_bytes + readiness_bytes) // 2
+        with mock.patch.object(plans, "MAX_PAGE_BYTES", between_limit):
+            s_readiness, _, b_readiness = self.request("/api/plans/" + cpid, query=b"readiness=1")
+            s_bundle, _, _ = self.request("/api/plans/" + cpid + "/bundle")
+            s_fence, _, b_fence = self.request("/api/plans/" + cpid + "/bundle", query=b"fence=1")
+        self.assertEqual((s_readiness, json.loads(b_readiness)["error"]["code"]), (413, "limit_exceeded"))
+        self.assertEqual(s_bundle, 200)
+        self.assertEqual(s_fence, 200)
+        self.assertEqual(json.loads(b_fence)["plan_id"], cpid)
+
 
 if __name__ == "__main__":
     unittest.main()

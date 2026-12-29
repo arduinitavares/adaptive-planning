@@ -3111,16 +3111,25 @@
     async function drainEventPages(view, startEvents, startSequence, limit) {
       const events = startEvents.slice();
       let sequence = startSequence;
-      let page;
-      do {
-        page = await fetchPublic(bodyData.eventsUrl + '?after=' + sequence + '&limit=' + limit);
-        sequence = appendValidatedEvents(events, page.events, view, sequence, limit);
-      } while (page.events.length === limit && sequence < view.coordination.store_sequence);
+      let effectiveLimit = limit;
+      while (true) {
+        let page;
+        try {
+          page = await fetchPublic(bodyData.eventsUrl + '?after=' + sequence + '&limit=' + effectiveLimit);
+        } catch (error) {
+          if (error && error.status === 413 && effectiveLimit > 1) {
+            effectiveLimit = Math.max(1, Math.floor(effectiveLimit / 2));
+            continue;
+          }
+          throw error;
+        }
+        sequence = appendValidatedEvents(events, page.events, view, sequence, effectiveLimit);
+        if (page.events.length < effectiveLimit || sequence >= view.coordination.store_sequence) break;
+      }
       return {events, sequence};
     }
 
-    async function readServicePublicationFromBundle() {
-      const bundle = await fetchPublic(bodyData.bundleUrl);
+    async function completeServicePublicationFromBundle(bundle) {
       if (!isObject(bundle) || !isObject(bundle.plan) || !isObject(bundle.coordination) || !isObject(bundle.events) ||
           !(bundle.recovery_warnings === null || isObject(bundle.recovery_warnings))) {
         throw new Error('Invalid public plan bundle');
@@ -3174,16 +3183,25 @@
       const [items, eventResult, rawWarnings] = await Promise.all([coordPromise, eventsPromise, rawWarningsPromise]);
       const warnings = validateOptionalWarnings(rawWarnings, view, items);
 
-      // Overflow pages were fetched outside the initial transaction; verify final canonical fence.
-      const confirmed = await fetchPublic(bodyData.planUrl);
-      const plan = serviceSnapshot(confirmed);
-      if (confirmed.plan_id !== view.plan_id || confirmed.metadata.epoch !== view.metadata.epoch ||
-          confirmed.metadata.generation !== view.metadata.generation || confirmed.metadata.revision !== view.metadata.revision ||
-          confirmed.metadata.ownership_version !== view.metadata.ownership_version ||
-          confirmed.coordination.store_sequence !== view.coordination.store_sequence) throw cursorConflict();
-      const {outline, readySteps} = extractPlanExtras(confirmed);
+      // Overflow pages were fetched outside the initial transaction; verify via the lightweight
+      // bounded bundle fence so large plans never hit 413 re-fetching ?readiness=1.
+      const fenceUrl = bodyData.bundleUrl + (bodyData.bundleUrl.includes('?') ? '&' : '?') + 'fence=1';
+      const fence = await fetchPublic(fenceUrl);
+      if (!isObject(fence) || typeof fence.epoch !== 'string' || typeof fence.plan_id !== 'string' ||
+          typeof fence.generation !== 'string' || !Number.isSafeInteger(fence.revision) || fence.revision < 1 ||
+          !Number.isSafeInteger(fence.ownership_version) || fence.ownership_version < 1 ||
+          typeof fence.updated_at !== 'string' ||
+          !Number.isSafeInteger(fence.store_sequence) || fence.store_sequence < 0) {
+        throw new Error('Invalid public plan fence');
+      }
+      if (fence.plan_id !== view.plan_id || fence.epoch !== view.metadata.epoch ||
+          fence.generation !== view.metadata.generation || fence.revision !== view.metadata.revision ||
+          fence.ownership_version !== view.metadata.ownership_version ||
+          fence.updated_at !== view.published_at ||
+          fence.store_sequence !== view.coordination.store_sequence) throw cursorConflict();
+      const {outline, readySteps} = extractPlanExtras(view);
       return {
-        view: confirmed, plan, outline, readySteps, items,
+        view, plan: initialPlan, outline, readySteps, items,
         events: eventResult.events, sequence: eventResult.sequence, identity, warnings, warningPublication
       };
     }
@@ -3240,16 +3258,18 @@
 
     async function readServicePublication() {
       if (bodyData.bundleUrl && bundleSupported) {
+        let bundle;
         try {
-          return await readServicePublicationFromBundle();
+          bundle = await fetchPublic(bodyData.bundleUrl);
         } catch (error) {
-          if (error && (error.status === 404 || error.status === 405 || error.status === 501)) {
+          if (error && (error.status === 404 || error.status === 405 || error.status === 501 || error.status === 413)) {
             const fallback = await readServicePublicationFallback(true);
-            bundleSupported = false;
+            if (error.status !== 413) bundleSupported = false;
             return fallback;
           }
           throw error;
         }
+        return await completeServicePublicationFromBundle(bundle);
       }
       return await readServicePublicationFallback(Boolean(bodyData.bundleUrl));
     }

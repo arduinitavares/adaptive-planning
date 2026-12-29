@@ -809,6 +809,25 @@ def dashboard_plan(connection: sqlite3.Connection, plan_id: PlanId) -> dict:
     return {**vars(view), **extra}
 
 
+def dashboard_plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> dict[str, Any]:
+    """Return a compact, single-snapshot publication fence for verifying overflow drains."""
+    row = connection.execute(
+        "SELECT generation, revision, ownership_version, updated_at FROM plans WHERE plan_id = ?",
+        (plan_id,),
+    ).fetchone()
+    if row is None:
+        raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
+    return {
+        "epoch": _installation_epoch(connection),
+        "plan_id": plan_id,
+        "generation": row[0],
+        "revision": row[1],
+        "ownership_version": row[2],
+        "updated_at": row[3],
+        "store_sequence": _store_sequence(connection),
+    }
+
+
 def dashboard_plan_bundle(
     connection: sqlite3.Connection,
     plan_id: PlanId,
@@ -838,7 +857,6 @@ def dashboard_plan_bundle(
     agg = _aggregates(connection, plan)
     status = _derive_status(plan, agg)
     snapshot = _snapshot(connection, plan, status)
-    epoch = _installation_epoch(connection)
     sequence = _store_sequence(connection)
     metadata = _metadata(connection, plan_id)
     ready_step_ids = [] if is_archived(connection, plan_id) else list(agg.ready_step_ids)
@@ -861,6 +879,12 @@ def dashboard_plan_bundle(
     threshold = DEFAULT_STALE_SECONDS if stale_seconds is None else stale_seconds
     warnings_payload: dict[str, Any] | None = recovery.recovery_warnings(connection, plan_id, observed_now, threshold)
 
+    has_any_events = bool(
+        connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE plan_id = ? AND sequence > 0)",
+            (plan_id,),
+        ).fetchone()[0]
+    )
     empty_coordination: dict[str, Any] = {
         "plan_id": plan_id,
         "revision": plan.revision,
@@ -869,12 +893,13 @@ def dashboard_plan_bundle(
         "next_cursor": None,
         "total_counts": dict(agg.counts),
     }
-    empty_events: dict[str, Any] = {
+    # Budget the exact minimum continuation envelope ("has_more":true is 4 bytes when events exist,
+    # "has_more":false is 5 bytes only when zero events exist) so an exact MAX_PAGE_BYTES response fits.
+    min_events: dict[str, Any] = {
         "events": [],
-        "has_more": False,
+        "has_more": has_any_events,
         "next_after": 0,
     }
-    start_cursor_growth = len(encode_cursor(epoch, plan_id, plan.revision, sequence, _START_KEY)) - 2
 
     def _envelope_bytes(warnings_value: dict[str, Any] | None) -> int:
         return len(
@@ -882,7 +907,7 @@ def dashboard_plan_bundle(
                 {
                     "plan": plan_payload,
                     "coordination": empty_coordination,
-                    "events": empty_events,
+                    "events": min_events,
                     "recovery_warnings": warnings_value,
                 },
                 separators=(",", ":"),
@@ -892,22 +917,41 @@ def dashboard_plan_bundle(
         )
 
     base_size = _envelope_bytes(warnings_payload)
-    if warnings_payload is not None and base_size + max(0, start_cursor_growth) > MAX_PAGE_BYTES:
+    if base_size > MAX_PAGE_BYTES and warnings_payload is not None:
         warnings_payload = None
         base_size = _envelope_bytes(None)
     if base_size > MAX_PAGE_BYTES:
         raise DomainError("limit_exceeded", "The plan bundle exceeds the 10MB response limit")
 
-    coord_items, next_cursor = _coordination_page(
-        connection,
-        plan,
-        _START_KEY,
-        coordination_limit,
-        base_size,
-        agg=agg,
-        strict=False,
-        per_kind_arrays=False,
-    )
+    try:
+        coord_items, next_cursor = _coordination_page(
+            connection,
+            plan,
+            _START_KEY,
+            coordination_limit,
+            base_size,
+            agg=agg,
+            strict=False,
+            per_kind_arrays=False,
+        )
+    except DomainError as error:
+        if error.code != "limit_exceeded" or warnings_payload is None:
+            raise
+        # Coordination rows exist and even the _START_KEY cursor could not fit alongside
+        # recovery_warnings; defer recovery_warnings to free space before failing with 413.
+        warnings_payload = None
+        base_size = _envelope_bytes(None)
+        coord_items, next_cursor = _coordination_page(
+            connection,
+            plan,
+            _START_KEY,
+            coordination_limit,
+            base_size,
+            agg=agg,
+            strict=False,
+            per_kind_arrays=False,
+        )
+
     coordination_payload: dict[str, Any] = {
         "plan_id": plan_id,
         "revision": plan.revision,
@@ -920,11 +964,11 @@ def dashboard_plan_bundle(
     bundle_without_events = {
         "plan": plan_payload,
         "coordination": coordination_payload,
-        "events": empty_events,
+        "events": min_events,
         "recovery_warnings": warnings_payload,
     }
-    empty_events_bytes = len(
-        json.dumps(empty_events, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    min_events_bytes = len(
+        json.dumps(min_events, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     )
     non_events_bytes = (
         len(
@@ -932,47 +976,58 @@ def dashboard_plan_bundle(
                 "utf-8"
             )
         )
-        - empty_events_bytes
+        - min_events_bytes
     )
 
-    event_rows = connection.execute(
-        "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
-        "FROM events WHERE plan_id = ? AND sequence > 0 ORDER BY sequence LIMIT ?",
-        (plan_id, events_limit + 1),
-    ).fetchall()
     has_more_events = False
     included_events: list[dict[str, Any]] = []
     included_events_bytes = 0
     next_after = 0
 
-    for index, row in enumerate(event_rows[:events_limit]):
-        event_dict = {
-            "sequence": row[0],
-            "plan_revision": row[1],
-            "plan_id": row[2],
-            "kind": row[3],
-            "actor": row[4],
-            "origin_worker": row[5],
-            "relay": row[6],
-            "published_at": row[7],
-            "payload": json.loads(row[8]),
-        }
-        event_size = len(
-            json.dumps(event_dict, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
-        ) + (1 if included_events else 0)
-        more_after = index < len(event_rows) - 1
-        wrapper_size = len(
-            f'{{"events":[],"has_more":{"true" if more_after else "false"},"next_after":{row[0]}}}'
+    if has_any_events:
+        # Stream events with a single SQLite cursor and 1-row lookahead so oversized histories
+        # stop immediately at the byte ceiling without materializing 1,001 payloads in RAM.
+        event_cursor = connection.execute(
+            "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+            "FROM events WHERE plan_id = ? AND sequence > 0 ORDER BY sequence LIMIT ?",
+            (plan_id, events_limit + 1),
         )
-        if non_events_bytes + wrapper_size + included_events_bytes + event_size > MAX_PAGE_BYTES:
-            has_more_events = True
-            break
-        included_events.append(event_dict)
-        included_events_bytes += event_size
-        next_after = row[0]
-    else:
-        if len(event_rows) > events_limit:
-            has_more_events = True
+        try:
+            current_row = event_cursor.fetchone()
+            emitted = 0
+            while current_row is not None and emitted < events_limit:
+                next_row = event_cursor.fetchone()
+                more_after = next_row is not None
+                event_dict = {
+                    "sequence": current_row[0],
+                    "plan_revision": current_row[1],
+                    "plan_id": current_row[2],
+                    "kind": current_row[3],
+                    "actor": current_row[4],
+                    "origin_worker": current_row[5],
+                    "relay": current_row[6],
+                    "published_at": current_row[7],
+                    "payload": json.loads(current_row[8]),
+                }
+                event_size = len(
+                    json.dumps(event_dict, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                ) + (1 if included_events else 0)
+                wrapper_size = len(
+                    f'{{"events":[],"has_more":{"true" if more_after else "false"},"next_after":{current_row[0]}}}'
+                )
+                if non_events_bytes + wrapper_size + included_events_bytes + event_size > MAX_PAGE_BYTES:
+                    has_more_events = True
+                    break
+                included_events.append(event_dict)
+                included_events_bytes += event_size
+                next_after = current_row[0]
+                emitted += 1
+                current_row = next_row
+            else:
+                if current_row is not None:
+                    has_more_events = True
+        finally:
+            event_cursor.close()
 
     return {
         "plan": plan_payload,

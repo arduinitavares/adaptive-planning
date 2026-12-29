@@ -573,18 +573,23 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def api_plan_bundle(request):
         def read():
             plan_id = request.path_params["plan_id"]
-            values = _query(request, {"coordination_limit", "events_limit"})
-            coord_limit = _integer(values, "coordination_limit", projections.COORDINATION_PAGE_MAX)
-            events_limit = _integer(values, "events_limit", projections.EVENTS_LIMIT_MAX)
-            data = service._run_read(
-                lambda db: projections.dashboard_plan_bundle(
-                    db,
-                    plan_id,
-                    coordination_limit=coord_limit,
-                    events_limit=events_limit,
-                    stale_seconds=service._stale_seconds,
+            values = _query(request, {"coordination_limit", "events_limit", "fence"})
+            if "fence" in values:
+                if values["fence"] != "1" or len(values) != 1:
+                    raise DomainError("invalid", "Unknown fence option")
+                data = service._run_read(lambda db: projections.dashboard_plan_fence(db, plan_id))
+            else:
+                coord_limit = _integer(values, "coordination_limit", projections.COORDINATION_PAGE_MAX)
+                events_limit = _integer(values, "events_limit", projections.EVENTS_LIMIT_MAX)
+                data = service._run_read(
+                    lambda db: projections.dashboard_plan_bundle(
+                        db,
+                        plan_id,
+                        coordination_limit=coord_limit,
+                        events_limit=events_limit,
+                        stale_seconds=service._stale_seconds,
+                    )
                 )
-            )
             encoded = json.dumps(
                 data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
             ).encode("utf-8")
