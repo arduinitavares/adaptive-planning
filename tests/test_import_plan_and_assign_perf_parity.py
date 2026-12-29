@@ -398,11 +398,13 @@ class TestImportPlanBatchParity(unittest.TestCase):
         def check(db):
             batch = imports._BatchImportState(db, resources._Registry(db))
             index = batch.get_conflict_index()
-            for i in range(12):
-                claim = workspace(f"/synthetic/alias-{i}", 5490)
-                read = ExecutionContextClaims("read-only", None, claim, False, (), False, None)
-                resolved = imports.resolve_context_claims(db, read, _batch=batch)
-                self.assertEqual(resolved.workspace_id, reserved)
+            with mock.patch.object(index, "_index_norm_paths", wraps=index._index_norm_paths) as indexed:
+                for i in range(12):
+                    claim = workspace(f"/synthetic/alias-{i}", 5490)
+                    read = ExecutionContextClaims("read-only", None, claim, False, (), False, None)
+                    resolved = imports.resolve_context_claims(db, read, _batch=batch)
+                    self.assertEqual(resolved.workspace_id, reserved)
+            self.assertEqual(sum(len(call.args[0]) for call in indexed.call_args_list), 12)
 
             self.assertCountEqual(index._all_active_norm_paths, batch.registry.norm_paths(reserved))
             child = batch.register_claim(workspace("/synthetic/alias-11/child", 5491))
@@ -410,6 +412,24 @@ class TestImportPlanBatchParity(unittest.TestCase):
             self.assertTrue(index.has_conflict((child,), False))
             adjacent = batch.register_claim(workspace("/synthetic/alias-110", 5492))
             self.assertFalse(index.has_conflict((adjacent,), False))
+
+        with plans.service_context("http://127.0.0.1:8790", self.f.clock):
+            self.f.store.read(check)
+
+    def test_first_alias_for_physical_only_reservation_limits_conflicts_to_its_path(self):
+        claim = workspace("/synthetic/First", 5493, case_insensitive=True)
+        reserved = self.f.register(replace(claim, canonical_path=None), self.seed)
+        seed_orphan_use(self.f, reserved)
+
+        def check(db):
+            batch = imports._BatchImportState(db, resources._Registry(db))
+            index = batch.get_conflict_index()
+            other = batch.register_claim(workspace("/synthetic/other", 5494))
+            self.assertTrue(index.has_conflict((other,), False))
+            self.assertEqual(batch.register_claim(claim), reserved)
+            self.assertFalse(index.has_conflict((other,), False))
+            child = batch.register_claim(workspace("/synthetic/first/child", 5495))
+            self.assertTrue(index.has_conflict((child,), False))
 
         with plans.service_context("http://127.0.0.1:8790", self.f.clock):
             self.f.store.read(check)

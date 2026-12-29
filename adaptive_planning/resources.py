@@ -61,6 +61,18 @@ def _canonical_path(path: object) -> bool:
     return True
 
 
+def _norm_path(
+    path: str, policy: bool | None, *, known_canonical: bool,
+) -> tuple[str, str, str, str, bool | None]:
+    if known_canonical or _canonical_path(path):
+        exact = path
+        folded = path.casefold()
+    else:
+        exact = str(PurePosixPath(path))
+        folded = str(PurePosixPath(path.casefold()))
+    return exact, exact.rstrip("/") + "/", folded, folded.rstrip("/") + "/", policy
+
+
 def _unique_object(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -322,14 +334,7 @@ class _Registry:
             if pair in seen:
                 continue
             seen.add(pair)
-            path, policy = pair
-            if known_single or _canonical_path(path):
-                exact = path
-                folded = path.casefold()
-            else:
-                exact = str(PurePosixPath(path))
-                folded = str(PurePosixPath(path.casefold()))
-            normalized.append((exact, exact.rstrip("/") + "/", folded, folded.rstrip("/") + "/", policy))
+            normalized.append(_norm_path(*pair, known_canonical=known_single))
         result = tuple(normalized)
         self._norm_paths_cache[root] = result
         return result

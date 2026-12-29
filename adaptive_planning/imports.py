@@ -90,7 +90,7 @@ class _BatchConflictIndex:
 
     def _index_norm_paths(self, norm_paths: tuple[tuple[str, str, str, str, bool | None], ...]) -> None:
         for bp in norm_paths:
-            # Alias updates include the full history. Index each path and case policy once.
+            # A resource's registered path can also appear as an alias.
             if bp in self._all_active_norm_paths:
                 continue
             self._all_active_norm_paths.add(bp)
@@ -132,17 +132,16 @@ class _BatchConflictIndex:
                 if not bpaths:
                     self.active_fs_without_paths.add(canonical)
 
-    def on_alias_added(self, canonical: str) -> None:
+    def on_alias_added(self, canonical: str, path: str) -> None:
         if canonical not in self.active_canonicals:
             return
         reg = self.registry
         if not reg.supported_history(canonical):
             self.has_unsupported_active = True
             return
-        bpaths = reg.norm_paths(canonical)
-        if bpaths:
-            self.active_fs_without_paths.discard(canonical)
-            self._index_norm_paths(bpaths)
+        self.active_fs_without_paths.discard(canonical)
+        policy = reg.attestations[canonical].case_insensitive
+        self._index_norm_paths((resources._norm_path(path, policy, known_canonical=True),))
 
     def _path_overlaps(self, ap: tuple[str, str, str, str, bool | None]) -> bool:
         exact, _, folded, _, acase = ap
@@ -286,10 +285,10 @@ class _BatchImportState:
             self.alias_paths.add(cpath)
             reg._aliases_by_rid.setdefault(rid, []).append(cpath)
             if not is_new:
+                # _claim validated this path and matches rejected unsupported history.
+                # Appending it changes the paths, but preserves the identity checks.
                 reg._paths_cache.pop(rid, None)
                 reg._norm_paths_cache.pop(rid, None)
-                reg._known_cache.pop(rid, None)
-                reg._supported_cache.pop(rid, None)
                 if reg._match_index is not None:
                     _, _, path_idx, _ = reg._match_index
                     old_att = reg.attestations[rid]
@@ -299,7 +298,7 @@ class _BatchImportState:
                     if entry not in entries:
                         entries.append(entry)
                 if self.conflict_index is not None:
-                    self.conflict_index.on_alias_added(rid)
+                    self.conflict_index.on_alias_added(rid, cpath)
         return rid
 
     def flush_resources(self) -> None:
