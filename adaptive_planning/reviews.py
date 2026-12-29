@@ -159,7 +159,7 @@ def _resolve_review_target(connection, plan, step_id, *, require_open=True):
     return candidates[0]
 
 
-def _validate_review_cycle(connection, source, cycle, supplied_artifact, before_sequence):
+def _validate_review_cycle(connection, source, cycle, supplied_artifact, before_sequence, submissions):
     """Validate immutable historical group binding without granting current execution authority."""
     if not isinstance(cycle, dict):
         raise DomainError("invalid", "Verifier review cycle is malformed")
@@ -172,11 +172,15 @@ def _validate_review_cycle(connection, source, cycle, supplied_artifact, before_
         if set(cycle) != {"kind", *scoped, "checkpoint_sequence"} or type(cycle["checkpoint_sequence"]) is not int:
             raise DomainError("invalid", "Verifier submission cycle is malformed")
         sequence = cycle["checkpoint_sequence"]
-        value, _ = checkpoints._linked_checkpoint(connection, source["plan_id"], str(sequence))
-        event = attempts._object(connection.execute("SELECT payload FROM events WHERE sequence=? AND plan_id=?",
-                                                    (sequence, source["plan_id"])).fetchone()[0], "verifier checkpoint")
-        if (value.artifact != artifact or any(event.get(key) != val for key, val in scoped.items() if key != "plan_id")
-                or event.get("definition") != source["definition"]):
+        if sequence not in submissions:
+            value, _ = checkpoints._linked_checkpoint(connection, source["plan_id"], str(sequence))
+            event = attempts._object(connection.execute("SELECT payload FROM events WHERE sequence=? AND plan_id=?",
+                                                        (sequence, source["plan_id"])).fetchone()[0], "verifier checkpoint")
+            if (any(event.get(key) != val for key, val in scoped.items() if key != "plan_id")
+                    or event.get("definition") != source["definition"]):
+                raise DomainError("invalid", "Verifier artifact contradicts its original checkpoint cycle")
+            submissions[sequence] = value.artifact
+        if submissions[sequence] != artifact:
             raise DomainError("invalid", "Verifier artifact contradicts its original checkpoint cycle")
     elif cycle.get("kind") == "accepted-invalidation":
         if set(cycle) != {"kind", *scoped, "result_version", "boundary", "invalidations"} or type(cycle["boundary"]) is not int:
@@ -432,7 +436,9 @@ def release_resource_use(connection: sqlite3.Connection, command: Command) -> Mu
         raise DomainError("not_found", "Resource use does not exist")
     if row[2] is not None and row[2] != plan.plan_id:
         raise DomainError("forbidden", "Owned resource release requires its own plan owner")
-    supplied = {resources.resolve_resource_id(connection, rid) for rid in payload["resource_ids"]}
+    # Resolve repeated IDs once. Orphan selection below still checks the original
+    # sequence for duplicate references and distinct IDs that alias one resource.
+    supplied = {resources.resolve_resource_id(connection, rid) for rid in dict.fromkeys(payload["resource_ids"])}
     if not supplied:
         raise DomainError("invalid", "Release requires the exact nonempty current canonical resource set")
     namespace, group, ids = None, None, [row[0]]
