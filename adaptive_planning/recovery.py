@@ -108,29 +108,84 @@ def _target(connection, plan, command):
     return row, data
 
 
-def _native_origin(connection, plan, row, data):
+def _capability_attempt_ids(payload: str, sql_attempt_id) -> tuple[str, ...]:
+    """Return every top-level string attempt_id bound by a valid JSON capability payload."""
+    out: list[str] = []
+    if isinstance(sql_attempt_id, str):
+        out.append(sql_attempt_id)
+    if "\\u" in payload or payload.count("attempt_id") > 1:
+        top_pairs: list[tuple[str, object]] = []
+        def _capture(pairs):
+            top_pairs.clear()
+            top_pairs.extend(pairs)
+            return dict(pairs)
+        try:
+            parsed = json.loads(payload, object_pairs_hook=_capture)
+        except (ValueError, TypeError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict):
+            for key, val in top_pairs:
+                if key == "attempt_id" and isinstance(val, str) and val not in out:
+                    out.append(val)
+    return tuple(out)
+
+
+def _select_native_grant(attempt_caps, epoch: str, attempt_id: str, generation: str) -> tuple:
+    """Validate and return the unique current native attempt capability; any ambiguity fails closed."""
+    grants = []
+    for cap, sql_aid, sql_gen in attempt_caps:
+        if cap[1] == epoch and cap[3] == "attempt" and cap[6] == 0 and cap[5] is None:
+            try:
+                binding = resources._json_object(cap[7], "native capability")
+            except DomainError:
+                raise DomainError("unsupported", "This recovery origin has no unique current native grant") from None
+            if sql_aid != attempt_id or binding.get("attempt_id") != attempt_id or sql_gen != binding.get("generation"):
+                raise DomainError("unsupported", "This recovery origin has no unique current native grant")
+            if binding.get("generation") == generation:
+                grants.append(cap)
+    if len(grants) != 1 or not isinstance(grants[0][4], str) or re.fullmatch(r"[0-9a-f]{64}", grants[0][4]) is None:
+        raise DomainError("unsupported", "This recovery origin has no unique current native grant")
+    return grants[0]
+
+
+def _native_origin(connection, plan, row, data, *, epoch=None, steps_by_id=None, caps_for_attempt=None,
+                   grant_out=None, get_assign_constructors=None, get_registry=None, scanner=None, owned=resources._UNSET):
     """Only a proven current native producer can be restored; future origins stay unsupported."""
-    step = next((node for node in plan.steps if node.step_id == row[1]), None)
-    epoch = plans._installation_epoch(connection)
+    step = steps_by_id.get(row[1]) if steps_by_id is not None else next((node for node in plan.steps if node.step_id == row[1]), None)
+    if epoch is None:
+        epoch = plans._installation_epoch(connection)
     if (step is None or data.get("definition") != step.definition or data.get("epoch") != epoch
             or data.get("generation") != plan.generation or "cancelled_from" in data):
         raise DomainError("unsupported", "This recovery origin has no supported current native ownership")
-    grants = connection.execute(
-        "SELECT secret_hash FROM capabilities WHERE epoch=? AND plan_id=? AND role='attempt' AND revoked=0 "
-        "AND valid_until IS NULL AND json_valid(payload) AND json_extract(payload,'$.attempt_id')=? "
-        "AND json_extract(payload,'$.generation')=?", (epoch, plan.plan_id, row[0], plan.generation)).fetchall()
-    if len(grants) != 1 or not isinstance(grants[0][0], str) or re.fullmatch(r"[0-9a-f]{64}", grants[0][0]) is None:
-        raise DomainError("unsupported", "This recovery origin has no unique current native grant")
-    constructors=[]
-    for raw, in connection.execute("SELECT payload FROM events WHERE plan_id=? AND kind='assign_step'",(plan.plan_id,)):
-        event=attempts._object(raw,'native assignment constructor')
-        if event.get('attempt_id')==row[0]:
-            constructors.append(event)
+    if caps_for_attempt is None:
+        caps_for_attempt = [
+            (row_cap[:8], row_cap[8], row_cap[9])
+            for row_cap in connection.execute(
+                "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
+                "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
+                "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
+                "FROM capabilities WHERE plan_id=? AND json_valid(payload)",
+                (plan.plan_id,),
+            )
+            if row[0] in _capability_attempt_ids(row_cap[7], row_cap[8])
+        ]
+    grant = _select_native_grant(caps_for_attempt, epoch, row[0], plan.generation)
+    if grant_out is not None:
+        grant_out.append(grant)
+    if get_assign_constructors is not None:
+        constructors = get_assign_constructors().get(row[0], [])
+    else:
+        constructors=[]
+        for raw, in connection.execute("SELECT payload FROM events WHERE plan_id=? AND kind='assign_step'",(plan.plan_id,)):
+            event=attempts._object(raw,'native assignment constructor')
+            if event.get('attempt_id')==row[0]:
+                constructors.append(event)
     if (len(constructors)!=1 or any(constructors[0].get(key)!=value for key,value in
             dict(step_id=row[1],assignee=row[2],version=1,definition_version=row[5],definition=data['definition']).items())):
         raise DomainError('unsupported','Native recovery lacks its exact assignment constructor')
     _to_execution_context(data.get("context"))
-    resources.execution_uses(connection, plan.plan_id, row[0])
+    resources.execution_uses(connection, plan.plan_id, row[0], get_registry=get_registry,
+                             scanner=scanner, attempt_row=(row[1], row[2], row[5], row[7]), owned=owned)
     return step
 
 
@@ -259,13 +314,17 @@ def _hold_json(raw):
     return value if isinstance(value, dict) else None
 
 
-def _bound_holds(connection, plan_id, attempt_id, step_id, state, data, origin, initial, context):
+def _bound_holds(connection, plan_id, attempt_id, step_id, state, data, origin, initial, context, *,
+                 holds_by_plan_source=None):
     """Exact source-owned stale hold and (for an initially unknown context) identity reason/hold rows."""
     source = data["import_source"]
     stale_source = f"{source['source']}:{attempt_id}:stale"
     stale_expected = {"kind": "stale", "step_id": step_id, "source_id": stale_source, "reason": _STALE_HOLD_REASON}
-    holds = connection.execute("SELECT hold_id, reason, active FROM holds WHERE plan_id=?", (plan_id,)).fetchall()
-    mine = [row for row in holds if (_hold_json(row[1]) or {}).get("source_id") == stale_source]
+    if holds_by_plan_source is not None:
+        mine = holds_by_plan_source.get((plan_id, stale_source), ())
+    else:
+        holds = connection.execute("SELECT hold_id, reason, active FROM holds WHERE plan_id=?", (plan_id,)).fetchall()
+        mine = [row for row in holds if (_hold_json(row[1]) or {}).get("source_id") == stale_source]
     if (len(mine) != 1 or mine[0][0] != source["stale_hold_id"] or _hold_json(mine[0][1]) != stale_expected
             or (mine[0][2] == 1) != (state == "stale") or mine[0][2] not in (0, 1)):
         raise DomainError("invalid", "The stale hold is not this obligation's exact source-owned hold")
@@ -275,7 +334,10 @@ def _bound_holds(connection, plan_id, attempt_id, step_id, state, data, origin, 
             raise DomainError("invalid", "A known-context obligation has no identity hold")
         return source["stale_hold_id"], None
     identity_source = f"{source['source']}:{attempt_id}"
-    owned = [row for row in holds if (_hold_json(row[1]) or {}).get("source_id") == identity_source]
+    if holds_by_plan_source is not None:
+        owned = holds_by_plan_source.get((plan_id, identity_source), ())
+    else:
+        owned = [row for row in holds if (_hold_json(row[1]) or {}).get("source_id") == identity_source]
     reason = connection.execute("SELECT epoch, kind, details, resolved FROM store_hold_reasons WHERE reason_id=?",
                                 (identity_id,)).fetchone() if isinstance(identity_id, str) else None
     identity_expected = {"kind": "identity", "step_id": step_id, "source_id": identity_source, "hold_id": identity_id,
@@ -289,14 +351,17 @@ def _bound_holds(connection, plan_id, attempt_id, step_id, state, data, origin, 
     return source["stale_hold_id"], identity_id
 
 
-def _imported_proof(connection, plan_id, attempt_id):
+def _imported_proof(connection, plan_id, attempt_id, *, plan=None, origin=None, caps_count=None,
+                    get_registry=None, owned=resources._UNSET, attempt_row=None,
+                    holds_by_plan_source=None, get_resolve_attachments=None):
     """Positive proof that this attempt is the exact constructor product of its unique v1 import origin."""
-    row = attempts._attempt_row(connection, plan_id, attempt_id)
+    row = attempts._attempt_row(connection, plan_id, attempt_id) if attempt_row is None else attempt_row
     if row is None:
         raise DomainError("not_found", "The attempt does not exist in this plan")
     step_id, assignee, state, version, definition_version, started_at, raw = row[1:]
     data = resources._json_object(raw, "imported attempt")
-    origin = origin_link(connection, plan_id)
+    if origin is None:
+        origin = origin_link(connection, plan_id)
     source = data.get("import_source")
     if (assignee != f"legacy-unresolved:{step_id}" or state not in ("stale", "released", "rejected")
             or started_at is not None or data.get("started_at") is not None
@@ -313,7 +378,8 @@ def _imported_proof(connection, plan_id, attempt_id):
     original = next((item for item in snapshot["steps"] if isinstance(item, dict) and item.get("id") == step_id), None)
     if original is None or original.get("status") != "in-progress":
         raise DomainError("invalid", "The origin source step was not in progress")
-    plan = plans._load_plan(connection, plan_id)
+    if plan is None:
+        plan = plans._load_plan(connection, plan_id)
     node = next((item for item in plan.steps if item.step_id == step_id), None)
     expected = plans.to_jsonable(legacy_step_definition(
         origin["host_id"], origin["source_directory_id"], origin["original_task_id"],
@@ -321,15 +387,26 @@ def _imported_proof(connection, plan_id, attempt_id):
     if (node is None or data.get("definition") != expected or definition_version != expected["definition_version"]
             or node.definition != expected):
         raise DomainError("invalid", "The attempt definition contradicts its mapped origin step")
-    if connection.execute("SELECT count(*) FROM capabilities WHERE plan_id=? AND json_valid(payload) AND "
-                          "json_extract(payload, '$.attempt_id')=?", (plan_id, attempt_id)).fetchone()[0] != 0:
+    if caps_count is None:
+        caps_count = sum(
+            1 for raw_cap, sql_aid in connection.execute(
+                "SELECT payload, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END "
+                "FROM capabilities WHERE plan_id=? AND json_valid(payload)",
+                (plan_id,),
+            )
+            if attempt_id in _capability_attempt_ids(raw_cap, sql_aid)
+        )
+    if caps_count != 0:
         raise DomainError("invalid", "An imported obligation never carries a worker capability")
     initial = origin["initial_contexts"][step_id]
-    attached = []
-    for (event_raw,) in connection.execute("SELECT payload FROM events WHERE plan_id=? AND kind='resolve_attempt'", (plan_id,)):
-        event = resources._json_object(event_raw, "attachment event")
-        if event.get("attempt_id") == attempt_id and event.get("resolution") == "attach-context":
-            attached.append(event)
+    if get_resolve_attachments is not None:
+        attached = [ev for _, ev in get_resolve_attachments().get(attempt_id, ())]
+    else:
+        attached = []
+        for (event_raw,) in connection.execute("SELECT payload FROM events WHERE plan_id=? AND kind='resolve_attempt'", (plan_id,)):
+            event = resources._json_object(event_raw, "attachment event")
+            if event.get("attempt_id") == attempt_id and event.get("resolution") == "attach-context":
+                attached.append(event)
     context = data.get("context")
     if initial is not None:
         if context != initial or attached:
@@ -347,73 +424,149 @@ def _imported_proof(connection, plan_id, attempt_id):
     if version != base + (0 if state == "stale" else 1):
         raise DomainError("invalid", "The attempt version contradicts its immutable history")
     if context is not None:
-        namespace, _ = resources.execution_uses(connection, plan_id, attempt_id)
+        namespace, _ = resources.execution_uses(
+            connection, plan_id, attempt_id, get_registry=get_registry,
+            attempt_row=(row[1], row[2], row[5], row[7]), owned=owned,
+        )
         if namespace["implementation"]["writer"] is not None or namespace["groups"]:
             raise DomainError("invalid", "An imported cohort has unknown writer liveness and no verification roles")
-    holds = _bound_holds(connection, plan_id, attempt_id, step_id, state, data, origin, initial, context)
+    holds = _bound_holds(connection, plan_id, attempt_id, step_id, state, data, origin, initial, context,
+                         holds_by_plan_source=holds_by_plan_source)
     return row, data, origin, holds
 
 
-def clear_imported_stale(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: AttemptId) -> None:
+def clear_imported_stale(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: AttemptId, *, proof=None) -> None:
     """Logical terminal ownership ended: clear only the proven source-owned stale hold of this obligation."""
-    _, _, _, (stale_id, _) = _imported_proof(connection, plan_id, attempt_id)
+    if proof is None:
+        proof = _imported_proof(connection, plan_id, attempt_id)
+    _, _, _, (stale_id, _) = proof
     connection.execute("UPDATE holds SET active=0 WHERE hold_id=? AND plan_id=?", (stale_id, plan_id))
+
+
+def _try_imported_proof(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: AttemptId):
+    try:
+        return _imported_proof(connection, plan_id, attempt_id)
+    except (DomainError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
 
 
 def is_imported_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: AttemptId) -> bool:
     """True only with full positive imported-origin proof on this connection; anything else fails closed."""
-    try:
-        _imported_proof(connection, plan_id, attempt_id)
-    except (DomainError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        return False
-    return True
+    return _try_imported_proof(connection, plan_id, attempt_id) is not None
 
 
 def has_restored_origin(connection, plan_id, attempt_id):
     return bool(connection.execute('SELECT 1 FROM restore_attempt_origins a JOIN restore_origins r USING(restore_id) WHERE a.plan_id=? AND a.attempt_id=? AND r.new_epoch=(SELECT epoch FROM installation)',(plan_id,attempt_id)).fetchone())
 
 
-def restore_origin(connection,restore_id):
-    """Positively bind the sealed origin and its complete, bounded ancestry."""
+def _load_restore_producers(connection: sqlite3.Connection) -> tuple[dict[str, list[tuple[str, dict]]], set[str]]:
+    by_rid: dict[str, list[tuple[str, dict]]] = {}
+    epochs: set[str] = set()
+    for actor, raw in connection.execute(
+            "SELECT actor,payload FROM events WHERE plan_id IS NULL AND plan_revision IS NULL AND kind='database_restored'"):
+        event = attempts._object(raw, "restore producer")
+        rid = event.get("restore_id")
+        if isinstance(rid, str):
+            by_rid.setdefault(rid, []).append((actor, event))
+        epoch = event.get("epoch")
+        if isinstance(epoch, str):
+            epochs.add(epoch)
+    return by_rid, epochs
+
+
+def _validate_restore_origin_chain(
+    connection: sqlite3.Connection,
+    restore_id: str,
+    validated: dict[str, tuple[dict, str, str]] | None = None,
+    producers_cache: list[tuple[dict[str, list[tuple[str, dict]]], set[str]]] | None = None,
+) -> dict[str, tuple[dict, str, str]]:
+    """Validate `restore_id` and its complete bounded ancestry once, caching `(origin, new_epoch, host_id)`."""
+    if validated is None:
+        validated = {}
+    if restore_id in validated:
+        return validated
     try:
-        producers=[(actor,attempts._object(raw,'restore producer')) for actor,raw in connection.execute("SELECT actor,payload FROM events WHERE plan_id IS NULL AND plan_revision IS NULL AND kind='database_restored'")]
-        head=None;visited=set();expected_link=None
+        if producers_cache is not None and producers_cache:
+            producers_by_rid, producer_epochs = producers_cache[0]
+        else:
+            producers_by_rid, producer_epochs = _load_restore_producers(connection)
+            if producers_cache is not None:
+                producers_cache.append((producers_by_rid, producer_epochs))
+        visited: set[str] = set()
+        expected_link = None
+        pending: list[tuple[str, dict, str, str]] = []
+        origins_by_rid: dict[str, tuple] | None = None
+        current = restore_id
         while True:
-            if restore_id in visited or len(visited)>128:
-                raise DomainError('invalid','Restore ancestry is cyclic or exceeds 128 ancestors')
-            visited.add(restore_id)
-            row=connection.execute('SELECT prior_epoch,new_epoch,host_id,source_digest,source_cutoff,payload FROM restore_origins WHERE restore_id=?',(restore_id,)).fetchone()
+            if current in visited or len(visited) > 128:
+                raise DomainError("invalid", "Restore ancestry is cyclic or exceeds 128 ancestors")
+            if expected_link is not None and current in validated:
+                c_origin, c_new_epoch, c_host = validated[current]
+                c_lineage = c_origin["lineage_restore_ids"]
+                if ((c_new_epoch, c_host, c_lineage) == expected_link
+                        and len(visited) + len(c_lineage) <= 128
+                        and not visited.intersection(c_lineage)):
+                    for rid_item, orig_item, new_ep, h_id in pending:
+                        validated[rid_item] = (orig_item, new_ep, h_id)
+                    return validated
+            visited.add(current)
+            if origins_by_rid is not None:
+                row = origins_by_rid.get(current)
+            else:
+                row = connection.execute(
+                    "SELECT prior_epoch,new_epoch,host_id,source_digest,source_cutoff,payload "
+                    "FROM restore_origins WHERE restore_id=?", (current,)).fetchone()
             if row is None:
-                raise DomainError('invalid','Restore origin is absent')
-            origin=attempts._object(row[5],'restore origin')
-            source=origin['source_metadata'];lineage=origin['lineage_restore_ids']
-            if (origin['format']!=1 or origin['restore_id']!=restore_id or source['epoch']!=row[0] or source['host_id']!=row[2] or source['restore_cutoff']!=row[4] or origin['source_digest']!=row[3]
-                    or not all(isinstance(value,str) and value.strip() for value in row[:3]) or row[0]==row[1]
-                    or not isinstance(row[4],str) or not row[4].strip() or not re.fullmatch('[0-9a-f]{64}',row[3])):
-                raise DomainError('invalid','Restore origin metadata is contradictory')
-            if (not isinstance(lineage,list) or len(lineage)>128 or
-                    not all(isinstance(identity,str) and identity.strip() for identity in lineage) or
-                    len(set(lineage))!=len(lineage) or restore_id in lineage or
-                    origin['inherited_inventory']!=['restore-inventory:'+identity for identity in lineage]):
-                raise DomainError('invalid','Restore ancestry is malformed or cyclic')
-            if expected_link is not None and (row[1],row[2],lineage)!=expected_link:
-                raise DomainError('invalid','Restore ancestry contradicts its epoch, host or lineage link')
-            expected=dict(restore_id=restore_id,epoch=row[1],backup_cutoff=row[4],origin_digest=hashlib.sha256(json.dumps(origin,sort_keys=True).encode()).hexdigest())
-            if [(actor,event) for actor,event in producers if event.get('restore_id')==restore_id]!=[('local-administrator',expected)]:
-                raise DomainError('invalid','Restore origin contradicts its immutable producer')
-            if head is None:
-                head=origin
+                raise DomainError("invalid", "Restore origin is absent")
+            origin = attempts._object(row[5], "restore origin")
+            source = origin["source_metadata"]
+            lineage = origin["lineage_restore_ids"]
+            if (origin["format"] != 1 or origin["restore_id"] != current
+                    or source["epoch"] != row[0] or source["host_id"] != row[2]
+                    or source["restore_cutoff"] != row[4] or origin["source_digest"] != row[3]
+                    or not all(isinstance(value, str) and value.strip() for value in row[:3]) or row[0] == row[1]
+                    or not isinstance(row[4], str) or not row[4].strip() or not re.fullmatch("[0-9a-f]{64}", row[3])):
+                raise DomainError("invalid", "Restore origin metadata is contradictory")
+            if (not isinstance(lineage, list) or len(lineage) > 128
+                    or not all(isinstance(identity, str) and identity.strip() for identity in lineage)
+                    or len(set(lineage)) != len(lineage) or current in lineage
+                    or origin["inherited_inventory"] != ["restore-inventory:" + identity for identity in lineage]):
+                raise DomainError("invalid", "Restore ancestry is malformed or cyclic")
+            if expected_link is not None and (row[1], row[2], lineage) != expected_link:
+                raise DomainError("invalid", "Restore ancestry contradicts its epoch, host or lineage link")
+            expected = dict(
+                restore_id=current, epoch=row[1], backup_cutoff=row[4],
+                origin_digest=hashlib.sha256(json.dumps(origin, sort_keys=True).encode()).hexdigest(),
+            )
+            if producers_by_rid.get(current, []) != [("local-administrator", expected)]:
+                raise DomainError("invalid", "Restore origin contradicts its immutable producer")
+            pending.append((current, origin, row[1], row[2]))
             if not lineage:
-                if (connection.execute('SELECT 1 FROM restore_origins WHERE new_epoch=?',(row[0],)).fetchone() or
-                        any(event.get('epoch')==row[0] for _,event in producers)):
-                    raise DomainError('invalid','Restore ancestry omits its prior origin')
-                return head
-            expected_link=(row[0],row[2],lineage[1:]);restore_id=lineage[0]
-    except (KeyError,TypeError,ValueError) as error:
-        raise DomainError('invalid','Restore origin is malformed') from error
+                if (connection.execute("SELECT 1 FROM restore_origins WHERE new_epoch=?", (row[0],)).fetchone()
+                        or row[0] in producer_epochs):
+                    raise DomainError("invalid", "Restore ancestry omits its prior origin")
+                for rid_item, orig_item, new_ep, h_id in pending:
+                    validated[rid_item] = (orig_item, new_ep, h_id)
+                return validated
+            if origins_by_rid is None and len(lineage) > 1:
+                origins_by_rid = {
+                    r[0]: r[1:] for r in connection.execute(
+                        "SELECT restore_id,prior_epoch,new_epoch,host_id,source_digest,source_cutoff,payload "
+                        "FROM restore_origins"
+                    )
+                }
+            expected_link = (row[0], row[2], lineage[1:])
+            current = lineage[0]
+    except (KeyError, TypeError, ValueError) as error:
+        raise DomainError("invalid", "Restore origin is malformed") from error
 
 
-def current_restore_origin(connection,epoch,host_id):
+def restore_origin(connection, restore_id):
+    """Positively bind the sealed origin and its complete, bounded ancestry."""
+    return _validate_restore_origin_chain(connection, restore_id)[restore_id][0]
+
+
+def current_restore_origin(connection, epoch, host_id, *, validated=None, producers_cache=None):
     """Return the unique positively validated source origin, or a first restore."""
     rows=connection.execute('SELECT restore_id,host_id FROM restore_origins WHERE new_epoch=?',(epoch,)).fetchall()
     if not rows:
@@ -424,7 +577,8 @@ def current_restore_origin(connection,epoch,host_id):
     if len(rows)!=1 or rows[0][1]!=host_id:
         raise DomainError('invalid','Current restore origin is ambiguous or belongs to another host')
     identity=rows[0][0]
-    return identity,restore_origin(connection,identity)
+    origins=_validate_restore_origin_chain(connection, identity, validated, producers_cache)
+    return identity, origins[identity][0]
 
 
 def _immutable_namespace(value):
@@ -432,22 +586,37 @@ def _immutable_namespace(value):
                 groups={anchor:{key:item for key,item in group.items() if key!='writer'} for anchor,group in value['groups'].items()})
 
 
-def _restore_record(connection,restore_id,plan_id,attempt_id,visited=None):
+def _restore_record(
+    connection, restore_id, plan_id, attempt_id, visited=None, *,
+    validated_origins=None, producers_cache=None, saved_by_rid=None, cap_cache=None,
+    restore_events_by_seq=None, get_registry=None, scanner=None, owned=resources._UNSET,
+    imported_checker=None, get_resolve_attachments=None,
+):
     visited=set() if visited is None else visited
     if restore_id in visited:
         raise DomainError('invalid','Restore ancestry is cyclic')
     visited.add(restore_id)
-    origin=restore_origin(connection,restore_id)
-    saved=connection.execute('SELECT payload FROM restore_attempt_origins WHERE restore_id=? AND plan_id=? AND attempt_id=?',(restore_id,plan_id,attempt_id)).fetchall()
+    if validated_origins is None:
+        validated_origins = {}
+    if restore_id not in validated_origins:
+        _validate_restore_origin_chain(connection, restore_id, validated_origins, producers_cache)
+    if saved_by_rid is not None:
+        saved = saved_by_rid.get(restore_id, ())
+    else:
+        saved=connection.execute('SELECT payload FROM restore_attempt_origins WHERE restore_id=? AND plan_id=? AND attempt_id=?',(restore_id,plan_id,attempt_id)).fetchall()
     if len(saved)!=1:
         raise DomainError('invalid','Restore ancestry is missing or ambiguous')
-    record=attempts._object(saved[0][0],'restore attempt origin')
+    raw_saved = saved[0] if isinstance(saved[0], str) else saved[0][0]
+    record=attempts._object(raw_saved,'restore attempt origin')
     transition=record.get('transition')
     if not isinstance(transition,dict) or type(transition.get('event_id')) is not int:
         raise DomainError('invalid','Restore producer transition is malformed')
     unsigned={key:value for key,value in record.items() if key!='transition'}
     digest=hashlib.sha256(json.dumps(unsigned,sort_keys=True).encode()).hexdigest()
-    event=connection.execute('SELECT kind,actor,payload FROM events WHERE plan_id=? AND sequence=?',(plan_id,transition['event_id'])).fetchone()
+    if restore_events_by_seq is not None:
+        event = restore_events_by_seq.get(transition['event_id'])
+    else:
+        event=connection.execute('SELECT kind,actor,payload FROM events WHERE plan_id=? AND sequence=?',(plan_id,transition['event_id'])).fetchone()
     expected={key:value for key,value in transition.items() if key!='event_id'}
     if (event is None or event[:2]!=('restore_attempt','local-administrator') or
             attempts._object(event[2],'restore transition')!=expected or transition.get('record_digest')!=digest or
@@ -465,7 +634,13 @@ def _restore_record(connection,restore_id,plan_id,attempt_id,visited=None):
         raise DomainError('invalid','Restore producer full attempt row is incoherent')
     parent=record.get('prior_restore_id')
     if parent is not None:
-        prior=_restore_record(connection,parent,plan_id,attempt_id,visited)
+        prior=_restore_record(
+            connection, parent, plan_id, attempt_id, visited,
+            validated_origins=validated_origins, producers_cache=producers_cache,
+            saved_by_rid=saved_by_rid, cap_cache=cap_cache, restore_events_by_seq=restore_events_by_seq,
+            get_registry=get_registry, scanner=scanner, owned=owned, imported_checker=imported_checker,
+            get_resolve_attachments=get_resolve_attachments,
+        )
         same=prior['restored_row']==original
         if not same and record['kind']==prior['kind']=='native':
             before=prior['restored_row']
@@ -478,28 +653,35 @@ def _restore_record(connection,restore_id,plan_id,attempt_id,visited=None):
                   old_namespace is not None and new_namespace is not None and
                   _immutable_namespace(old_namespace)==_immutable_namespace(new_namespace))
             if same:
-                namespace,_=resources.execution_uses(connection,plan_id,attempt_id)
+                namespace,_=resources.execution_uses(connection,plan_id,attempt_id,get_registry=get_registry,scanner=scanner,owned=owned)
                 same=_immutable_namespace(namespace)==_immutable_namespace(new_namespace)
+                events_by_seq = None if scanner is None else scanner.events_by_seq
                 for anchor,group in new_namespace['groups'].items():
-                    resources._writer_proof(connection,new_namespace['source'],group['writer'],'verification',anchor,[member['use_id'] for member in group['members']])
-                resources._writer_proof(connection,new_namespace['source'],new_namespace['implementation']['writer'],'implementation',None,[member['use_id'] for member in new_namespace['implementation']['members']])
+                    resources._writer_proof(connection,new_namespace['source'],group['writer'],'verification',anchor,[member['use_id'] for member in group['members']],events_by_seq=events_by_seq)
+                resources._writer_proof(connection,new_namespace['source'],new_namespace['implementation']['writer'],'implementation',None,[member['use_id'] for member in new_namespace['implementation']['members']],events_by_seq=events_by_seq)
         if not same and record['kind']==prior['kind']=='imported':
             before=prior['restored_row']
             old_data=attempts._object(before[9],'prior imported restore')
             new_data=attempts._object(original[9],'attached imported restore')
             immutable=lambda data:{key:value for key,value in data.items() if key not in ('context',resources._USE_NAMESPACE)}
-            attachment=[]
-            for sequence,raw in connection.execute("SELECT sequence,payload FROM events WHERE plan_id=? AND kind='resolve_attempt'",(plan_id,)):
-                event=attempts._object(raw,'imported attachment lineage')
-                if event.get('attempt_id')==attempt_id and event.get('resolution')=='attach-context':
-                    attachment.append((sequence,event))
+            if get_resolve_attachments is not None:
+                attachment = list(get_resolve_attachments().get(attempt_id, ()))
+            else:
+                attachment=[]
+                for sequence,raw in connection.execute("SELECT sequence,payload FROM events WHERE plan_id=? AND kind='resolve_attempt'",(plan_id,)):
+                    event=attempts._object(raw,'imported attachment lineage')
+                    if event.get('attempt_id')==attempt_id and event.get('resolution')=='attach-context':
+                        attachment.append((sequence,event))
             same=(before[:5]==original[:5] and before[6:9]==original[6:9] and original[5]==before[5]+1 and
                   old_data.get('context') is None and new_data.get('context') is not None and immutable(old_data)==immutable(new_data) and
                   len(attachment)==1 and prior['transition']['event_id']<attachment[0][0]<transition['event_id'] and
                   attachment[0][1].get('before_version')==before[5] and attachment[0][1].get('version')==original[5] and
                   attachment[0][1].get('attached_context')==new_data['context'])
             if same:
-                _imported_proof(connection,plan_id,attempt_id)
+                if imported_checker is not None:
+                    imported_checker()
+                else:
+                    _imported_proof(connection,plan_id,attempt_id)
         if not same or prior['kind']!=record['kind']:
             raise DomainError('invalid','Restore ancestry does not retain the exact prior source')
     if record['kind']=='native':
@@ -507,7 +689,13 @@ def _restore_record(connection,restore_id,plan_id,attempt_id,visited=None):
         if not isinstance(grants,list) or len(grants)!=1:
             raise DomainError('invalid','Native restore has no exact retained constructor grant')
         for grant in grants:
-            actual=connection.execute('SELECT * FROM capabilities WHERE capability_id=?',(grant[0],)).fetchone()
+            cap_id = grant[0]
+            if cap_cache is not None and cap_id in cap_cache:
+                actual = cap_cache[cap_id]
+            else:
+                actual = connection.execute('SELECT * FROM capabilities WHERE capability_id=?', (cap_id,)).fetchone()
+                if cap_cache is not None:
+                    cap_cache[cap_id] = actual
             expected=list(grant)
             expected[6]=1
             if actual is None or list(actual)!=expected:
@@ -515,26 +703,83 @@ def _restore_record(connection,restore_id,plan_id,attempt_id,visited=None):
     return record
 
 
-def restored_proof(connection, plan_id, attempt_id):
-    row=attempts._attempt_row(connection,plan_id,attempt_id)
-    saved=connection.execute('SELECT a.restore_id,r.host_id,r.payload FROM restore_attempt_origins a JOIN restore_origins r USING(restore_id) WHERE a.plan_id=? AND a.attempt_id=? AND r.new_epoch=(SELECT epoch FROM installation)',(plan_id,attempt_id)).fetchall()
+def _restored_proof_inner(
+    connection, plan_id, attempt_id, *,
+    validated_origins=None, producers_cache=None, cap_cache=None,
+    get_registry=None, scanner=None, owned=resources._UNSET,
+    plan=None, origin_link_cache=None, caps_count=None, complete_row=None,
+    current_saved=None, saved_by_rid=None, restore_events_by_seq=None,
+    holds_by_id=None, holds_by_plan_source=None, get_resolve_attachments=None,
+    host_id=None,
+):
+    if complete_row is None:
+        complete_tuple = connection.execute('SELECT * FROM attempts WHERE plan_id=? AND attempt_id=?', (plan_id, attempt_id)).fetchone()
+    else:
+        complete_tuple = complete_row
+    row = None if complete_tuple is None else (complete_tuple[1:8] + (complete_tuple[9],))
+    if current_saved is None:
+        saved=connection.execute('SELECT a.restore_id,r.host_id FROM restore_attempt_origins a JOIN restore_origins r USING(restore_id) WHERE a.plan_id=? AND a.attempt_id=? AND r.new_epoch=(SELECT epoch FROM installation)',(plan_id,attempt_id)).fetchall()
+    else:
+        saved=current_saved
     if row is None or len(saved)!=1:
         raise DomainError('invalid','Restored attempt lacks a unique current producer')
-    record=_restore_record(connection,saved[0][0],plan_id,attempt_id)
-    origin=attempts._object(saved[0][2],'restore origin')
-    generation=connection.execute('SELECT generation FROM plans WHERE plan_id=?',(plan_id,)).fetchone()[0]
-    if saved[0][1]!=connection.execute('SELECT host_id FROM installation').fetchone()[0] or origin['generations'][plan_id][1]!=generation:
+    head_restore_id = saved[0][0]
+    if validated_origins is None:
+        validated_origins = {}
+    if producers_cache is None:
+        producers_cache = []
+    # Validate the entire restore_origins chain ONCE up front in O(D), instead of O(D^2) inside _restore_record.
+    _validate_restore_origin_chain(connection, head_restore_id, validated_origins, producers_cache)
+    if saved_by_rid is None:
+        saved_by_rid = {}
+        for rid_key, payload_raw in connection.execute(
+                'SELECT restore_id, payload FROM restore_attempt_origins WHERE plan_id=? AND attempt_id=?',
+                (plan_id, attempt_id)):
+            saved_by_rid.setdefault(rid_key, []).append(payload_raw)
+    if cap_cache is None:
+        cap_cache = {}
+    imported_box: list = []
+    def check_imported():
+        if not imported_box:
+            imp_origin = None
+            if origin_link_cache is not None:
+                imp_origin = origin_link_cache.get(plan_id)
+                if imp_origin is None:
+                    imp_origin = origin_link(connection, plan_id)
+                    origin_link_cache[plan_id] = imp_origin
+            imported_box.append(_imported_proof(
+                connection, plan_id, attempt_id,
+                plan=plan, origin=imp_origin, caps_count=caps_count,
+                get_registry=get_registry, owned=owned, attempt_row=row,
+                holds_by_plan_source=holds_by_plan_source,
+                get_resolve_attachments=get_resolve_attachments,
+            ))
+        return imported_box[0]
+    record=_restore_record(
+        connection, head_restore_id, plan_id, attempt_id,
+        validated_origins=validated_origins, producers_cache=producers_cache,
+        saved_by_rid=saved_by_rid, cap_cache=cap_cache, restore_events_by_seq=restore_events_by_seq,
+        get_registry=get_registry, scanner=scanner, owned=owned, imported_checker=check_imported,
+        get_resolve_attachments=get_resolve_attachments,
+    )
+    origin=validated_origins[head_restore_id][0]
+    generation=(plan.generation if plan is not None else
+                connection.execute('SELECT generation FROM plans WHERE plan_id=?',(plan_id,)).fetchone()[0])
+    if host_id is None:
+        host_id=connection.execute('SELECT host_id FROM installation').fetchone()[0]
+    if saved[0][1]!=host_id or origin['generations'][plan_id][1]!=generation:
         raise DomainError('invalid','Restore producer is not current authority')
     data=attempts._object(row[7],'restored attempt')
     if record.get('kind') not in ('native','imported') or not isinstance(record.get('source'),dict):
         raise DomainError('invalid','Restored attempt producer is malformed')
     holds=[record['hold'],*record['source']['owned_holds']]
-    complete=list(connection.execute('SELECT * FROM attempts WHERE plan_id=? AND attempt_id=?',(plan_id,attempt_id)).fetchone())
+    complete=list(complete_tuple)
     baseline=record['restored_row']
     if complete[:4]!=baseline[:4] or complete[6:9]!=baseline[6:9]:
         raise DomainError('invalid','Restored attempt full identity has changed')
+    imported_proof_val = None
     if record['kind']=='imported':
-        _imported_proof(connection,plan_id,attempt_id)
+        imported_proof_val = check_imported()
     else:
         expected=attempts._object(baseline[9],'restored source payload')
         terminal=row[3] in ('released','rejected')
@@ -543,11 +788,17 @@ def restored_proof(connection, plan_id, attempt_id):
         immutable_expected={key:value for key,value in expected.items() if key!=resources._USE_NAMESPACE}
         if actual!=immutable_expected or complete[4] not in ('stale','released','rejected') or complete[5]!=baseline[5]+int(terminal):
             raise DomainError('invalid','Restored payload or lifecycle differs from the immutable source')
-        namespace,_=resources.execution_uses(connection,plan_id,attempt_id)
+        namespace,_=resources.execution_uses(
+            connection, plan_id, attempt_id, get_registry=get_registry,
+            scanner=scanner, attempt_row=(row[1], row[2], row[5], row[7]), owned=owned,
+        )
         source_namespace=expected.get(resources._USE_NAMESPACE)
         if source_namespace is not None and _immutable_namespace(namespace)!=_immutable_namespace(source_namespace):
             raise DomainError('invalid','Restored role membership differs from its frozen source namespace')
-        actual_uses=[list(item) for item in connection.execute('SELECT rowid,* FROM resource_uses WHERE plan_id=? AND attempt_id=? ORDER BY rowid',(plan_id,attempt_id))]
+        if owned is not resources._UNSET:
+            actual_uses=[[item[8], *item[:8]] for item in owned.values()]
+        else:
+            actual_uses=[list(item) for item in connection.execute('SELECT rowid,* FROM resource_uses WHERE plan_id=? AND attempt_id=? ORDER BY rowid',(plan_id,attempt_id))]
         source_uses=record['source']['uses']
         if (len(actual_uses)!=len(source_uses) or any(actual[:7]!=source[:7] or actual[8:]!=source[8:] for actual,source in zip(actual_uses,source_uses))):
             raise DomainError('invalid','Restored physical cohort differs from its retained source')
@@ -571,17 +822,65 @@ def restored_proof(connection, plan_id, attempt_id):
         if (not valid or
                 data.get('cancelled_from')!='stale' or not attempts._nonblank(data.get('cancelled_at'))):
             raise DomainError('invalid','Terminal restore state has no exact published ownership decision')
-    for identity,raw in holds:
-        found=connection.execute('SELECT reason,active FROM holds WHERE plan_id=? AND hold_id=?',(plan_id,identity)).fetchone()
-        if found is None or found[0]!=raw or found[1] != int(row[3]=='stale'):
+    expected_active = int(row[3]=='stale')
+    if holds_by_id is not None:
+        for identity,raw in holds:
+            found = holds_by_id.get(identity) if isinstance(identity, str) else None
+            if found is None or found[0]!=plan_id or found[1]!=raw or found[2]!=expected_active:
+                raise DomainError('invalid','Restore source-owned hold is missing or contradictory')
+    elif len(holds) > 1:
+        if any(not isinstance(identity, str) for identity, _ in holds):
             raise DomainError('invalid','Restore source-owned hold is missing or contradictory')
-    return row,data,record,holds,record['kind']
+        found_map = {
+            hid: (reason, active)
+            for hid, reason, active in connection.execute(
+                'SELECT hold_id, reason, active FROM holds WHERE plan_id=? '
+                'AND hold_id IN (SELECT value FROM json_each(?))',
+                (plan_id, json.dumps([identity for identity, _ in holds])),
+            )
+        }
+        for identity,raw in holds:
+            found=found_map.get(identity)
+            if found is None or found[0]!=raw or found[1]!=expected_active:
+                raise DomainError('invalid','Restore source-owned hold is missing or contradictory')
+    else:
+        for identity,raw in holds:
+            if not isinstance(identity, str):
+                raise DomainError('invalid','Restore source-owned hold is missing or contradictory')
+            found=connection.execute('SELECT reason,active FROM holds WHERE hold_id=? AND plan_id=?',(identity,plan_id)).fetchone()
+            if found is None or found[0]!=raw or found[1]!=expected_active:
+                raise DomainError('invalid','Restore source-owned hold is missing or contradictory')
+    return row, data, record, holds, record['kind'], imported_proof_val
 
 
-def clear_restored_stale(connection,plan_id,attempt_id):
-    _,_,record,holds,kind=restored_proof(connection,plan_id,attempt_id)
+def restored_proof(
+    connection, plan_id, attempt_id, *,
+    validated_origins=None, producers_cache=None, cap_cache=None,
+    get_registry=None, scanner=None, owned=resources._UNSET,
+    plan=None, origin_link_cache=None, caps_count=None, complete_row=None,
+    current_saved=None, saved_by_rid=None, restore_events_by_seq=None,
+    holds_by_id=None, holds_by_plan_source=None, get_resolve_attachments=None,
+    host_id=None,
+):
+    row, data, record, holds, kind, _ = _restored_proof_inner(
+        connection, plan_id, attempt_id,
+        validated_origins=validated_origins, producers_cache=producers_cache, cap_cache=cap_cache,
+        get_registry=get_registry, scanner=scanner, owned=owned,
+        plan=plan, origin_link_cache=origin_link_cache, caps_count=caps_count, complete_row=complete_row,
+        current_saved=current_saved, saved_by_rid=saved_by_rid, restore_events_by_seq=restore_events_by_seq,
+        holds_by_id=holds_by_id, holds_by_plan_source=holds_by_plan_source,
+        get_resolve_attachments=get_resolve_attachments, host_id=host_id,
+    )
+    return row, data, record, holds, kind
+
+
+def clear_restored_stale(connection, plan_id, attempt_id, *, proof=None, imported_proof=None):
+    if proof is None:
+        _, _, record, holds, kind, imported_proof = _restored_proof_inner(connection, plan_id, attempt_id)
+    else:
+        _, _, record, holds, kind = proof
     if kind=='imported':
-        clear_imported_stale(connection,plan_id,attempt_id)
+        clear_imported_stale(connection, plan_id, attempt_id, proof=imported_proof)
     else:
         for identity,raw in holds:
             connection.execute('UPDATE holds SET active=0 WHERE plan_id=? AND hold_id=? AND reason=?',(plan_id,identity,raw))
@@ -690,11 +989,13 @@ def _attach_context(connection: sqlite3.Connection, plan, command: Command) -> M
         raise DomainError("invalid", "Context attachment requires attached_context without replacement fields")
     row, data = _target(connection, plan, command)
     try:
-        if has_restored_origin(connection,plan.plan_id,command.attempt_id):
-            _,_,_,_,kind=restored_proof(connection,plan.plan_id,command.attempt_id)
-            if kind!='imported':
-                raise DomainError('unsupported','This restored native source had a known constructor context')
-        _, _, import_origin, (_, identity_id) = _imported_proof(connection, plan.plan_id, command.attempt_id)
+        if has_restored_origin(connection, plan.plan_id, command.attempt_id):
+            _, _, _, _, kind, imp_proof = _restored_proof_inner(connection, plan.plan_id, command.attempt_id)
+            if kind != 'imported':
+                raise DomainError('unsupported', 'This restored native source had a known constructor context')
+            _, _, import_origin, (_, identity_id) = imp_proof
+        else:
+            _, _, import_origin, (_, identity_id) = _imported_proof(connection, plan.plan_id, command.attempt_id)
     except (DomainError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise DomainError("unsupported", "Tokenless and restored origins require their producer recovery contract") from None
     if row[3] != "stale":
@@ -815,9 +1116,12 @@ def _resolve_logical(connection, plan, command):
     if resolution == "reject" and payload["next_step_state"] != "blocked":
         raise DomainError("invalid", "Rejection leaves its logical step blocked")
     restored=has_restored_origin(connection,plan.plan_id,command.attempt_id)
-    imported = False if restored else is_imported_attempt(connection, plan.plan_id, command.attempt_id)
+    restored_proof_pair = None
+    imported_proof_val = None
     if restored:
-        row,data,record,_,kind=restored_proof(connection,plan.plan_id,command.attempt_id)
+        row, data, record, holds, kind, imp_proof = _restored_proof_inner(connection, plan.plan_id, command.attempt_id)
+        restored_proof_pair = ((row, data, record, holds, kind), imp_proof)
+        imported = False
         _target(connection,plan,command)
         if row[3]!='stale':
             raise DomainError('stale','Restored recovery requires stale ownership')
@@ -825,22 +1129,28 @@ def _resolve_logical(connection, plan, command):
             raise DomainError('held','Unknown restored identity must be attached first')
         step=next(node for node in plan.steps if node.step_id==row[1])
         marker=dict(restore_id=record['transition']['restore_id'],hold_id=record['hold'][0])
-    elif imported:
-        row, data = _target(connection, plan, command)
-        if row[3] != "stale":
-            raise DomainError("stale", "Recovery requires ownership recorded stale")
-        if data.get("context") is None:
-            raise DomainError("held", "Unknown context imported attempt must be attached before resolution")
-        step = next((node for node in plan.steps if node.step_id == row[1]), None)
-        if step is None:
-            raise DomainError("not_found", "The step does not exist in this plan")
-        marker = data.get("import_source", {})
     else:
-        row, data, step, marker = swept_target(connection, plan, command)
+        imported_proof_val = _try_imported_proof(connection, plan.plan_id, command.attempt_id)
+        imported = imported_proof_val is not None
+        if imported:
+            row, data = _target(connection, plan, command)
+            if row[3] != "stale":
+                raise DomainError("stale", "Recovery requires ownership recorded stale")
+            if data.get("context") is None:
+                raise DomainError("held", "Unknown context imported attempt must be attached before resolution")
+            step = next((node for node in plan.steps if node.step_id == row[1]), None)
+            if step is None:
+                raise DomainError("not_found", "The step does not exist in this plan")
+            marker = data.get("import_source", {})
+        else:
+            row, data, step, marker = swept_target(connection, plan, command)
     release_targets = _original_stops(connection, plan, row, payload["stopped_resource_ids"])
     for use_id, rid in release_targets:
         reviews.release_resource_use(connection, _internal_command(connection, command, "release_resource_use", {
             "use_id": use_id, "resource_ids": (rid,), "stopped": True, "reason": payload["reason"]}, row=row))
+    if release_targets:
+        restored_proof_pair = None
+        imported_proof_val = None
     current = plans._load_plan(connection, plan.plan_id) if release_targets else plan
     previous = plans._snapshot_proposal(current)
     if payload["next_step_state"] == "retired":
@@ -854,7 +1164,11 @@ def _resolve_logical(connection, plan, command):
         else:
             previous = plans._commit_projection(connection, plan.plan_id, previous)
     else:
-        attempts.cancel_attempt(connection, plan.plan_id, row[0], payload["reason"])
+        attempts.cancel_attempt(
+            connection, plan.plan_id, row[0], payload["reason"],
+            restored_proof_value=restored_proof_pair,
+            imported_proof_value=imported_proof_val,
+        )
         previous = plans._commit_projection(connection, plan.plan_id, previous)
         if resolution == "reject":
             connection.execute("UPDATE attempts SET state='rejected' WHERE plan_id=? AND attempt_id=?", (plan.plan_id, row[0]))
@@ -866,7 +1180,10 @@ def _resolve_logical(connection, plan, command):
     if restored:
         pass  # cancel_attempt already discharged its exact positive restore holds.
     elif imported:
-        clear_imported_stale(connection, plan.plan_id, row[0])
+        if imported_proof_val is not None:
+            clear_imported_stale(connection, plan.plan_id, row[0], proof=imported_proof_val)
+        else:
+            clear_imported_stale(connection, plan.plan_id, row[0])
     elif marker and "hold_id" in marker:
         checkpoints._clear_holds(connection, [marker["hold_id"]])
     assignment, assignment_event = None, None

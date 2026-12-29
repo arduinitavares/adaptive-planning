@@ -256,10 +256,15 @@ def _material_correction_classified(connection, plan_id, sequence) -> bool:
                 or any(not attempts._nonblank(sid) for sid in residual)
                 or len(set(residual)) != len(residual)):
             return False
-        holds = _source_holds(connection, plan_id, "reassessment", source)
-        return (len(holds) == len(residual)
-                and all(len(_source_holds(connection, plan_id, "reassessment", source, sid)) == 1
-                        for sid in residual))
+        counts: dict[str | None, int] = {}
+        total = 0
+        for hold_id, hold_raw in connection.execute(
+                "SELECT hold_id,reason FROM holds WHERE plan_id=? AND active=1 ORDER BY rowid", (plan_id,)):
+            hold = plans._hold_view(hold_id, hold_raw)
+            if hold.kind == "reassessment" and hold.source_id == source:
+                total += 1
+                counts[hold.step_id] = counts.get(hold.step_id, 0) + 1
+        return total == len(residual) and all(counts.get(sid) == 1 for sid in residual)
     return False
 
 
@@ -572,16 +577,28 @@ def invalidation_review_satisfied(connection: sqlite3.Connection, plan_id: PlanI
     if after_sequence is not None and (type(after_sequence) is not int or after_sequence < 1):
         return False
     reviews = {}
+    artifact_ok: dict[str, bool] = {}
     for identity, reviewer, verdict, raw_artifact, raw_evidence in connection.execute(
             "SELECT review_id,reviewer,verdict,artifact,evidence FROM reviews "
             "WHERE plan_id=? AND step_id=? AND attempt_id=?", (plan_id, step_id, attempt_id)):
-        try:
-            supplied = attempts._artifact(json.loads(raw_artifact))
-            evidence = json.loads(raw_evidence)
-        except (ValueError, TypeError, DomainError):
+        if verdict not in ("passed", "failed") or not attempts._nonblank(reviewer):
             continue
-        if supplied == artifact and verdict in ("passed", "failed") and attempts._nonblank(reviewer):
-            reviews[identity] = (verdict, reviewer, evidence)
+        ok = artifact_ok.get(raw_artifact)
+        if ok is None:
+            try:
+                ok = attempts._artifact(json.loads(raw_artifact)) == artifact
+            except (ValueError, TypeError, DomainError):
+                ok = False
+            artifact_ok[raw_artifact] = ok
+        if not ok:
+            continue
+        try:
+            evidence = json.loads(raw_evidence)
+        except (ValueError, TypeError):
+            continue
+        reviews[identity] = (verdict, reviewer, evidence)
+    if not reviews:
+        return False
     links = dict(step_id=step_id, attempt_id=attempt_id, result_version=data.get("result_version"),
                  artifact=artifact, definition=definition)
     seen, latest = set(), None

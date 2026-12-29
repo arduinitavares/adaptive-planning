@@ -1,21 +1,64 @@
 """Read-only links from optional measurements to the canonical service."""
 from __future__ import annotations
 
+from collections import defaultdict
+from contextlib import nullcontext
 import json
 import logging
 import sqlite3
-from itertools import islice
+import threading
 
 from adaptive_planning import measurements
 from adaptive_planning.ownership import hash_token, _require_attempt_capability
 from adaptive_planning.types import DomainError
 
+_LEDGER_INIT_LOCK = threading.Lock()
+_DROPS_LOCK = threading.Lock()
+
+
+def _measurement_op(service):
+    store = getattr(service, "_store", None)
+    op = getattr(store, "measurement_operation", None)
+    return op() if op is not None else nullcontext()
+
+
+def _register_on_store(store, led) -> None:
+    register = getattr(store, "register_measurement_ledger", None)
+    if register is not None:
+        register(led)
+        return
+    ledgers = getattr(store, "_measurement_ledgers", None)
+    if ledgers is None:
+        return
+    lock = getattr(store, "_lock", None)
+    if lock is not None:
+        with lock:
+            ledgers.append(led)
+    else:
+        ledgers.append(led)
+
 
 def ledger(service):
-    if getattr(service, "_measurement_ledger", None) is None:
-        service._measurement_ledger = measurements.Ledger(service._store.path.parent / "measurements.sqlite")
-        service._measurement_version = measurements.fingerprint()
-    return service._measurement_ledger
+    existing = getattr(service, "_measurement_ledger", None)
+    if existing is not None:
+        return existing
+    with _measurement_op(service):
+        with _LEDGER_INIT_LOCK:
+            existing = getattr(service, "_measurement_ledger", None)
+            if existing is not None:
+                return existing
+            version = measurements.fingerprint()
+            led = measurements.Ledger(service._store.path.parent / "measurements.sqlite")
+            try:
+                _register_on_store(service._store, led)
+            except BaseException:
+                led.close(permanent=True)
+                raise
+            # Set version BEFORE publishing ledger so concurrent threads never observe
+            # _measurement_ledger without _measurement_version.
+            service._measurement_version = version
+            service._measurement_ledger = led
+            return led
 
 
 def record(service, observation, orchestrator_token=None, attempt_token=None):
@@ -73,8 +116,9 @@ def record(service, observation, orchestrator_token=None, attempt_token=None):
 
     provenance = service._run_read(authorize)
     try:
-        store = ledger(service)
-        return store.record(observation, provenance, service._clock().isoformat(), service._measurement_version)
+        with _measurement_op(service):
+            store = ledger(service)
+            return store.record(observation, provenance, service._clock().isoformat(), service._measurement_version)
     except sqlite3.OperationalError:
         raise DomainError("busy", "Measurement ledger unavailable") from None
 
@@ -87,50 +131,143 @@ def read(service, plan_id=None, after=0, limit=100):
     def canonical(db):
         epoch = db.execute("SELECT epoch FROM installation WHERE id=1").fetchone()[0]
         sql = "SELECT plan_id,title,status,created_at FROM plans"
-        rows = db.execute(sql + (" WHERE plan_id=?" if plan_id else "") + " ORDER BY plan_id LIMIT 101", (plan_id,) if plan_id else ()).fetchall()
+        rows = db.execute(
+            sql + (" WHERE plan_id=?" if plan_id else "") + " ORDER BY plan_id LIMIT 101",
+            (plan_id,) if plan_id else (),
+        ).fetchall()
         if plan_id and not rows:
             raise DomainError("not_found", "Plan not found")
         if len(rows) > 100:
             raise DomainError("limit_exceeded", "Select one plan for the report")
+
+        # Fail fast on MAX_ROWS BEFORE running heavy canonical step/lifecycle projection.
+        try:
+            store = ledger(service)
+            store.check_limit(epoch, plan_id)
+        except sqlite3.OperationalError:
+            raise DomainError("busy", "Measurement ledger unavailable") from None
+
+        if not rows:
+            return epoch, [], db.execute("SELECT COALESCE(max(sequence),0) FROM events").fetchone()[0]
+
+        plan_ids = [r[0] for r in rows]
+        in_plans = ",".join("?" * len(plan_ids))
+
+        steps_by_plan: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        complete_step_raw: dict[tuple[str, str], str] = {}
+        for pid, sid, state, raw in db.execute(
+            "SELECT plan_id,step_id,state,CASE WHEN state='complete' THEN payload ELSE NULL END "
+            f"FROM steps WHERE plan_id IN ({in_plans}) ORDER BY plan_id, step_id",
+            plan_ids,
+        ):
+            steps_by_plan[pid].append((sid, state))
+            if raw is not None:
+                complete_step_raw[(pid, sid)] = raw
+
+        rv_created: dict[tuple[str, str], str] = {}
+        rv_meta: dict[tuple[str, str, str], tuple[str, str, str, str | None]] = {}
+        for pid, rv, sid, kind, ident, summ, dig, created in db.execute(
+            f"SELECT plan_id,result_version,step_id,artifact_kind,identity,summary,digest,created_at "
+            f"FROM result_versions WHERE plan_id IN ({in_plans})",
+            plan_ids,
+        ):
+            rv_created[(pid, rv)] = created
+            rv_meta[(pid, sid, rv)] = (kind, ident, summ, dig)
+
+        from adaptive_planning.measurement_lifecycle import _LIVE_STATES, _span, derive_batch
+
+        latest_attempt: dict[tuple[str, str], tuple[str, str | None]] = {}
+        attempt_count: dict[str, int] = defaultdict(int)
+        closed_by_plan: dict[str, list[float]] = defaultdict(list)
+        live_steps: set[tuple[str, str]] = set()
+        accepted_attempt_raw: dict[tuple[str, str], list[tuple[str, str, str, str]]] = defaultdict(list)
+
+        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in db.execute(
+            f"SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
+            f"FROM attempts WHERE plan_id IN ({in_plans}) ORDER BY plan_id, rowid",
+            plan_ids,
+        ):
+            data = json.loads(raw)
+            rv = data.get("result_version") if isinstance(data, dict) else None
+            latest_attempt[(pid, sid)] = (aid, rv)
+            attempt_count[pid] += 1
+            rv_key = (pid, rv) if isinstance(rv, str) and rv else None
+            end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
+            seconds = _span(start, end_ts)
+            if seconds is not None:
+                closed_by_plan[pid].append(seconds)
+            if state in _LIVE_STATES:
+                live_steps.add((pid, sid))
+            elif state == "accepted":
+                accepted_attempt_raw[(pid, sid)].append((aid, assignee, def_ver, raw))
+
         cases = []
         for pid, title, status, created_at in rows:
             steps = []
-            for sid, state in db.execute("SELECT step_id,state FROM steps WHERE plan_id=? ORDER BY step_id", (pid,)):
-                current = db.execute("SELECT attempt_id,payload FROM attempts WHERE plan_id=? AND step_id=? ORDER BY rowid DESC LIMIT 1", (pid, sid)).fetchone()
-                data = json.loads(current[1]) if current else {}
-                version = data.get("result_version")
-                result = db.execute("SELECT created_at FROM result_versions WHERE plan_id=? AND result_version=?", (pid, version)).fetchone() if version else None
-                steps.append({"step_id": sid, "state": state, "attempt_id": current[0] if current else None,
-                              "result_version": version, "accepted_at": result[0] if result else None})
-            case = {"plan_id": pid, "title": title, "status": status, "created_at": created_at, "steps": steps}
-            from adaptive_planning.measurement_lifecycle import derive
-            case["lifecycle"] = derive(db, case)
-            cases.append(case)
+            for sid, state in steps_by_plan.get(pid, ()):
+                current = latest_attempt.get((pid, sid))
+                version = current[1] if current else None
+                accepted_at = rv_created.get((pid, version)) if isinstance(version, str) and version else None
+                steps.append({
+                    "step_id": sid, "state": state, "attempt_id": current[0] if current else None,
+                    "result_version": version, "accepted_at": accepted_at,
+                })
+            cases.append({"plan_id": pid, "title": title, "status": status, "created_at": created_at, "steps": steps})
+
+        lifecycles = derive_batch(
+            db, cases,
+            preloaded={
+                "complete_step_raw": complete_step_raw,
+                "attempt_count": attempt_count,
+                "closed_by_plan": closed_by_plan,
+                "live_steps": live_steps,
+                "accepted_attempt_raw": accepted_attempt_raw,
+                "rv_meta": rv_meta,
+            },
+        )
+        for case in cases:
+            case["lifecycle"] = lifecycles[case["plan_id"]]
+
         return epoch, cases, db.execute("SELECT COALESCE(max(sequence),0) FROM events").fetchone()[0]
 
     epoch, cases, sequence = service._run_read(canonical)
     try:
-        store = ledger(service)
-        rows = store.rows(epoch, plan_id)
-        result = measurements.report(cases, rows, service._measurement_version)
+        with _measurement_op(service):
+            store = ledger(service)
+            result, page_rows, next_after, mcp_calls = store.aggregate_report(
+                epoch, cases, service._measurement_version, plan_id=plan_id, after=after, limit=limit
+            )
         for case, item in zip(cases, result["plans"]):
             item["lifecycle"] = case["lifecycle"]
         from adaptive_planning.measurement_contract import contract
         result["receipt_contract"] = contract()
-        page = list(islice((r for r in rows if r["sequence"] > after), limit + 1))
-        result.update(epoch=epoch, canonical_store_sequence=sequence, observations=page[:limit],
-                      next_after=page[limit - 1]["sequence"] if len(page) > limit else None,
-                      mcp_calls=store.calls(), collection_health={"dropped_call_traces_since_process_start": getattr(service, "_measurement_drops", 0),
-                          "lifecycle_source": "canonical_committed_records", "client_receipts": "instruction_driven; native usage availability varies"})
+        result.update(
+            epoch=epoch,
+            canonical_store_sequence=sequence,
+            observations=page_rows,
+            next_after=next_after,
+            mcp_calls=mcp_calls,
+            collection_health={
+                "dropped_call_traces_since_process_start": getattr(service, "_measurement_drops", 0),
+                "lifecycle_source": "canonical_committed_records",
+                "client_receipts": "instruction_driven; native usage availability varies",
+            },
+        )
         return result
     except sqlite3.OperationalError:
         raise DomainError("busy", "Measurement ledger unavailable") from None
 
 
+def record_drop(service) -> None:
+    with _DROPS_LOCK:
+        service._measurement_drops = getattr(service, "_measurement_drops", 0) + 1
+    logging.getLogger(__name__).warning("MCP measurement trace could not be retained")
+
+
 def trace(service, tool, duration_ms, outcome):
     try:
-        store = ledger(service)
-        store.call(tool, duration_ms, outcome, service._measurement_version["code"])
+        with _measurement_op(service):
+            store = ledger(service)
+            store.call(tool, duration_ms, outcome, service._measurement_version["code"])
     except Exception:
-        service._measurement_drops = getattr(service, "_measurement_drops", 0) + 1
-        logging.getLogger(__name__).warning("MCP measurement trace could not be retained")
+        record_drop(service)

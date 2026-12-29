@@ -1,6 +1,7 @@
 """Immutable artifact observations and transaction-local writable verification dispatch."""
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import json
 import sqlite3
@@ -99,38 +100,90 @@ def _submitted_row(connection, plan, step_id):
     return row, data, step
 
 
-def _accepted_cycle(connection, plan, step_id, attempt_id, definition, result_version, *, boundary=None):
-    applicable, open_ids = [], []
-    for sequence, raw in connection.execute(
-            "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='invalidate_result' ORDER BY sequence", (plan.plan_id,)):
-        if boundary is not None and sequence > boundary:
-            continue
-        data = attempts._object(raw, "invalidation history")
-        producer = data.get("producer_step_id", data.get("step_id"))
-        affected = data.get("affected_steps")
-        if producer == step_id:
-            relevant = data.get("result_version") == result_version
-        else:
-            relevant = isinstance(affected, list) and step_id in affected
-        if not relevant:
-            continue
-        identity = data.get("invalidation_id")
-        linked_sequence, _, linked = checkpoints._linked_invalidation(connection, plan, identity)
-        if linked_sequence != sequence:
-            raise DomainError("invalid", "Applicable invalidation history is ambiguous")
-        if producer != step_id:
-            definitions = linked.get("affected_definitions")
-            if (not isinstance(definitions, dict) or definitions.get(step_id) != definition
-                    or not checkpoints._invalid_path(definitions, step_id, producer)):
-                raise DomainError("invalid", "Consumer invalidation contradicts its frozen accepted scope")
-        applicable.append({"sequence": sequence, "invalidation_id": identity, "producer_step_id": producer,
-                           "result_version": linked["result_version"], "affected_step_id": step_id,
-                           "affected_definition": definition})
-        holds = checkpoints._source_holds(connection, plan.plan_id, "invalidation", identity,
-                                          ... if producer == step_id else step_id)
-        if holds:
-            open_ids.append(identity)
-    if not applicable or (boundary is not None and applicable[-1]["sequence"] != boundary):
+def _accepted_cycle(connection, plan, step_id, attempt_id, definition, result_version, *, boundary=None,
+                    accepted_cache=None):
+    history_cache = {} if accepted_cache is None else dict(accepted_cache)
+    id_counts: dict[str, int] = {}
+    applicable: list[dict] = []
+    applicable_ids: set[str] = set()
+    open_inv_holds: dict[str, set[str | None]] | None = None
+    open_ids: list[str] = []
+
+    # Stream invalidation events one row at a time so unrelated or post-boundary payloads are never retained,
+    # while still enforcing same-plan uniqueness and valid-object JSON across the full invalidation history.
+    with contextlib.closing(connection.execute(
+        "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='invalidate_result' ORDER BY sequence",
+        (plan.plan_id,),
+    )) as cursor:
+        for sequence, raw in cursor:
+            if boundary is not None and sequence > boundary:
+                if not applicable:
+                    break
+                data = attempts._object(raw, "invalidation history")
+                iid = data.get("invalidation_id")
+                if isinstance(iid, str) and iid in applicable_ids:
+                    id_counts[iid] = id_counts.get(iid, 0) + 1
+                del raw, data
+                continue
+            data = attempts._object(raw, "invalidation history")
+            del raw
+            iid = data.get("invalidation_id")
+            if isinstance(iid, str):
+                id_counts[iid] = id_counts.get(iid, 0) + 1
+            producer = data.get("producer_step_id", data.get("step_id"))
+            affected = data.get("affected_steps")
+            if producer == step_id:
+                relevant = data.get("result_version") == result_version
+            else:
+                relevant = isinstance(affected, list) and step_id in affected
+            if not relevant:
+                del data
+                continue
+            if not isinstance(iid, str) or id_counts.get(iid, 0) != 1:
+                raise DomainError("invalid", "The invalidation has no unique same-plan audit record")
+            linked_producer = producer
+            linked_version, linked_affected = data.get("result_version"), affected
+            if (not attempts._nonblank(linked_producer) or not attempts._nonblank(linked_version)
+                    or not isinstance(linked_affected, list) or linked_producer not in linked_affected
+                    or any(not attempts._nonblank(sid) for sid in linked_affected)
+                    or len(set(linked_affected)) != len(linked_affected)):
+                raise DomainError("invalid", "The invalidation has malformed producer or affected scope")
+            cache_key = (linked_producer, linked_version)
+            hist = history_cache.get(cache_key)
+            if hist is None:
+                hist = attempts._accepted_history(connection, plan, linked_producer, linked_version)
+                history_cache[cache_key] = hist
+            hist_artifact, hist_attempt_id, hist_definition, _ = hist
+            if not attempts._audit_links(data, step_id=linked_producer, attempt_id=hist_attempt_id,
+                                         result_version=linked_version, artifact=hist_artifact, definition=hist_definition):
+                raise DomainError("invalid", "The invalidation contradicts its exact accepted historical output")
+            if producer != step_id:
+                definitions = data.get("affected_definitions")
+                if (not isinstance(definitions, dict) or definitions.get(step_id) != definition
+                        or not checkpoints._invalid_path(definitions, step_id, producer)):
+                    raise DomainError("invalid", "Consumer invalidation contradicts its frozen accepted scope")
+            if open_inv_holds is None:
+                open_inv_holds = {}
+                for hold_id, raw_reason in connection.execute(
+                        "SELECT hold_id,reason FROM holds WHERE plan_id=? AND active=1 ORDER BY rowid", (plan.plan_id,)):
+                    hold = plans._hold_view(hold_id, raw_reason)
+                    if hold.kind == "invalidation":
+                        open_inv_holds.setdefault(hold.source_id, set()).add(hold.step_id)
+            applicable_ids.add(iid)
+            applicable.append({"sequence": sequence, "invalidation_id": iid, "producer_step_id": producer,
+                               "result_version": data["result_version"], "affected_step_id": step_id,
+                               "affected_definition": definition})
+            held_steps = open_inv_holds.get(iid)
+            if held_steps and (producer == step_id or step_id in held_steps):
+                open_ids.append(iid)
+            del data
+
+    if not applicable:
+        raise DomainError("invalid", "Accepted artifact has no exact applicable invalidation boundary")
+    for item in applicable:
+        if id_counts.get(item["invalidation_id"], 0) != 1:
+            raise DomainError("invalid", "The invalidation has no unique same-plan audit record")
+    if boundary is not None and applicable[-1]["sequence"] != boundary:
         raise DomainError("invalid", "Accepted artifact has no exact applicable invalidation boundary")
     cycle = {"kind": "accepted-invalidation", "plan_id": plan.plan_id, "step_id": step_id,
              "attempt_id": attempt_id, "definition_version": definition["definition_version"],
@@ -149,8 +202,10 @@ def _resolve_review_target(connection, plan, step_id, *, require_open=True):
     candidates = []
     for (version,) in connection.execute("SELECT result_version FROM result_versions WHERE plan_id=? AND step_id=?",
                                          (plan.plan_id, step_id)):
-        artifact, aid, definition, _ = attempts._accepted_history(connection, plan, step_id, version)
-        cycle, open_ids = _accepted_cycle(connection, plan, step_id, aid, definition, version)
+        hist = attempts._accepted_history(connection, plan, step_id, version)
+        artifact, aid, definition, _ = hist
+        cycle, open_ids = _accepted_cycle(connection, plan, step_id, aid, definition, version,
+                                          accepted_cache={(step_id, version): hist})
         if not require_open or open_ids:
             row = attempts._attempt_row(connection, plan.plan_id, aid)
             candidates.append(_Target(plan, row, attempts._object(row[7], "accepted review target"), step, artifact, cycle, version))
@@ -186,9 +241,11 @@ def _validate_review_cycle(connection, source, cycle, supplied_artifact, before_
         if set(cycle) != {"kind", *scoped, "result_version", "boundary", "invalidations"} or type(cycle["boundary"]) is not int:
             raise DomainError("invalid", "Verifier invalidation cycle is malformed")
         plan = plans._load_plan(connection, source["plan_id"])
-        accepted, aid, definition, _ = attempts._accepted_history(connection, plan, source["step_id"], cycle["result_version"])
+        hist = attempts._accepted_history(connection, plan, source["step_id"], cycle["result_version"])
+        accepted, aid, definition, _ = hist
         expected, _ = _accepted_cycle(connection, plan, source["step_id"], aid, definition,
-                                      cycle["result_version"], boundary=cycle["boundary"])
+                                      cycle["result_version"], boundary=cycle["boundary"],
+                                      accepted_cache={(source["step_id"], cycle["result_version"]): hist})
         if accepted != artifact or aid != source["attempt_id"] or definition != source["definition"] or cycle != expected:
             raise DomainError("invalid", "Verifier artifact contradicts accepted invalidation history")
         sequence = cycle["boundary"]
@@ -205,8 +262,9 @@ def _assert_target(command, target):
         raise DomainError("stale", "The supplied attempt assertions contradict the exact review target")
 
 
-def _group_reference(connection, target, anchor, reviewer):
-    namespace, _ = resources.execution_uses(connection, target.plan.plan_id, target.row[0])
+def _group_reference(connection, target, anchor, reviewer, *, namespace=None):
+    if namespace is None:
+        namespace, _ = resources.execution_uses(connection, target.plan.plan_id, target.row[0])
     group = namespace["groups"].get(anchor)
     if (group is None or group["verifier"] != reviewer or group["cycle"] != target.cycle
             or group["artifact"] != plans.to_jsonable(target.artifact) or group["definition"] != target.step.definition):
@@ -269,11 +327,30 @@ def _selected_review(connection: sqlite3.Connection, target: _Target) -> tuple[s
     """Return the original successful review pointer under the current verdict policy."""
     try:
         plan_id, step_id, attempt_id = target.plan.plan_id, target.step.step_id, target.row[0]
-        rows = {row[0]: row for row in connection.execute(
+        rows = {}
+        artifact_ok: dict[str, bool] = {}
+        for row in connection.execute(
             "SELECT review_id,reviewer,verdict,artifact,evidence,findings,verification_use_id FROM reviews "
-            "WHERE plan_id=? AND step_id=? AND attempt_id=?", (plan_id, step_id, attempt_id))}
+            "WHERE plan_id=? AND step_id=? AND attempt_id=?", (plan_id, step_id, attempt_id)):
+            if not attempts._nonblank(row[1]) or row[2] not in ("passed", "failed"):
+                continue
+            raw_artifact = row[3]
+            ok = artifact_ok.get(raw_artifact)
+            if ok is None:
+                try:
+                    ok = attempts._artifact(json.loads(raw_artifact)) == target.artifact
+                except (DomainError, ValueError, TypeError, KeyError, RecursionError):
+                    ok = False
+                artifact_ok[raw_artifact] = ok
+            if ok:
+                rows[row[0]] = row
+        if not rows:
+            return None
+        links = _links(target)
+        namespace = None
         latest, seen = None, set()
-        for sequence, raw in connection.execute("SELECT sequence,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
+        for sequence, raw in connection.execute(
+            "SELECT sequence,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
             event = attempts._object(raw, "review provenance")
             identity = event.get("review_id")
             if not isinstance(identity, str) or identity not in rows or identity in seen:
@@ -281,9 +358,7 @@ def _selected_review(connection: sqlite3.Connection, target: _Target) -> tuple[s
             seen.add(identity)
             row = rows[identity]
             try:
-                supplied = attempts._artifact(json.loads(row[3]))
-                if (supplied != target.artifact or not attempts._nonblank(row[1]) or row[2] not in ("passed", "failed")
-                        or event.get("cycle") != target.cycle or any(event.get(key) != val for key, val in _links(target).items())
+                if (event.get("cycle") != target.cycle or any(event.get(key) != val for key, val in links.items())
                         or not attempts._audit_links(event, step_id=step_id, attempt_id=attempt_id,
                                                      result_version=target.result_version, artifact=target.artifact,
                                                      definition=target.step.definition)
@@ -294,8 +369,9 @@ def _selected_review(connection: sqlite3.Connection, target: _Target) -> tuple[s
                         or ("verification_use_id" in event and event["verification_use_id"] != row[6])):
                     continue
                 if row[6] is not None:
-                    _group_reference(connection, target, row[6], row[1])
-                    namespace, _ = resources.execution_uses(connection, plan_id, attempt_id)
+                    if namespace is None:
+                        namespace, _ = resources.execution_uses(connection, plan_id, attempt_id)
+                    _group_reference(connection, target, row[6], row[1], namespace=namespace)
                     if namespace["groups"][row[6]]["creation"]["sequence"] >= sequence:
                         continue
                 latest = row, sequence
@@ -344,14 +420,15 @@ def reserve_verification(connection: sqlite3.Connection, command: Command) -> Mu
     checkpoints._text(verifier, "Verifier label")
     if verifier == target.row[2]:
         raise DomainError("invalid", "Verifier and implementer must have distinct recorded labels")
-    execution = resources.canonical_context(connection, execution)
-    selected = resources.resolve_context(connection, execution)
+    registry = resources._Registry(connection)
+    execution = resources.canonical_context(connection, execution, registry=registry)
+    selected = resources.resolve_context(connection, execution, registry=registry)
     if not selected:
         raise DomainError("invalid", "Writable verification needs a registered resource set")
-    namespace, owned = resources.execution_uses(connection, plan.plan_id, target.row[0])
+    namespace, owned = resources.execution_uses(connection, plan.plan_id, target.row[0], registry=registry)
     originals = [item["use_id"] for item in namespace["implementation"]["members"]]
     source, reason = command.payload["handoff_from"], command.payload["stopped_reason"]
-    conflicts = set(resources.conflicting_uses(connection, selected, execution.repository_exclusive))
+    conflicts = set(resources.conflicting_uses(connection, selected, execution.repository_exclusive, registry=registry))
     source_ids = []
     if source is None:
         if reason is not None:
@@ -375,7 +452,7 @@ def reserve_verification(connection: sqlite3.Connection, command: Command) -> Mu
     revision, ts = plan.revision + 1, plans._timestamp(plan.updated_at)
     members = []
     for rid in selected:
-        scope = connection.execute("SELECT kind FROM resources WHERE resource_id=?", (rid,)).fetchone()[0]
+        scope = registry.rows[rid].kind
         use_id = str(uuid.uuid4())
         connection.execute("INSERT INTO resource_uses(use_id,resource_id,plan_id,attempt_id,scope,status,created_at) VALUES(?,?,?,?,?,'active',?)",
                            (use_id, rid, plan.plan_id, target.row[0], scope, ts))
@@ -405,16 +482,18 @@ def reserve_verification(connection: sqlite3.Connection, command: Command) -> Mu
     return MutationReceipt({"use_id": anchor, "attempt_id": target.row[0], "resource_ids": list(selected)}, view.metadata, view.metadata, False, None)
 
 
-def _implementation_release_ids(connection, namespace, owned, canonical_ids):
+def _implementation_release_ids(connection, namespace, owned, canonical_ids, *, registry=None):
     """Validate stopped original rows without publishing or stopping another actor."""
+    if registry is None:
+        registry = resources._Registry(connection)
     selected = [item["use_id"] for item in namespace["implementation"]["members"]
-                if resources.resolve_resource_id(connection, owned[item["use_id"]][1]) in canonical_ids]
-    if {resources.resolve_resource_id(connection, owned[uid][1]) for uid in selected} != canonical_ids:
+                if registry.resolve(owned[item["use_id"]][1]) in canonical_ids]
+    if {registry.resolve(owned[uid][1]) for uid in selected} != canonical_ids:
         raise DomainError("invalid", "Stopped resources must belong to the exact original implementation cohort")
     for uid in selected:
         row = owned[uid]
-        identity = resources.resolve_resource_id(connection, row[1])
-        conflicts = set(resources.conflicting_uses(connection, (identity,), row[5] == "repository"))
+        identity = registry.resolve(row[1])
+        conflicts = set(resources.conflicting_uses(connection, (identity,), row[5] == "repository", registry=registry))
         if any(uid in group["source_use_ids"] and any(item["use_id"] in conflicts for item in group["members"])
                for group in namespace["groups"].values()):
             raise DomainError("resource_conflict", "Linked verifier obligations must be stopped and released before the parent guard")

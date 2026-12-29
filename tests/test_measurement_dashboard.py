@@ -229,6 +229,40 @@ class MeasurementRouteTests(unittest.TestCase):
         self.assertEqual(self.request('/measurements.css', method='POST')[0], 405)
         self.assertEqual(self.request('/measurements', method='HEAD')[0], 200)
 
+    def test_large_report_omits_redundant_inline_raw_dump_and_preserves_escaping(self):
+        from adaptive_planning.measurement_dashboard import _INLINE_RAW_LIMIT, render_measurements
+        data = example_report()
+        # Inflate report above _INLINE_RAW_LIMIT via plan titles/observations
+        data['plans'] = [
+            {**deepcopy(data['plans'][0]), 'plan_id': f'p-{i}', 'title': f'Plan {i} <script>bad({i})</script> ' + ('x' * 800)}
+            for i in range(90)
+        ]
+        data['cohort'] = {'total_plans': 90, 'operational_plans': 90, 'fixture_plans': 0, 'unknown_plans': 0}
+        page = render_measurements(data, cohort='operational')
+        self.assertIn('is omitted inline to keep this page responsive', page)
+        self.assertIn('/api/measurements', page)
+        self.assertNotIn('<script>bad(', page)
+        self.assertIn('&lt;script&gt;bad(0)&lt;/script&gt;', page)
+        # Ensure we didn't duplicate the full raw JSON inline
+        self.assertGreater(len(str(data)), _INLINE_RAW_LIMIT)
+
+    def test_measurements_route_enforces_response_size_cap_directly(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from starlette.applications import Starlette
+        from adaptive_planning import plans as projections
+        from adaptive_planning.dashboard import dashboard_routes
+
+        tiny_app = Starlette(routes=dashboard_routes(SimpleNamespace(read_measurements=lambda *args: example_report())))
+        self.app = tiny_app
+        with patch.object(projections, 'MAX_PAGE_BYTES', 64):
+            status_api, _, body_api = self.request('/api/measurements')
+            self.assertEqual(status_api, 413)
+            self.assertIn(b'limit_exceeded', body_api)
+            status_html, _, body_html = self.request('/measurements')
+            self.assertEqual(status_html, 200)
+            self.assertIn(b'Choose a plan', body_html)
+
 
 if __name__ == '__main__':
     unittest.main()

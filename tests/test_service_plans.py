@@ -530,8 +530,10 @@ class TestProjection(PlanServiceTestCase):
         ):
             with self.subTest(name), mock.patch.object(plans, "_load_plan", wraps=plans._load_plan) as load, \
                     mock.patch.object(resources, "reservation_projections", wraps=resources.reservation_projections) as uses:
-                operation()
-                self.assertEqual(load.call_count, 1)
+                result = operation()
+                if name == "index":
+                    self.assertEqual([item["plan_id"] for item in result["plans"]], [self.plan_id])
+                self.assertEqual(load.call_count, 0 if name == "index" else 1)
                 self.assertEqual(uses.call_count, 0 if name == "index" else 1)
 
     def test_compact_status_tracks_unreleased_resources_without_projecting_them(self):

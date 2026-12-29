@@ -8,7 +8,7 @@ import hashlib
 import json
 import logging
 from threading import Barrier
-from typing import Any
+from typing import Any, get_args
 import unittest
 from unittest.mock import Mock, patch
 import weakref
@@ -149,23 +149,47 @@ class TestService(unittest.TestCase):
     def test_actual_sdk_catalog_preserves_all_schemas_annotations_defaults_and_descriptions(self):
         server = transport.build_mcp(self.f.service)
         tools = asyncio.run(server.list_tools())
-        # Preserve the original 29-tool contract byte for byte; additions have separate behavioural tests.
+        by_name = {tool.name: tool for tool in tools}
+        # Preserve the 29-tool contract with narrowed per-mutation schemas (intentionally narrowed
+        # from the 23-variant CommandInput union to each tool's dedicated *Input model; additions
+        # have separate behavioural tests below).
         catalog = [tool.model_dump(mode="json", by_alias=True) for tool in sorted(tools, key=lambda tool: tool.name)
                    if tool.name not in {"read_measurements", "record_measurement", "read_plan_index"}]
         encoded = json.dumps(catalog, sort_keys=True, separators=(",", ":")).encode()
-        # Captured from accepted Task25 with MCP2.3.0/Pydantic2.13.5 before this refactor.
+        # Captured with MCP 2.3.0 / Pydantic 2.13.5 after narrowing each mutation tool from the
+        # 23-variant CommandInput union to its dedicated *Input model.
         self.assertEqual(hashlib.sha256(encoded).hexdigest(),
-                         "8a6f4dbc21d35917326cea812670d52804fc617dcbe3df10bd4dcfd60f90ce9f")
-        self.assertEqual({tool.name for tool in tools}, {*(name for name, _, _ in READS), *MUTATIONS, "read_measurements", "record_measurement"})
-        added = {tool.name: tool for tool in tools if tool.name in
-                 {"read_measurements", "record_measurement", "read_plan_index"}}
+                         "c5e7fad9ce2c7d5f98c513b59fb5cdcbcde316631a9c140935e67d43e57c9522")
+        self.assertEqual(set(by_name), {*(name for name, _, _ in READS), *MUTATIONS, "read_measurements", "record_measurement"})
+        union_models = set(get_args(get_args(transport.CommandInput)[0]))
+        self.assertEqual(set(transport._MUTATION_INPUT_MODELS), set(MUTATIONS))
+        self.assertEqual(set(transport._MUTATION_INPUT_MODELS.values()), union_models)
+        all_input_names = {model.__name__ for model in union_models}
+        for kind in MUTATIONS:
+            with self.subTest(mutation=kind):
+                tool = by_name[kind]
+                model = transport._MUTATION_INPUT_MODELS[kind]
+                self.assertEqual(tool.description, transport._MUTATION_DESCRIPTIONS[kind])
+                self.assertFalse(tool.annotations.read_only_hint)
+                self.assertTrue(tool.annotations.idempotent_hint)
+                self.assertFalse(tool.annotations.open_world_hint)
+                self.assertEqual(tool.input_schema["required"], ["command"])
+                self.assertEqual(tool.input_schema["properties"], {"command": {"$ref": f"#/$defs/{model.__name__}"}})
+                defs = tool.input_schema["$defs"]
+                self.assertEqual(set(defs) & all_input_names, {model.__name__})
+                self.assertEqual(defs[model.__name__]["properties"]["kind"],
+                                 {"const": kind, "title": "Kind", "type": "string"})
+                self.assertIs(defs[model.__name__].get("additionalProperties"), False)
+        for name, _, _ in READS:
+            self.assertTrue(by_name[name].annotations.read_only_hint)
+        added = {name: by_name[name] for name in ("read_measurements", "record_measurement", "read_plan_index")}
         self.assertTrue(added["read_plan_index"].annotations.read_only_hint)
         self.assertEqual(added["read_plan_index"].input_schema["properties"]["limit"]["default"], 25)
         self.assertTrue(added["read_measurements"].annotations.read_only_hint)
         self.assertFalse(added["record_measurement"].annotations.read_only_hint)
         self.assertTrue(added["record_measurement"].annotations.idempotent_hint)
 
-    def test_command_schema_is_generated_once_per_server_without_sharing_mutable_catalogs(self):
+    def test_narrow_tool_schemas_are_generated_once_without_sharing_mutable_catalogs(self):
         from pydantic import BaseModel
         generated = []
         original = BaseModel.model_json_schema.__func__
@@ -175,15 +199,96 @@ class TestService(unittest.TestCase):
                 generated.append(cls.__name__)
             return original(cls, *args, **kwargs)
 
-        with patch.object(BaseModel, "model_json_schema", classmethod(counted)):
+        with patch.dict(transport._TOOL_SPECS, {}, clear=True), \
+                patch.object(BaseModel, "model_json_schema", classmethod(counted)):
             first = transport.build_mcp(self.f.service)
             second = transport.build_mcp(self.f.service)
-        self.assertEqual(len(generated), 2)
-        tools = {t.name: t for t in asyncio.run(first.list_tools())}
-        others = {t.name: t for t in asyncio.run(second.list_tools())}
-        tools["create_plan"].input_schema["properties"]["command"].clear()
-        self.assertTrue(tools["revise_plan"].input_schema["properties"]["command"])
-        self.assertTrue(others["create_plan"].input_schema["properties"]["command"])
+            tools = {t.name: t for t in asyncio.run(first.list_tools())}
+            others = {t.name: t for t in asyncio.run(second.list_tools())}
+            tools["create_plan"].input_schema["properties"]["command"].clear()
+            tools["create_plan"].input_schema["$defs"].clear()
+            tools["create_plan"].output_schema.clear()
+            tools["create_plan"].annotations.idempotent_hint = False
+            third = transport.build_mcp(self.f.service)
+            fresh = {t.name: t for t in asyncio.run(third.list_tools())}
+        self.assertEqual(len(generated), len(MUTATIONS))
+        self.assertEqual(set(generated), {f"{kind}Arguments" for kind in MUTATIONS})
+        self.assertEqual(tools["revise_plan"].input_schema["properties"]["command"], {"$ref": "#/$defs/RevisePlanInput"})
+        self.assertIn("RevisePlanInput", tools["revise_plan"].input_schema["$defs"])
+        self.assertTrue(tools["revise_plan"].output_schema)
+        self.assertTrue(tools["revise_plan"].annotations.idempotent_hint)
+        self.assertEqual(others["create_plan"].input_schema["properties"]["command"], {"$ref": "#/$defs/CreatePlanInput"})
+        self.assertIn("CreatePlanInput", others["create_plan"].input_schema["$defs"])
+        self.assertTrue(others["create_plan"].output_schema)
+        self.assertTrue(others["create_plan"].annotations.idempotent_hint)
+        self.assertEqual(fresh["create_plan"].input_schema["properties"]["command"], {"$ref": "#/$defs/CreatePlanInput"})
+        self.assertIn("CreatePlanInput", fresh["create_plan"].input_schema["$defs"])
+        self.assertTrue(fresh["create_plan"].output_schema)
+        self.assertTrue(fresh["create_plan"].annotations.idempotent_hint)
+
+    def test_tool_spec_cache_recovers_cleanly_after_construction_failure(self):
+        original = transport.Tool.from_function
+
+        def fail_once(fn, *args, **kwargs):
+            if kwargs.get("name") == "create_plan":
+                raise RuntimeError("synthetic tool construction failure")
+            return original(fn, *args, **kwargs)
+
+        with patch.dict(transport._TOOL_SPECS, {}, clear=True):
+            with patch.object(transport.Tool, "from_function", side_effect=fail_once):
+                with self.assertRaisesRegex(RuntimeError, "synthetic tool construction failure"):
+                    transport.build_mcp(self.f.service)
+            self.assertNotIn("create_plan", transport._TOOL_SPECS)
+            recovered = transport.build_mcp(self.f.service)
+            tools = {t.name: t for t in asyncio.run(recovered.list_tools())}
+            self.assertEqual(tools["create_plan"].input_schema["properties"],
+                             {"command": {"$ref": "#/$defs/CreatePlanInput"}})
+
+    def test_narrow_mutation_schemas_match_command_input_union_branches(self):
+        def reachable_defs(root_ref, all_defs):
+            prefix = "#/$defs/"
+            needed = {}
+            queue = [root_ref.removeprefix(prefix)]
+            while queue:
+                name = queue.pop()
+                if name in needed:
+                    continue
+                defn = all_defs[name]
+                needed[name] = defn
+                stack = [defn]
+                while stack:
+                    item = stack.pop()
+                    if isinstance(item, dict):
+                        ref = item.get("$ref")
+                        if isinstance(ref, str) and ref.startswith(prefix):
+                            queue.append(ref.removeprefix(prefix))
+                        stack.extend(item.values())
+                    elif isinstance(item, list):
+                        stack.extend(item)
+            return needed
+
+        attempt = self.f.assign(self.created)
+        commands = self.mutation_commands(attempt)
+        union_adapter = TypeAdapter(transport.CommandInput)
+        union_schema = union_adapter.json_schema(by_alias=True)
+        mapping = union_schema["discriminator"]["mapping"]
+        self.assertEqual(set(mapping), set(MUTATIONS))
+
+        server = transport.build_mcp(self.f.service)
+        tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+        for kind in MUTATIONS:
+            with self.subTest(mutation=kind):
+                branch_ref = mapping[kind]
+                schema = tools[kind].input_schema
+                self.assertEqual(schema["required"], ["command"])
+                self.assertEqual(schema["properties"], {"command": {"$ref": branch_ref}})
+                self.assertEqual(schema["$defs"], reachable_defs(branch_ref, union_schema["$defs"]))
+
+                wire = commands[kind][0]
+                union_parsed = union_adapter.validate_python(wire).model_dump(mode="python")
+                tool_arg_model = server._tool_manager.get_tool(kind).fn_metadata.arg_model
+                narrow_parsed = tool_arg_model.model_validate({"command": wire}).command.model_dump(mode="python")
+                self.assertEqual(narrow_parsed, union_parsed)
 
     def mutation_commands(self, attempt):
         cp = checkpoint()
@@ -263,18 +368,52 @@ class TestService(unittest.TestCase):
         attempt = self.f.assign(self.created)
         commands = self.mutation_commands(attempt)
         server = transport.build_mcp(self.f.service)
+        handlers = transport.registered_handlers(self.f.service)
+        owner_token = self.created.private.orchestrator_token
+        worker_token = attempt.private.attempt_token
+        self.assertTrue(owner_token and worker_token)
+        tokens = (owner_token, worker_token)
+        # Ensure our wrong-kind probes actually carry issued credentials (unlike bootstrap kinds).
+        self.assertEqual(commands["revise_plan"][0]["orchestrator_token"], owner_token)
+        self.assertEqual(commands["assign_step"][0]["orchestrator_token"], owner_token)
+        self.assertEqual(commands["start_step"][0]["attempt_token"], worker_token)
+        self.assertEqual(commands["report_activity"][0]["attempt_token"], worker_token)
+        captured = self.capture_logs()
         before = self.snapshot()
         with patch.object(self.f.service, "execute") as execute:
             async def exercise():
                 for kind in MUTATIONS:
-                    wrong = "takeover" if kind == "create_plan" else "create_plan"
-                    with self.subTest(kind=kind):
-                        result = await server.call_tool(kind, {"command": commands[wrong][0]})
-                        self.assertTrue(result.is_error)
-                        self.assertEqual(result.structured_content["error"]["code"], "invalid")
-                        execute.assert_not_called()
-                        self.assertEqual(self.snapshot(), before)
+                    wrong_owner = "assign_step" if kind == "revise_plan" else "revise_plan"
+                    wrong_worker = "report_activity" if kind == "start_step" else "start_step"
+                    for wrong, token_field, expected_token in (
+                        (wrong_owner, "orchestrator_token", owner_token),
+                        (wrong_worker, "attempt_token", worker_token),
+                    ):
+                        with self.subTest(kind=kind, wrong=wrong):
+                            wire = commands[wrong][0]
+                            self.assertEqual(wire[token_field], expected_token)
+                            result = await server.call_tool(kind, {"command": wire})
+                            self.assertTrue(result.is_error)
+                            error = result.structured_content["error"]
+                            self.assertEqual(error["code"], "invalid")
+                            self.assertGreaterEqual(error["validation_error_count"], 1)
+                            self.assertIn({"loc": ["command", "kind"], "message": "Invalid value."}, error["details"])
+                            encoded = json.dumps(result.model_dump(mode="json", by_alias=True))
+                            for token in tokens:
+                                self.assertNotIn(token, encoded)
+                            wrong_model = transport._MUTATION_INPUT_MODELS[wrong].model_validate(wire)
+                            with self.assertRaises(transport._ServiceToolError) as raised:
+                                handlers[kind](wrong_model)
+                            self.assertEqual(raised.exception.payload["error"]["code"], "invalid")
+                            direct_text = json.dumps(raised.exception.payload) + str(raised.exception)
+                            for token in tokens:
+                                self.assertNotIn(token, direct_text)
+                            execute.assert_not_called()
+                            self.assertEqual(self.snapshot(), before)
             asyncio.run(exercise())
+        log_output = "\n".join(captured.lines)
+        for token in tokens:
+            self.assertNotIn(token, log_output)
 
     def test_planning_reads_keep_issued_grants_private_and_do_not_mutate(self):
         attempt = self.f.assign(self.created)
