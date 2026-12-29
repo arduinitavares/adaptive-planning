@@ -31,6 +31,7 @@ _INT64_MIN = -(1 << 63)
 _ROLLUP_VERSION = 2
 _CATCHUP_CHUNK = 1000
 _READ_POOL_MAX = 8
+_OPEN_IDENTITY_RETRIES = 3
 
 _LEDGERS_LOCK = threading.Lock()
 _LIVE_LEDGERS: weakref.WeakSet[Ledger] = weakref.WeakSet()
@@ -643,12 +644,14 @@ class Ledger:
         self._pid = os.getpid()
         self._write_lock = threading.RLock()
         self._write_conn: sqlite3.Connection | None = None
+        self._writer_inode: tuple[int, int] | None = None
         self._write_depth = 0
         self._pool_lock = threading.Lock()
         self._read_pool: list[sqlite3.Connection] = []
         self._active_reader_conns: set[sqlite3.Connection] = set()
         self._opening_readers = 0
         self._close_gen = 0
+        self._identity_gen = 0
         self._permanently_closed = False
         self._fork_fenced = False
         self._watermark_lock = threading.Lock()
@@ -768,41 +771,121 @@ class Ledger:
                 if after is not None and stat.S_IMODE(after.st_mode) != 0o600:
                     raise DomainError("invalid", "Measurement file permissions do not match 0600")
 
-    def _open_raw_connection(self, *, readonly: bool = False) -> sqlite3.Connection:
-        self._validate_file_security(create_main=False)
-        conn: sqlite3.Connection | None = None
-        with _store_module._UMASK_LOCK:
-            old_umask = os.umask(0o077)
-            try:
-                conn = sqlite3.connect(self.path, timeout=2.0, check_same_thread=False)
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA busy_timeout = 2000")
-                conn.execute("PRAGMA temp_store = MEMORY")
-                conn.execute("PRAGMA recursive_triggers = ON")
-                if readonly:
-                    conn.execute("PRAGMA query_only = ON")
-                else:
-                    conn.execute("PRAGMA journal_mode = WAL")
-                    conn.execute("PRAGMA synchronous = NORMAL")
-            except Exception:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                raise
-            finally:
-                os.umask(old_umask)
-        self._enforce_sidecar_permissions()
-        if readonly:
-            try:
-                st = os.lstat(self.path)
-            except OSError:
-                st = None
-            if st is not None:
+    def _path_identity(self) -> tuple[int, int] | None:
+        """Return verified (st_dev, st_ino) for self.path via os.lstat() only (never open())."""
+        try:
+            st = os.lstat(self.path)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    def _fence_ledger_on_identity_change(
+        self,
+        expected_ident: tuple[int, int] | None,
+        *,
+        holding_write_lock: bool = False,
+    ) -> None:
+        """Fence the entire ledger when path identity changes: drop stale writer and stale pooled readers."""
+        to_close: list[sqlite3.Connection] = []
+
+        # Lock hierarchy: _write_lock -> _pool_lock -> _watermark_lock (never close handles under locks).
+        if holding_write_lock:
+            if self._write_conn is not None and (expected_ident is None or self._writer_inode != expected_ident):
+                to_close.append(self._write_conn)
+                self._write_conn = None
                 with self._watermark_lock:
-                    self._conn_inode[conn] = (st.st_dev, st.st_ino)
-        return conn
+                    self._writer_inode = None
+        elif self._write_lock.acquire(blocking=False):
+            try:
+                if (self._write_depth == 0 and self._write_conn is not None
+                        and (expected_ident is None or self._writer_inode != expected_ident)):
+                    to_close.append(self._write_conn)
+                    self._write_conn = None
+                    with self._watermark_lock:
+                        self._writer_inode = None
+            finally:
+                self._write_lock.release()
+
+        with self._pool_lock:
+            self._identity_gen += 1
+            if expected_ident is None:
+                stale_readers = self._read_pool
+                self._read_pool = []
+            else:
+                kept: list[sqlite3.Connection] = []
+                stale_readers = []
+                with self._watermark_lock:
+                    for reader in self._read_pool:
+                        if self._conn_inode.get(reader) == expected_ident:
+                            kept.append(reader)
+                        else:
+                            stale_readers.append(reader)
+                self._read_pool = kept
+        to_close.extend(stale_readers)
+
+        with self._watermark_lock:
+            for conn in stale_readers:
+                self._conn_dv.pop(conn, None)
+                self._conn_inode.pop(conn, None)
+            self._watermark_gen += 1
+
+        for conn in to_close:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _open_raw_connection(
+        self, *, readonly: bool = False, holding_write_lock: bool = False
+    ) -> tuple[sqlite3.Connection, tuple[int, int]]:
+        for _ in range(_OPEN_IDENTITY_RETRIES):
+            self._validate_file_security(create_main=False)
+            before_ident = self._path_identity()
+            if before_ident is None:
+                raise DomainError("invalid", "Measurement database must be an unlinked regular file")
+            conn: sqlite3.Connection | None = None
+            with _store_module._UMASK_LOCK:
+                old_umask = os.umask(0o077)
+                try:
+                    conn = sqlite3.connect(self.path, timeout=2.0, check_same_thread=False)
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA busy_timeout = 2000")
+                    conn.execute("PRAGMA temp_store = MEMORY")
+                    conn.execute("PRAGMA recursive_triggers = ON")
+                    if readonly:
+                        conn.execute("PRAGMA query_only = ON")
+                        conn.execute("PRAGMA schema_version").fetchone()
+                    else:
+                        conn.execute("PRAGMA journal_mode = WAL")
+                        conn.execute("PRAGMA synchronous = NORMAL")
+                except Exception:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    raise
+                finally:
+                    os.umask(old_umask)
+            try:
+                self._enforce_sidecar_permissions()
+            except BaseException:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            after_ident = self._path_identity()
+            if after_ident is not None and after_ident == before_ident:
+                return conn, after_ident
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._fence_ledger_on_identity_change(after_ident, holding_write_lock=holding_write_lock)
+        raise DomainError("busy", "Measurement ledger path changed during open")
 
     def _close_idle_before_fork(self) -> None:
         if getattr(self, "_pid", None) != os.getpid():
@@ -812,6 +895,11 @@ class Ledger:
                 if self._write_depth == 0 and self._write_conn is not None:
                     writer = self._write_conn
                     self._write_conn = None
+                    if self._watermark_lock.acquire(blocking=False):
+                        try:
+                            self._writer_inode = None
+                        finally:
+                            self._watermark_lock.release()
                     try:
                         writer.close()
                     except Exception:
@@ -856,6 +944,7 @@ class Ledger:
         if active_readers:
             _FORK_ABANDONED.extend(active_readers)
         self._write_conn = None
+        self._writer_inode = None
         self._write_depth = 0
         self._read_pool = []
         self._active_reader_conns = set()
@@ -867,6 +956,7 @@ class Ledger:
         self._conn_dv = {}
         self._conn_inode = {}
         self._close_gen += 1
+        self._identity_gen += 1
         if inherited_live:
             self._fork_fenced = True
         self._pid = new_pid
@@ -902,6 +992,8 @@ class Ledger:
             writer = self._write_conn
             self._write_conn = None
             self._write_depth = 0
+            with self._watermark_lock:
+                self._writer_inode = None
         for conn in readers:
             with self._watermark_lock:
                 self._conn_dv.pop(conn, None)
@@ -916,7 +1008,7 @@ class Ledger:
             except Exception:
                 pass
 
-    def _ensure_writer(self) -> sqlite3.Connection:
+    def _ensure_writer(self, *, check_identity: bool = True) -> sqlite3.Connection:
         if self._fork_fenced:
             raise DomainError(
                 "unsupported",
@@ -928,20 +1020,45 @@ class Ledger:
         if conn is not None:
             try:
                 _ = conn.in_transaction
-                return conn
             except sqlite3.Error:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                self._write_conn = None
-        conn = self._open_raw_connection(readonly=False)
+                self._discard_writer()
+                conn = None
+            else:
+                if not check_identity:
+                    return conn
+                current_ident = self._path_identity()
+                if current_ident is not None and current_ident == self._writer_inode:
+                    return conn
+                # Path was replaced or became invalid: fence the entire ledger (writer + pooled readers + ETag state).
+                self._fence_ledger_on_identity_change(current_ident, holding_write_lock=True)
+                conn = None
+        if conn is None:
+            current_ident = self._path_identity()
+            with self._pool_lock:
+                with self._watermark_lock:
+                    has_stale_readers = any(
+                        current_ident is None or self._conn_inode.get(r) != current_ident
+                        for r in self._read_pool
+                    )
+            if has_stale_readers:
+                self._fence_ledger_on_identity_change(current_ident, holding_write_lock=True)
+        conn, ident = self._open_raw_connection(readonly=False, holding_write_lock=True)
+        # Re-check in case another thread pooled a stale reader while we opened.
+        with self._pool_lock:
+            with self._watermark_lock:
+                has_stale_readers = any(self._conn_inode.get(r) != ident for r in self._read_pool)
+        if has_stale_readers:
+            self._fence_ledger_on_identity_change(ident, holding_write_lock=True)
         self._write_conn = conn
+        with self._watermark_lock:
+            self._writer_inode = ident
         return conn
 
     def _discard_writer(self) -> None:
         conn = self._write_conn
         self._write_conn = None
+        with self._watermark_lock:
+            self._writer_inode = None
         if conn is not None:
             try:
                 conn.close()
@@ -961,9 +1078,17 @@ class Ledger:
             outer = self._write_depth == 1
             conn: sqlite3.Connection | None = None
             try:
-                conn = self._ensure_writer()
+                conn = self._ensure_writer(check_identity=outer)
                 yield conn
                 if outer and conn.in_transaction:
+                    current_ident = self._path_identity()
+                    if current_ident is None or current_ident != self._writer_inode:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        self._fence_ledger_on_identity_change(current_ident, holding_write_lock=True)
+                        raise DomainError("busy", "Measurement ledger path changed during write")
                     with self._watermark_lock:
                         self._watermark_gen += 1
                     conn.commit()
@@ -994,7 +1119,8 @@ class Ledger:
                 )
             if self._permanently_closed:
                 raise DomainError("closed", "Measurement ledger is closed")
-            gen = self._close_gen
+            close_gen = self._close_gen
+            ident_gen = self._identity_gen
             owner_pid = self._pid
             conn = self._read_pool.pop() if self._read_pool else None
             if conn is not None:
@@ -1003,16 +1129,19 @@ class Ledger:
                 self._opening_readers += 1
                 opening = True
         broken = False
+        fence_after_exit: tuple[bool, tuple[int, int] | None] = (False, None)
         try:
             if conn is not None:
+                identity_changed = False
+                observed_ident: tuple[int, int] | None = None
                 try:
                     _ = conn.in_transaction
                     with self._watermark_lock:
                         expected_inode = self._conn_inode.get(conn)
-                    if expected_inode is not None:
-                        st = os.lstat(self.path)
-                        if (st.st_dev, st.st_ino) != expected_inode:
-                            raise sqlite3.OperationalError("Measurement ledger inode changed")
+                    observed_ident = self._path_identity()
+                    if expected_inode is None or observed_ident is None or observed_ident != expected_inode:
+                        identity_changed = True
+                        raise sqlite3.OperationalError("Measurement ledger inode changed")
                 except (sqlite3.Error, OSError):
                     dead = conn
                     conn = None
@@ -1029,17 +1158,34 @@ class Ledger:
                             dead.close()
                         except Exception:
                             pass
+                        if identity_changed:
+                            self._fence_ledger_on_identity_change(observed_ident, holding_write_lock=False)
                     else:
                         _FORK_ABANDONED.append(dead)
             if conn is None:
-                new_conn = self._open_raw_connection(readonly=True)
                 if os.getpid() == owner_pid:
+                    pre_ident = self._path_identity()
+                    with self._watermark_lock:
+                        writer_mismatch = (
+                            self._writer_inode is not None
+                            and (pre_ident is None or self._writer_inode != pre_ident)
+                        )
+                    if writer_mismatch:
+                        self._fence_ledger_on_identity_change(pre_ident, holding_write_lock=False)
+                new_conn, new_ident = self._open_raw_connection(readonly=True, holding_write_lock=False)
+                conn = new_conn
+                if os.getpid() == owner_pid:
+                    with self._watermark_lock:
+                        self._conn_inode[new_conn] = new_ident
+                        post_writer_mismatch = self._writer_inode is not None and self._writer_inode != new_ident
+                    if post_writer_mismatch:
+                        self._fence_ledger_on_identity_change(new_ident, holding_write_lock=False)
                     with self._pool_lock:
                         self._active_reader_conns.add(new_conn)
+                        ident_gen = self._identity_gen
                         if opening:
                             self._opening_readers -= 1
                             opening = False
-                conn = new_conn
             conn.execute("BEGIN")
             yield conn
         except sqlite3.Error:
@@ -1054,6 +1200,13 @@ class Ledger:
                     broken = True
             reused = False
             if os.getpid() == owner_pid:
+                if conn is not None and not broken:
+                    with self._watermark_lock:
+                        conn_ident = self._conn_inode.get(conn)
+                    post_ident = self._path_identity()
+                    if conn_ident is None or post_ident is None or post_ident != conn_ident:
+                        broken = True
+                        fence_after_exit = (True, post_ident)
                 with self._pool_lock:
                     if conn is not None:
                         self._active_reader_conns.discard(conn)
@@ -1061,7 +1214,8 @@ class Ledger:
                         self._opening_readers -= 1
                         opening = False
                     if (conn is not None and not broken and not self._permanently_closed
-                            and not self._fork_fenced and gen == self._close_gen
+                            and not self._fork_fenced and close_gen == self._close_gen
+                            and ident_gen == self._identity_gen
                             and len(self._read_pool) < _READ_POOL_MAX):
                         self._read_pool.append(conn)
                         reused = True
@@ -1073,6 +1227,8 @@ class Ledger:
                         conn.close()
                     except Exception:
                         pass
+                if fence_after_exit[0]:
+                    self._fence_ledger_on_identity_change(fence_after_exit[1], holding_write_lock=False)
             elif conn is not None and conn not in _FORK_ABANDONED:
                 # Forked while this reader was active: never call sqlite3_close() in child.
                 _FORK_ABANDONED.append(conn)
@@ -1610,8 +1766,9 @@ class Ledger:
             )
             concurrent = self._watermark_gen != gen_before
             prev_dv = self._conn_dv.get(db)
-            if prev_dv is None or prev_dv != dv:
-                self._conn_dv[db] = dv
+            if not inode_ok or prev_dv is None or prev_dv != dv:
+                if inode_ok:
+                    self._conn_dv[db] = dv
                 self._watermark_gen += 1
             snap_gen = self._watermark_gen if (inode_ok and not concurrent) else None
         return snap_gen, schema_ver

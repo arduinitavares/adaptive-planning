@@ -5,6 +5,7 @@ import builtins
 from contextlib import closing
 from copy import deepcopy
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -622,6 +623,242 @@ class MeasurementsEtagConditionalTests(unittest.TestCase):
         self.assertEqual(st_html_ov, 200)
         self.assertIn(b"Choose a plan", b_html_ov)
         self.assertNotIn(b"in report", b_html_ov)
+
+    def _build_restored_ledger_db(self, dest: Path, rows: list[dict]) -> Path:
+        """Create a clean, checkpointed, sidecar-free Ledger DB at dest with the given observations."""
+        with measurements.Ledger(dest) as tmp_led:
+            ver = self.app.state.service._measurement_version
+            recorded_at = self.f.clock().isoformat()
+            with tmp_led._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                for obs in rows:
+                    payload = {
+                        **obs,
+                        "provenance": {"role": "service_bearer_context", "checked_plan_revision": 1},
+                        "recorded_at": recorded_at,
+                        "service_version": ver,
+                    }
+                    encoded = json.dumps(obs, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    digest = hashlib.sha256(encoded.encode()).hexdigest()
+                    db.execute(
+                        "INSERT INTO observations(epoch,plan_id,source_record_id,digest,payload) VALUES(?,?,?,?,?)",
+                        (obs["epoch"], obs["plan_id"], obs["source_record_id"], digest, json.dumps(payload, allow_nan=False)),
+                    )
+        with closing(sqlite3.connect(dest)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(dest) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        os.chmod(dest, 0o600)
+        return dest
+
+    @staticmethod
+    def _checkpoint_and_replace_ledger(live_path: Path, restored_path: Path, *, connect_fn=sqlite3.connect) -> None:
+        with closing(connect_fn(live_path)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(live_path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        os.replace(restored_path, live_path)
+
+    def test_same_path_replacement_during_sqlite_connect_never_serves_stale_304_over_10mb_report(self):
+        svc = self.app.state.service
+        led = measurement_service.ledger(svc)
+        _wait_db_quiescent(self.f.store.path)
+
+        # Prime baseline ETags on the original small ledger (inode A) and verify steady-state 304.
+        st_api0, h_api0, _ = self.request("/api/measurements")
+        st_html0, h_html0, _ = self.request("/measurements", query=urlencode({"plan_id": self.plan_id}).encode())
+        self.assertEqual((st_api0, st_html0), (200, 200))
+        etag_api_small = dict(h_api0)["etag"]
+        etag_html_small = dict(h_html0)["etag"]
+        self.assertEqual(
+            self.request("/api/measurements", extra=(("if-none-match", etag_api_small.encode()),))[0], 304
+        )
+
+        # Build a restored ledger DB (inode B) whose real JSON report genuinely exceeds 10 MiB (MAX_PAGE_BYTES),
+        # while staying well below MAX_ROWS (20,000).
+        big_text = "x" * 9500
+        big_rows = [
+            {
+                "source_record_id": f"big-ctx-{i:04d}",
+                "epoch": self.f.epoch,
+                "plan_id": self.plan_id,
+                "kind": "context",
+                "step_id": None,
+                "attempt_id": None,
+                "checkpoint_sequence": None,
+                "observed_at": self.f.clock().isoformat(),
+                "data": {"case_kind": "operational", "skill_version": f"v-{i:04d}", "evidence": big_text},
+            }
+            for i in range(1200)
+        ]
+        restored_path = self.root / "restored-over-10mb.sqlite"
+        self._build_restored_ledger_db(restored_path, big_rows)
+        self.assertGreater(restored_path.stat().st_size, projections.MAX_PAGE_BYTES)
+
+        # Force the next read to open a fresh reader connection, then replace led.path RIGHT BETWEEN
+        # sqlite3.connect(led.path) returning inode A and the post-open os.lstat() verification!
+        led.close(permanent=False)
+        self.assertEqual(led._read_pool, [])
+
+        real_connect = sqlite3.connect
+        replaced = [False]
+
+        def racing_connect(database, *args, **kwargs):
+            conn = real_connect(database, *args, **kwargs)
+            if not replaced[0] and Path(os.fspath(database)) == led.path:
+                replaced[0] = True
+                self._checkpoint_and_replace_ledger(led.path, restored_path, connect_fn=real_connect)
+            return conn
+
+        with patch.object(measurements.sqlite3, "connect", side_effect=racing_connect):
+            # Concrete If-None-Match from small inode A MUST return 413 (never stale 304)!
+            st_concrete, _, b_concrete = self.request(
+                "/api/measurements", extra=(("if-none-match", etag_api_small.encode()),)
+            )
+        self.assertTrue(replaced[0], "Expected racing_connect hook to fire")
+        self.assertEqual(st_concrete, 413)
+        self.assertEqual(json.loads(b_concrete)["error"]["code"], "limit_exceeded")
+
+        # Subsequent concrete AND wildcard If-None-Match requests on BOTH API and HTML MUST also return 413!
+        for inm in (etag_api_small.encode(), b"*"):
+            st_api, _, b_api = self.request("/api/measurements", extra=(("if-none-match", inm),))
+            self.assertEqual(st_api, 413, inm)
+            self.assertEqual(json.loads(b_api)["error"]["code"], "limit_exceeded")
+
+        plan_q = urlencode({"plan_id": self.plan_id}).encode()
+        for inm in (etag_html_small.encode(), b"*"):
+            st_html, _, b_html = self.request("/measurements", query=plan_q, extra=(("if-none-match", inm),))
+            self.assertEqual(st_html, 413, inm)
+            self.assertIn(b"selected plan", b_html)
+
+        # Every pooled reader must match the restored inode (zero stale handles left in pool).
+        restored_st = os.lstat(led.path)
+        restored_ident = (restored_st.st_dev, restored_st.st_ino)
+        for pooled in led._read_pool:
+            self.assertEqual(led._conn_inode.get(pooled), restored_ident)
+
+        # Persistent path churn across all retries fails closed with 503 (never pools a stale handle).
+        led.close(permanent=False)
+        churn_idx = [0]
+
+        def always_mismatch():
+            churn_idx[0] += 1
+            return (1, churn_idx[0])
+
+        with patch.object(led, "_path_identity", side_effect=always_mismatch):
+            st_churn, _, b_churn = self.request(
+                "/api/measurements", extra=(("if-none-match", etag_api_small.encode()),)
+            )
+        self.assertEqual(st_churn, 503)
+        self.assertEqual(json.loads(b_churn)["error"]["code"], "busy")
+        self.assertEqual(led._read_pool, [])
+
+    def test_checkpoint_and_same_path_ledger_replacement_preserves_acknowledged_writes_across_shutdown(self):
+        svc = self.app.state.service
+        led = measurement_service.ledger(svc)
+        _wait_db_quiescent(self.f.store.path)
+
+        def make_ctx(record_id: str, model_id: str) -> dict:
+            return {
+                "source_record_id": record_id,
+                "epoch": self.f.epoch,
+                "plan_id": self.plan_id,
+                "kind": "context",
+                "step_id": None,
+                "attempt_id": None,
+                "checkpoint_sequence": None,
+                "observed_at": self.f.clock().isoformat(),
+                "data": {"case_kind": "operational", "model_id": model_id},
+            }
+
+        # 1. Seed original ledger (inode A) so BOTH cached writer and pooled reader hold inode A.
+        svc.record_measurement(make_ctx("orig-a-1", "model-orig-a"))
+        st_a, h_a, b_a = self.request("/api/measurements")
+        self.assertEqual(st_a, 200)
+        etag_a = dict(h_a)["etag"]
+        self.assertEqual(
+            [o["source_record_id"] for o in json.loads(b_a)["observations"]],
+            ["orig-a-1"],
+        )
+        self.assertIsNotNone(led._write_conn)
+        self.assertTrue(led._read_pool)
+
+        # Prepare both clean restored databases before monitoring live Python open()/os.open() calls.
+        restored_b = self._build_restored_ledger_db(
+            self.root / "restored-b.sqlite",
+            [make_ctx("restored-b-base", "model-b-base")],
+        )
+        restored_c = self._build_restored_ledger_db(
+            self.root / "restored-c.sqlite",
+            [make_ctx("restored-c-base", "model-c-base")],
+        )
+
+        # 2. Sub-case A: Checkpoint + retire sidecars + replace with restored DB (inode B),
+        #    read first (switching readers to B), then record_measurement().
+        self._checkpoint_and_replace_ledger(led.path, restored_b)
+
+        opened_db_paths: list[str] = []
+        real_open = builtins.open
+        real_os_open = os.open
+
+        def is_db_file(target) -> bool:
+            s = os.fspath(target) if isinstance(target, (str, bytes, os.PathLike)) else ""
+            if isinstance(s, bytes):
+                s = s.decode("utf-8", "replace")
+            return any(s.endswith(suffix) for suffix in (".sqlite", "-wal", "-shm", "-journal"))
+
+        with (
+            patch("builtins.open", side_effect=lambda f, *a, **kw: (opened_db_paths.append(str(f)) if is_db_file(f) else None, real_open(f, *a, **kw))[1]),
+            patch("os.open", side_effect=lambda p, *a, **kw: (opened_db_paths.append(str(p)) if is_db_file(p) else None, real_os_open(p, *a, **kw))[1]),
+        ):
+            st_b1, h_b1, b_b1 = self.request("/api/measurements", extra=(("if-none-match", etag_a.encode()),))
+            self.assertEqual(st_b1, 200)
+            etag_b1 = dict(h_b1)["etag"]
+            self.assertEqual(
+                [o["source_record_id"] for o in json.loads(b_b1)["observations"]],
+                ["restored-b-base"],
+            )
+
+            ack_b = svc.record_measurement(make_ctx("after-replace-b", "model-b-new"))
+            self.assertFalse(ack_b["replayed"])
+            replay_b = svc.record_measurement(make_ctx("after-replace-b", "model-b-new"))
+            self.assertTrue(replay_b["replayed"])
+            self.assertEqual(replay_b["sequence"], ack_b["sequence"])
+
+            st_b2, h_b2, b_b2 = self.request("/api/measurements", extra=(("if-none-match", etag_b1.encode()),))
+            self.assertEqual(st_b2, 200)
+            etag_b2 = dict(h_b2)["etag"]
+            self.assertEqual(
+                [o["source_record_id"] for o in json.loads(b_b2)["observations"]],
+                ["restored-b-base", "after-replace-b"],
+            )
+
+            # 3. Sub-case B: Second checkpoint + retire sidecars + replace with restored DB (inode C),
+            #    followed IMMEDIATELY by record_measurement() with NO intervening reader!
+            self._checkpoint_and_replace_ledger(led.path, restored_c)
+
+            ack_c = svc.record_measurement(make_ctx("direct-write-c", "model-c-new"))
+            self.assertFalse(ack_c["replayed"])
+            st_c, _, b_c = self.request("/api/measurements", extra=(("if-none-match", etag_b2.encode()),))
+            self.assertEqual(st_c, 200)
+            self.assertEqual(
+                [o["source_record_id"] for o in json.loads(b_c)["observations"]],
+                ["restored-c-base", "direct-write-c"],
+            )
+
+        self.assertEqual(opened_db_paths, [], f"Unexpected Python FD opens on SQLite files: {opened_db_paths}")
+
+        # 4. After clean ledger shutdown, the acknowledged observation MUST remain present in restored DB on disk.
+        self.app.state.close()
+        with closing(sqlite3.connect(led.path)) as fresh:
+            persisted_ids = [
+                row[0] for row in fresh.execute("SELECT source_record_id FROM observations ORDER BY sequence")
+            ]
+        self.assertEqual(persisted_ids, ["restored-c-base", "direct-write-c"])
 
 
 class RenderDeduplicationAndCssTests(unittest.TestCase):
