@@ -437,6 +437,27 @@ def migrate_database(store, backup_directory: Path) -> None:
     migrate_installation(Config(directory),backup_directory)
 
 
+def _live_restore_origins(db, live_keys_json, current_restore_id):
+    """Follow only the saved ancestry of live attempts by primary key."""
+    # UNION stops cycles. The proof validator still rejects missing, cyclic or inconsistent links.
+    return db.execute("""
+        WITH RECURSIVE lineage(restore_id, plan_id, attempt_id, payload) AS (
+            SELECT o.restore_id, o.plan_id, o.attempt_id, o.payload
+            FROM json_each(?) AS live CROSS JOIN restore_attempt_origins o
+            WHERE o.restore_id = ?
+              AND o.plan_id = json_extract(live.value, '$[0]')
+              AND o.attempt_id = json_extract(live.value, '$[1]')
+            UNION
+            SELECT p.restore_id, p.plan_id, p.attempt_id, p.payload
+            FROM lineage AS child CROSS JOIN restore_attempt_origins p
+            WHERE p.restore_id = CASE WHEN json_valid(child.payload)
+                                      THEN json_extract(child.payload, '$.prior_restore_id') END
+              AND p.plan_id = child.plan_id AND p.attempt_id = child.attempt_id
+        )
+        SELECT restore_id, plan_id, attempt_id, payload FROM lineage
+    """, (live_keys_json, current_restore_id))
+
+
 def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, source_binding: dict) -> str:
     from adaptive_planning import recovery, attempts, plans, resources
     restore_id=uuid.uuid4().hex
@@ -468,7 +489,7 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
         live_attempts = db.execute("SELECT * FROM attempts WHERE state IN ('assigned','active','submitted','stale')").fetchall()
         if live_attempts:
             source_epoch = source_metadata['epoch']
-            current_inst_epoch, current_inst_host = db.execute("SELECT epoch, host_id FROM installation").fetchone()
+            current_inst_host = db.execute("SELECT host_id FROM installation").fetchone()[0]
             # Share one lazy _Registry, cached plans, pre-indexed capabilities/uses/origins/holds/events
             # across all live attempts. Holds caches are updated in lockstep on every INSERT INTO holds.
             registry_box: list[resources._Registry] = []
@@ -486,56 +507,29 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                     plan_cache[pid] = entry
                 return entry
 
-            live_keys_json = json.dumps([[c[0], c[1]] for c in live_attempts])
+            live_keys = {(row[0], row[1]) for row in live_attempts}
+            live_keys_json = json.dumps(sorted(live_keys))
             live_plans_json = json.dumps(sorted({c[0] for c in live_attempts}))
 
-            origin_meta = {
-                r_rid: (r_new_ep, r_host)
-                for r_rid, r_new_ep, r_host in db.execute(
-                    "SELECT restore_id, new_epoch, host_id FROM restore_origins"
-                )
-            }
-            prior_restore_ids = [r_rid for r_rid in origin_meta if r_rid != restore_id]
             restored_origins_by_attempt: dict[tuple[str, str], dict[str, list[str]]] = {}
-            current_saved_by_attempt: dict[tuple[str, str], list[tuple[str, str]]] = {}
-            if prior_restore_ids:
-                for r_rid, r_pid, r_aid, r_raw in db.execute(
-                    "SELECT o.restore_id, o.plan_id, o.attempt_id, o.payload "
-                    "FROM (SELECT json_extract(value, '$[0]') AS plan_id, json_extract(value, '$[1]') AS attempt_id "
-                    "      FROM json_each(?)) la "
-                    "CROSS JOIN (SELECT value AS restore_id FROM json_each(?)) ro "
-                    "CROSS JOIN restore_attempt_origins o "
-                    "WHERE o.restore_id = ro.restore_id AND o.plan_id = la.plan_id AND o.attempt_id = la.attempt_id",
-                    (live_keys_json, json.dumps(prior_restore_ids)),
-                ):
-                    key = (r_pid, r_aid)
-                    restored_origins_by_attempt.setdefault(key, {}).setdefault(r_rid, []).append(r_raw)
-                    meta = origin_meta.get(r_rid)
-                    if meta is not None and meta[0] == current_inst_epoch:
-                        current_saved_by_attempt.setdefault(key, []).append((r_rid, meta[1]))
+            needed_event_seqs: set[int] = set()
+            if previous is not None:
+                for rid, pid, aid, payload in _live_restore_origins(db, live_keys_json, previous[0]):
+                    saved = restored_origins_by_attempt.setdefault((pid, aid), {})
+                    saved.setdefault(rid, []).append(payload)
+                    transition = attempts._object(payload, "restore attempt origin").get("transition")
+                    if isinstance(transition, dict) and type(transition.get("event_id")) is int:
+                        needed_event_seqs.add(transition["event_id"])
 
             restore_events_by_plan: dict[str, dict[int, tuple[str, str, str]]] = {}
-            if current_saved_by_attempt:
-                needed_event_seqs: set[int] = set()
-                for key in current_saved_by_attempt:
-                    for raw_list in restored_origins_by_attempt.get(key, {}).values():
-                        for r_raw in raw_list:
-                            try:
-                                rec_obj = json.loads(r_raw)
-                            except (ValueError, TypeError, RecursionError):
-                                continue
-                            if isinstance(rec_obj, dict):
-                                tr_obj = rec_obj.get("transition")
-                                if isinstance(tr_obj, dict) and type(tr_obj.get("event_id")) is int:
-                                    needed_event_seqs.add(tr_obj["event_id"])
-                if needed_event_seqs:
-                    for ev_pid, seq, ev_kind, ev_actor, ev_raw in db.execute(
-                        "SELECT plan_id, sequence, kind, actor, payload FROM events "
-                        "WHERE sequence IN (SELECT value FROM json_each(?))",
-                        (json.dumps(sorted(needed_event_seqs)),),
-                    ):
-                        if ev_pid is not None:
-                            restore_events_by_plan.setdefault(ev_pid, {})[seq] = (ev_kind, ev_actor, ev_raw)
+            if needed_event_seqs:
+                for ev_pid, seq, ev_kind, ev_actor, ev_raw in db.execute(
+                    "SELECT plan_id, sequence, kind, actor, payload FROM events "
+                    "WHERE sequence IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(needed_event_seqs)),),
+                ):
+                    if ev_pid is not None:
+                        restore_events_by_plan.setdefault(ev_pid, {})[seq] = (ev_kind, ev_actor, ev_raw)
 
             holds_by_id: dict[str, tuple[str, str, int]] = {}
             holds_by_plan_source: dict[tuple[str, str], list[tuple[str, str, int]]] = {}
@@ -563,11 +557,13 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                 (live_plans_json,),
             ):
                 cap = row_cap[:8]
-                cap_by_id[cap[0]] = cap
                 if cap[2] is not None and row_cap[8]:
                     sql_aid, sql_gen = row_cap[9], row_cap[10]
                     for bound_aid in recovery._capability_attempt_ids(cap[7], sql_aid):
-                        cap_rows_by_plan_attempt.setdefault((cap[2], bound_aid), []).append((cap, sql_aid, sql_gen))
+                        key = (cap[2], bound_aid)
+                        if key in live_keys:
+                            cap_by_id[cap[0]] = cap
+                            cap_rows_by_plan_attempt.setdefault(key, []).append((cap, sql_aid, sql_gen))
 
             uses_by_plan_attempt: dict[tuple[str, str], list[tuple]] = {}
             owned_by_plan_attempt: dict[tuple[str, str], dict[str, tuple]] = {}
@@ -649,9 +645,9 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                     attempt_rows=cap_rows_by_plan_attempt.get((pid,aid),())
                     attempt_imported_caps=len(attempt_rows)
                     scanner=get_scanner(pid)
-                    current_saved=current_saved_by_attempt.get((pid,aid))
+                    saved = restored_origins_by_attempt.get((pid, aid))
                     validated_grant: list[tuple] = []
-                    if current_saved:
+                    if saved and previous is not None:
                         _,_,prior_record,prior_holds,kind=recovery.restored_proof(
                             db, pid, aid,
                             validated_origins=validated_origins,
@@ -664,8 +660,8 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                             origin_link_cache=origin_link_cache,
                             caps_count=attempt_imported_caps,
                             complete_row=complete,
-                            current_saved=current_saved,
-                            saved_by_rid=restored_origins_by_attempt.get((pid, aid), {}),
+                            current_saved=[(previous[0], source_metadata["host_id"])],
+                            saved_by_rid=saved,
                             restore_events_by_seq=restore_events_by_plan.get(pid, {}),
                             holds_by_id=holds_by_id,
                             holds_by_plan_source=holds_by_plan_source,
@@ -718,7 +714,7 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                         if len(attempt_rows) != 1 or attempt_rows[0][1] != aid:
                             raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
                         retained_cap = attempt_rows[0][0]
-                        if current_saved:
+                        if saved and previous is not None:
                             expected_grant = list(prior_record['source']['capabilities'][0])
                             expected_grant[6] = 1
                             if list(retained_cap) != expected_grant:

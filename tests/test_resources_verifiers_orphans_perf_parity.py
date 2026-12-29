@@ -964,6 +964,38 @@ class TestRestoreAncestryAndStageParity(unittest.TestCase):
                 self.assertEqual(stage_mock.call_count, 1, msg=label)
                 self.assertEqual(err.exception.code, "unsupported", msg=label)
 
+    def test_sparse_restore_ignores_unrelated_origins(self):
+        # Most attempts arrived after the last restore. Only a0 has saved ancestry.
+        live = json.dumps([["p", f"a{i}"] for i in range(1000)])
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("""CREATE TABLE restore_attempt_origins(
+                restore_id TEXT, plan_id TEXT, attempt_id TEXT, payload TEXT,
+                PRIMARY KEY(restore_id, plan_id, attempt_id))""")
+            db.executemany("INSERT INTO restore_attempt_origins VALUES(?,?,?,?)", [
+                ("head", "p", "a0", '{"prior_restore_id":"prior"}'),
+                ("prior", "p", "a0", '{}'),
+            ])
+
+            def work():
+                ticks = 0
+                def progress():
+                    nonlocal ticks
+                    ticks += 1
+                    return 0
+
+                db.set_progress_handler(progress, 100)
+                try:
+                    rows = list(admin._live_restore_origins(db, live, "head"))
+                finally:
+                    db.set_progress_handler(None, 0)
+                self.assertCountEqual([r[:3] for r in rows], [("head", "p", "a0"), ("prior", "p", "a0")])
+                return ticks
+
+            baseline = work()
+            db.executemany("INSERT INTO restore_attempt_origins VALUES(?,?,?,?)",
+                           ((f"old{i}", "p", "terminal", "{}") for i in range(100)))
+            self.assertLess(work(), 2 * baseline)
+
     def test_restore_stage_preloads_only_live_attempt_origins_and_events(self):
         # Restore a backup with 1 live restored attempt and many unrelated terminal restored attempts
         # across both the same plan and a second completed plan. Verify:
@@ -1059,7 +1091,7 @@ class TestRestoreAncestryAndStageParity(unittest.TestCase):
                 def _record(self, row):
                     if row is None:
                         return None
-                    if "restore_attempt_origins" in self._sql and self._sql.lstrip().upper().startswith("SELECT"):
+                    if "restore_attempt_origins" in self._sql and self._sql.lstrip().upper().startswith(("SELECT", "WITH")):
                         fetched_origin_keys.append((row[1], row[2]))
                     elif "FROM events" in self._sql and "WHERE sequence IN" in self._sql:
                         try:
@@ -1100,8 +1132,14 @@ class TestRestoreAncestryAndStageParity(unittest.TestCase):
                 def __getattr__(self, name):
                     return getattr(self._inner, name)
 
-            with patch.object(admin.sqlite3, "connect", side_effect=lambda *a, **kw: SpyConnection(real_connect(*a, **kw))):
+            with patch.object(admin.sqlite3, "connect", side_effect=lambda *a, **kw: SpyConnection(real_connect(*a, **kw))), \
+                    patch.object(recovery, "restored_proof", wraps=recovery.restored_proof) as proof:
                 admin._restore_stage(stage, src_meta, src_digest, src_binding)
+
+            # Terminal grants in the live plan must not be retained in the proof cache.
+            cached = proof.call_args.kwargs["cap_cache"]
+            self.assertEqual(len(cached), 1)
+            self.assertEqual(json.loads(next(iter(cached.values()))[7])["attempt_id"], live_aid)
 
             # Only the 1 live attempt's origin record and 1 restore_attempt event were preloaded; zero terminal rows!
             self.assertEqual(fetched_origin_keys, [(pid_live, live_aid)])
@@ -1196,7 +1234,7 @@ class TestRestoreAncestryAndStageParity(unittest.TestCase):
             with patch.object(admin.sqlite3, "connect", side_effect=traced_connect):
                 admin._restore_stage(stage, src_meta, src_digest, src_binding)
 
-            origin_scans = [s for s in statements if "restore_attempt_origins" in s and s.lstrip().upper().startswith("SELECT")]
+            origin_scans = [s for s in statements if "restore_attempt_origins" in s and s.lstrip().upper().startswith(("SELECT", "WITH"))]
             restore_event_scans = [s for s in statements if "FROM events" in s and "WHERE sequence IN" in s]
             hold_scans = [s for s in statements if "FROM holds" in s]
             self.assertEqual(len(origin_scans), 1)
