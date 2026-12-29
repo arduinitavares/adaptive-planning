@@ -1086,7 +1086,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._serving = False
         self._serve_tid: int | None = None
         self._shutdown_requested = False
-        self._using_base_serve = False
+        self._wakeup_loop_active = False
         self._closed = False
         self._deferred_close = False
         self._sockets_closed = False
@@ -1122,7 +1122,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                     selector = None
             self._serving = True
             self._serve_tid = threading.get_ident()
-            self._using_base_serve = selector is None
+            self._wakeup_loop_active = selector is not None
             self._is_shut_down.clear()
 
         should_close_now = False
@@ -1160,7 +1160,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             with self._serve_lock:
                 self._serving = False
                 self._serve_tid = None
-                self._using_base_serve = False
+                self._wakeup_loop_active = False
                 self._shutdown_requested = False
                 self._is_shut_down.set()
                 if self._deferred_close:
@@ -1175,7 +1175,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         with self._serve_lock:
             self._shutdown_requested = True
             wait_for_loop = self._serving
-            call_base_shutdown = self._serving and self._using_base_serve
+            call_base_shutdown = self._serving and not self._wakeup_loop_active
         if stop_ev is not None:
             stop_ev.set()
         if call_base_shutdown:
@@ -1241,22 +1241,33 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self._close_sockets_and_sse()
             return
 
-        defer_to_serving_thread = False
+        defer_to_wakeup_loop = False
+        mark_base_shutdown = False
         with serve_lock:
             self._closed = True
             self._shutdown_requested = True
             loop_active = self._serving
-            call_base_shutdown = self._serving and self._using_base_serve
-            if loop_active and threading.get_ident() == self._serve_tid:
-                self._deferred_close = True
-                defer_to_serving_thread = True
+            wakeup_active = self._wakeup_loop_active
+            on_serving_thread = loop_active and threading.get_ident() == self._serve_tid
+            if on_serving_thread:
+                if wakeup_active:
+                    self._deferred_close = True
+                    defer_to_wakeup_loop = True
+                else:
+                    # Fallback super().serve_forever() on the serving thread (e.g.
+                    # called from service_actions()): tell BaseServer to exit its
+                    # loop and close sockets immediately without deadlocking.
+                    mark_base_shutdown = True
+            call_base_shutdown = loop_active and not wakeup_active and not on_serving_thread
         if stop_ev is not None:
             stop_ev.set()
-        if call_base_shutdown and not defer_to_serving_thread:
+        if mark_base_shutdown:
+            self._BaseServer__shutdown_request = True
+        if call_base_shutdown:
             super().shutdown()
-        if defer_to_serving_thread:
+        if defer_to_wakeup_loop:
             return
-        if loop_active:
+        if loop_active and not on_serving_thread:
             self._is_shut_down.wait()
         self._close_sockets_and_sse()
 

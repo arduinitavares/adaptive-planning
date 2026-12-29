@@ -426,6 +426,58 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
             self.assertEqual(srv.socket.fileno(), -1)
             self.assertIsNone(srv.stop_event.wakeup_sock)
 
+    def test_serving_thread_server_close_from_service_actions_in_fallback_and_wakeup_modes(self) -> None:
+        for use_fallback in (True, False):
+            with self.subTest(use_fallback=use_fallback):
+                class ClosingServer(ThreadedHTTPServer):
+                    def service_actions(self) -> None:
+                        self.server_close()
+
+                server = ClosingServer(
+                    ("127.0.0.1", 0),
+                    LivePlanRequestHandler,
+                    self.state_dir,
+                    ASSETS_DIR,
+                )
+                if use_fallback:
+                    old_stop = server.stop_event
+                    server.stop_event = threading.Event()
+                    old_stop.close()
+
+                port = server.server_address[1]
+                errors: list[BaseException] = []
+
+                def run() -> None:
+                    try:
+                        server.serve_forever(poll_interval=5.0)
+                    except BaseException as exc:  # pragma: no cover - asserted empty
+                        errors.append(exc)
+
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                try:
+                    # One request triggers _handle_request_noblock() followed by service_actions(),
+                    # which invokes server_close() on the serving thread without external shutdown().
+                    t0 = time.perf_counter()
+                    self.assertEqual(_http_get(port, "/"), 200)
+                    thread.join(timeout=2.0)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+                    self.assertFalse(
+                        thread.is_alive(),
+                        f"serve_forever() hung after serving-thread server_close() (fallback={use_fallback})",
+                    )
+                    self.assertEqual(errors, [])
+                    self.assertLess(elapsed_ms, 500.0)
+                    self.assertEqual(server.socket.fileno(), -1)
+                    with self.assertRaises(OSError):
+                        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                            pass
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2.0)
+
 
 class TestParallelCIRunner(unittest.TestCase):
     """Verify scripts/ci_tests.py parallel execution, failure propagation, and CLI options."""
@@ -484,6 +536,7 @@ class GammaTest(unittest.TestCase):
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.pop("CI_TEST_JOBS", None)
+        env.pop("PYTHONPATH", None)
         if env_overrides:
             env.update(env_overrides)
         return subprocess.run(
@@ -504,9 +557,9 @@ class GammaTest(unittest.TestCase):
 
         proc = self._run_ci_tests("--start-dir", str(suite), "--jobs", "3")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("[PASS] passing_suite.test_alpha (2 tests", proc.stdout)
-        self.assertIn("[PASS] passing_suite.test_beta (3 tests", proc.stdout)
-        self.assertIn("[PASS] passing_suite.test_gamma (2 tests, skipped=1", proc.stdout)
+        self.assertIn("[PASS] test_alpha (2 tests", proc.stdout)
+        self.assertIn("[PASS] test_beta (3 tests", proc.stdout)
+        self.assertIn("[PASS] test_gamma (2 tests, skipped=1", proc.stdout)
         self.assertIn("Ran 7 tests across 3 modules", proc.stdout)
         self.assertIn("(jobs=3)", proc.stdout)
         self.assertIn("OK (skipped=1)", proc.stdout)
@@ -569,14 +622,14 @@ class BrokenTest(unittest.TestCase):
 
         proc = self._run_ci_tests("--start-dir", str(suite), "--jobs", "4")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("[PASS] passing_suite.test_alpha", proc.stdout)
-        self.assertIn("[PASS] passing_suite.test_beta", proc.stdout)
-        self.assertIn("[FAIL] passing_suite.test_broken", proc.stderr)
+        self.assertIn("[PASS] test_alpha", proc.stdout)
+        self.assertIn("[PASS] test_beta", proc.stdout)
+        self.assertIn("[FAIL] test_broken", proc.stderr)
         self.assertIn("CAPTURED_STDOUT_MARKER_B26", proc.stderr)
         self.assertIn("expected_marker_b26", proc.stderr)
         self.assertIn("Ran 8 tests across 4 modules", proc.stdout)
         self.assertIn("FAILED", proc.stdout)
-        self.assertIn("passing_suite.test_broken", proc.stdout)
+        self.assertIn("test_broken", proc.stdout)
 
     def test_serial_jobs_1_fallback_passes_and_propagates_failure(self) -> None:
         suite = self._make_passing_suite()
@@ -756,13 +809,80 @@ class ExpectedFailureTest(unittest.TestCase):
         self.assertIn("Ran 3 tests in", proc_serial.stderr)
         self.assertIn("OK (skipped=1, expected failures=1)", proc_serial.stderr)
 
-        # Parallel (--jobs 4) must match exit code, counts, and NOT count expected failures as failures.
+        # Parallel (--jobs 4) must match native unittest discover exit code and counts.
         proc_par = self._run_ci_tests("--start-dir", str(suite), "--jobs", "4")
         self.assertEqual(proc_par.returncode, 0, f"stdout:\n{proc_par.stdout}\nstderr:\n{proc_par.stderr}")
-        self.assertIn("Ran 3 tests across 4 modules", proc_par.stdout)
-        self.assertIn("OK (skipped=1, expected failures=1)", proc_par.stdout)
-        self.assertNotIn("failures=1, expected failures=1", proc_par.stdout)
-        self.assertNotIn(", failures=", proc_par.stdout)
+        combined = proc_par.stdout + proc_par.stderr
+        self.assertIn("Ran 3 tests", combined)
+        self.assertIn("OK (skipped=1, expected failures=1)", combined)
+        self.assertNotIn("failures=1, expected failures=1", combined)
+
+        # Without import-time SkipTest, empty + sibling + expectedFailure run in parallel mode.
+        (suite / "test_skip_import.py").unlink()
+        proc_par_only = self._run_ci_tests("--start-dir", str(suite), "--jobs", "4")
+        self.assertEqual(
+            proc_par_only.returncode,
+            0,
+            f"stdout:\n{proc_par_only.stdout}\nstderr:\n{proc_par_only.stderr}",
+        )
+        self.assertIn("Ran 2 tests across 2 modules", proc_par_only.stdout)
+        self.assertIn("OK (expected failures=1)", proc_par_only.stdout)
+        self.assertNotIn(", failures=", proc_par_only.stdout)
+
+    def test_star_imported_load_tests_and_setupclass_skip_all_match_native_discover(self) -> None:
+        # 1. Star-imported load_tests (from tests.shared_scenarios import *) must match native discover.
+        proj = self.root / "star_proj"
+        suite = proj / "tests"
+        self._write_module(suite, "__init__.py", "")
+        self._write_module(
+            suite,
+            "shared_scenarios.py",
+            """import unittest
+def load_tests(loader, tests, pattern):
+    out = unittest.TestSuite([tests])
+    if pattern == "test_*.py":
+        def failing_scenario():
+            raise AssertionError("STAR_IMPORTED_LOAD_TESTS_B26")
+        out.addTest(unittest.FunctionTestCase(failing_scenario))
+    return out
+""",
+        )
+        self._write_module(
+            suite,
+            "test_star.py",
+            """import unittest
+from tests.shared_scenarios import *
+class RegularTest(unittest.TestCase):
+    def test_pass(self):
+        self.assertTrue(True)
+""",
+        )
+        for jobs in ("1", "2"):
+            with self.subTest(case="star_load_tests", jobs=jobs):
+                proc = self._run_ci_tests("--start-dir", str(suite), "--jobs", jobs)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("STAR_IMPORTED_LOAD_TESTS_B26", proc.stderr)
+                self.assertIn("Ran 2 tests in", proc.stderr)
+
+        # 2. setUpClass raising SkipTest skips all tests and exits 0 (never exit 5).
+        skip_suite = self.root / "setupclass_skip_suite"
+        self._write_module(
+            skip_suite,
+            "test_skip_class.py",
+            """import unittest
+class AllSkipped(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise unittest.SkipTest("skip entire class")
+    def test_a(self):
+        self.fail("must not run")
+""",
+        )
+        for jobs in ("1", "2"):
+            with self.subTest(case="setupclass_skip_all", jobs=jobs):
+                proc = self._run_ci_tests("--start-dir", str(skip_suite), "--jobs", jobs)
+                self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+                self.assertIn("OK (skipped=1)", proc.stdout + proc.stderr)
 
     def test_all_empty_modules_matches_unittest_no_tests_exit_code(self) -> None:
         suite = self.root / "only_empty_suite"

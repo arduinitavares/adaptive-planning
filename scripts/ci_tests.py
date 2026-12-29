@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import argparse
-import ast
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-import fnmatch
+import json
 import os
 from pathlib import Path
 import re
@@ -58,6 +57,107 @@ _ERRORS_RE = re.compile(r"\berrors=(\d+)")
 _XFAIL_RE = re.compile(r"\bexpected failures=(\d+)")
 _XPASS_RE = re.compile(r"\bunexpected successes=(\d+)")
 
+# Lightweight probe executed via the real unittest.TestLoader().discover().
+# Any load_tests hook (including star-imported or dynamic), discovery error,
+# nested package, import-time SkipTest, zero-test suite, or per-module count
+# mismatch sets requires_serial=True so native unittest discover runs verbatim.
+_DISCOVERY_PROBE = """
+import contextlib, fnmatch, io, json, os, sys, unittest
+
+start_dir, pattern = sys.argv[1], sys.argv[2]
+real_start = os.path.realpath(start_dir)
+start_name = os.path.basename(real_start)
+
+def emit(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+
+with contextlib.redirect_stdout(io.StringIO()):
+    loader = unittest.TestLoader()
+    suite = loader.discover(start_dir, pattern=pattern)
+
+if loader.errors:
+    emit({"requires_serial": True, "modules": []})
+    sys.exit(0)
+
+# Any loaded module inside start_dir (or under its package prefix) with a
+# load_tests attribute, or any nested subpackage inside start_dir, requires
+# native serial unittest discover.
+prefix = real_start + os.sep
+pkg_prefix = start_name + "."
+for name, mod in list(sys.modules.items()):
+    if mod is None:
+        continue
+    mod_file = getattr(mod, "__file__", None)
+    real_file = os.path.realpath(mod_file) if mod_file else ""
+    in_start = bool(real_file) and real_file.startswith(prefix)
+    if in_start or name == start_name or name.startswith(pkg_prefix):
+        if getattr(mod, "load_tests", None) is not None:
+            emit({"requires_serial": True, "modules": []})
+            sys.exit(0)
+    if in_start and hasattr(mod, "__path__") and os.path.dirname(real_file) != real_start:
+        emit({"requires_serial": True, "modules": []})
+        sys.exit(0)
+
+# Direct flat files matching pattern in start_dir.
+flat_paths = {}
+try:
+    for entry in os.scandir(real_start):
+        if entry.is_file() and entry.name.endswith(".py") and fnmatch.fnmatch(entry.name, pattern):
+            stem = entry.name[:-3]
+            if stem.isidentifier():
+                flat_paths[stem] = os.path.realpath(entry.path)
+except OSError:
+    emit({"requires_serial": True, "modules": []})
+    sys.exit(0)
+
+def iter_cases(node):
+    for item in node:
+        if isinstance(item, unittest.TestSuite):
+            yield from iter_cases(item)
+        else:
+            yield item
+
+cases = list(iter_cases(suite))
+if not cases:
+    emit({"requires_serial": True, "modules": []})
+    sys.exit(0)
+
+mod_counts = {}
+for case in cases:
+    cls = type(case)
+    if isinstance(case, unittest.loader._FailedTest) or cls.__name__ in ("_FailedTest", "_ErrorHolder", "ModuleSkipped"):
+        emit({"requires_serial": True, "modules": []})
+        sys.exit(0)
+    mod_name = cls.__module__
+    if mod_name not in flat_paths:
+        emit({"requires_serial": True, "modules": []})
+        sys.exit(0)
+    mod_obj = sys.modules.get(mod_name)
+    mod_file = getattr(mod_obj, "__file__", None) if mod_obj is not None else None
+    if not mod_file or os.path.realpath(mod_file) != flat_paths[mod_name]:
+        emit({"requires_serial": True, "modules": []})
+        sys.exit(0)
+    mod_counts[mod_name] = mod_counts.get(mod_name, 0) + 1
+
+# Verify exact mathematical equivalence: loading each module directly must
+# produce the exact same test count as discover().
+verify_loader = unittest.TestLoader()
+reloaded_total = 0
+for mod_name, expected_cnt in mod_counts.items():
+    direct_cnt = verify_loader.loadTestsFromName(mod_name).countTestCases()
+    if direct_cnt != expected_cnt:
+        emit({"requires_serial": True, "modules": []})
+        sys.exit(0)
+    reloaded_total += direct_cnt
+
+if reloaded_total != len(cases):
+    emit({"requires_serial": True, "modules": []})
+    sys.exit(0)
+
+modules = [{"name": name, "path": flat_paths[name]} for name in sorted(mod_counts)]
+emit({"requires_serial": False, "modules": modules})
+""".strip()
+
 
 class _Terminated(BaseException):
     """Raised in main thread on SIGTERM so parallel workers are cleanly reaped."""
@@ -80,7 +180,6 @@ class ModuleResult:
     unexpected_successes: int
     stdout: str
     stderr: str
-    no_tests_ran: bool = False
 
 
 def guidance_only(paths: bytes) -> bool:
@@ -127,28 +226,22 @@ def _module_leaf(module: str) -> str:
     return module.rsplit(".", 1)[-1]
 
 
-def _defines_load_tests(path: Path) -> bool:
-    """Return True if path defines/binds load_tests (or cannot be safely inspected)."""
-    try:
-        source = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return True
-    if "load_tests" not in source:
-        return False
-    try:
-        tree = ast.parse(source, filename=str(path))
-    except SyntaxError:
-        return True
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "load_tests":
-            return True
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "load_tests":
-            return True
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for alias in node.names:
-                if (alias.asname or alias.name.split(".")[0]) == "load_tests":
-                    return True
-    return False
+def _resolve_base_dir(start_path: Path, top_level_dir: str | Path | None = None) -> Path:
+    if top_level_dir is not None:
+        return Path(top_level_dir).resolve()
+    is_pkg = (start_path / "__init__.py").is_file() and start_path.name.isidentifier()
+    return start_path.parent if is_pkg else start_path
+
+
+def _worker_env(prepend_sys_path: Path | None) -> dict[str, str] | None:
+    if prepend_sys_path is None:
+        return None
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    prefix = str(prepend_sys_path)
+    parts = [p for p in existing.split(os.pathsep) if p and p != prefix]
+    env["PYTHONPATH"] = os.pathsep.join([prefix, *parts])
+    return env
 
 
 def discover_test_modules(
@@ -156,48 +249,60 @@ def discover_test_modules(
     pattern: str = "test_*.py",
     top_level_dir: str | Path | None = None,
 ) -> tuple[list[tuple[str, Path]], Path, bool]:
-    """Discover flat unittest test files without importing them in the parent process.
-
-    Returns (modules, cwd_dir, requires_serial). Sets requires_serial=True whenever
-    start_dir contains nested Python packages (subdirectories with __init__.py) or
-    any discovered file defines load_tests, so native unittest discovery semantics
-    (package initializers, nested load_tests, custom patterns) are preserved 100%.
-    """
+    """Probe real unittest.TestLoader().discover() to decide parallel vs serial safely."""
     start_path = Path(start_dir).resolve()
     if not start_path.is_dir():
         raise FileNotFoundError(f"Test directory not found: {start_path}")
 
-    is_pkg = (start_path / "__init__.py").is_file() and start_path.name.isidentifier()
-    if top_level_dir is None:
-        base_dir = start_path.parent if is_pkg else start_path
-    else:
-        base_dir = Path(top_level_dir).resolve()
+    base_dir = _resolve_base_dir(start_path, top_level_dir)
+    prev_sigterm = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(signum: int, _frame: object) -> None:
+            raise _Terminated(signum)
 
-    discovered: list[tuple[str, Path]] = []
-    requires_serial = False
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        except (ValueError, OSError):
+            installed_sigterm = False
 
+    proc = subprocess.Popen(
+        [sys.executable, "-B", "-c", _DISCOVERY_PROBE, str(start_path), pattern],
+        cwd=str(base_dir),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     try:
-        entries = sorted(start_path.iterdir(), key=lambda p: p.name)
-    except OSError:
+        stdout, _stderr = proc.communicate()
+    except BaseException:
+        _terminate_and_reap_procs([proc], grace_s=1.0)
+        raise
+    finally:
+        if installed_sigterm and prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
+
+    if proc.returncode != 0:
+        return [], base_dir, True
+    try:
+        payload = json.loads(stdout.strip())
+    except (ValueError, TypeError):
         return [], base_dir, True
 
-    for entry in entries:
-        if entry.is_dir():
-            if entry.name.startswith(".") or entry.name == "__pycache__":
-                continue
-            if (entry / "__init__.py").is_file():
-                requires_serial = True
-        elif entry.is_file() and entry.suffix == ".py" and fnmatch.fnmatch(entry.name, pattern):
-            if entry.stem.isidentifier():
-                if _defines_load_tests(entry):
-                    requires_serial = True
-                mod_name = f"{start_path.name}.{entry.stem}" if is_pkg else entry.stem
-                discovered.append((mod_name, entry))
+    requires_serial = bool(payload.get("requires_serial", True))
+    raw_modules = payload.get("modules", [])
+    if requires_serial or not isinstance(raw_modules, list) or not raw_modules:
+        return [], base_dir, True
 
-    if not discovered:
-        requires_serial = True
-
-    return discovered, base_dir, requires_serial
+    discovered = [(str(item["name"]), Path(str(item["path"]))) for item in raw_modules]
+    return discovered, base_dir, False
 
 
 def _module_file_size(module: str, base_dir: Path, path_map: dict[str, Path]) -> int:
@@ -231,11 +336,11 @@ def order_modules(
     )
 
 
-def parse_unittest_summary(stderr: str) -> tuple[int, int, int, int, int, int, bool]:
-    """Extract (tests_run, skipped, failures, errors, xfail, xpass, no_tests_ran) from unittest stderr."""
+def parse_unittest_summary(stderr: str) -> tuple[int, int, int, int, int, int]:
+    """Extract (tests_run, skipped, failures, errors, xfail, xpass) from unittest stderr."""
     matches = list(_RAN_RE.finditer(stderr))
     if not matches:
-        return 0, 0, 0, 0, 0, 0, False
+        return 0, 0, 0, 0, 0, 0
     last = matches[-1]
     tests_run = int(last.group(1))
     tail = stderr[last.end():]
@@ -244,7 +349,6 @@ def parse_unittest_summary(stderr: str) -> tuple[int, int, int, int, int, int, b
         m = regex.search(tail)
         return int(m.group(1)) if m else 0
 
-    no_tests_ran = tests_run == 0 and "NO TESTS RAN" in tail
     return (
         tests_run,
         _extract(_SKIPPED_RE),
@@ -252,24 +356,11 @@ def parse_unittest_summary(stderr: str) -> tuple[int, int, int, int, int, int, b
         _extract(_ERRORS_RE),
         _extract(_XFAIL_RE),
         _extract(_XPASS_RE),
-        no_tests_ran,
     )
 
 
-def _is_module_success(result: ModuleResult, *, allow_empty: bool) -> bool:
-    if result.returncode == 0:
-        return True
-    return (
-        allow_empty
-        and result.returncode == 5
-        and result.no_tests_ran
-        and result.tests_run == 0
-        and result.failures == 0
-        and result.errors == 0
-    )
-
-
-def _format_module_line(result: ModuleResult, *, passed: bool) -> str:
+def _format_module_line(result: ModuleResult) -> str:
+    passed = result.returncode == 0
     status = "PASS" if passed else "FAIL"
     details = [f"{result.tests_run} tests"]
     if not passed:
@@ -321,17 +412,12 @@ def _run_single_module(
     module: str,
     cwd: Path,
     *,
-    discover_dir: Path | None = None,
-    filename: str | None = None,
+    env: dict[str, str] | None = None,
     cancel_event: threading.Event | None = None,
     proc_lock: threading.Lock | None = None,
     active_procs: set[subprocess.Popen[str]] | None = None,
 ) -> ModuleResult | None:
-    if discover_dir is not None and filename is not None:
-        cmd = [sys.executable, "-B", "-m", "unittest", "discover", "-s", str(discover_dir), "-p", filename]
-    else:
-        cmd = [sys.executable, "-B", "-m", "unittest", module]
-
+    cmd = [sys.executable, "-B", "-m", "unittest", module]
     t0 = time.monotonic()
     if proc_lock is not None:
         with proc_lock:
@@ -340,6 +426,7 @@ def _run_single_module(
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(cwd),
+                env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -355,6 +442,7 @@ def _run_single_module(
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -374,7 +462,7 @@ def _run_single_module(
                 active_procs.discard(proc)
 
     elapsed = time.monotonic() - t0
-    tests_run, skipped, failures, errors, xfail, xpass, no_tests_ran = parse_unittest_summary(stderr)
+    tests_run, skipped, failures, errors, xfail, xpass = parse_unittest_summary(stderr)
     return ModuleResult(
         module=module,
         returncode=proc.returncode if proc.returncode is not None else 1,
@@ -387,7 +475,6 @@ def _run_single_module(
         unexpected_successes=xpass,
         stdout=stdout,
         stderr=stderr,
-        no_tests_ran=no_tests_ran,
     )
 
 
@@ -397,7 +484,7 @@ def run_modules_parallel(
     jobs: int,
     cwd: Path,
     path_map: dict[str, Path] | None = None,
-    discover_dir: Path | None = None,
+    prepend_sys_path: Path | None = None,
 ) -> int:
     """Run test modules concurrently in isolated unittest subprocesses."""
     ordered = order_modules(modules, cwd, path_map)
@@ -405,8 +492,7 @@ def run_modules_parallel(
         sys.stderr.write("No Python test modules discovered.\n")
         return 5
 
-    lookup = path_map or {}
-    allow_empty = discover_dir is not None
+    worker_env = _worker_env(prepend_sys_path)
     parallel_modules = [mod for mod in ordered if _module_leaf(mod) not in _ISOLATED_TIMING_MODULES]
     isolated_modules = [mod for mod in ordered if _module_leaf(mod) in _ISOLATED_TIMING_MODULES]
     workers = min(jobs, len(parallel_modules)) if parallel_modules else 1
@@ -423,10 +509,9 @@ def run_modules_parallel(
     def _report_result(res: ModuleResult) -> None:
         if cancelled[0] or cancel_event.is_set():
             return
-        passed = _is_module_success(res, allow_empty=allow_empty)
         with print_lock:
-            line = _format_module_line(res, passed=passed)
-            if passed:
+            line = _format_module_line(res)
+            if res.returncode == 0:
                 print(line, flush=True)
             else:
                 sys.stdout.flush()
@@ -445,19 +530,10 @@ def run_modules_parallel(
     def _run_target(mod: str) -> ModuleResult | None:
         if cancelled[0] or cancel_event.is_set():
             return None
-        if discover_dir is not None and mod in lookup:
-            return _run_single_module(
-                mod,
-                cwd,
-                discover_dir=discover_dir,
-                filename=lookup[mod].name,
-                cancel_event=cancel_event,
-                proc_lock=proc_lock,
-                active_procs=active_procs,
-            )
         return _run_single_module(
             mod,
             cwd,
+            env=worker_env,
             cancel_event=cancel_event,
             proc_lock=proc_lock,
             active_procs=active_procs,
@@ -583,9 +659,7 @@ def run_modules_parallel(
     total_errors = sum(r.errors for r in results)
     total_xfail = sum(r.expected_failures for r in results)
     total_xpass = sum(r.unexpected_successes for r in results)
-    failed_modules = sorted(
-        r.module for r in results if not _is_module_success(r, allow_empty=allow_empty)
-    )
+    failed_modules = sorted(r.module for r in results if r.returncode != 0)
 
     slowest = sorted(results, key=lambda r: (-r.elapsed, r.module))[:10]
     print("\nSlowest test modules", flush=True)
@@ -616,9 +690,6 @@ def run_modules_parallel(
     if failed_modules:
         print(f"\nFAILED{suffix}: {', '.join(failed_modules)}", flush=True)
         return 1
-    if total_tests == 0 and allow_empty:
-        print("\nNO TESTS RAN", flush=True)
-        return 5
     print(f"\nOK{suffix}", flush=True)
     return 0
 
@@ -712,15 +783,12 @@ def main(argv: Sequence[str] | None = None, *, allow_exec: bool = False) -> int:
         cwd_tests = Path("tests")
         start_dir = cwd_tests.resolve() if cwd_tests.is_dir() else (repo_root / "tests").resolve()
 
-    discover_dir: Path | None = None
+    prepend_sys_path: Path | None = None
     requires_serial = False
 
     if ns.modules:
         modules = list(ns.modules)
-        if ns.start_dir is not None:
-            base_dir = start_dir.parent if (start_dir / "__init__.py").is_file() else start_dir
-        else:
-            base_dir = Path.cwd().resolve()
+        base_dir = _resolve_base_dir(start_dir) if ns.start_dir is not None else Path.cwd().resolve()
         path_map: dict[str, Path] = {}
         serial_args: tuple[str, ...] = tuple(modules)
     elif ns.start_dir is None and focused(
@@ -730,16 +798,24 @@ def main(argv: Sequence[str] | None = None, *, allow_exec: bool = False) -> int:
     ):
         print("Running guidance and client contract tests", flush=True)
         modules = list(GUIDANCE_TESTS)
-        base_dir = start_dir.parent if (start_dir / "__init__.py").is_file() else repo_root
+        base_dir = _resolve_base_dir(start_dir) if (start_dir / "__init__.py").is_file() else repo_root
         path_map = {}
         serial_args = GUIDANCE_TESTS
     else:
         print("Running full Python discovery", flush=True)
-        discovered, base_dir, requires_serial = discover_test_modules(start_dir, ns.pattern)
+        base_dir = _resolve_base_dir(start_dir)
+        serial_args = ("discover", "-s", str(start_dir), "-p", ns.pattern)
+        if jobs == 1:
+            return _run_serial_unittest(serial_args, cwd=base_dir, allow_exec=allow_exec)
+        try:
+            discovered, base_dir, requires_serial = discover_test_modules(start_dir, ns.pattern)
+        except KeyboardInterrupt:
+            return 128 + getattr(signal, "SIGINT", 2)
+        except _Terminated as exc:
+            return 128 + exc.signum
         modules = [mod for mod, _ in discovered]
         path_map = dict(discovered)
-        discover_dir = start_dir
-        serial_args = ("discover", "-s", str(start_dir), "-p", ns.pattern)
+        prepend_sys_path = start_dir
 
     if jobs == 1 or requires_serial:
         return _run_serial_unittest(serial_args, cwd=base_dir, allow_exec=allow_exec)
@@ -749,7 +825,7 @@ def main(argv: Sequence[str] | None = None, *, allow_exec: bool = False) -> int:
         jobs=jobs,
         cwd=base_dir,
         path_map=path_map,
-        discover_dir=discover_dir,
+        prepend_sys_path=prepend_sys_path,
     )
 
 
