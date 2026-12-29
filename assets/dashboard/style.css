@@ -1886,6 +1886,35 @@ body {
   contain-intrinsic-size: auto none auto 48px;
 }
 
+.event-window-control {
+  display: flex;
+  justify-content: center;
+}
+
+.service-events-load-more {
+  width: 100%;
+  padding: 8px 12px;
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.service-events-load-more:hover {
+  background: var(--bg-surface-elevated);
+  border-color: var(--color-selection);
+  color: var(--color-selection);
+}
+
+.service-events-load-more:focus-visible {
+  outline: 2px solid var(--color-selection);
+  outline-offset: -2px;
+}
+
 @supports not (content-visibility: auto) {
   .event-item,
   .coordination-item,

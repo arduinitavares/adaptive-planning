@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -18,6 +18,7 @@ from typing import Annotated, Any, Literal, NamedTuple, TYPE_CHECKING
 import weakref
 
 import anyio
+import pydantic_core
 from mcp import MCPError
 from mcp.server import MCPServer, ServerRequestContext
 from mcp.server.context import CallNext, HandlerResult
@@ -667,6 +668,10 @@ _PUBLIC_DTOS = {
 }
 
 
+_PUBLIC_DTO_FIELD_SETS = {cls: frozenset(fields) for cls, fields in _PUBLIC_DTOS.items()}
+_PUBLIC_PRIMITIVES = frozenset((type(None), str, bool, int))
+
+
 def _public_json(value: Any) -> Any:
     """Detach known public DTOs and JSON; refuse typed private or unknown shapes.
 
@@ -674,42 +679,80 @@ def _public_json(value: Any) -> Any:
     be distinguished from identical legitimate JSON without a new domain policy.
     """
     active: set[int] = set()
+    primitives = _PUBLIC_PRIMITIVES
+    dto_field_sets = _PUBLIC_DTO_FIELD_SETS
+    frozen_dict = domain.FrozenDict
+    plan_draft = domain.PlanDraft
 
     def reject():
         raise DomainError("internal_error", "The public result violates the release contract.") from None
 
     def convert(item):
         item_type = type(item)
-        if item_type in (type(None), str, bool, int):
+        if item_type in primitives:
             return item
+        if item_type is dict or item_type is frozen_dict:
+            identity = id(item)
+            if identity in active:
+                reject()
+            active.add(identity)
+            try:
+                result = {}
+                for key, child in item.items():
+                    if type(key) is not str:
+                        reject()
+                    result[key] = child if type(child) in primitives else convert(child)
+                return result
+            finally:
+                active.remove(identity)
+        if item_type is list or item_type is tuple:
+            identity = id(item)
+            if identity in active:
+                reject()
+            active.add(identity)
+            try:
+                return [child if type(child) in primitives else convert(child) for child in item]
+            finally:
+                active.remove(identity)
         if item_type is float:
             if not math.isfinite(item):
                 reject()
             return item
-        fields = _PUBLIC_DTOS.get(item_type)
-        if fields is None and (is_dataclass(item) or not isinstance(item, Mapping) and item_type not in (list, tuple)):
+        field_set = dto_field_sets.get(item_type)
+        if field_set is not None:
+            identity = id(item)
+            if identity in active:
+                reject()
+            active.add(identity)
+            try:
+                attrs = item.__dict__
+                if attrs.keys() != field_set:
+                    reject()
+                if item_type is plan_draft and attrs["roadmap"] is None:
+                    return {
+                        field: child if type(child) in primitives else convert(child)
+                        for field, child in attrs.items()
+                        if field != "roadmap"
+                    }
+                return {
+                    field: child if type(child) in primitives else convert(child)
+                    for field, child in attrs.items()
+                }
+            finally:
+                active.remove(identity)
+        if is_dataclass(item) or not isinstance(item, Mapping):
             reject()
         identity = id(item)
         if identity in active:
             reject()
         active.add(identity)
         try:
-            if fields is not None:
-                if set(vars(item)) != set(fields):
+            result = {}
+            for key, child in item.items():
+                if type(key) is not str:
                     reject()
-                return {
-                    field: convert(getattr(item, field))
-                    for field in fields
-                    if item_type is not domain.PlanDraft or field != "roadmap" or item.roadmap is not None
-                }
-            if isinstance(item, Mapping):
-                result = {}
-                for key, child in item.items():
-                    if type(key) is not str:
-                        reject()
-                    result[key] = convert(child)
-                return result
-            return [convert(child) for child in item]
+                result[key] = child if type(child) in primitives else convert(child)
+            return result
         finally:
             active.remove(identity)
 
@@ -827,6 +870,35 @@ def _resolve_waiter(waiter: asyncio.Future) -> None:
         waiter.set_result(None)
 
 
+def _exceeds_page_limit(content: Sequence[Any], limit: int) -> bool:
+    """Check total UTF-8 byte length of TextContent blocks against limit without unnecessary encoding."""
+    min_bytes = 0
+    max_bytes = 0
+    non_ascii: list[str] = []
+    for block in content:
+        if not isinstance(block, TextContent):
+            continue
+        text = block.text
+        length = len(text)
+        if text.isascii():
+            min_bytes += length
+            max_bytes += length
+        else:
+            min_bytes += length
+            max_bytes += length * 4
+            non_ascii.append(text)
+        if min_bytes > limit:
+            return True
+    if max_bytes <= limit:
+        return False
+    exact = min_bytes
+    for text in non_ascii:
+        exact += len(text.encode("utf-8")) - len(text)
+        if exact > limit:
+            return True
+    return exact > limit
+
+
 class _PlanningMCPServer(MCPServer):
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> CallToolResult:
         started = time.perf_counter()
@@ -876,10 +948,9 @@ class _PlanningMCPServer(MCPServer):
             try:
                 result = await super().call_tool(name, arguments, context)
                 if public_name in _READ_NAMES:
-                    # Count the SDK's actual serialized public text, including aggregate
+                    # Defense-in-depth over the serialized public text, including aggregate
                     # list envelopes. Reject an oversized complete result without truncation.
-                    size = sum(len(block.text.encode("utf-8")) for block in result.content if isinstance(block, TextContent))
-                    if size > plans.MAX_PAGE_BYTES:
+                    if _exceeds_page_limit(result.content, plans.MAX_PAGE_BYTES):
                         payload = _error_payload("limit_exceeded")
                     else:
                         return result
@@ -1053,7 +1124,7 @@ def registered_handlers(service: PlanningService) -> Mapping[str, Callable]:
 
     def list_plans(include_terminal: StrictBool = False) -> dict[str, Any]:
         """List complete public plan views within the public response limit."""
-        return {"plans": read_value(lambda: service.list_plans(include_terminal))}
+        return {"plans": read_value(lambda: service.list_plans(include_terminal, max_bytes=plans.MAX_PAGE_BYTES))}
 
     def read_plan_index(after: str | None = None, before: str | None = None,
                         limit: StrictInt = plans.PLAN_INDEX_DEFAULT) -> dict[str, Any]:
@@ -1097,10 +1168,47 @@ class _ToolSpec(NamedTuple):
     output_schema_json: str | None
     is_async: bool
     context_kwarg: str | None
+    has_x_mcp_header: bool
 
 
 _TOOL_SPEC_LOCK = RLock()
 _TOOL_SPECS: dict[str, _ToolSpec] = {}
+
+
+def _schema_has_x_mcp_header(node: Any) -> bool:
+    """Return True if any JSON-schema object in `node` declares an `x-mcp-header` annotation."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, Mapping):
+            if "x-mcp-header" in current:
+                return True
+            stack.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+    return False
+
+
+def _no_x_mcp_header_schema(_name: str) -> None:
+    return None
+
+
+def _wrap_read_tool(handler: Callable) -> Callable:
+    """Serialize read tool results to compact UTF-8 JSON inside the worker thread and bound size."""
+    def wrapped(**kwargs: Any) -> CallToolResult:
+        pub = handler(**kwargs)
+        try:
+            raw = pydantic_core.to_json(pub)
+        except Exception:
+            raise _ServiceToolError(DomainError("internal_error", "The public result violates the release contract.")) from None
+        if len(raw) > plans.MAX_PAGE_BYTES:
+            raise _ServiceToolError(DomainError("limit_exceeded", "The public result exceeds the response limit."))
+        return CallToolResult(
+            content=[TextContent(type="text", text=raw.decode("utf-8"))],
+            structured_content=pub,
+        )
+
+    return wrapped
 
 
 def _tool_spec(name: str, handler: Callable, annotations: ToolAnnotations) -> _ToolSpec:
@@ -1123,6 +1231,7 @@ def _tool_spec(name: str, handler: Callable, annotations: ToolAnnotations) -> _T
             output_schema_json=json.dumps(meta.output_schema) if meta.output_schema is not None else None,
             is_async=template.is_async,
             context_kwarg=template.context_kwarg,
+            has_x_mcp_header=_schema_has_x_mcp_header(template.parameters),
         )
         _TOOL_SPECS[name] = spec
         return spec
@@ -1131,17 +1240,22 @@ def _tool_spec(name: str, handler: Callable, annotations: ToolAnnotations) -> _T
 def build_mcp(service: PlanningService) -> MCPServer:
     handlers = _validate_registered_handlers(registered_handlers(service))
     tools = []
+    any_x_mcp_header = False
     for name, handler in handlers.items():
         annotations = (ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
                        if name in _READ_NAMES
                        else ToolAnnotations(read_only_hint=False, idempotent_hint=True, open_world_hint=False))
         spec = _tool_spec(name, handler, annotations)
+        any_x_mcp_header = any_x_mcp_header or spec.has_x_mcp_header
         output_schema = json.loads(spec.output_schema_json) if spec.output_schema_json is not None else None
         metadata = FuncMetadata(arg_model=spec.arg_model, output_model=spec.output_model,
                                 output_schema=output_schema, wrap_output=spec.wrap_output)
-        tools.append(Tool(fn=handler, name=name, description=handler.__doc__ or "",
+        tool_fn = _wrap_read_tool(handler) if name in _READ_NAMES else handler
+        tools.append(Tool(fn=tool_fn, name=name, description=handler.__doc__ or "",
                           annotations=annotations, parameters=json.loads(spec.parameters_json),
                           fn_metadata=metadata, is_async=spec.is_async, context_kwarg=spec.context_kwarg))
     server = _PlanningMCPServer("adaptive-planning", tools=tools, middleware=[_safe_protocol_errors])
+    if not any_x_mcp_header and hasattr(server._lowlevel_server, "get_tool_input_schema"):
+        server._lowlevel_server.get_tool_input_schema = _no_x_mcp_header_schema
     server.measurement_sink = service.trace_measurement_call
     return server

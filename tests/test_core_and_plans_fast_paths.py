@@ -780,7 +780,7 @@ class TestApplyStepsSkipUnchanged(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "invalid")
 
 
-class TestHistorySelectiveExtractionParity(unittest.TestCase):
+class TestStreamingHistory(unittest.TestCase):
     def setUp(self) -> None:
         self.con = _setup_db()
         self.ts = "2026-10-06T12:00:00+00:00"
@@ -882,43 +882,70 @@ class TestHistorySelectiveExtractionParity(unittest.TestCase):
                     got_res = ("EXC", type(exc).__name__)
                 self.assertEqual(got_res, ref_res)
 
-    def test_selective_fallback_only_fetches_payload_for_unusual_rows(self) -> None:
-        pid = "hist-selective"
-        gen = str(uuid.uuid4())
-        self.con.execute(
-            "INSERT INTO plans "
-            "(plan_id, generation, revision, status, title, ownership_version, created_at, updated_at, payload) "
-            "VALUES (?, ?, 10, 'planning', 'Selective', 1, ?, ?, '{}')",
-            (pid, gen, self.ts, self.ts),
+    def test_history_does_not_require_sqlite_json_functions(self) -> None:
+        plan = self._insert_single_event_plan(
+            "hist-no-json", '{"summary":"legacy","authorization_note":"approved"}',
         )
-        for rev in range(1, 11):
-            if rev == 5:
-                # Duplicate key forces fallback ONLY for revision 5
-                raw = '{"summary":"first","summary":"winner-5"}'
-            else:
-                raw = json.dumps({"summary": f"Rev {rev}", "changed_definitions": {"s0": {"title": "x" * 2000}}}, sort_keys=True)
-            self.con.execute(
-                "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
-                "VALUES (?, ?, 'revise_plan', 'orch', ?, ?)",
-                (pid, rev, self.ts, raw),
-            )
-        plan = plans._Plan(pid, gen, 10, 1, self.ts, self.ts, {}, [])
+        expected = self._reference_history(self.con, plan)
 
-        fallback_queries: list[str] = []
-        self.con.set_trace_callback(
-            lambda sql: fallback_queries.append(sql) if sql.startswith("SELECT payload FROM events WHERE sequence") else None
-        )
+        def deny_json(action, arg1, arg2, database, trigger):
+            if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower().startswith("json"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        # The service schema itself uses JSON. Isolate the history query after setup.
+        self.con.set_authorizer(deny_json)
         try:
-            got = plans._history(self.con, plan)
+            self.assertEqual(plans._history(self.con, plan), expected)
+        finally:
+            self.con.set_authorizer(None)
+
+    def test_streams_latest_hundred_in_order_in_one_query(self) -> None:
+        plan = self._insert_single_event_plan("hist-window", "{unreadable and outside the window")
+        other = self._insert_single_event_plan("hist-other", '{"summary":"other"}')
+        plan.revision = 101
+        for rev in range(2, 102):
+            for pid in (plan.plan_id, other.plan_id):
+                payload = json.dumps({"summary": f"{pid}-{rev}", "evidence": ["x" * 5000]})
+                self.con.execute(
+                    "INSERT INTO events (plan_id, plan_revision, kind, published_at, payload) "
+                    "VALUES (?, ?, 'revise_plan', ?, ?)", (pid, rev, self.ts, payload),
+                )
+        for rev in (None, 0, 102):
+            self.con.execute(
+                "INSERT INTO events (plan_id, plan_revision, kind, published_at) "
+                "VALUES (?, ?, 'out_of_range', ?)", (plan.plan_id, rev, self.ts),
+            )
+        expected = self._reference_history(self.con, plan)
+        statements = []
+        decoded = 0
+        fetched = 0
+        loads = json.loads
+
+        def count_rows(cursor, row):
+            nonlocal fetched
+            fetched += 1
+            return row
+
+        def decode(raw):
+            nonlocal decoded
+            decoded += 1
+            self.assertEqual(fetched, decoded, "history buffered undecoded payloads")
+            return loads(raw)
+
+        self.con.row_factory = count_rows
+        self.con.set_trace_callback(statements.append)
+        try:
+            with mock.patch.object(plans.json, "loads", decode):
+                got = plans._history(self.con, plan)
         finally:
             self.con.set_trace_callback(None)
+            self.con.row_factory = None
+        self.assertEqual(got, expected)
+        self.assertEqual(decoded, 100)
+        self.assertEqual(len(statements), 1)
 
-        self.assertEqual(got, self._reference_history(self.con, plan))
-        self.assertEqual(got[4]["summary"], "winner-5")
-        if sqlite3.sqlite_version_info >= (3, 45, 0):
-            self.assertEqual(len(fallback_queries), 1)
-
-    def test_history_incomplete_raised_before_decoding_fallback_rows(self) -> None:
+    def test_history_incomplete_raised_before_decoding_malformed_rows(self) -> None:
         pid = "hist-incomplete"
         gen = str(uuid.uuid4())
         self.con.execute(
@@ -937,11 +964,6 @@ class TestHistorySelectiveExtractionParity(unittest.TestCase):
         with self.assertRaises(DomainError) as ctx:
             plans._history(self.con, plan)
         self.assertEqual(ctx.exception.code, "history_incomplete")
-
-    def test_older_sqlite_version_fallback_matches_reference(self) -> None:
-        plan = self._insert_single_event_plan("hist-old-sqlite", '{"summary":"legacy","authorization_note":"ok"}')
-        with mock.patch("adaptive_planning.plans.sqlite3.sqlite_version_info", (3, 40, 0)):
-            self.assertEqual(plans._history(self.con, plan), self._reference_history(self.con, plan))
 
     def test_int_max_str_digits_enforced_and_tracks_dynamic_limit(self) -> None:
         original_limit = sys.get_int_max_str_digits()
@@ -970,21 +992,9 @@ class TestHistorySelectiveExtractionParity(unittest.TestCase):
                 plans._history(self.con, plan_641)
             self.assertEqual(plans._history(self.con, plan_640), self._reference_history(self.con, plan_640))
 
-            # 3. Dynamic unlimited (0): 4,301-digit integer succeeds and uses SQLite fast path
+            # Disabling the limit must take effect on the same connection.
             sys.set_int_max_str_digits(0)
-            fallback_queries: list[str] = []
-            self.con.set_trace_callback(
-                lambda sql: fallback_queries.append(sql)
-                if sql.startswith("SELECT payload FROM events WHERE sequence")
-                else None
-            )
-            try:
-                got = plans._history(self.con, plan_4301)
-            finally:
-                self.con.set_trace_callback(None)
-            self.assertEqual(got, self._reference_history(self.con, plan_4301))
-            if sqlite3.sqlite_version_info >= (3, 45, 0):
-                self.assertEqual(len(fallback_queries), 0)
+            self.assertEqual(plans._history(self.con, plan_4301), self._reference_history(self.con, plan_4301))
         finally:
             sys.set_int_max_str_digits(original_limit)
 
