@@ -544,13 +544,101 @@ class Measurements(unittest.TestCase):
                 if os.name != "nt":
                     self.assertEqual(stat.S_IMODE(unrelated.stat().st_mode), 0o644)
         # Permission enforcement failure fails closed instead of silently ignoring OSError
-        if os.name != "nt" and hasattr(os, "fchmod"):
+        if os.name != "nt":
             with tempfile.TemporaryDirectory() as td:
                 db_path = Path(td) / "measurements.sqlite"
-                with patch("adaptive_planning.measurements.os.fchmod", side_effect=PermissionError("denied")):
+                db_path.write_bytes(b"")
+                os.chmod(db_path, 0o644)
+                with patch("adaptive_planning.measurements.os.chmod", side_effect=PermissionError("denied")):
                     with self.assertRaises(DomainError) as err:
                         Ledger(db_path)
                     self.assertEqual(err.exception.code, "invalid")
+
+    def test_pooled_reader_open_does_not_cancel_active_writer_posix_locks(self):
+        import subprocess
+        import sys
+        import threading
+        import time
+
+        self.assertEqual(self.record(observation("init")), {"sequence": 1, "replayed": False})
+        # Ensure _read_pool is empty so _read_connect() must open a brand-new connection
+        # while Process A holds an active BEGIN IMMEDIATE write transaction.
+        self.assertEqual(self.ledger._read_pool, [])
+
+        in_tx = threading.Event()
+        release_tx = threading.Event()
+        proc_a_result = []
+        proc_a_error = []
+
+        def pause_before_commit():
+            in_tx.set()
+            release_tx.wait(timeout=10.0)
+            return 1
+
+        with self.ledger._connect() as db:
+            db.create_function("test_pause_before_commit", 0, pause_before_commit)
+            db.execute(
+                "CREATE TEMP TRIGGER pause_after_obs_insert AFTER INSERT ON observations "
+                "WHEN NEW.source_record_id = 'proc-a-2' BEGIN SELECT test_pause_before_commit(); END"
+            )
+
+        def run_proc_a():
+            try:
+                proc_a_result.append(self.record(observation("proc-a-2")))
+            except BaseException as exc:
+                proc_a_error.append(exc)
+
+        writer_thread = threading.Thread(target=run_proc_a)
+        writer_thread.start()
+        self.assertTrue(in_tx.wait(timeout=3.0))
+
+        # Open a fresh pooled reader in Process A while Process A holds WAL_WRITE_LOCK.
+        with self.ledger._read_connect() as rdb:
+            self.assertEqual(rdb.execute("SELECT COUNT(*) FROM observations").fetchone()[0], 1)
+
+        # Launch an independent Process B attempting to record concurrently on the same DB.
+        child_code = (
+            "import json, sys\n"
+            "from adaptive_planning.measurements import Ledger\n"
+            "obs = {'source_record_id': 'proc-b-3', 'epoch': 'epoch-test', 'plan_id': 'p1', "
+            "'kind': 'context', 'observed_at': '2026-10-18T00:00:00Z', 'step_id': None, "
+            "'attempt_id': None, 'checkpoint_sequence': None, 'data': {'case_kind': 'operational'}}\n"
+            "with Ledger(sys.argv[1]) as led:\n"
+            "    res = led.record(obs, 'orchestrator', '2026-10-18T00:01:00Z', {'code': 'b'})\n"
+            "print(json.dumps(res))\n"
+        )
+        proc_b = subprocess.Popen(
+            [sys.executable, "-B", "-c", child_code, str(self.ledger.path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # While Process A holds the write lock, Process B MUST remain blocked
+            # (never committing a duplicate sequence=2).
+            time.sleep(0.25)
+            self.assertIsNone(
+                proc_b.poll(),
+                f"Process B bypassed Process A's active SQLite lock: out={proc_b.stdout.read() if proc_b.poll() is not None else ''}",
+            )
+            release_tx.set()
+            writer_thread.join(timeout=5.0)
+            stdout, stderr = proc_b.communicate(timeout=10.0)
+        finally:
+            release_tx.set()
+            writer_thread.join(timeout=5.0)
+            if proc_b.poll() is None:
+                proc_b.kill()
+                proc_b.wait()
+
+        self.assertEqual(proc_a_error, [])
+        self.assertEqual(proc_a_result, [{"sequence": 2, "replayed": False}])
+        self.assertEqual(proc_b.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout), {"sequence": 3, "replayed": False})
+        with Ledger(self.ledger.path) as reopened:
+            rows = reopened.rows("epoch-test", "p1")
+            self.assertEqual([r["source_record_id"] for r in rows], ["init", "proc-a-2", "proc-b-3"])
+            self.assertEqual([r["sequence"] for r in rows], [1, 2, 3])
 
     def test_outcome_non_string_result_version_and_large_after_pagination(self):
         case = {"plan_id": "p1", "status": "complete", "created_at": "2026-10-17T00:00:00Z",
@@ -764,16 +852,35 @@ class Measurements(unittest.TestCase):
         self.assertEqual(payload, b"ok")
         self.assertEqual(len(self.ledger.rows("epoch-test", "p1")), 2)
 
-        # Part B: Fork while another parent thread holds _write_lock -> child must NOT deadlock or close parent handle
+        # Part B: Contended fork during a REAL active Ledger.record() transaction paused before commit
+        # -> child must NOT deadlock, must emit 0 ResourceWarnings, must fence both reads and writes with
+        # DomainError("unsupported"), and parent must commit cleanly and stay readable & writable afterward.
         held = threading.Event()
         release = threading.Event()
-        def hold_lock():
-            with self.ledger._connect():
-                held.set()
-                release.wait(timeout=5.0)
-        holder = threading.Thread(target=hold_lock)
+        parent_res = []
+        parent_err = []
+
+        def pause_active_record():
+            held.set()
+            release.wait(timeout=10.0)
+            return 1
+
+        with self.ledger._connect() as db:
+            db.create_function("test_pause_fork_record", 0, pause_active_record)
+            db.execute(
+                "CREATE TEMP TRIGGER pause_on_fork_record AFTER INSERT ON observations "
+                "WHEN NEW.source_record_id = 'parent-active-tx' BEGIN SELECT test_pause_fork_record(); END"
+            )
+
+        def active_writer():
+            try:
+                parent_res.append(self.record(observation("parent-active-tx")))
+            except BaseException as exc:
+                parent_err.append(exc)
+
+        holder = threading.Thread(target=active_writer)
         holder.start()
-        self.assertTrue(held.wait(timeout=2.0))
+        self.assertTrue(held.wait(timeout=3.0))
         r2, w2 = os.pipe()
         try:
             with warnings.catch_warnings():
@@ -785,12 +892,21 @@ class Measurements(unittest.TestCase):
                     with warnings.catch_warnings(record=True) as caught:
                         warnings.simplefilter("always", ResourceWarning)
                         assert len(mod._FORK_ABANDONED) >= 1
-                        rows = self.ledger.rows("epoch-test", "p1")
-                        assert len(rows) == 2
+                        for label, op in (
+                            ("read", lambda: self.ledger.rows("epoch-test", "p1")),
+                            ("write", lambda: self.ledger.record(
+                                observation("child-fenced"), "orchestrator", "2026-10-18T00:03:00Z", {"code": "c"}
+                            )),
+                        ):
+                            try:
+                                op()
+                                raise AssertionError(f"Expected DomainError('unsupported') on {label}")
+                            except DomainError as exc:
+                                assert exc.code == "unsupported", (label, exc.code)
                         self.ledger.close()
                         gc.collect()
                         assert not caught, [str(w.message) for w in caught]
-                    os.write(w2, b"contended-ok")
+                    os.write(w2, b"contended-fenced-ok")
                     os.close(w2)
                     os._exit(0)
                 except BaseException as exc:
@@ -799,13 +915,21 @@ class Measurements(unittest.TestCase):
                     os._exit(1)
         finally:
             release.set()
-            holder.join()
+            holder.join(timeout=5.0)
         os.close(w2)
         payload2 = os.read(r2, 4096)
         os.close(r2)
         _, status2 = os.waitpid(pid2, 0)
         self.assertEqual(os.waitstatus_to_exitcode(status2), 0, payload2.decode(errors="replace"))
-        self.assertEqual(payload2, b"contended-ok")
+        self.assertEqual(payload2, b"contended-fenced-ok")
+        # Parent's active transaction committed cleanly and parent stays readable and writable
+        self.assertEqual(parent_err, [])
+        self.assertEqual(parent_res, [{"sequence": 3, "replayed": False}])
+        self.assertEqual(self.record(observation("parent-after-fork")), {"sequence": 4, "replayed": False})
+        self.assertEqual(
+            [r["source_record_id"] for r in self.ledger.rows("epoch-test", "p1")],
+            ["parent-1", "child-a", "parent-active-tx", "parent-after-fork"],
+        )
 
 
 if __name__ == "__main__":

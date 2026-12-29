@@ -638,8 +638,10 @@ class Ledger:
         self._write_depth = 0
         self._pool_lock = threading.Lock()
         self._read_pool: list[sqlite3.Connection] = []
+        self._active_readers = 0
         self._close_gen = 0
         self._permanently_closed = False
+        self._fork_fenced = False
         with _LEDGERS_LOCK:
             _LIVE_LEDGERS.add(self)
         with self._connect() as db:
@@ -670,68 +672,88 @@ class Ledger:
     def _all_file_paths(self):
         return (self.path, *self._sidecar_only_paths())
 
+    @staticmethod
+    def _lstat_regular_unlinked(candidate: Path, *, message: str, allow_missing: bool = False) -> os.stat_result | None:
+        # Use lstat() only (never open()/close() an existing SQLite DB or sidecar FD,
+        # which would cancel POSIX fcntl advisory locks held by this process on that inode).
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            if allow_missing:
+                return None
+            raise DomainError("invalid", message) from None
+        except OSError:
+            raise DomainError("invalid", message) from None
+        if stat.S_ISLNK(info.st_mode):
+            raise DomainError("invalid", "Measurement paths cannot be symbolic links")
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise DomainError("invalid", message)
+        return info
+
     def _validate_file_security(self, *, create_main: bool = False) -> None:
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
         # Validate every existing sidecar BEFORE opening SQLite so hard-linked or
         # symlinked -wal/-shm/-journal files can never overwrite unrelated files.
         for candidate in self._sidecar_only_paths():
-            if candidate.is_symlink():
-                raise DomainError("invalid", "Measurement paths cannot be symbolic links")
-            try:
-                fd = os.open(candidate, os.O_RDONLY | nofollow)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                raise DomainError("invalid", "Measurement sidecars must be unlinked regular files") from None
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise DomainError("invalid", "Measurement sidecars must be unlinked regular files")
-            finally:
-                os.close(fd)
+            self._lstat_regular_unlinked(
+                candidate,
+                message="Measurement sidecars must be unlinked regular files",
+                allow_missing=True,
+            )
 
-        if self.path.is_symlink():
-            raise DomainError("invalid", "Measurement paths cannot be symbolic links")
-        flags = (os.O_CREAT | os.O_RDWR) if create_main else os.O_RDONLY
-        try:
-            fd = os.open(self.path, flags | nofollow, 0o600)
-        except OSError:
-            raise DomainError("invalid", "Measurement database must be an unlinked regular file") from None
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise DomainError("invalid", "Measurement database must be an unlinked regular file")
-        finally:
-            os.close(fd)
+        info = self._lstat_regular_unlinked(
+            self.path,
+            message="Measurement database must be an unlinked regular file",
+            allow_missing=create_main,
+        )
+        if info is None:
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow, 0o600)
+            except FileExistsError:
+                self._lstat_regular_unlinked(
+                    self.path,
+                    message="Measurement database must be an unlinked regular file",
+                    allow_missing=False,
+                )
+            except OSError:
+                raise DomainError("invalid", "Measurement database must be an unlinked regular file") from None
+            else:
+                try:
+                    created = os.fstat(fd)
+                    if not stat.S_ISREG(created.st_mode) or created.st_nlink != 1:
+                        raise DomainError("invalid", "Measurement database must be an unlinked regular file")
+                finally:
+                    os.close(fd)
 
     def _enforce_sidecar_permissions(self) -> None:
         if os.name == "nt":
             return
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        chmod_supports_nofollow = os.chmod in getattr(os, "supports_follow_symlinks", set())
         for candidate in self._all_file_paths():
-            if candidate.is_symlink():
-                raise DomainError("invalid", "Measurement paths cannot be symbolic links")
-            try:
-                fd = os.open(candidate, os.O_RDONLY | nofollow)
-            except FileNotFoundError:
+            info = self._lstat_regular_unlinked(
+                candidate,
+                message="Measurement files must be unlinked regular files",
+                allow_missing=True,
+            )
+            if info is None:
                 continue
-            except OSError:
-                raise DomainError("invalid", "Failed to verify measurement file permissions") from None
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise DomainError("invalid", "Measurement files must be unlinked regular files")
+            if stat.S_IMODE(info.st_mode) != 0o600:
                 try:
-                    if hasattr(os, "fchmod"):
-                        os.fchmod(fd, 0o600)
+                    if chmod_supports_nofollow:
+                        os.chmod(candidate, 0o600, follow_symlinks=False)
                     else:
                         os.chmod(candidate, 0o600)
-                    if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
-                        raise DomainError("invalid", "Measurement file permissions do not match 0600")
+                except FileNotFoundError:
+                    continue
                 except OSError:
                     raise DomainError("invalid", "Failed to enforce measurement file permissions") from None
-            finally:
-                os.close(fd)
+                after = self._lstat_regular_unlinked(
+                    candidate,
+                    message="Measurement files must be unlinked regular files",
+                    allow_missing=True,
+                )
+                if after is not None and stat.S_IMODE(after.st_mode) != 0o600:
+                    raise DomainError("invalid", "Measurement file permissions do not match 0600")
 
     def _open_raw_connection(self, *, readonly: bool = False) -> sqlite3.Connection:
         self._validate_file_security(create_main=False)
@@ -792,6 +814,12 @@ class Ledger:
         # Must NEVER acquire inherited locks or call sqlite3_close() on inherited handles.
         writer = self._write_conn
         readers = self._read_pool
+        inherited_live = (
+            writer is not None
+            or bool(readers)
+            or self._active_readers > 0
+            or self._write_depth > 0
+        )
         if writer is not None:
             _FORK_ABANDONED.append(writer)
         if readers:
@@ -799,9 +827,12 @@ class Ledger:
         self._write_conn = None
         self._write_depth = 0
         self._read_pool = []
+        self._active_readers = 0
         self._write_lock = threading.RLock()
         self._pool_lock = threading.Lock()
         self._close_gen += 1
+        if inherited_live:
+            self._fork_fenced = True
         self._pid = new_pid
 
     def _check_fork(self) -> None:
@@ -822,7 +853,7 @@ class Ledger:
             pass
 
     def close(self, *, permanent: bool = False) -> None:
-        if getattr(self, "_pid", None) != os.getpid():
+        if getattr(self, "_pid", None) != os.getpid() or getattr(self, "_fork_fenced", False):
             if permanent:
                 self._permanently_closed = True
             return
@@ -847,6 +878,11 @@ class Ledger:
                 pass
 
     def _ensure_writer(self) -> sqlite3.Connection:
+        if self._fork_fenced:
+            raise DomainError(
+                "unsupported",
+                "Measurement ledger cannot be reused after forking during an active database operation",
+            )
         if self._permanently_closed:
             raise DomainError("closed", "Measurement ledger is closed")
         conn = self._write_conn
@@ -876,16 +912,22 @@ class Ledger:
     @contextmanager
     def _connect(self):
         self._check_fork()
+        if self._fork_fenced:
+            raise DomainError(
+                "unsupported",
+                "Measurement ledger cannot be reused after forking during an active database operation",
+            )
         with self._write_lock:
-            conn = self._ensure_writer()
             self._write_depth += 1
             outer = self._write_depth == 1
+            conn: sqlite3.Connection | None = None
             try:
+                conn = self._ensure_writer()
                 yield conn
                 if outer and conn.in_transaction:
                     conn.commit()
             except BaseException as exc:
-                if outer:
+                if outer and conn is not None:
                     try:
                         if conn.in_transaction:
                             conn.rollback()
@@ -901,51 +943,59 @@ class Ledger:
     def _read_connect(self):
         self._check_fork()
         with self._pool_lock:
+            if self._fork_fenced:
+                raise DomainError(
+                    "unsupported",
+                    "Measurement ledger cannot be reused after forking during an active database operation",
+                )
             if self._permanently_closed:
                 raise DomainError("closed", "Measurement ledger is closed")
             gen = self._close_gen
+            owner_pid = self._pid
             conn = self._read_pool.pop() if self._read_pool else None
-        if conn is not None:
-            try:
-                _ = conn.in_transaction
-            except sqlite3.Error:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                conn = None
-        if conn is None:
-            conn = self._open_raw_connection(readonly=True)
+            self._active_readers += 1
         broken = False
         try:
+            if conn is not None:
+                try:
+                    _ = conn.in_transaction
+                except sqlite3.Error:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+            if conn is None:
+                conn = self._open_raw_connection(readonly=True)
             conn.execute("BEGIN")
             yield conn
         except sqlite3.Error:
             broken = True
             raise
         finally:
-            try:
-                if conn.in_transaction:
-                    conn.rollback()
-            except Exception:
-                broken = True
-            if broken:
+            if conn is not None:
                 try:
-                    conn.close()
+                    if conn.in_transaction:
+                        conn.rollback()
                 except Exception:
-                    pass
-            else:
-                reused = False
+                    broken = True
+            reused = False
+            if os.getpid() == owner_pid:
                 with self._pool_lock:
-                    if (not self._permanently_closed and gen == self._close_gen
-                            and os.getpid() == self._pid and len(self._read_pool) < _READ_POOL_MAX):
+                    self._active_readers -= 1
+                    if (conn is not None and not broken and not self._permanently_closed
+                            and not self._fork_fenced and gen == self._close_gen
+                            and len(self._read_pool) < _READ_POOL_MAX):
                         self._read_pool.append(conn)
                         reused = True
-                if not reused:
+                if conn is not None and not reused:
                     try:
                         conn.close()
                     except Exception:
                         pass
+            elif conn is not None:
+                # Forked while this reader was active: never call sqlite3_close() in child.
+                _FORK_ABANDONED.append(conn)
 
     @staticmethod
     def _clear_dirty_rollups(db: sqlite3.Connection) -> None:
