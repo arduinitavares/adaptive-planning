@@ -5030,12 +5030,31 @@ async function testCoordinationChunkingAndFocusStability() {
     }
   }));
 
-  function createCoordHarness(initialItems, {enableMoveBefore = false} = {}) {
+  function createCoordHarness(initialItems, {
+    enableMoveBefore = false,
+    enableResizeObserver = false,
+    listWidth = 1190,
+    innerHeight = 720,
+    getItemRect = null
+  } = {}) {
     const view = serviceView();
     view.coordination.store_sequence = 10;
     const state = {view, items: initialItems.slice()};
     let moveBeforeCalls = 0;
     let fragCreates = 0;
+    const observers = [];
+    const scrollCalls = [];
+    const focusCalls = [];
+    class MockResizeObserver {
+      constructor(cb) { this.cb = cb; this.targets = []; observers.push(this); }
+      observe(target) { this.targets.push(target); }
+      trigger(width) {
+        for (const target of this.targets) {
+          target.clientWidth = width;
+          this.cb([{target, contentRect: {width, height: 600}}]);
+        }
+      }
+    }
     const h = serviceHarness(url => {
       if (url === '/api/plans/service-plan') return response(state.view);
       if (url.startsWith('/api/plans/service-plan/coordination')) {
@@ -5060,10 +5079,25 @@ async function testCoordinationChunkingAndFocusStability() {
         body.ownerDocument = context.document;
         context.document.activeElement = body;
         context.document.createDocumentFragment = () => { fragCreates++; return new MockDocumentFragment(); };
+        context.window = {innerHeight};
+        context.innerHeight = innerHeight;
+        if (enableResizeObserver) context.ResizeObserver = MockResizeObserver;
         const coordList = el('coordination-list');
+        coordList.clientWidth = listWidth;
         body.appendChild(coordList);
         const origCreate = context.document.createElement;
         const wrapElement = node => {
+          const origFocus = node.focus.bind(node);
+          node.focus = opts => {
+            focusCalls.push({node, opts});
+            return origFocus(opts);
+          };
+          node.scrollIntoView = opts => {
+            scrollCalls.push({node, opts});
+          };
+          if (getItemRect) {
+            node.getBoundingClientRect = () => getItemRect(node);
+          }
           const origRemoveChild = node.removeChild.bind(node);
           node.removeChild = child => {
             if (context.document.activeElement && child.contains(context.document.activeElement)) {
@@ -5100,7 +5134,11 @@ async function testCoordinationChunkingAndFocusStability() {
         context.document.createElement = tag => wrapElement(origCreate(tag));
       }
     });
-    return {h, state, getMoveBeforeCalls: () => moveBeforeCalls, getFragCreates: () => fragCreates};
+    return {
+      h, state, observers, scrollCalls, focusCalls,
+      getMoveBeforeCalls: () => moveBeforeCalls,
+      getFragCreates: () => fragCreates
+    };
   }
 
   // 1. Boundary: exactly 100 items stays flat (no .coordination-chunk wrapper), preserving small-list DOM structure.
@@ -5113,89 +5151,89 @@ async function testCoordinationChunkingAndFocusStability() {
   assert.ok(list100.children.every(c => c.tagName === 'details' && c.classList.contains('coordination-item')));
   assert.equal(list100.querySelectorAll('pre').length, 100);
 
-  // Open details & focus item #50, then grow 100 -> 101 (flat -> chunked transition!).
-  const item50 = list100.children[50];
-  const summary50 = item50.querySelector('summary');
-  item50.open = true;
-  summary50.focus();
-  assert.equal(f100.h.context.document.activeElement, summary50);
+  // Open details & focus item #60, then grow 100 -> 101 (flat -> chunked transition with base chunk size 60!).
+  const item60 = list100.children[60];
+  const summary60 = item60.querySelector('summary');
+  item60.open = true;
+  summary60.focus();
+  assert.equal(f100.h.context.document.activeElement, summary60);
 
   f100.state.items.push(makeItems(1, 'extra')[0]);
   f100.state.view.coordination.store_sequence++;
   await f100.h.tick();
   assert.equal(list100.classList.contains('coordination-list--chunked'), true);
-  assert.equal(list100.children.length, 3, '101 items group into 3 chunks (50, 50, 1)');
-  assert.deepEqual(list100.children.map(c => c.children.length), [50, 50, 1]);
+  assert.equal(list100.children.length, 2, '101 items group into 2 chunks (60, 41)');
+  assert.deepEqual(list100.children.map(c => c.children.length), [60, 41]);
   assert.ok(list100.children.every(c => c.classList.contains('coordination-chunk')));
-  assert.equal(list100.children[1].children[0], item50, 'Item #50 DOM identity survives flat -> chunked');
-  assert.equal(item50.open, true, 'Open <details> state survives flat -> chunked');
-  assert.equal(f100.h.context.document.activeElement, summary50, 'Keyboard focus survives flat -> chunked');
+  assert.equal(list100.children[1].children[0], item60, 'Item #60 DOM identity survives flat -> chunked');
+  assert.equal(item60.open, true, 'Open <details> state survives flat -> chunked');
+  assert.equal(f100.h.context.document.activeElement, summary60, 'Keyboard focus survives flat -> chunked');
   assert.equal(list100.querySelectorAll('.coordination-item').length, 101);
   assert.equal(list100.querySelectorAll('pre').length, 101);
 
-  // Shrink 101 -> 100 (chunked -> flat transition!) keeping focus & open state on item #50.
+  // Shrink 101 -> 100 (chunked -> flat transition!) keeping focus & open state on item #60.
   f100.state.items.pop();
   f100.state.view.coordination.store_sequence++;
   await f100.h.tick();
   assert.equal(list100.classList.contains('coordination-list--chunked'), false);
   assert.equal(list100.querySelectorAll('.coordination-chunk').length, 0, 'Shrinking back to <= 100 restores flat DOM');
   assert.equal(list100.children.length, 100);
-  assert.equal(list100.children[50], item50);
-  assert.equal(item50.open, true);
-  assert.equal(f100.h.context.document.activeElement, summary50, 'Keyboard focus survives chunked -> flat');
+  assert.equal(list100.children[60], item60);
+  assert.equal(item60.open, true);
+  assert.equal(f100.h.context.document.activeElement, summary60, 'Keyboard focus survives chunked -> flat');
   assert.deepEqual(f100.h.errors, []);
 
-  // 2. Large list (250 items -> 5 chunks of 50): cold DocumentFragment mount, 100% mounted <pre>,
+  // 2. Large list (180 items -> 3 chunks of 60 = LCM(1..6)): cold DocumentFragment mount, 100% mounted <pre>,
   // steady poll node reuse, chunk-boundary shift on prepend, atomic moveBefore, and deleted-focus fallback.
   for (const enableMoveBefore of [false, true]) {
-    const fLarge = createCoordHarness(makeItems(150), {enableMoveBefore});
+    const fLarge = createCoordHarness(makeItems(180), {enableMoveBefore});
     await fLarge.h.settle();
     const list = fLarge.h.el('coordination-list');
     assert.equal(list.classList.contains('coordination-list--chunked'), true);
-    assert.equal(list.children.length, 3, '150 items -> 3 chunks of 50');
-    assert.deepEqual(list.children.map(c => c.children.length), [50, 50, 50]);
-    assert.equal(list.querySelectorAll('.coordination-item').length, 150);
-    assert.equal(list.querySelectorAll('pre').length, 150);
-    assert.match(list.children[2].children[49].querySelector('pre').textContent, /att-0149/);
+    assert.equal(list.children.length, 3, '180 items -> 3 chunks of 60');
+    assert.deepEqual(list.children.map(c => c.children.length), [60, 60, 60]);
+    assert.equal(list.querySelectorAll('.coordination-item').length, 180);
+    assert.equal(list.querySelectorAll('pre').length, 180);
+    assert.match(list.children[2].children[59].querySelector('pre').textContent, /att-0179/);
     assert.ok(fLarge.getFragCreates() >= 1, 'Cold chunked mount uses DocumentFragment');
 
-    // Focus item #49 (last item in chunk 0) and open item #149 (last item in chunk 2).
+    // Focus item #59 (last item in chunk 0) and open item #179 (last item in chunk 2).
     const chunk0Before = list.children[0];
-    const item49 = list.children[0].children[49];
-    const summary49 = item49.querySelector('summary');
-    const item149 = list.children[2].children[49];
-    item49.open = true;
-    item149.open = true;
-    summary49.focus();
+    const item59 = list.children[0].children[59];
+    const summary59 = item59.querySelector('summary');
+    const item179 = list.children[2].children[59];
+    item59.open = true;
+    item179.open = true;
+    summary59.focus();
 
     // Unchanged heartbeat poll preserves chunks, open state, and focus.
-    fLarge.state.items[49].value.version = 2;
+    fLarge.state.items[59].value.version = 2;
     fLarge.state.view.coordination.store_sequence++;
     await fLarge.h.tick();
     assert.equal(list.children[0], chunk0Before);
-    assert.equal(list.children[0].children[49], item49);
-    assert.equal(item49.open, true);
-    assert.match(item49.querySelector('pre').textContent, /"version": 2/);
-    assert.equal(fLarge.h.context.document.activeElement, summary49);
+    assert.equal(list.children[0].children[59], item59);
+    assert.equal(item59.open, true);
+    assert.match(item59.querySelector('pre').textContent, /"version": 2/);
+    assert.equal(fLarge.h.context.document.activeElement, summary59);
 
-    // Prepend 1 new item: item #49 crosses boundary from chunk 0 -> chunk 1, item #149 moves to new chunk 3!
+    // Prepend 1 new item: item #59 crosses boundary from chunk 0 -> chunk 1, item #179 moves to new chunk 3!
     fLarge.state.items.unshift(makeItems(1, 'prepended')[0]);
     fLarge.state.view.coordination.store_sequence++;
     await fLarge.h.tick();
-    assert.equal(list.children.length, 4, '151 items -> 4 chunks (50, 50, 50, 1)');
-    assert.deepEqual(list.children.map(c => c.children.length), [50, 50, 50, 1]);
-    assert.equal(list.children[1].children[0], item49, 'Item #49 moved across chunk 0 -> chunk 1 keeping DOM identity');
-    assert.equal(list.children[3].children[0], item149, 'Item #149 moved across chunk 2 -> new chunk 3 keeping DOM identity');
-    assert.equal(item49.open, true);
-    assert.equal(item149.open, true);
-    assert.equal(fLarge.h.context.document.activeElement, summary49,
+    assert.equal(list.children.length, 4, '181 items -> 4 chunks (60, 60, 60, 1)');
+    assert.deepEqual(list.children.map(c => c.children.length), [60, 60, 60, 1]);
+    assert.equal(list.children[1].children[0], item59, 'Item #59 moved across chunk 0 -> chunk 1 keeping DOM identity');
+    assert.equal(list.children[3].children[0], item179, 'Item #179 moved across chunk 2 -> new chunk 3 keeping DOM identity');
+    assert.equal(item59.open, true);
+    assert.equal(item179.open, true);
+    assert.equal(fLarge.h.context.document.activeElement, summary59,
       `Keyboard focus preserved across chunk boundary (moveBefore=${enableMoveBefore})`);
     if (enableMoveBefore) {
       assert.ok(fLarge.getMoveBeforeCalls() >= 3, 'Connected chunk boundary shifts use atomic moveBefore');
     }
 
     // Deleting the focused record moves focus to the nearest surviving summary rather than dropping to body.
-    fLarge.state.items.splice(50, 1); // removes item49
+    fLarge.state.items.splice(60, 1); // removes item59
     fLarge.state.view.coordination.store_sequence++;
     await fLarge.h.tick();
     assert.equal(list.children.length, 3);
@@ -5213,7 +5251,118 @@ async function testCoordinationChunkingAndFocusStability() {
     assert.deepEqual(fLarge.h.errors, []);
   }
 
-  // 3. CSS verification: chunk content-visibility is scoped to desktop @media (min-width: 721px),
+  // 3. Dynamic multi-column chunk size: 1..6 columns stay fixed at 60 (0 re-chunks on desktop resizes),
+  // while ultra-wide >= 7 columns (e.g. 2470px -> 7 cols, 2700px -> 8 cols) use ceil(60/cols)*cols (63, 64).
+  {
+    const fCols = createCoordHarness(makeItems(140), {enableResizeObserver: true, listWidth: 1190});
+    await fCols.h.settle();
+    const list = fCols.h.el('coordination-list');
+    const coordObserver = fCols.observers.find(obs => obs.targets.includes(list));
+    assert.ok(coordObserver, 'Service mode registers ResizeObserver on #coordination-list');
+    assert.deepEqual(list.children.map(c => c.children.length), [60, 60, 20], '3 cols (1190px) -> chunkSize 60');
+
+    const chunk0Ref = list.children[0];
+    const item60Ref = list.children[1].children[0];
+    item60Ref.open = true;
+    // Resizing across 1, 2, 3, 4, 5, 6 columns keeps chunkSize=60 without re-chunking.
+    for (const w of [500, 800, 1190, 1310, 1700, 2050]) coordObserver.trigger(w);
+    assert.equal(list.children[0], chunk0Ref, '1..6 column widths keep chunkSize=60 without re-chunking');
+    assert.deepEqual(list.children.map(c => c.children.length), [60, 60, 20]);
+
+    // Ultra-wide 7 columns (2470px: floor((2470+10)/330) = 7) -> chunkSize = ceil(60/7)*7 = 63!
+    coordObserver.trigger(2470);
+    assert.deepEqual(list.children.map(c => c.children.length), [63, 63, 14], '7 cols -> chunkSize 63 (0 empty grid cells)');
+    assert.equal(list.children[0].children[60], item60Ref, 'Re-chunking preserves DOM identity');
+    assert.equal(item60Ref.open, true, 'Re-chunking preserves <details open>');
+
+    // Ultra-wide 8 columns (2700px: floor((2700+10)/330) = 8) -> chunkSize = ceil(60/8)*8 = 64!
+    coordObserver.trigger(2700);
+    assert.deepEqual(list.children.map(c => c.children.length), [64, 64, 12], '8 cols -> chunkSize 64 (0 empty grid cells)');
+
+    // Shrinking back to 4 columns (1310px) restores chunkSize 60!
+    coordObserver.trigger(1310);
+    assert.deepEqual(list.children.map(c => c.children.length), [60, 60, 20], 'Returning to <=6 cols restores chunkSize 60');
+    assert.deepEqual(fCols.h.errors, []);
+  }
+
+  // 4. Viewport-aware focus recovery without moveBefore:
+  // (a) When a previously visible focused summary moves offscreen after 101->100 or 141->140 hold removal,
+  //     scrollIntoView({ block: 'nearest' }) brings it back into view.
+  // (b) When the focused summary was ALREADY offscreen before the update, focus({ preventScroll: true })
+  //     does NOT call scrollIntoView (background polls never hijack user scroll).
+  {
+    let currentRect = {top: 350.7, bottom: 372.7, left: 40, right: 360, width: 320, height: 22};
+    let nextRectAfterDetach = null;
+    const fVis = createCoordHarness(makeItems(141), {
+      enableMoveBefore: false,
+      innerHeight: 720,
+      getItemRect: () => currentRect
+    });
+    await fVis.h.settle();
+    const list = fVis.h.el('coordination-list');
+    // Wrap removeChild on list/chunks so we can simulate layout jumping to y=-102.1 when DOM mutates!
+    const triggerJump = () => {
+      if (nextRectAfterDetach) {
+        currentRect = nextRectAfterDetach;
+        nextRectAfterDetach = null;
+      }
+    };
+    const origSyncRemove = list.removeChild.bind(list);
+    list.removeChild = child => { triggerJump(); return origSyncRemove(child); };
+    for (const chunk of list.children) {
+      const origChunkRemove = chunk.removeChild.bind(chunk);
+      chunk.removeChild = child => { triggerJump(); return origChunkRemove(child); };
+    }
+
+    // (a1) 141 -> 140 preceding-item removal with focused item #60 crossing chunk boundary and moving to y=-102.1:
+    const item60 = list.children[1].children[0];
+    const summary60 = item60.querySelector('summary');
+    summary60.focus();
+    fVis.scrollCalls.length = 0;
+    fVis.focusCalls.length = 0;
+    currentRect = {top: 350.7, bottom: 372.7, left: 40, right: 360, width: 320, height: 22};
+    nextRectAfterDetach = {top: -102.1, bottom: -80.1, left: 40, right: 360, width: 320, height: 22};
+    fVis.state.items.shift(); // 141 -> 140
+    fVis.state.view.coordination.store_sequence++;
+    await fVis.h.tick();
+    assert.equal(fVis.h.context.document.activeElement, summary60);
+    assert.equal(fVis.scrollCalls.length, 1, 'Previously visible focused summary moved offscreen (141->140) must scrollIntoView');
+    assert.equal(fVis.scrollCalls[0].node, summary60);
+    assert.equal(fVis.scrollCalls[0].opts.block, 'center');
+
+    // (a2) Focused summary ALREADY offscreen before update (y=-400): must NOT call scrollIntoView!
+    fVis.scrollCalls.length = 0;
+    currentRect = {top: -400, bottom: -378, left: 40, right: 360, width: 320, height: 22};
+    nextRectAfterDetach = {top: -480, bottom: -458, left: 40, right: 360, width: 320, height: 22};
+    fVis.state.items.unshift(makeItems(1, 'bg')[0]); // 140 -> 141
+    fVis.state.view.coordination.store_sequence++;
+    await fVis.h.tick();
+    assert.equal(fVis.h.context.document.activeElement, summary60);
+    assert.equal(fVis.scrollCalls.length, 0, 'Already-offscreen focused summary must keep preventScroll without hijacking scroll');
+
+    // (a3) 101 -> 100 chunked->flat transition with previously visible summary moving to y=-102.1:
+    fVis.state.items = fVis.state.items.slice(0, 101);
+    fVis.state.view.coordination.store_sequence++;
+    await fVis.h.tick();
+    assert.equal(list.children.length, 2);
+    const item51 = list.children[0].children[51];
+    const summary51 = item51.querySelector('summary');
+    summary51.focus();
+    fVis.scrollCalls.length = 0;
+    currentRect = {top: 350.7, bottom: 372.7, left: 40, right: 360, width: 320, height: 22};
+    nextRectAfterDetach = {top: -102.1, bottom: -80.1, left: 40, right: 360, width: 320, height: 22};
+    fVis.state.items.shift(); // 101 -> 100 (chunked -> flat)
+    fVis.state.view.coordination.store_sequence++;
+    await fVis.h.tick();
+    assert.equal(list.classList.contains('coordination-list--chunked'), false);
+    assert.equal(fVis.h.context.document.activeElement, summary51);
+    assert.equal(fVis.scrollCalls.length, 1, 'Previously visible focused summary moved offscreen (101->100) must scrollIntoView');
+    assert.equal(fVis.scrollCalls[0].node, summary51);
+    assert.equal(fVis.scrollCalls[0].opts.block, 'center');
+    assert.deepEqual(fVis.h.errors, []);
+  }
+
+  // 5. CSS verification: chunk content-visibility is scoped to desktop @media (min-width: 721px),
   // overridden in @media print, fallback in @supports not, and removed from individual .coordination-item.
   const cssText = fs.readFileSync(path.join(__dirname, '../assets/dashboard/style.css'), 'utf8');
   const coordItemRule = /\.coordination-item\s*\{[^}]*\}/.exec(cssText);
@@ -5227,7 +5376,7 @@ async function testCoordinationChunkingAndFocusStability() {
   assert.match(cssText, /@supports\s+not\s*\(content-visibility:\s*auto\)\s*\{[^}]*\.coordination-chunk[^}]*contain:\s*layout\s+style\s+paint;/,
     '@supports not fallback must include .coordination-chunk');
 
-  console.log('Coordination <=100 flat vs >100 50-item chunking, DOM/payload/focus stability, and CSS scoping regressions passed');
+  console.log('Coordination <=100 flat vs >100 60-item/LCM chunking, DOM/payload/viewport-focus stability, and CSS scoping regressions passed');
 }
 
 (async () => {

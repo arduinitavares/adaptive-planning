@@ -3580,19 +3580,62 @@
     }
 
     const COORDINATION_CHUNK_THRESHOLD = 100;
-    const COORDINATION_CHUNK_SIZE = 50;
+    const COORDINATION_CHUNK_BASE_SIZE = 60; // LCM(1, 2, 3, 4, 5, 6) = 60
+    const COORDINATION_MIN_COL_WIDTH = 320;
+    const COORDINATION_GRID_GAP = 10;
     let renderedResultVersions = null;
     let renderedResultVersionsText = '{}';
     let renderedCoordIdentity = null;
     let renderedCoordRecords = new Map();
     let renderedCoordChunks = [];
+    let renderedCoordOrderedNodes = [];
+    let renderedCoordChunkSize = COORDINATION_CHUNK_BASE_SIZE;
+    let lastObservedCoordWidth = null;
     let renderedCoordEmptyNode = null;
 
-    function syncCoordinationList(list, coordinationNodes, prevRecords, nextRecords) {
+    function computeCoordinationChunkSize(list, observedWidth) {
+      let width = observedWidth;
+      if (width == null && list) {
+        if (lastObservedCoordWidth !== null) {
+          width = lastObservedCoordWidth;
+        } else {
+          const rectWidth = typeof list.getBoundingClientRect === 'function' ? list.getBoundingClientRect().width : 0;
+          width = rectWidth > 0 ? rectWidth : list.clientWidth;
+        }
+      }
+      if (!width || width <= 0) return COORDINATION_CHUNK_BASE_SIZE;
+      const cols = Math.max(1, Math.floor((width + COORDINATION_GRID_GAP) / (COORDINATION_MIN_COL_WIDTH + COORDINATION_GRID_GAP)));
+      return COORDINATION_CHUNK_BASE_SIZE % cols === 0
+        ? COORDINATION_CHUNK_BASE_SIZE
+        : Math.ceil(COORDINATION_CHUNK_BASE_SIZE / cols) * cols;
+    }
+
+    function getViewportHeight() {
+      const win = typeof window !== 'undefined' ? window : globalThis;
+      if (win && typeof win.innerHeight === 'number' && win.innerHeight > 0) return win.innerHeight;
+      const docEl = document.documentElement;
+      if (docEl && typeof docEl.clientHeight === 'number' && docEl.clientHeight > 0) return docEl.clientHeight;
+      return 0;
+    }
+
+    function isRectInViewport(rect, viewportHeight) {
+      if (!rect || viewportHeight <= 0) return false;
+      if (rect.width === 0 && rect.height === 0) return false;
+      return rect.bottom > 0 && rect.top < viewportHeight;
+    }
+
+    function syncCoordinationList(list, coordinationNodes, prevRecords, nextRecords, chunkSizeOverride) {
       const activeEl = document.activeElement;
       const focusInsideCoordList = Boolean(activeEl && typeof list.contains === 'function' && list.contains(activeEl));
       let focusedCoordIndex = -1;
+      let preFocusRect = null;
+      let focusWasVisible = false;
       if (focusInsideCoordList) {
+        const viewportHeight = getViewportHeight();
+        if (viewportHeight > 0 && typeof activeEl.getBoundingClientRect === 'function') {
+          preFocusRect = activeEl.getBoundingClientRect();
+          focusWasVisible = isRectInViewport(preFocusRect, viewportHeight);
+        }
         const focusedItem = typeof activeEl.closest === 'function' ? activeEl.closest('.coordination-item') : null;
         if (focusedItem && typeof list.querySelectorAll === 'function') {
           const prevItems = list.querySelectorAll('.coordination-item');
@@ -3614,10 +3657,12 @@
           uniqueNodes.push(node);
         }
       }
+      renderedCoordOrderedNodes = uniqueNodes;
 
       const useChunks = uniqueNodes.length > COORDINATION_CHUNK_THRESHOLD;
       if (!useChunks) {
         list.classList.remove('coordination-list--chunked');
+        renderedCoordChunkSize = COORDINATION_CHUNK_BASE_SIZE;
         if (renderedCoordChunks.length > 0) {
           // Move surviving records out of still-connected chunks before removing chunks
           // so focus stays alive across chunked -> flat transitions.
@@ -3636,7 +3681,9 @@
         if (renderedCoordEmptyNode && (renderedCoordEmptyNode.parentNode === list || renderedCoordEmptyNode.parent === list)) {
           renderedCoordEmptyNode.remove();
         }
-        const chunkCount = Math.ceil(uniqueNodes.length / COORDINATION_CHUNK_SIZE);
+        const chunkSize = chunkSizeOverride != null ? chunkSizeOverride : computeCoordinationChunkSize(list);
+        renderedCoordChunkSize = chunkSize;
+        const chunkCount = Math.ceil(uniqueNodes.length / chunkSize);
         const isColdMount = list.children.length === 0 && renderedCoordChunks.length === 0;
         if (isColdMount) {
           const nextChunks = [];
@@ -3645,8 +3692,8 @@
           for (let c = 0; c < chunkCount; c++) {
             const chunkEl = document.createElement('div');
             chunkEl.className = 'coordination-chunk';
-            const start = c * COORDINATION_CHUNK_SIZE;
-            const end = Math.min(start + COORDINATION_CHUNK_SIZE, uniqueNodes.length);
+            const start = c * chunkSize;
+            const end = Math.min(start + chunkSize, uniqueNodes.length);
             for (let i = start; i < end; i++) {
               chunkEl.appendChild(uniqueNodes[i]);
             }
@@ -3679,15 +3726,15 @@
           }
           // Sync each chunk without detaching items that are migrating to another chunk.
           for (let c = 0; c < chunkCount; c++) {
-            const start = c * COORDINATION_CHUNK_SIZE;
-            const end = Math.min(start + COORDINATION_CHUNK_SIZE, uniqueNodes.length);
+            const start = c * chunkSize;
+            const end = Math.min(start + chunkSize, uniqueNodes.length);
             const slice = uniqueNodes.slice(start, end);
             syncChildrenOrder(nextChunks[c], slice, { removeUnmatched: false });
           }
           // Drop any leftover stray children in chunks or old chunks / flat nodes in list.
           for (let c = 0; c < chunkCount; c++) {
-            const start = c * COORDINATION_CHUNK_SIZE;
-            const end = Math.min(start + COORDINATION_CHUNK_SIZE, uniqueNodes.length);
+            const start = c * chunkSize;
+            const end = Math.min(start + chunkSize, uniqueNodes.length);
             const chunkEl = nextChunks[c];
             if (chunkEl.children.length !== end - start) {
               const keep = new Set(uniqueNodes.slice(start, end));
@@ -3706,16 +3753,42 @@
         }
       }
 
-      if (focusInsideCoordList && activeEl && document.activeElement !== activeEl) {
-        if (typeof list.contains === 'function' && list.contains(activeEl) && typeof activeEl.focus === 'function') {
-          activeEl.focus({ preventScroll: true });
-        } else if (uniqueNodes.length > 0 && focusedCoordIndex >= 0) {
-          const fallbackIdx = Math.min(focusedCoordIndex, uniqueNodes.length - 1);
-          const fallbackItem = uniqueNodes[fallbackIdx];
-          const fallbackTarget = (fallbackItem && typeof fallbackItem.querySelector === 'function' &&
-            fallbackItem.querySelector('summary')) || fallbackItem;
-          if (fallbackTarget && typeof fallbackTarget.focus === 'function') {
-            fallbackTarget.focus({ preventScroll: true });
+      if (focusInsideCoordList && activeEl) {
+        const focusStillInside = typeof list.contains === 'function' && list.contains(activeEl);
+        const focusLost = document.activeElement !== activeEl || !focusStillInside;
+        let focusTarget = activeEl;
+        if (focusLost) {
+          if (focusStillInside && typeof activeEl.focus === 'function') {
+            activeEl.focus({ preventScroll: true });
+          } else if (uniqueNodes.length > 0 && focusedCoordIndex >= 0) {
+            const fallbackIdx = Math.min(focusedCoordIndex, uniqueNodes.length - 1);
+            const fallbackItem = uniqueNodes[fallbackIdx];
+            const fallbackTarget = (fallbackItem && typeof fallbackItem.querySelector === 'function' &&
+              fallbackItem.querySelector('summary')) || fallbackItem;
+            if (fallbackTarget && typeof fallbackTarget.focus === 'function') {
+              fallbackTarget.focus({ preventScroll: true });
+              focusTarget = fallbackTarget;
+            } else {
+              focusTarget = null;
+            }
+          } else {
+            focusTarget = null;
+          }
+        }
+        if (focusWasVisible && focusTarget && typeof focusTarget.getBoundingClientRect === 'function') {
+          const viewportHeight = getViewportHeight();
+          if (viewportHeight > 0) {
+            const postRect = focusTarget.getBoundingClientRect();
+            const movedOut = postRect.top < 0 || postRect.bottom > viewportHeight;
+            const shifted = focusLost || focusTarget !== activeEl || !preFocusRect ||
+              Math.abs(postRect.top - preFocusRect.top) > 1;
+            if (movedOut && shifted) {
+              if (typeof focusTarget.scrollIntoView === 'function') {
+                focusTarget.scrollIntoView({ block: 'center' });
+              } else if (typeof focusTarget.focus === 'function') {
+                focusTarget.focus();
+              }
+            }
           }
         }
       }
@@ -3752,6 +3825,8 @@
         renderedCoordRecords = new Map();
         prevCoordRecords = null;
         renderedCoordChunks = [];
+        renderedCoordOrderedNodes = [];
+        renderedCoordChunkSize = COORDINATION_CHUNK_BASE_SIZE;
       }
       const nextCoordRecords = new Map();
       const coordinationNodes = [];
@@ -4493,6 +4568,22 @@
           renderGraph(lastObservedGraphWidth);
         }
       }).observe(containerEl);
+    }
+
+    const coordListEl = serviceMode ? document.getElementById('coordination-list') : null;
+    if (coordListEl && typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver((entries) => {
+        const entry = entries && entries[0];
+        const nextWidth = entry && entry.contentRect && typeof entry.contentRect.width === 'number'
+          ? entry.contentRect.width
+          : coordListEl.clientWidth;
+        if (nextWidth <= 0) return;
+        lastObservedCoordWidth = nextWidth;
+        if (renderedCoordChunks.length === 0 || renderedCoordOrderedNodes.length <= COORDINATION_CHUNK_THRESHOLD) return;
+        const nextChunkSize = computeCoordinationChunkSize(coordListEl, nextWidth);
+        if (nextChunkSize === renderedCoordChunkSize) return;
+        syncCoordinationList(coordListEl, renderedCoordOrderedNodes, renderedCoordRecords, renderedCoordRecords, nextChunkSize);
+      }).observe(coordListEl);
     }
 
     if (typeof document.addEventListener === 'function') {

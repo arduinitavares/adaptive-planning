@@ -1951,7 +1951,7 @@ body {
 @media (min-width: 721px) {
   .coordination-chunk {
     content-visibility: auto;
-    contain-intrinsic-size: auto none auto 900px;
+    contain-intrinsic-size: auto none auto 1080px;
   }
 }
 
