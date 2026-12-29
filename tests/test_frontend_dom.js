@@ -340,6 +340,34 @@ function roadmapScope(view, steps, roadmap, next) {
 const roadmapRows = (h, list = 'roadmap-list') => h.el(list).children.map(row =>
   [row.querySelector('.roadmap-stage-title').textContent, row.querySelector('.badge').textContent]);
 
+async function testDenseProvisionalDependencies() {
+  const plan = serviceView();
+  const sources = Array.from({length: 10}, (_, i) => roadmapStep('s' + i, 'Source ' + i, 'pending'));
+  const targets = Array.from({length: 25}, (_, i) => roadmapStep('t' + i, 'Target ' + i,
+    i === 0 ? 'in-progress' : 'pending', sources.map(step => step.id)));
+  roadmapScope(plan, [...sources, ...targets], [
+    {stage_id: 'later', title: 'Provisional', dependencies: ['s0'], condition: 'After review'}
+  ], 's0');
+  const {h} = roadmapFixture(plan);
+  h.el('graph-container').clientWidth = 320;
+  await h.settle();
+  const svg = h.el('graph-svg');
+  const source = h.el('graph-nodes').children.find(node => node.querySelector('.node-id').textContent === 's0');
+  source.listeners.click();
+  const highlights = svg.querySelectorAll('.edge-path--highlighted');
+  assert.equal(highlights.length, 3);
+  assert.ok(highlights.some(path => path.classList.contains('edge-path--provisional')));
+  assert.ok(highlights.some(path => path.classList.contains('edge-path--active')));
+  const arrows = svg.querySelectorAll('.edge-arrow-compound--highlighted');
+  assert.deepEqual(arrows.map(path => path.getAttribute('d').split('M').length - 1), [24, 1, 1]);
+  assert.ok(arrows[2].classList.contains('edge-arrow-compound--provisional'));
+  h.el('map-executable').checked = true;
+  h.el('map-full').checked = false;
+  h.el('map-executable').listeners.change();
+  assert.equal(svg.querySelectorAll('.edge-path').length, 250);
+  assert.equal(svg.querySelectorAll('.edge-arrow-compound').length, 0);
+}
+
 async function testFullDependencyMap() {
   const plan = serviceView();
   const create = roadmapStep('create', 'Create workspace', 'pending');
@@ -4889,11 +4917,18 @@ function testDenseDagCompoundSvgBatching() {
   h.resetCounts();
   nodeL0_0.listeners.click();
   assert.equal(baseWrites, 0, 'Clicking a step must not rewrite base compound buckets');
-  assert.equal(svg.querySelector('.edge-path--highlighted'), hlStroke, 'Clicking another step reuses highlighted stroke <path>');
-  assert.equal(svg.querySelector('.edge-arrow-compound--highlighted'), hlArrow, 'Clicking another step reuses highlighted arrow <path>');
-  assert.equal(svg.children.filter(c => c.tagName === 'path').length, 8);
-  assert.equal(countSubpaths(hlStroke.getAttribute('d')), 15, 'L0_0 has 15 outgoing edges highlighted');
-  assert.equal(countSubpaths(hlArrow.getAttribute('d')), 15, 'L0_0 highlights 15 distinct target arrowheads');
+  const selectedStrokes = () => svg.querySelectorAll('.edge-path--highlighted');
+  const selectedArrows = () => svg.querySelectorAll('.edge-arrow-compound--highlighted');
+  assert.equal(selectedStrokes().length, 2, 'Mixed states must stay distinct on selection');
+  assert.equal(selectedArrows().length, 2);
+  assert.equal(selectedStrokes()[1], hlStroke, 'Selection reuses the active stroke');
+  assert.equal(selectedArrows()[1], hlArrow, 'Selection reuses the active arrows');
+  assert.ok(hlStroke.classList.contains('edge-path--active'));
+  assert.ok(hlArrow.classList.contains('edge-arrow-compound--active'));
+  assert.ok(selectedStrokes()[0].classList.contains('edge-path--complete'));
+  assert.ok(selectedArrows()[0].classList.contains('edge-arrow-compound--complete'));
+  assert.deepEqual(selectedStrokes().map(p => countSubpaths(p.getAttribute('d'))), [13, 2]);
+  assert.deepEqual(selectedArrows().map(p => countSubpaths(p.getAttribute('d'))), [13, 2]);
   assert.equal(svg.classList.contains('graph-svg--has-selection'), true);
 
   // Clicking an isolated node (L1_19 has 0 edges) or retired step cleanly removes highlighted overlay & selection class
@@ -4906,7 +4941,7 @@ function testDenseDagCompoundSvgBatching() {
   // Clicking back to L0_0 reattaches highlighted overlay at the top of paint order
   nodeL0_0.listeners.click();
   assert.equal(svg.classList.contains('graph-svg--has-selection'), true);
-  assert.equal(svg.children.filter(c => c.tagName === 'path').length, 8);
+  assert.equal(svg.children.filter(c => c.tagName === 'path').length, 10);
   assert.ok(svg.children[svg.children.length - 2].classList.contains('edge-path--highlighted'));
   assert.ok(svg.children[svg.children.length - 1].classList.contains('edge-arrow-compound--highlighted'));
 
@@ -4926,13 +4961,17 @@ function testDenseDagCompoundSvgBatching() {
   assert.equal(svg.children.filter(c => c.tagName === 'path').length, 6);
   assert.equal(countSubpaths(completeStroke.getAttribute('d')), 75, 'Complete bucket grows to 75 when active steps become pending');
   assert.equal(countSubpaths(defaultStroke.getAttribute('d')), 225, 'Default bucket grows to 225');
+  assert.equal(selectedStrokes().length, 1);
+  assert.equal(countSubpaths(selectedStrokes()[0].getAttribute('d')), 15);
+  assert.ok(selectedArrows()[0].classList.contains('edge-arrow-compound--complete'));
 
   const plan300ActiveAgain = buildBipartiteDag(4, 300, {
     completeCount: 5, activeCount: 1, retiredSteps: plan300.steps.slice(-1)
   });
   h.send(plan300ActiveAgain);
   const pathsAfterReactivate = svg.children.filter(c => c.tagName === 'path');
-  assert.equal(pathsAfterReactivate.length, 8);
+  assert.equal(pathsAfterReactivate.length, 10);
+  assert.deepEqual(selectedArrows().map(p => countSubpaths(p.getAttribute('d'))), [14, 1]);
   assert.ok(pathsAfterReactivate[4].classList.contains('edge-path--active'), 'Re-created active bucket inserts before highlighted');
   assert.ok(pathsAfterReactivate[6].classList.contains('edge-path--highlighted'), 'Highlighted remains last in paint order');
 
@@ -4948,7 +4987,7 @@ function testDenseDagCompoundSvgBatching() {
 
   // 5. Cross threshold back down: 300 -> 200 edges -> all compound paths detached, 200 individual edges rendered
   const compoundBeforeDown = svg.children.filter(c => c.tagName === 'path');
-  assert.equal(compoundBeforeDown.length, 8);
+  assert.equal(compoundBeforeDown.length, 10);
   h.send(buildBipartiteDag(5, 200, {completeCount: 5, activeCount: 2}));
   assert.ok(compoundBeforeDown.every(p => p.parent === null), 'Switching compound -> individual must detach every compound path');
   assert.equal(svg.classList.contains('graph-svg--has-selection'), false);
@@ -4961,7 +5000,7 @@ function testDenseDagCompoundSvgBatching() {
   // 6. Cross upward again (200 -> 300), then plan generation reset to small DAG (10 edges): zero leaked SVG nodes
   h.send(buildBipartiteDag(6, 300, {completeCount: 5, activeCount: 2}));
   const compoundBeforeReset = svg.children.filter(c => c.tagName === 'path');
-  assert.equal(compoundBeforeReset.length, 8);
+  assert.equal(compoundBeforeReset.length, 10);
   h.send(buildBipartiteDag(1, 10, {generation: 'g-compound-reset', completeCount: 2, activeCount: 1}));
   assert.ok(compoundBeforeReset.every(p => p.parent === null), 'Generation reset must detach all compound paths');
   assert.equal(svg.classList.contains('graph-svg--has-selection'), false);
@@ -5058,6 +5097,41 @@ async function testCoordinationWindowingAndLazyPre() {
       resetDroppedFocus: () => { droppedFocus = null; },
       lastFocusOptions: () => lastFocusOptions
     };
+  }
+
+  // Search must include records beyond the current window, also across polls.
+  {
+    const {h, state} = coordFixture(350);
+    await h.settle();
+    const list = h.el('coordination-list');
+    const search = h.el('coordination-search');
+    const filter = value => {
+      search.value = value;
+      search.listeners.input();
+    };
+    assert.equal(h.el('coordination-filter').hidden, false);
+    assert.doesNotMatch(list.textContent, /att-300/);
+    filter('ATT-300');
+    assert.equal(list.children.length, 1);
+    const row = list.children[0];
+    assert.match(row.querySelector('summary').textContent, /att-300/);
+    row.open = true;
+    row.listeners.toggle();
+    assert.equal(JSON.parse(row.querySelector('pre').textContent).attempt_id, 'att-300');
+    state.items = mkItems(350, {300: 2});
+    state.view.coordination.store_sequence++;
+    await h.tick();
+    assert.equal(list.children[0], row);
+    assert.equal(JSON.parse(row.querySelector('pre').textContent).version, 2);
+    filter('no such attempt');
+    assert.match(list.textContent, /No matching coordination records/);
+    filter('released');
+    assert.equal(list.querySelectorAll('details').length, 100);
+    list.querySelector('button').listeners.click();
+    assert.equal(list.querySelectorAll('details').length, 200);
+    assert.doesNotMatch(list.textContent, /att-0\b/);
+    filter('');
+    assert.match(list.textContent, /att-0\b/);
   }
 
   // 1. Boundary test: 250 items (unwindowed, eager <pre>, no button) -> 251 items (windowed to 100 + open preserved + button)
@@ -5487,5 +5561,6 @@ async function testCoordinationWindowingAndLazyPre() {
   await testEventDrain413HalvingAndBundle413Fallback();
   testCavemanLinearParityAndPerformance();
   testDenseDagCompoundSvgBatching();
+  await testDenseProvisionalDependencies();
   await testCoordinationWindowingAndLazyPre();
 })().catch(error => {console.error(error); process.exitCode = 1;});

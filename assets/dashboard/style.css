@@ -996,11 +996,6 @@ body {
   transition: none;
 }
 
-.edge-path--highlighted {
-  stroke: var(--color-selection);
-  stroke-width: 2.5;
-}
-
 .edge-arrow-compound {
   stroke: none;
 }
@@ -1017,8 +1012,8 @@ body {
   fill: #92400e;
 }
 
-.edge-arrow-compound--highlighted {
-  fill: var(--color-selection);
+.edge-arrow-compound--provisional {
+  fill: #4338ca;
 }
 
 .graph-svg--has-selection .edge-path--compound:not(.edge-path--highlighted),
@@ -1030,6 +1025,10 @@ body {
   stroke: var(--color-planning);
   stroke-width: 2;
   stroke-dasharray: 6 4;
+}
+
+.edge-path--highlighted {
+  stroke-width: 2.5;
 }
 
 .graph-nodes {
@@ -1957,6 +1956,28 @@ body {
 .recovery-guidance p {
   margin-top: 6px;
   line-height: 1.45;
+}
+
+.coordination-filter:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.coordination-filter input {
+  width: min(100%, 320px);
+  padding: 8px 10px;
+  color: inherit;
+  font: inherit;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.coordination-filter input:focus-visible {
+  outline: 2px solid var(--color-selection);
+  outline-offset: 2px;
 }
 
 .coordination-list {

@@ -464,12 +464,13 @@
     let availabilityWarning = false;
     let consistencyWarning = false;
     const DAG_COMPOUND_EDGE_THRESHOLD = 250;
-    const COMPOUND_EDGE_BUCKETS = ['default', 'complete', 'active', 'highlighted'];
+    const EDGE_STATES = ['default', 'complete', 'active', 'provisional'];
+    const COMPOUND_EDGE_BUCKETS = [...EDGE_STATES, ...EDGE_STATES.map(state => 'highlighted-' + state)];
     const COMPOUND_BUCKET_SCALE = {
       default: 0.9,
       complete: 1.2,
       active: 1.2,
-      highlighted: 1.5
+      provisional: 1.2
     };
     const COORDINATION_WINDOW_THRESHOLD = 250;
     const COORDINATION_WINDOW_SIZE = 100;
@@ -990,7 +991,8 @@
       }
     }
 
-    function syncCompoundBucket(bucket, strokeD, arrowD) {
+    function syncCompoundBucket(state, highlighted, strokeD, arrowD) {
+      const bucket = highlighted ? 'highlighted-' + state : state;
       if (!strokeD) {
         const existing = compoundBucketPaths.get(bucket);
         if (existing) {
@@ -1004,9 +1006,13 @@
       if (!rec) {
         const strokeEl = document.createElementNS(SVG_NS, 'path');
         strokeEl.classList.add('edge-path', 'edge-path--compound');
-        if (bucket !== 'default') strokeEl.classList.add('edge-path--' + bucket);
+        if (state !== 'default') strokeEl.classList.add('edge-path--' + state);
         const arrowEl = document.createElementNS(SVG_NS, 'path');
-        arrowEl.classList.add('edge-arrow-compound', 'edge-arrow-compound--' + bucket);
+        arrowEl.classList.add('edge-arrow-compound', 'edge-arrow-compound--' + state);
+        if (highlighted) {
+          strokeEl.classList.add('edge-path--highlighted');
+          arrowEl.classList.add('edge-arrow-compound--highlighted');
+        }
         let refEl = null;
         const idx = COMPOUND_EDGE_BUCKETS.indexOf(bucket);
         for (let i = idx + 1; i < COMPOUND_EDGE_BUCKETS.length; i++) {
@@ -1036,91 +1042,41 @@
       }
     }
 
-    const COMPOUND_BUCKET_BIT = { default: 1, complete: 2, active: 4 };
-
-    function flushCompoundBaseBuckets(bucketsToFlush) {
+    // Base and selection use the same state styles. Paint the selected batches
+    // last, so changing the selection never rewrites the full graph.
+    function flushCompoundBuckets(edges, states, highlighted = false) {
       const anchors = compoundStepAnchors;
-      if (!anchors) return;
-      const strokeParts = { default: null, complete: null, active: null };
-      const arrowParts = { default: null, complete: null, active: null };
-      for (let i = 0; i < bucketsToFlush.length; i++) {
-        const b = bucketsToFlush[i];
-        strokeParts[b] = [];
-        arrowParts[b] = [];
+      const batches = {};
+      for (const state of states) {
+        batches[state] = { strokes: [], arrows: [], seen: new Uint8Array(anchors.count) };
       }
       const ux = anchors.horizontal ? 1 : 0;
       const uy = anchors.horizontal ? 0 : 1;
-      const seenArrowBits = new Uint8Array(anchors.count);
-      const sx = anchors.sx;
-      const sy = anchors.sy;
-      const tx = anchors.tx;
-      const ty = anchors.ty;
-      const horizontal = anchors.horizontal;
-
-      for (let i = 0; i < compoundEdgesList.length; i++) {
-        const edge = compoundEdgesList[i];
-        const state = edge.state;
-        const sp = strokeParts[state];
-        if (!sp) continue;
-        const s = edge.srcIdx;
+      for (const edge of edges) {
+        const batch = batches[edge.state];
+        if (!batch) continue;
         const t = edge.dstIdx;
-        const x1 = sx[s];
-        const y1 = sy[s];
-        const x2 = tx[t];
-        const y2 = ty[t];
-        if (horizontal) {
-          const bend = Math.max(18, (x2 - x1) * 0.5);
-          sp.push(`M${x1} ${y1}C${roundSvgCoord(x1 + bend)} ${y1} ${roundSvgCoord(x2 - bend)} ${y2} ${x2} ${y2}`);
-        } else {
-          const bend = Math.max(18, (y2 - y1) * 0.5);
-          sp.push(`M${x1} ${y1}C${x1} ${roundSvgCoord(y1 + bend)} ${x2} ${roundSvgCoord(y2 - bend)} ${x2} ${y2}`);
-        }
-        const bit = COMPOUND_BUCKET_BIT[state];
-        if ((seenArrowBits[t] & bit) === 0) {
-          seenArrowBits[t] |= bit;
-          arrowParts[state].push(
-            computeArrowheadPathSegment(x2, y2, ux, uy, COMPOUND_BUCKET_SCALE[state])
-          );
+        batch.strokes.push(formatCompoundStrokeSegment(anchors, edge.srcIdx, t));
+        if (!batch.seen[t]) {
+          batch.seen[t] = 1;
+          const scale = highlighted ? 1.5 : COMPOUND_BUCKET_SCALE[edge.state];
+          batch.arrows.push(computeArrowheadPathSegment(anchors.tx[t], anchors.ty[t], ux, uy, scale));
         }
       }
-      for (let i = 0; i < bucketsToFlush.length; i++) {
-        const b = bucketsToFlush[i];
-        syncCompoundBucket(b, strokeParts[b].join(' '), arrowParts[b].join(' '));
+      for (const state of states) {
+        const batch = batches[state];
+        syncCompoundBucket(state, highlighted, batch.strokes.join(' '), batch.arrows.join(' '));
       }
     }
 
     function updateCompoundHighlightedEdges(force) {
-      if (edgeRenderMode !== 'compound') return;
+      if (edgeRenderMode !== 'compound' || !compoundStepAnchors) return;
       if (!force && lastCompoundHighlightedStepId === selectedStepId) return;
       lastCompoundHighlightedStepId = selectedStepId;
-      const anchors = compoundStepAnchors;
-      const incident = selectedStepId ? incidentEdgesMap.get(selectedStepId) : null;
-      if (!anchors || !incident || incident.length === 0) {
-        syncCompoundBucket('highlighted', '', '');
-        if (graphSvg && graphSvg.classList) {
-          graphSvg.classList.remove('graph-svg--has-selection');
-        }
-        return;
-      }
-      const scale = COMPOUND_BUCKET_SCALE.highlighted;
-      const ux = anchors.horizontal ? 1 : 0;
-      const uy = anchors.horizontal ? 0 : 1;
-      const seenTargets = new Uint8Array(anchors.count);
-      const strokeParts = new Array(incident.length);
-      const arrowParts = [];
-      for (let i = 0; i < incident.length; i++) {
-        const edge = incident[i];
-        strokeParts[i] = formatCompoundStrokeSegment(anchors, edge.srcIdx, edge.dstIdx);
-        const t = edge.dstIdx;
-        if (seenTargets[t] === 0) {
-          seenTargets[t] = 1;
-          arrowParts.push(computeArrowheadPathSegment(anchors.tx[t], anchors.ty[t], ux, uy, scale));
-        }
-      }
-      syncCompoundBucket('highlighted', strokeParts.join(' '), arrowParts.join(' '));
-      if (graphSvg && graphSvg.classList) {
-        graphSvg.classList.add('graph-svg--has-selection');
-      }
+      const incident = incidentEdgesMap.get(selectedStepId) || [];
+      flushCompoundBuckets(incident, EDGE_STATES, true);
+      if (incident.length) graphSvg.classList.add('graph-svg--has-selection');
+      else graphSvg.classList.remove('graph-svg--has-selection');
     }
 
     function exceedsCompoundEdgeThreshold(steps, positions) {
@@ -1166,6 +1122,7 @@
           }
         }
         if (edgeRenderMode === 'compound') {
+          let selectionChanged = false;
           if (changedStepIds.length > 0) {
             const dirtyBuckets = new Set();
             for (let i = 0; i < changedStepIds.length; i++) {
@@ -1178,6 +1135,7 @@
                   lastStepStatuses.get(entry.toId)
                 );
                 if (entry.state !== nextState) {
+                  if (entry.fromId === selectedStepId || entry.toId === selectedStepId) selectionChanged = true;
                   dirtyBuckets.add(entry.state);
                   dirtyBuckets.add(nextState);
                   entry.state = nextState;
@@ -1185,10 +1143,10 @@
               }
             }
             if (dirtyBuckets.size > 0) {
-              flushCompoundBaseBuckets(Array.from(dirtyBuckets));
+              flushCompoundBuckets(compoundEdgesList, dirtyBuckets);
             }
           }
-          updateCompoundHighlightedEdges(false);
+          updateCompoundHighlightedEdges(selectionChanged);
           return;
         }
         for (let i = 0; i < changedStepIds.length; i++) {
@@ -1218,7 +1176,7 @@
             const entry = compoundEdgesList[i];
             entry.state = computeEdgeState(stepStatusByIdx[entry.srcIdx], stepStatusByIdx[entry.dstIdx]);
           }
-          flushCompoundBaseBuckets(['default', 'complete', 'active']);
+          flushCompoundBuckets(compoundEdgesList, EDGE_STATES);
           updateCompoundHighlightedEdges(true);
           return;
         }
@@ -1295,7 +1253,7 @@
           }
         }
         compoundEdgesList = nextEdges;
-        flushCompoundBaseBuckets(['default', 'complete', 'active']);
+        flushCompoundBuckets(compoundEdgesList, EDGE_STATES);
         updateCompoundHighlightedEdges(true);
         return;
       }
@@ -3817,6 +3775,14 @@
     let coordWindowLimit = COORDINATION_WINDOW_SIZE;
     let coordLoadMoreBtn = null;
     let coordLastRender = null;
+    const coordFilter = document.getElementById('coordination-filter');
+    const coordSearch = document.getElementById('coordination-search');
+    const coordMatches = document.getElementById('coordination-matches');
+    coordSearch?.addEventListener('input', () => {
+      if (!coordLastRender) return;
+      coordWindowLimit = COORDINATION_WINDOW_SIZE;
+      renderCoordinationList(coordLastRender.allItems, coordLastRender.identityPrefix);
+    });
 
     function syncCoordPreContent(rec) {
       if (rec.prePopulated && (rec.value === rec.preValue || deepEqual(rec.value, rec.preValue))) {
@@ -3834,7 +3800,7 @@
         btn.setAttribute('aria-controls', 'coordination-list');
         btn.addEventListener('click', () => {
           if (!coordLastRender) return;
-          const { items, identityPrefix } = coordLastRender;
+          const { allItems, items, identityPrefix } = coordLastRender;
           let remainingToReveal = COORDINATION_WINDOW_SIZE;
           let nextLimit = coordWindowLimit;
           while (nextLimit < items.length && remainingToReveal > 0) {
@@ -3846,14 +3812,14 @@
             nextLimit++;
           }
           coordWindowLimit = nextLimit;
-          renderCoordinationList(items, identityPrefix, true);
+          renderCoordinationList(allItems, identityPrefix, true);
         });
         coordLoadMoreBtn = btn;
       }
       return coordLoadMoreBtn;
     }
 
-    function renderCoordinationList(items, identityPrefix, focusFirstRevealed = false) {
+    function renderCoordinationList(allItems, identityPrefix, focusFirstRevealed = false) {
       const list = document.getElementById('coordination-list');
       const activeEl = document.activeElement;
       const focusInsideCoordList = Boolean(
@@ -3885,11 +3851,19 @@
         renderedCoordIdentity = identityPrefix;
         renderedCoordRecords.clear();
         coordWindowLimit = COORDINATION_WINDOW_SIZE;
+        if (coordSearch) coordSearch.value = '';
       }
 
-      coordLastRender = { items, identityPrefix };
+      const windowed = allItems.length > COORDINATION_WINDOW_THRESHOLD;
+      const query = coordSearch?.value.trim().toLowerCase();
+      if (coordFilter) coordFilter.hidden = !windowed && !query;
+      const items = query ? allItems.filter(item =>
+        coordinationLabel(item).toLowerCase().includes(query) ||
+        String(coordinationIdentity(item)).toLowerCase().includes(query)
+      ) : allItems;
+      coordLastRender = { allItems, items, identityPrefix };
       const totalCount = items.length;
-      const windowed = totalCount > COORDINATION_WINDOW_THRESHOLD;
+      if (coordMatches) setText(coordMatches, query ? `${totalCount} of ${allItems.length} records` : '');
       const limit = windowed ? coordWindowLimit : totalCount;
 
       let remainingOpen = 0;
@@ -3980,6 +3954,7 @@
         }
         renderedCoordEmptyNode.tabIndex = -1;
         renderedCoordEmptyNode.setAttribute('tabindex', '-1');
+        setText(renderedCoordEmptyNode, query ? 'No matching coordination records.' : 'No coordination records.');
         coordinationNodes.push(renderedCoordEmptyNode);
       }
 

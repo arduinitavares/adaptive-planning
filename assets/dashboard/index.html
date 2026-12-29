@@ -185,6 +185,12 @@
       <div class="service-body">
         <p>Read-only view. Host edits are not controlled by this service.</p>
         <p id="coordination-summary"></p>
+        <div id="coordination-filter" class="coordination-filter" hidden>
+          <label for="coordination-search">Search coordination records</label>
+          <input id="coordination-search" type="search" placeholder="ID or label"
+                 aria-controls="coordination-list" autocomplete="off">
+          <span id="coordination-matches" role="status"></span>
+        </div>
         <div id="coordination-list" class="coordination-list"></div>
         <h3>Recovery (read-only descriptions)</h3>
         <p id="recovery-state"></p>
