@@ -39,6 +39,25 @@ _RESOURCE_V1 = f"""
                     '$.case_insensitive', '$.external_identity') = '{{}}'
 """
 
+# Partial expression index predicate for verifier-group provenance scans.
+# Returns 0 only for provably clean, duplicate-key-free, array-free,
+# use_id-free, NUL-free, <4300-byte JSON objects; every other row returns 1
+# and enters idx_events_plan_use_audit so scans stay strictly fail-closed.
+# Nested CASE enforces evaluation order so json_type/json_patch/json only run
+# on validated JSON text.
+EVENTS_USE_AUDIT_EXPR: str = (
+    "CASE WHEN typeof(payload) = 'text' "
+    "AND length(CAST(payload AS BLOB)) < 4300 "
+    "AND instr(CAST(payload AS BLOB), X'00') = 0 "
+    "AND instr(payload, 'use_id') = 0 "
+    "AND instr(payload, '\\u') = 0 "
+    "AND instr(payload, '[') = 0 "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_patch('{}', payload) = json(payload) "
+    "THEN 0 ELSE 1 END ELSE 1 END"
+)
+
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS restore_origins (
     restore_id TEXT PRIMARY KEY,
@@ -439,6 +458,8 @@ WHERE active = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_use_audit ON events (plan_id, ({EVENTS_USE_AUDIT_EXPR}), sequence)
+WHERE ({EVENTS_USE_AUDIT_EXPR}) = 1;""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,
