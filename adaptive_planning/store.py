@@ -362,6 +362,8 @@ class Store:
                             self._check_identity()
                             self._ensure_storage_environment()
                             self._init_installation()
+                            # A flock conversion can drop the directory lock briefly.
+                            # Keep the gate exclusive until the shared lease is held.
                             _flock(descriptor, fcntl.LOCK_SH)
                             self._check_identity()
                         finally:

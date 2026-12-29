@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import gc
 import os
 import sqlite3
@@ -324,6 +325,31 @@ class TestFastInspectImageImmutable(unittest.TestCase):
 
 
 class TestSingleAdmissionNoGateBoot(unittest.TestCase):
+    def test_gate_blocks_maintenance_during_directory_lock_conversion(self) -> None:
+        with TemporaryDirectory() as tmp:
+            db_path, epoch = _make_clean_authority(Path(tmp))
+            (db_path.parent / GATE_FILENAME).unlink()
+            flock = store_mod._flock
+            converted = False
+
+            def convert(fd, mode, **kwargs):
+                nonlocal converted
+                if mode == fcntl.LOCK_SH and stat.S_ISDIR(os.fstat(fd).st_mode):
+                    # Force the gap allowed by flock, then run real maintenance
+                    # acquisition while the directory itself is unlocked.
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    with self.assertRaises(DomainError) as busy:
+                        with maintenance_ownership(db_path.parent):
+                            self.fail("Maintenance entered during bootstrap")
+                    self.assertEqual(busy.exception.code, "busy")
+                    converted = True
+                flock(fd, mode, **kwargs)
+
+            with patch.object(store_mod, "_flock", convert):
+                with Store(db_path, FakeClock()) as store:
+                    self.assertEqual(store.installation_epoch(), epoch)
+            self.assertTrue(converted)
+
     def test_no_gate_cold_boot_calls_admit_source_once(self) -> None:
         with TemporaryDirectory() as tmp:
             db_path, expected_epoch = _make_clean_authority(Path(tmp))
