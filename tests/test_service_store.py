@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import gc
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 import time
 import unittest
 from datetime import datetime, timezone
+from multiprocessing import Pipe
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from contextlib import ExitStack
@@ -31,6 +35,76 @@ def entry_set(directory):
 
 class TestService(unittest.TestCase):
     """Test suite for atomic SQLite authority, schema, and Store operations."""
+
+    @unittest.skipUnless(hasattr(os, "fork"), "Requires POSIX fork")
+    def test_retained_cursor_cannot_erase_a_fresh_child_commit(self):
+        # Other suites start threads. Fork only in a single-threaded interpreter.
+        subprocess.run([
+            sys.executable, "-B", "-c",
+            "from tests.test_service_store import TestService; TestService()._check_fork_commit()",
+        ], timeout=30, check=True)
+
+    def _check_fork_commit(self):
+        def append(db):
+            db.execute("INSERT INTO events(kind,published_at) VALUES('probe','2026-10-06T00:00:00Z')")
+
+        def interrupted(db):
+            rows = db.execute("SELECT sequence FROM events ORDER BY sequence")
+            self.assertEqual(rows.fetchone(), (1,))
+            raise RuntimeError("Keep the incomplete statement in the traceback")
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "planning.sqlite"
+            retained = []
+            with Store(path, FakeClock()) as parent:
+                parent.write(append)
+                parent.write(append)
+                try:
+                    parent.read(interrupted)
+                except RuntimeError as exc:
+                    retained.append(exc)
+            self.assertEqual(len(retained), 1)
+
+            reader, writer = Pipe()
+
+            def write_after_release(db):
+                self.assertTrue(db.in_transaction)
+                self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 2)
+                writer.send("writing")
+                self.assertTrue(writer.poll(10))
+                self.assertEqual(writer.recv(), "released")
+                append(db)
+                return db.execute("SELECT count(*) FROM events").fetchone()[0]
+
+            pid = os.fork()
+            if pid == 0:
+                reader.close()
+                try:
+                    with Store(path, FakeClock()) as child:
+                        self.assertEqual(child.write(write_after_release), 3)
+                except BaseException:
+                    import traceback
+                    traceback.print_exc()
+                    os._exit(1)
+                os._exit(0)
+            writer.close()
+            try:
+                self.assertTrue(reader.poll(10))
+                self.assertEqual(reader.recv(), "writing")
+                retained.clear()
+                gc.collect()
+                reader.send("released")
+            finally:
+                reader.close()
+                status = os.waitpid(pid, 0)[1]
+            self.assertEqual(status, 0)
+            # A fresh interpreter has none of the parent's SQLite state.
+            count = subprocess.check_output([
+                sys.executable, "-c",
+                "import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT count(*) FROM events').fetchone()[0])",
+                str(path),
+            ], text=True)
+            self.assertEqual(count.strip(), "3")
 
     def test_existing_authority_refuses_dangling_sidecars_without_source_changes(self):
         for suffix in ('-wal','-shm','-journal'):

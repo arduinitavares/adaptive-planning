@@ -59,7 +59,7 @@ def _mark_stale(connection, plan_id, now, threshold_seconds, actor):
         }))
     if not items:
         return ()
-    previous = plans.project_plan(connection, plan_id)
+    previous = plans._snapshot_proposal(plan)
     revision, ts = plan.revision + 1, plans._timestamp(plan.updated_at)
     payload = {"observed_at": now.isoformat(), "threshold_seconds": threshold_seconds,
                "attempts": [item for _, _, item in items]}
@@ -1005,7 +1005,7 @@ def _attach_context(connection: sqlite3.Connection, plan, command: Command) -> M
 
     # The baseline is taken before registration, reservation or hold changes so the cross-revision
     # validator compares against the genuinely previous state.
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     execution = resolve_context_claims(connection, payload["attached_context"])
     ts = plans._timestamp(plan.updated_at)
     _reserve_known_context(connection, plan.plan_id, row[0], execution, ts)
@@ -1058,7 +1058,7 @@ def resolve_attempt(connection: sqlite3.Connection, command: Command) -> Mutatio
     row, data, step, marker = swept_target(connection, plan, command)
     now = plans._now()
     _policy(now, attempts._STALE_SECONDS.get())
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     state, version = data["prior_state"], row[4] + 1
     data.update(last_activity=now.isoformat(), recovery_required=False)
     data.pop("prior_state")
@@ -1151,15 +1151,18 @@ def _resolve_logical(connection, plan, command):
     if release_targets:
         restored_proof_pair = None
         imported_proof_val = None
-    previous = plans.project_plan(connection, plan.plan_id)
+    current = plans._load_plan(connection, plan.plan_id) if release_targets else plan
+    previous = plans._snapshot_proposal(current)
     if payload["next_step_state"] == "retired":
-        if any(step.step_id in stage.dependencies for stage in previous.draft.roadmap or ()):
+        if any(step.step_id in stage.get("dependencies", ()) for stage in current.draft_json.get("roadmap") or ()):
             raise DomainError("invalid", "Revise the provisional stage dependencies before retiring this step")
         # Retirement itself cancels while the live in-progress claim still exists.
         plans.retire_step(connection, plan.plan_id, RetirementRequest(step.step_id, payload["reason"]), command.actor)
         if step.state == "in-progress":
-            previous = plans.project_plan(connection, plan.plan_id)  # Both real transitions were validated by retire_step.
-        previous = plans._commit_projection(connection, plan.plan_id, previous)
+            # Both real transitions (in-progress -> blocked -> retired) were validated by retire_step.
+            previous = plans._snapshot_proposal(plans._load_plan(connection, plan.plan_id))
+        else:
+            previous = plans._commit_projection(connection, plan.plan_id, previous)
     else:
         attempts.cancel_attempt(
             connection, plan.plan_id, row[0], payload["reason"],
@@ -1171,7 +1174,9 @@ def _resolve_logical(connection, plan, command):
             connection.execute("UPDATE attempts SET state='rejected' WHERE plan_id=? AND attempt_id=?", (plan.plan_id, row[0]))
         connection.execute("UPDATE steps SET state=? WHERE plan_id=? AND step_id=?",
                            (payload["next_step_state"], plan.plan_id, step.step_id))
-        previous = plans._commit_projection(connection, plan.plan_id, previous)
+        post_cancel_state = "blocked" if step.state == "in-progress" else step.state
+        if payload["next_step_state"] != post_cancel_state or resolution == "reject":
+            previous = plans._commit_projection(connection, plan.plan_id, previous)
     if restored:
         pass  # cancel_attempt already discharged its exact positive restore holds.
     elif imported:
@@ -1181,14 +1186,14 @@ def _resolve_logical(connection, plan, command):
             clear_imported_stale(connection, plan.plan_id, row[0])
     elif marker and "hold_id" in marker:
         checkpoints._clear_holds(connection, [marker["hold_id"]])
-    previous = plans._commit_projection(connection, plan.plan_id, previous)
     assignment, assignment_event = None, None
     if resolution == "replace":
         assignment = attempts.assign_step(connection, _internal_command(connection, command, "assign_step", {
             "step_id": step.step_id, "assignee": payload["replacement_assignee"], "context": payload["replacement_context"]}))
         assignment_event = plans._store_sequence(connection)
-        previous = plans.project_plan(connection, plan.plan_id)
     current = plans._load_plan(connection, plan.plan_id)
+    if resolution == "replace":
+        previous = plans._snapshot_proposal(current)
     cancelled = attempts._attempt_row(connection, plan.plan_id, row[0])
     revision, ts = current.revision + 1, plans._timestamp(current.updated_at)
     committed = {"attempt_id": row[0], "step_id": row[1], "version": cancelled[4], "definition_version": row[5],
@@ -1223,7 +1228,7 @@ def append_late_evidence(connection: sqlite3.Connection, command: Command) -> Mu
         attributable = {resources.resolve_resource_id(connection, item[1]) for item in owned.values()}
         if not set(ids) <= attributable:
             raise DomainError("invalid", "Late stop reports must belong to their exact historical origin")
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     revision, ts = plan.revision + 1, plans._timestamp(plan.updated_at)
     committed = {"attempt_id": row[0], "releases_performed": False}
     event = {**committed, "step_id": row[1], "version": row[4], "definition_version": row[5],
