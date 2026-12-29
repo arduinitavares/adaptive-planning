@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 import json
+import math
 from typing import Any, Callable, Sequence
 import uuid
 
@@ -372,13 +373,171 @@ def validate_plan(proposed: dict[str, Any], existing: dict[str, Any] | None = No
         _validate_cross_revision(proposed, existing)
 
 
-def validate_published_snapshot(
-    data: Any,
-    *,
-    max_file_bytes: int = MAX_FILE_BYTES,
-    max_history: int = MAX_HISTORY,
-) -> tuple[dict[str, Any], bytes]:
-    """Validate a complete snapshot for reading or before persistence."""
+_KNOWN_V2_STEP_KEYS = frozenset({
+    "id", "title", "status", "dependsOn", "check", "evidence",
+    "retiredReason", "summary", "details",
+})
+_KNOWN_V2_HISTORY_KEYS = frozenset({
+    "revision", "timestamp", "summary", "authorizationNote", "recoveryNote",
+})
+_PROPOSAL_KEYS = frozenset({
+    "schemaVersion", "taskId", "objective", "status", "executionMode",
+    "nextStepId", "changeSummary", "steps",
+})
+
+
+def _min_json_bytes(
+    obj: Any,
+    limit: int,
+    active: set[int],
+    depth: int,
+    _len: Callable[[Any], int] = len,
+    _str_len: Callable[[str], int] = str.__len__,
+    _isascii: Callable[[str], bool] = str.isascii,
+    _all: Callable[[Any], bool] = all,
+    _map: Any = map,
+    _sum: Any = sum,
+) -> int:
+    """Return a strict lower bound on compact UTF-8 JSON size if <= limit and safely
+    serializable, or -1 to signal that full serialization must run."""
+    t = type(obj)
+    if t is str:
+        if obj.isascii():
+            sz = _len(obj) + 2
+        else:
+            try:
+                sz = _len(obj.encode("utf-8")) + 2
+            except UnicodeEncodeError:
+                return -1
+        return -1 if sz > limit else sz
+    if t is list:
+        n = _len(obj)
+        if n == 0:
+            return -1 if 2 > limit else 2
+        if type(obj[0]) is str:
+            try:
+                if _all(_map(_isascii, obj)):
+                    total = _sum(_map(_str_len, obj)) + 3 * n + 1
+                    return -1 if total > limit else total
+            except TypeError:
+                pass
+        if depth > 64:
+            return -1
+        oid = id(obj)
+        if oid in active:
+            return -1
+        active.add(oid)
+        total = n + 1
+        if total > limit:
+            active.remove(oid)
+            return -1
+        next_depth = depth + 1
+        for el in obj:
+            sz = _min_json_bytes(el, limit - total, active, next_depth)
+            if sz < 0:
+                active.remove(oid)
+                return -1
+            total += sz
+            if total > limit:
+                active.remove(oid)
+                return -1
+        active.remove(oid)
+        return total
+    if t is dict:
+        n = _len(obj)
+        if n == 0:
+            return -1 if 2 > limit else 2
+        if depth > 64:
+            return -1
+        oid = id(obj)
+        if oid in active:
+            return -1
+        active.add(oid)
+        total = n + 1
+        if total > limit:
+            active.remove(oid)
+            return -1
+        next_depth = depth + 1
+        for k, v in obj.items():
+            if type(k) is not str:
+                active.remove(oid)
+                return -1
+            if k.isascii():
+                total += _len(k) + 3
+            else:
+                try:
+                    total += _len(k.encode("utf-8")) + 3
+                except UnicodeEncodeError:
+                    active.remove(oid)
+                    return -1
+            if total > limit:
+                active.remove(oid)
+                return -1
+            vt = type(v)
+            if vt is str:
+                if v.isascii():
+                    total += _len(v) + 2
+                else:
+                    try:
+                        total += _len(v.encode("utf-8")) + 2
+                    except UnicodeEncodeError:
+                        active.remove(oid)
+                        return -1
+            elif v is None:
+                total += 4
+            elif vt is bool:
+                total += 4 if v else 5
+            elif vt is int:
+                if v.bit_length() > 14000:
+                    active.remove(oid)
+                    return -1
+                try:
+                    total += _len(str(v))
+                except ValueError:
+                    active.remove(oid)
+                    return -1
+            else:
+                sz = _min_json_bytes(v, limit - total, active, next_depth)
+                if sz < 0:
+                    active.remove(oid)
+                    return -1
+                total += sz
+            if total > limit:
+                active.remove(oid)
+                return -1
+        active.remove(oid)
+        return total
+    if t is bool:
+        sz = 4 if obj else 5
+        return -1 if sz > limit else sz
+    if t is int:
+        if obj.bit_length() > 14000:
+            return -1
+        try:
+            sz = _len(str(obj))
+        except ValueError:
+            return -1
+        return -1 if sz > limit else sz
+    if obj is None:
+        return -1 if 4 > limit else 4
+    if t is float:
+        if not math.isfinite(obj):
+            return -1
+        return -1 if 1 > limit else 1
+    return -1
+
+
+def _serialize_published_snapshot(data: Any, *, max_file_bytes: int) -> bytes:
+    try:
+        wire = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise PlanValidationError("Snapshot cannot be serialized as valid UTF-8 JSON") from exc
+    if len(wire) > max_file_bytes:
+        raise PlanValidationError("Serialized snapshot exceeds maximum allowed size")
+    return wire
+
+
+def _validate_published_snapshot_envelope(data: Any) -> int:
     if not isinstance(data, dict):
         raise PlanValidationError("Published snapshot must be a JSON object")
 
@@ -386,53 +545,41 @@ def validate_published_snapshot(
     if type(schema_version) is not int or schema_version not in (1, SCHEMA_VERSION):
         raise PlanValidationError(f"Unsupported schemaVersion: {schema_version!r}")
 
-    proposal_keys = {
-        "schemaVersion", "taskId", "objective", "status", "executionMode",
-        "nextStepId", "changeSummary", "steps"
-    }
     if schema_version == SCHEMA_VERSION:
-        unknown = set(data) - proposal_keys - PUBLISHER_OWNED_FIELDS
+        unknown = set(data) - _PROPOSAL_KEYS - PUBLISHER_OWNED_FIELDS
         if unknown:
             raise PlanValidationError(f"Published snapshot contains unknown fields: {sorted(unknown)}")
-    common = {key: data[key] for key in proposal_keys if key in data}
+    common = {key: data[key] for key in _PROPOSAL_KEYS if key in data}
     common["schemaVersion"] = SCHEMA_VERSION
     validate_proposal_schema(common)
+    return schema_version
 
-    try:
-        wire = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    except (ValueError, UnicodeError, RecursionError) as exc:
-        raise PlanValidationError("Snapshot cannot be serialized as valid UTF-8 JSON") from exc
-    if len(wire) > max_file_bytes:
-        raise PlanValidationError("Serialized snapshot exceeds maximum allowed size")
 
-    if schema_version == 1:
-        validate_plan_steps_and_graph(data, legacy=True)
-        revision = data.get("revision")
-        if type(revision) is not int or revision < 1:
-            raise PlanValidationError("Published revision must be a positive integer")
-        updated_at = _utc_timestamp(data.get("updatedAt"))
-        history = data.get("history")
-        if not isinstance(history, list) or len(history) != min(revision, max_history):
-            raise PlanValidationError("Published history must contain the bounded revision sequence")
-        previous_timestamp = None
-        for expected, entry in enumerate(history, revision - len(history) + 1):
-            if not isinstance(entry, dict) or type(entry.get("revision")) is not int or entry["revision"] != expected:
-                raise PlanValidationError("Published history revisions must be consecutive and end at current revision")
-            timestamp = _utc_timestamp(entry.get("timestamp"))
-            if timestamp > updated_at or (previous_timestamp is not None and timestamp < previous_timestamp):
-                raise PlanValidationError("Published history timestamps must be ordered and not newer than updatedAt")
-            summary = entry.get("summary")
-            if not isinstance(summary, str) or not summary.strip() or len(summary) > MAX_TEXT_LEN:
-                raise PlanValidationError("Published history summary must be a bounded non-empty string")
-            previous_timestamp = timestamp
-        if history[-1]["timestamp"] != data["updatedAt"] or history[-1]["summary"] != data["changeSummary"]:
-            raise PlanValidationError("Latest history must match updatedAt and changeSummary")
-        return data, wire
+def _validate_v1_snapshot_structure(data: dict[str, Any], *, max_history: int) -> None:
+    validate_plan_steps_and_graph(data, legacy=True)
+    revision = data.get("revision")
+    if type(revision) is not int or revision < 1:
+        raise PlanValidationError("Published revision must be a positive integer")
+    updated_at = _utc_timestamp(data.get("updatedAt"))
+    history = data.get("history")
+    if not isinstance(history, list) or len(history) != min(revision, max_history):
+        raise PlanValidationError("Published history must contain the bounded revision sequence")
+    previous_timestamp = None
+    for expected, entry in enumerate(history, revision - len(history) + 1):
+        if not isinstance(entry, dict) or type(entry.get("revision")) is not int or entry["revision"] != expected:
+            raise PlanValidationError("Published history revisions must be consecutive and end at current revision")
+        timestamp = _utc_timestamp(entry.get("timestamp"))
+        if timestamp > updated_at or (previous_timestamp is not None and timestamp < previous_timestamp):
+            raise PlanValidationError("Published history timestamps must be ordered and not newer than updatedAt")
+        summary = entry.get("summary")
+        if not isinstance(summary, str) or not summary.strip() or len(summary) > MAX_TEXT_LEN:
+            raise PlanValidationError("Published history summary must be a bounded non-empty string")
+        previous_timestamp = timestamp
+    if history[-1]["timestamp"] != data["updatedAt"] or history[-1]["summary"] != data["changeSummary"]:
+        raise PlanValidationError("Latest history must match updatedAt and changeSummary")
 
-    if schema_version != SCHEMA_VERSION:
-        raise PlanValidationError(f"Invalid schemaVersion: expected 1 or {SCHEMA_VERSION}, got {schema_version}")
 
-    # Validate v2 published snapshot
+def _validate_v2_snapshot_structure(data: dict[str, Any], *, max_history: int) -> None:
     generation = data.get("generation")
     if not isinstance(generation, str) or not generation.strip() or len(generation) > 128:
         raise PlanValidationError("Published generation must be a non-empty string <= 128 characters")
@@ -469,7 +616,8 @@ def validate_published_snapshot(
     for b_id in baseline:
         if not isinstance(b_id, str) or not b_id.strip():
             raise PlanValidationError("Published scope.baseline contains non-string or empty step ID")
-    if len(baseline) != len(set(baseline)):
+    baseline_set = set(baseline)
+    if len(baseline) != len(baseline_set):
         raise PlanValidationError("Published scope.baseline must contain unique step IDs")
 
     steps_by_id = {s["id"]: s for s in data.get("steps", [])}
@@ -483,19 +631,19 @@ def validate_published_snapshot(
     if claimed is not None:
         if not isinstance(claimed, str) or not claimed.strip() or len(claimed) > 128:
             raise PlanValidationError("Published scope.claimed must be a non-empty string <= 128 characters or null")
-        if claimed in baseline:
+        if claimed in baseline_set:
             raise PlanValidationError(f"Published scope.claimed '{claimed}' cannot be in baseline")
 
     if scope.get("mode") == "plan-only":
         if claimed is not None:
             raise PlanValidationError("Published scope.claimed must be null in plan-only mode")
-        new_complete = [s["id"] for s in data.get("steps", []) if s["id"] not in baseline and s["status"] == "complete"]
+        new_complete = [s["id"] for s in data.get("steps", []) if s["id"] not in baseline_set and s["status"] == "complete"]
         if new_complete:
             raise PlanValidationError(f"plan-only mode cannot have completed step(s) outside baseline: {new_complete}")
     elif scope["mode"] == "first-step":
         observed = {
             s["id"] for s in data["steps"]
-            if s["id"] not in baseline and s["status"] in ("in-progress", "complete")
+            if s["id"] not in baseline_set and s["status"] in ("in-progress", "complete")
         }
         if observed - {claimed}:
             raise PlanValidationError("Published first-step work must match its persistent claimed ID")
@@ -536,6 +684,83 @@ def validate_published_snapshot(
     if history[-1]["timestamp"] != data["updatedAt"] or history[-1]["summary"] != data["changeSummary"]:
         raise PlanValidationError("Latest history must match updatedAt and changeSummary")
 
+
+def _validate_published_snapshot_no_wire(
+    data: Any,
+    *,
+    max_file_bytes: int = MAX_FILE_BYTES,
+    max_history: int = MAX_HISTORY,
+) -> dict[str, Any]:
+    """Validate snapshot structure without producing compact wire bytes, preserving error precedence."""
+    schema_version = _validate_published_snapshot_envelope(data)
+    try:
+        if schema_version == 1:
+            _validate_v1_snapshot_structure(data, max_history=max_history)
+        else:
+            _validate_v2_snapshot_structure(data, max_history=max_history)
+    except PlanValidationError:
+        if _min_json_bytes(data, max_file_bytes, set(), 0) < 0:
+            _serialize_published_snapshot(data, max_file_bytes=max_file_bytes)
+        raise
+    return data
+
+
+def _has_only_known_v2_keys(data: dict[str, Any]) -> bool:
+    steps = data.get("steps")
+    if not isinstance(steps, list):
+        return False
+    for step in steps:
+        if not isinstance(step, dict) or not _KNOWN_V2_STEP_KEYS.issuperset(step):
+            return False
+        if step.get("status") != "retired" and "retiredReason" in step:
+            ret = step["retiredReason"]
+            if ret is not None and not isinstance(ret, str):
+                return False
+    history = data.get("history")
+    if not isinstance(history, list):
+        return False
+    for entry in history:
+        if not isinstance(entry, dict) or not _KNOWN_V2_HISTORY_KEYS.issuperset(entry):
+            return False
+    return True
+
+
+def _validate_existing_published_snapshot_from_bytes(
+    data: Any,
+    raw_bytes: bytes,
+    *,
+    max_file_bytes: int = MAX_FILE_BYTES,
+    max_history: int = MAX_HISTORY,
+) -> dict[str, Any]:
+    """Validate an already-parsed bounded UTF-8 JSON file without redundant re-serialization."""
+    if (
+        isinstance(data, dict)
+        and type(data.get("schemaVersion")) is int
+        and data["schemaVersion"] == SCHEMA_VERSION
+        and len(raw_bytes) <= max_file_bytes
+        and b"\\u" not in raw_bytes
+        and _has_only_known_v2_keys(data)
+    ):
+        _validate_published_snapshot_envelope(data)
+        _validate_v2_snapshot_structure(data, max_history=max_history)
+        return data
+    validated, _ = validate_published_snapshot(
+        data, max_file_bytes=max_file_bytes, max_history=max_history
+    )
+    return validated
+
+
+def validate_published_snapshot(
+    data: Any,
+    *,
+    max_file_bytes: int = MAX_FILE_BYTES,
+    max_history: int = MAX_HISTORY,
+) -> tuple[dict[str, Any], bytes]:
+    """Validate a complete snapshot for reading or before persistence."""
+    _validate_published_snapshot_no_wire(
+        data, max_file_bytes=max_file_bytes, max_history=max_history
+    )
+    wire = _serialize_published_snapshot(data, max_file_bytes=max_file_bytes)
     return data, wire
 
 
@@ -696,7 +921,7 @@ def renew_authorization(
     )
 
 
-def prepare_publication(
+def _prepare_publication_with_bytes(
     proposal: dict[str, JSONValue],
     previous: dict[str, JSONValue] | None,
     *,
@@ -710,8 +935,9 @@ def prepare_publication(
     max_history: int,
     validate_plan_fn: Callable = validate_plan,
     validate_snapshot_fn: Callable = validate_published_snapshot,
-) -> dict[str, JSONValue]:
-    """Pure preparation and validation of a published snapshot before atomic storage."""
+    copy_proposal: bool = True,
+) -> tuple[dict[str, JSONValue], bytes]:
+    """Pure preparation and validation of a published snapshot and its indented UTF-8 JSON bytes."""
     if type(expected_revision) is not int or expected_revision < 0:
         raise PlanValidationError("Field 'expected-revision' must be a non-negative integer (>= 0)")
 
@@ -757,8 +983,8 @@ def prepare_publication(
                 )
             new_generation = previous["generation"]  # type: ignore[index]
 
-    # Validate proposal schema and cross-revision rules without mutating input
-    proposed = copy.deepcopy(proposal)
+    # Validate proposal schema and cross-revision rules without mutating caller input
+    proposed = copy.deepcopy(proposal) if copy_proposal else proposal
     validate_plan_fn(proposed, previous)
 
     proposed_mode = proposed["executionMode"]  # type: ignore[index]
@@ -771,12 +997,13 @@ def prepare_publication(
     # Compute Scope & Generation
     if previous is None:
         baseline = [s["id"] for s in proposed["steps"] if s["status"] == "complete"]  # type: ignore[index]
+        baseline_set = set(baseline)
         if proposed_mode == "plan-only":
             claimed = None
         elif proposed_mode == "first-step":
             active_or_complete = [
                 s["id"] for s in proposed["steps"]  # type: ignore[index]
-                if s["id"] not in baseline and s["status"] in ("in-progress", "complete")
+                if s["id"] not in baseline_set and s["status"] in ("in-progress", "complete")
             ]
             if len(active_or_complete) > 1:
                 raise PlanValidationError(
@@ -795,18 +1022,19 @@ def prepare_publication(
 
     elif is_migration:
         baseline = [s["id"] for s in previous["steps"] if s["status"] == "complete"]  # type: ignore[index]
+        baseline_set = set(baseline)
         if proposed_mode == "plan-only":
             active = [s["id"] for s in proposed["steps"] if s["status"] == "in-progress"]  # type: ignore[index]
             if active:
                 raise PlanValidationError(f"plan-only mode cannot have in-progress steps: {active}")
-            new_complete = [s["id"] for s in proposed["steps"] if s["id"] not in baseline and s["status"] == "complete"]  # type: ignore[index]
+            new_complete = [s["id"] for s in proposed["steps"] if s["id"] not in baseline_set and s["status"] == "complete"]  # type: ignore[index]
             if new_complete:
                 raise PlanValidationError(f"plan-only mode cannot have newly completed steps outside baseline: {new_complete}")
             claimed = None
         elif proposed_mode == "first-step":
             active_or_complete = [
                 s["id"] for s in proposed["steps"]  # type: ignore[index]
-                if s["id"] not in baseline and s["status"] in ("in-progress", "complete")
+                if s["id"] not in baseline_set and s["status"] in ("in-progress", "complete")
             ]
             if len(active_or_complete) > 1:
                 raise PlanValidationError(
@@ -831,18 +1059,19 @@ def prepare_publication(
             if not has_auth_note:
                 raise PlanValidationError("Execution mode change requires an authorizationNote")
             baseline = [s["id"] for s in previous["steps"] if s["status"] == "complete"]  # type: ignore[index]
+            baseline_set = set(baseline)
             if proposed_mode == "plan-only":
                 active = [s["id"] for s in proposed["steps"] if s["status"] == "in-progress"]  # type: ignore[index]
                 if active:
                     raise PlanValidationError(f"plan-only mode cannot have in-progress steps: {active}")
-                new_complete = [s["id"] for s in proposed["steps"] if s["id"] not in baseline and s["status"] == "complete"]  # type: ignore[index]
+                new_complete = [s["id"] for s in proposed["steps"] if s["id"] not in baseline_set and s["status"] == "complete"]  # type: ignore[index]
                 if new_complete:
                     raise PlanValidationError(f"plan-only mode cannot have newly completed steps outside baseline: {new_complete}")
                 claimed = None
             elif proposed_mode == "first-step":
                 active_or_complete = [
                     s["id"] for s in proposed["steps"]  # type: ignore[index]
-                    if s["id"] not in baseline and s["status"] in ("in-progress", "complete")
+                    if s["id"] not in baseline_set and s["status"] in ("in-progress", "complete")
                 ]
                 if len(active_or_complete) > 1:
                     raise PlanValidationError(
@@ -861,18 +1090,19 @@ def prepare_publication(
 
         elif has_auth_note:
             baseline = [s["id"] for s in previous["steps"] if s["status"] == "complete"]  # type: ignore[index]
+            baseline_set = set(baseline)
             if proposed_mode == "plan-only":
                 active = [s["id"] for s in proposed["steps"] if s["status"] == "in-progress"]  # type: ignore[index]
                 if active:
                     raise PlanValidationError(f"plan-only mode cannot have in-progress steps: {active}")
-                new_complete = [s["id"] for s in proposed["steps"] if s["id"] not in baseline and s["status"] == "complete"]  # type: ignore[index]
+                new_complete = [s["id"] for s in proposed["steps"] if s["id"] not in baseline_set and s["status"] == "complete"]  # type: ignore[index]
                 if new_complete:
                     raise PlanValidationError(f"plan-only mode cannot have newly completed steps outside baseline: {new_complete}")
                 claimed = None
             elif proposed_mode == "first-step":
                 active_or_complete = [
                     s["id"] for s in proposed["steps"]  # type: ignore[index]
-                    if s["id"] not in baseline and s["status"] in ("in-progress", "complete")
+                    if s["id"] not in baseline_set and s["status"] in ("in-progress", "complete")
                 ]
                 if len(active_or_complete) > 1:
                     raise PlanValidationError(
@@ -892,13 +1122,14 @@ def prepare_publication(
         else:
             since_rev = existing_scope["sinceRevision"]
             baseline = existing_scope["baseline"]
+            baseline_set = set(baseline)
             claimed = existing_scope["claimed"]
 
             if proposed_mode == "plan-only":
                 active = [s["id"] for s in proposed["steps"] if s["status"] == "in-progress"]  # type: ignore[index]
                 if active:
                     raise PlanValidationError(f"plan-only mode cannot have in-progress steps: {active}")
-                new_complete = [s["id"] for s in proposed["steps"] if s["id"] not in baseline and s["status"] == "complete"]  # type: ignore[index]
+                new_complete = [s["id"] for s in proposed["steps"] if s["id"] not in baseline_set and s["status"] == "complete"]  # type: ignore[index]
                 if new_complete:
                     raise PlanValidationError(f"plan-only mode cannot have newly completed steps outside baseline: {new_complete}")
                 claimed = None
@@ -906,7 +1137,7 @@ def prepare_publication(
             elif proposed_mode == "first-step":
                 active_or_complete = [
                     s["id"] for s in proposed["steps"]  # type: ignore[index]
-                    if s["id"] not in baseline and s["status"] in ("in-progress", "complete")
+                    if s["id"] not in baseline_set and s["status"] in ("in-progress", "complete")
                 ]
                 if len(active_or_complete) > 1:
                     raise PlanValidationError(
@@ -961,7 +1192,12 @@ def prepare_publication(
         "history": new_history,
     }
 
-    validate_snapshot_fn(published_state, max_file_bytes=max_file_bytes, max_history=max_history)
+    if validate_snapshot_fn is validate_published_snapshot:
+        _validate_published_snapshot_no_wire(
+            published_state, max_file_bytes=max_file_bytes, max_history=max_history
+        )
+    else:
+        validate_snapshot_fn(published_state, max_file_bytes=max_file_bytes, max_history=max_history)
     try:
         serialized = json.dumps(published_state, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, UnicodeError, RecursionError) as exc:
@@ -969,4 +1205,38 @@ def prepare_publication(
     if len(serialized) > max_file_bytes:
         raise PlanValidationError(f"Published snapshot exceeds maximum allowed size ({max_file_bytes} bytes)")
 
+    return published_state, serialized
+
+
+def prepare_publication(
+    proposal: dict[str, JSONValue],
+    previous: dict[str, JSONValue] | None,
+    *,
+    timestamp: str,
+    generation: Generation,
+    expected_revision: int,
+    expected_generation: str | None,
+    authorization_note: str | None,
+    migrate_v1: bool = False,
+    max_file_bytes: int,
+    max_history: int,
+    validate_plan_fn: Callable = validate_plan,
+    validate_snapshot_fn: Callable = validate_published_snapshot,
+) -> dict[str, JSONValue]:
+    """Pure preparation and validation of a published snapshot before atomic storage."""
+    published_state, _ = _prepare_publication_with_bytes(
+        proposal,
+        previous,
+        timestamp=timestamp,
+        generation=generation,
+        expected_revision=expected_revision,
+        expected_generation=expected_generation,
+        authorization_note=authorization_note,
+        migrate_v1=migrate_v1,
+        max_file_bytes=max_file_bytes,
+        max_history=max_history,
+        validate_plan_fn=validate_plan_fn,
+        validate_snapshot_fn=validate_snapshot_fn,
+        copy_proposal=True,
+    )
     return published_state

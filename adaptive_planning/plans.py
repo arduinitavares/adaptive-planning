@@ -449,6 +449,48 @@ def _next_step_id(plan: _Plan) -> str | None:
 # Legacy snapshot projection
 # --------------------------------------------------------------------------------------
 def _history(connection: sqlite3.Connection, plan: _Plan) -> list[dict[str, Any]]:
+    if sqlite3.sqlite_version_info >= (3, 45, 0):
+        rows = connection.execute(
+            "SELECT sequence, plan_revision, published_at, kind, "
+            "CASE "
+            "WHEN typeof(payload) = 'text' "
+            "AND json_valid(payload) "
+            "AND json_type(payload) = 'object' "
+            "AND instr(CAST(payload AS BLOB), X'00') = 0 "
+            "AND (json_type(payload, '$.summary') IS NULL "
+            "OR (json_type(payload, '$.summary') IN ('text', 'null') "
+            "AND json_type(jsonb_remove(payload, '$.summary'), '$.summary') IS NULL "
+            "AND octet_length(jsonb(payload)) "
+            "- octet_length(jsonb_remove(payload, '$.summary')) "
+            "- octet_length(jsonb(payload -> '$.summary')) = 8)) "
+            "AND (json_type(payload, '$.authorization_note') IS NULL "
+            "OR (json_type(payload, '$.authorization_note') IN ('text', 'null') "
+            "AND json_type(jsonb_remove(payload, '$.authorization_note'), '$.authorization_note') IS NULL "
+            "AND octet_length(jsonb(payload)) "
+            "- octet_length(jsonb_remove(payload, '$.authorization_note')) "
+            "- octet_length(jsonb(payload -> '$.authorization_note')) = 20)) "
+            "THEN json_extract(payload, '$.summary', '$.authorization_note') "
+            "END "
+            "FROM events "
+            "WHERE plan_id = ? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
+            (plan.plan_id, plan.revision)).fetchall()
+        if not any(revision == plan.revision for _, revision, *_ in rows):
+            raise DomainError("history_incomplete", f"No event is recorded for revision {plan.revision} of this plan")
+        history = []
+        for sequence, revision, published_at, kind, extracted in reversed(rows):
+            if extracted is None:
+                raw = connection.execute(
+                    "SELECT payload FROM events WHERE sequence = ?", (sequence,)).fetchone()[0]
+                data = json.loads(raw)
+                summary = data.get("summary")
+                auth_note = data.get("authorization_note")
+            else:
+                summary, auth_note = json.loads(extracted)
+            entry = {"revision": revision, "timestamp": published_at, "summary": summary or kind}
+            if auth_note:
+                entry["authorizationNote"] = auth_note
+            history.append(entry)
+        return history
     rows = connection.execute(
         "SELECT plan_revision, published_at, kind, payload FROM events "
         "WHERE plan_id = ? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
@@ -1104,10 +1146,11 @@ def create_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
     from adaptive_planning.reviews import validate_final_gate
     validate_final_gate(draft)
 
-    candidates = _duplicate_candidates(connection, draft)
-    if candidates and not (intent and intent.strip()):
-        raise DomainError("duplicate_candidate", "Possible duplicate of existing plan(s): " + ", ".join(candidates)
-                          + "; supply new_plan_intent to create a separate plan")
+    if not (intent and intent.strip()):
+        candidates = _duplicate_candidates(connection, draft)
+        if candidates:
+            raise DomainError("duplicate_candidate", "Possible duplicate of existing plan(s): " + ", ".join(candidates)
+                              + "; supply new_plan_intent to create a separate plan")
 
     plan_id, generation, ts = str(uuid.uuid4()), str(uuid.uuid4()), _timestamp()
     authorization = Authorization(
@@ -1215,6 +1258,8 @@ def _apply_steps(connection: sqlite3.Connection, plan: _Plan, draft: PlanDraft) 
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (plan.plan_id, step.step_id, definition.title, step.state, definition.definition_version,
                  _step_payload(step)))
+            continue
+        if current.definition == data and current.ordinal == ordinal:
             continue
         if current.state in ("complete", "retired") and current.definition != data:
             raise DomainError("invalid", f"{current.state.capitalize()} step {current.step_id!r} cannot be altered")
