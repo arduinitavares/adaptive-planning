@@ -5,6 +5,84 @@ import sqlite3
 
 SCHEMA_VERSION: int = 2
 
+# Fail-closed partial expression index predicates for per-attempt checkpoint,
+# invalidation-id, and active-hold source lookups. Each expression returns the
+# extracted text key ONLY when every selected column is provably printable-ASCII
+# NUL-free TEXT (or integer/NULL where applicable) and the JSON payload/reason
+# is strict RFC-8259 object JSON with no \u escapes, no duplicate target key,
+# and no 16+ digit run when >= 4300 bytes. Every anomalous, non-ASCII, corrupt,
+# duplicate-key, escaped, or oversized-integer row evaluates to NULL and enters
+# the indexed IS NULL sentinel bucket so readers stay 100% fail-closed. Nested
+# CASE enforces evaluation order so json_type/json_extract only run on validated
+# JSON text. Readers fall back to a full scan if runtime
+# sys.get_int_max_str_digits() is lowered below SAFE_JSON_BYTE_LIMIT (4300).
+SAFE_JSON_BYTE_LIMIT: int = 4300
+_SAFE_JSON_DIGIT16: str = "[0-9]" * 16
+
+
+def _safe_ascii_text(column: str, *, nullable: bool = False) -> str:
+    cond = (
+        f"(typeof({column}) = 'text' "
+        f"AND instr(CAST({column} AS BLOB), X'00') = 0 "
+        f"AND {column} NOT GLOB '*[^ -~]*')"
+    )
+    return f"({column} IS NULL OR {cond})" if nullable else cond
+
+
+def _single_json_key_guard(column: str, key: str) -> str:
+    lit = f'"{key}"'
+    return (
+        f"instr({column}, '{lit}') > 0 "
+        f"AND instr(substr({column}, instr({column}, '{lit}') + 1), '{lit}') = 0"
+    )
+
+
+EVENTS_CHECKPOINT_ATTEMPT_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('actor')} "
+    f"AND {_safe_ascii_text('origin_worker', nullable=True)} "
+    f"AND {_safe_ascii_text('relay', nullable=True)} "
+    f"AND {_safe_ascii_text('published_at')} "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'attempt_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    "THEN json_extract(payload, '$.attempt_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+EVENTS_INVALIDATION_ID_EXPR: str = (
+    "CASE WHEN (plan_revision IS NULL OR typeof(plan_revision) = 'integer') "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'invalidation_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.invalidation_id') = 'text' "
+    "THEN json_extract(payload, '$.invalidation_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+HOLDS_SOURCE_ID_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('hold_id')} "
+    f"AND {_safe_ascii_text('reason')} "
+    f"AND (length(CAST(reason AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR reason NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(reason, '\u') = 0 "
+    f"AND {_single_json_key_guard('reason', 'kind')} "
+    f"AND {_single_json_key_guard('reason', 'source_id')} "
+    "AND json_valid(reason) "
+    "THEN CASE WHEN json_type(reason) = 'object' "
+    "AND json_type(reason, '$.kind') = 'text' "
+    "AND trim(json_extract(reason, '$.kind'), char(9, 10, 12, 13, 32)) != '' "
+    "AND json_type(reason, '$.source_id') = 'text' "
+    "AND trim(json_extract(reason, '$.source_id'), char(9, 10, 12, 13, 32)) != '' "
+    "THEN json_extract(reason, '$.source_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
 # Identity indexes decode only the strictly shaped v1 attestation. CASE, rather
 # than AND evaluation order, keeps historical opaque/malformed text readable.
 _RESOURCE_ATTESTATION = "CASE WHEN json_valid(physical_identity) THEN physical_identity ELSE '{}' END"
@@ -423,6 +501,9 @@ END;""",
 );""",
     """CREATE INDEX IF NOT EXISTS idx_holds_plan_active ON holds (plan_id, active)
 WHERE active = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_holds_plan_active_source
+ON holds (plan_id, active, ({HOLDS_SOURCE_ID_EXPR}))
+WHERE active = 1;""",
     # 15. reviews
     """CREATE TABLE IF NOT EXISTS reviews (
     review_id TEXT PRIMARY KEY,
@@ -474,6 +555,12 @@ WHERE active = 1;""",
 WHERE kind IN ('archive_plan', 'restore_plan');""",
     f"""CREATE INDEX IF NOT EXISTS idx_events_plan_use_audit ON events (plan_id, ({EVENTS_USE_AUDIT_EXPR}), sequence)
 WHERE ({EVENTS_USE_AUDIT_EXPR}) = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_checkpoint_attempt
+ON events (plan_id, ({EVENTS_CHECKPOINT_ATTEMPT_EXPR}), sequence DESC)
+WHERE kind = 'record_checkpoint';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_invalidation_id
+ON events (plan_id, ({EVENTS_INVALIDATION_ID_EXPR}), sequence)
+WHERE kind = 'invalidate_result';""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,
