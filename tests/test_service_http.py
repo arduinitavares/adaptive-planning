@@ -746,6 +746,15 @@ class TestProductionEntry(unittest.TestCase):
         self.assertEqual((self.data_dir / "service-token").read_bytes(), original)
         self.assertNotIn(token, again.stdout + again.stderr)
 
+    def test_init_does_not_load_the_mcp_transport(self):
+        probe = ("import sys; sys.modules['mcp'] = None; "
+                 "from adaptive_planning.__main__ import main; raise SystemExit(main(['init']))")
+        result = subprocess.run([sys.executable, "-B", "-c", probe], text=True, capture_output=True,
+                                env=dict(os.environ, ADAPTIVE_PLANNING_DATA_DIR=str(self.data_dir)), timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "Installation initialized.")
+        self.assertFalse((self.data_dir / "planning.sqlite").exists())
+
     def test_cli_invalid_input_diagnostics_do_not_echo_credentials(self):
         result = self.cli(SYNTHETIC_TOKEN)
         self.assertEqual(result.returncode, 2)
