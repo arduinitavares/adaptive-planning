@@ -83,6 +83,24 @@ HOLDS_SOURCE_ID_EXPR: str = (
     "ELSE NULL END"
 )
 
+# Review-provenance partial expression index predicates. Placing each 0/1 CASE
+# expression as the second index key column lets SQLite seek directly without
+# ANALYZE or INDEXED BY while remaining portable to unindexed :memory: tables.
+# The 4300-byte threshold matches Python's default sys.get_int_max_str_digits();
+# readers fall back to a full scan if a process lowers that limit below 4300.
+EVENTS_BAD_JSON_BYTE_LIMIT: int = 4300
+EVENTS_BAD_JSON_EXPR: str = (
+    "CASE WHEN typeof(payload) != 'text' OR NOT json_valid(payload) "
+    "OR json_type(payload) != 'object' "
+    "OR instr(CAST(payload AS BLOB), X'00') > 0 "
+    "OR payload GLOB '*[^ -~]*' "
+    f"OR length(CAST(payload AS BLOB)) >= {EVENTS_BAD_JSON_BYTE_LIMIT} THEN 1 ELSE 0 END"
+)
+EVENTS_REVIEW_REF_EXPR: str = (
+    "CASE WHEN typeof(payload) = 'text' AND (instr(payload, 'review_id') > 0 "
+    r"OR instr(payload, '\u') > 0) THEN 1 ELSE 0 END"
+)
+
 # Identity indexes decode only the strictly shaped v1 attestation. CASE, rather
 # than AND evaluation order, keeps historical opaque/malformed text readable.
 _RESOURCE_ATTESTATION = "CASE WHEN json_valid(physical_identity) THEN physical_identity ELSE '{}' END"
@@ -116,6 +134,34 @@ _RESOURCE_V1 = f"""
     AND json_remove({_RESOURCE_ATTESTATION}, '$.v', '$.device', '$.inode',
                     '$.case_insensitive', '$.external_identity') = '{{}}'
 """
+
+_DIGITS_16 = "[0-9]" * 16
+
+# Flag any step payload that cannot safely use the SQLite short-circuit fast path:
+# non-text storage, raw NUL or non-printable/non-ASCII bytes (including invalid UTF-8),
+# \u escapes (escaped keys, \u0000, lone surrogates, escaped Unicode whitespace),
+# duplicate top-level/nested keys, >=4300-byte payloads containing long digit runs,
+# invalid JSON (malformed, NaN/Infinity, >1000 nesting), or non-normative object/array shapes.
+# CASE guarantees json_type() never runs on malformed JSON during INSERT/UPDATE/CREATE INDEX.
+STEPS_BAD_PAYLOAD_EXPR: str = f"""(CASE
+    WHEN typeof(step_id) != 'text' OR instr(CAST(step_id AS BLOB), X'00') > 0 OR step_id GLOB '*[^ -~]*' THEN 1
+    WHEN typeof(state) != 'text' OR instr(CAST(state AS BLOB), X'00') > 0 OR state GLOB '*[^ -~]*' THEN 1
+    WHEN typeof(payload) != 'text' THEN 1
+    WHEN instr(CAST(payload AS BLOB), X'00') > 0 THEN 1
+    WHEN payload GLOB '*[^ -~]*' THEN 1
+    WHEN instr(payload, char(92) || 'u') > 0 THEN 1
+    WHEN payload GLOB '*"definition"*"definition"*' THEN 1
+    WHEN payload GLOB '*"dependencies"*"dependencies"*' THEN 1
+    WHEN payload GLOB '*"evidence"*"evidence"*' THEN 1
+    WHEN length(CAST(payload AS BLOB)) >= 4300 AND payload GLOB '*{_DIGITS_16}*' THEN 1
+    WHEN NOT json_valid(payload) THEN 1
+    WHEN json_type(payload) IS NOT 'object' THEN 1
+    WHEN json_type(payload, '$.definition') IS NOT 'object' THEN 1
+    WHEN json_type(payload, '$.definition.dependencies') IS NOT 'array' THEN 1
+    WHEN json_type(payload, '$.evidence') IS NOT NULL
+         AND json_type(payload, '$.evidence') IS NOT 'array' THEN 1
+    ELSE 0
+END)"""
 
 # Covering expression index predicates for read-only measurement summaries.
 # Every expression fails closed to NULL (triggering Python json.loads fallback) on
@@ -257,6 +303,12 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 );""",
     """CREATE INDEX IF NOT EXISTS idx_steps_unfinished ON steps (plan_id)
 WHERE state NOT IN ('complete', 'retired');""",
+    """CREATE INDEX IF NOT EXISTS idx_steps_unfinished_state ON steps (plan_id, state)
+WHERE state NOT IN ('complete', 'retired');""",
+    """CREATE INDEX IF NOT EXISTS idx_steps_plan_state ON steps (plan_id, state, step_id);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_steps_plan_bad_payload
+ON steps (plan_id, {STEPS_BAD_PAYLOAD_EXPR}, step_id)
+WHERE {STEPS_BAD_PAYLOAD_EXPR} = 1;""",
     # 4. attempts
     """CREATE TABLE IF NOT EXISTS attempts (
     plan_id TEXT NOT NULL,
@@ -294,6 +346,13 @@ WHERE typeof(plan_id) <> 'null';""",
     """CREATE INDEX IF NOT EXISTS idx_capabilities_lookup ON capabilities (plan_id, role, epoch, secret_hash);""",
     """CREATE INDEX IF NOT EXISTS idx_capabilities_active_orch ON capabilities (plan_id, role, revoked)
 WHERE revoked = 0;""",
+    """CREATE INDEX IF NOT EXISTS idx_capabilities_active_attempt ON capabilities (
+    epoch,
+    plan_id,
+    json_extract(payload, '$.attempt_id'),
+    json_extract(payload, '$.generation')
+)
+WHERE role = 'attempt' AND revoked = 0 AND valid_until IS NULL AND json_valid(payload);""",
     # 6. resources
     """CREATE TABLE IF NOT EXISTS resources (
     resource_id TEXT PRIMARY KEY,
@@ -609,6 +668,7 @@ WHERE active = 1;""",
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE SET NULL
 );""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan ON events (plan_id);""",
+    """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_published ON events (plan_id, kind, published_at);""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
@@ -620,6 +680,12 @@ WHERE kind = 'record_checkpoint';""",
     f"""CREATE INDEX IF NOT EXISTS idx_events_plan_invalidation_id
 ON events (plan_id, ({EVENTS_INVALIDATION_ID_EXPR}), sequence)
 WHERE kind = 'invalidate_result';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_bad_json
+ON events (plan_id, {EVENTS_BAD_JSON_EXPR}, sequence)
+WHERE {EVENTS_BAD_JSON_EXPR} = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_review_ref
+ON events (plan_id, {EVENTS_REVIEW_REF_EXPR}, sequence)
+WHERE {EVENTS_REVIEW_REF_EXPR} = 1;""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,
