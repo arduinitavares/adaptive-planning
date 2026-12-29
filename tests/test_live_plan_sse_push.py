@@ -168,7 +168,7 @@ class _ServerTestBase(unittest.TestCase):
 
 
 class TestEventDrivenSsePush(_ServerTestBase):
-    """Verify sub-50ms push transitions, zero idle polls, race safety, and heartbeat parity."""
+    """Verify sub-50ms push transitions, zero idle file reads, race safety, and heartbeat parity."""
 
     def _read_all_concurrent(
         self,
@@ -271,19 +271,6 @@ class TestEventDrivenSsePush(_ServerTestBase):
     @unittest.skipIf(sys.platform == "win32", "Native event watcher is POSIX-only")
     def test_zero_idle_snapshot_reads_while_connected_and_idle(self) -> None:
         self._publish_initial()
-        orig_get = self.server.get_published_snapshot
-        count_lock = threading.Lock()
-        counting = False
-        idle_calls = 0
-
-        def wrapped_get():
-            nonlocal idle_calls
-            if counting:
-                with count_lock:
-                    idle_calls += 1
-            return orig_get()
-
-        self.server.get_published_snapshot = wrapped_get  # type: ignore[method-assign]
         clients = [self._open_sse() for _ in range(5)]
         try:
             initial = self._read_all_concurrent(clients)
@@ -292,14 +279,12 @@ class TestEventDrivenSsePush(_ServerTestBase):
             self.assertTrue(self.server._is_sse_watcher_active())
 
             time.sleep(0.05)
-            counting = True
-            # Write an unrelated file inside state_dir as well; must not trigger idle polls.
-            with open(os.path.join(self.state_dir, "unrelated.tmp"), "wb") as f:
-                f.write(b"noise")
-            time.sleep(1.1)
-            counting = False
-            self.assertEqual(self.server._sse_waiters, 5)
-            self.assertEqual(idle_calls, 0, f"Expected 0 idle snapshot reads, observed {idle_calls}")
+            with patch.object(lp, "_read_bounded_bytes", wraps=lp._read_bounded_bytes) as read:
+                with open(os.path.join(self.state_dir, "unrelated.tmp"), "wb") as f:
+                    f.write(b"noise")
+                time.sleep(1.1)
+                self.assertEqual(self.server._sse_waiters, 5)
+                read.assert_not_called()
         finally:
             for conn, resp in clients:
                 resp.close()
@@ -388,6 +373,24 @@ class TestWatcherFallbacksAndLinuxInotify(_ServerTestBase):
         finally:
             resp.close()
             conn.close()
+
+    @unittest.skipIf(sys.platform == "win32", "Native event watcher is POSIX-only")
+    def test_silent_watcher_does_not_delay_a_publish_until_the_heartbeat(self) -> None:
+        initial = self._publish_initial()
+        with patch.object(lp, "_create_dir_watcher"):
+            conn, resp = self._open_sse()
+            try:
+                self.assertEqual(json.loads(_read_sse_event(resp)["data"]), initial)
+                self.assertTrue(self.server._is_sse_watcher_active())
+                limit = lp._SSE_POLL_INTERVAL_S + 0.4
+                resp.fp.raw._sock.settimeout(limit)
+                updated = self._publish_update(initial, "Missed native notification")
+                started = time.monotonic()
+                self.assertEqual(json.loads(_read_sse_event(resp, timeout=limit)["data"]), updated)
+                self.assertLess(time.monotonic() - started, limit)
+            finally:
+                resp.close()
+                conn.close()
 
     def test_forced_watcher_init_failure_fallback_parity(self) -> None:
         res1 = self._publish_initial("Init failure fallback")

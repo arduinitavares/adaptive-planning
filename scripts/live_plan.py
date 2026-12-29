@@ -3012,19 +3012,16 @@ class _LivePlanRequestHandlerMixin:
                     self.wfile.flush()
                     last_write_at = now
 
-                use_event_push = (
-                    self.server.poll_hook is None
-                    and has_fs_watch
-                    and fs_notifier is not None
-                    and self.server._is_sse_watcher_active()
+                # A live watcher can miss cross-filesystem changes (e.g. WSL).
+                # Notifications still wake the selector immediately. On timeout,
+                # unchanged snapshots cost only the cache's metadata check.
+                wait_timeout = min(
+                    _SSE_POLL_INTERVAL_S,
+                    max(0.0, _SSE_HEARTBEAT_INTERVAL_S - (now - last_heartbeat)),
                 )
-                if use_event_push:
-                    wait_timeout = max(0.0, _SSE_HEARTBEAT_INTERVAL_S - (now - last_heartbeat))
-                    if client_read_eof:
-                        probe_wait = max(0.0, _SSE_HALF_CLOSED_PROBE_INTERVAL_S - (now - last_write_at))
-                        wait_timeout = min(wait_timeout, probe_wait)
-                else:
-                    wait_timeout = _SSE_POLL_INTERVAL_S
+                if client_read_eof:
+                    probe_wait = max(0.0, _SSE_HALF_CLOSED_PROBE_INTERVAL_S - (now - last_write_at))
+                    wait_timeout = min(wait_timeout, probe_wait)
 
                 should_continue, client_read_eof, sent_probe = self._wait_for_poll_or_disconnect(
                     wait_timeout,
