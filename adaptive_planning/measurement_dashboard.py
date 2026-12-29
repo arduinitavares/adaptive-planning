@@ -544,9 +544,17 @@ def _trace(plans):
             '<p class="footnote">Actual persisted activity. Event volume does not show improvement.</p></details></section>')
 
 
-def _versions(plans, data, query=None, *, inline_raw: bool = True):
+def _prefix_path(base_path: str, path: str) -> str:
+    prefix = base_path.rstrip("/") if base_path else ""
+    if prefix and prefix.startswith("/") and not prefix.startswith("//"):
+        return prefix + path
+    return path
+
+
+def _versions(plans, data, query=None, *, inline_raw: bool = True, base_path: str = ""):
     query = query or {}
     base_api_query = {key: value for key, value in query.items() if key in ("after", "limit")}
+    api_path = _prefix_path(base_path, "/api/measurements")
     rows = []
     missing = 0
     for plan in plans:
@@ -566,7 +574,7 @@ def _versions(plans, data, query=None, *, inline_raw: bool = True):
         if inline_raw:
             contexts_body = _raw(versions)
         else:
-            plan_href = _target("/api/measurements", {"plan_id": plan["plan_id"], **base_api_query})
+            plan_href = _target(api_path, {"plan_id": plan["plan_id"], **base_api_query})
             count = len(versions)
             noun = "context receipt" if count == 1 else "context receipts"
             contexts_body = (
@@ -589,15 +597,26 @@ def _versions(plans, data, query=None, *, inline_raw: bool = True):
             + _raw(version) + '</details></section>')
 
 
-def _details(data, query, cohort, plans, *, compact_bytes: int | None = None, inline_raw: bool | None = None):
+def _details(
+    data,
+    query,
+    cohort,
+    plans,
+    *,
+    compact_bytes: int | None = None,
+    inline_raw: bool | None = None,
+    base_path: str = "",
+):
     api_query = {key: value for key, value in query.items() if key in ("plan_id", "after", "limit")}
+    measurements_path = _prefix_path(base_path, "/measurements")
+    api_path = _prefix_path(base_path, "/api/measurements")
     next_link = ""
     if data.get("next_after") is not None:
         next_query = {**api_query, "after": str(data["next_after"]), "cohort": cohort}
-        next_link = f'<a href="{_e(_target("/measurements", next_query))}">Next receipt page</a>'
+        next_link = f'<a href="{_e(_target(measurements_path, next_query))}">Next receipt page</a>'
     calls = data.get("mcp_calls") or {}
     observations = data.get("observations") or []
-    api_href = _target("/api/measurements", api_query)
+    api_href = _target(api_path, api_query)
     if compact_bytes is None:
         compact_bytes = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     if inline_raw is None:
@@ -696,6 +715,7 @@ def render_measurements(
     query: dict[str, str] | None = None,
     *,
     json_bytes: int | None = None,
+    base_path: str = "",
 ) -> str:
     """Render an existing report. Only an explicit case_kind selects a cohort."""
     if cohort not in COHORTS:
@@ -707,6 +727,8 @@ def render_measurements(
         else len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     )
     inline_raw = compact_bytes <= _INLINE_RAW_LIMIT
+    measurements_path = _prefix_path(base_path, "/measurements")
+    api_path = _prefix_path(base_path, "/api/measurements")
     all_plans = data.get("plans", [])
     plans = [plan for plan in all_plans if cohort == "all" or plan.get("case_kind", "unknown") == cohort]
     counts = {kind: sum(plan.get("case_kind", "unknown") == kind for plan in all_plans)
@@ -715,26 +737,26 @@ def render_measurements(
     cohort_links = []
     for key, label in COHORTS.items():
         values = {name: value for name, value in query.items() if name in ("plan_id", "limit")}
-        href = _target("/measurements", {**values, "cohort": key})
+        href = _target(measurements_path, {**values, "cohort": key})
         current = ' aria-current="page"' if cohort == key else ""
         cohort_links.append(f'<a href="{_e(href)}" data-cohort="{key}" data-count="{counts[key]}"{current}>'
                             f'{label}<span class="cohort-count">{counts[key]}</span></a>')
     api_query = {key: value for key, value in query.items() if key in ("plan_id", "after", "limit")}
     scope = 'Selected plan' if query.get("plan_id") else 'All plans'
-    scope_link = '<a href="/measurements">Clear plan selection</a>' if query.get("plan_id") else ""
+    scope_link = f'<a href="{_e(measurements_path)}">Clear plan selection</a>' if query.get("plan_id") else ""
     return (_PAGE_START +
             '<div class="top-command-bar">'
             '<div class="page-heading"><div><h1>Planning measurements</h1>'
             '<details class="caveman-details"><summary>Rich description</summary>'
             '<p>A clear view of progress, effort and the evidence behind them.</p></details></div>'
-            f'<a class="export-link" href="{_e(_target("/api/measurements", api_query))}">JSON report</a></div>'
+            f'<a class="export-link" href="{_e(_target(api_path, api_query))}">JSON report</a></div>'
             '<div class="scope-bar"><p><strong>All recorded history</strong><span>No date filter applied</span></p>'
             f'<p>{scope} · {len(all_plans)} in report {scope_link}</p>'
             f'<p>Canonical snapshot <strong>#{_e(data.get("canonical_store_sequence", "unknown"))}</strong></p></div>'
             '<nav class="cohorts" aria-label="Measurement cohorts">' + "".join(cohort_links) + '</nav>'
             '</div>'
             + _overview(plans, cohort) + _volume(plans) + _comparison(plans) + _kpis(plans)
-            + '<div class="evidence-columns">' + _trace(plans) + _versions(plans, data, query, inline_raw=inline_raw) + '</div>'
-            + _details(data, query, cohort, plans, compact_bytes=compact_bytes, inline_raw=inline_raw)
+            + '<div class="evidence-columns">' + _trace(plans) + _versions(plans, data, query, inline_raw=inline_raw, base_path=base_path) + '</div>'
+            + _details(data, query, cohort, plans, compact_bytes=compact_bytes, inline_raw=inline_raw, base_path=base_path)
             + '<footer>Read-only measurements · Missing means unknown · Partial sums are lower bounds</footer>'
             '</main></body></html>')

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
+import time
 
 from adaptive_planning import measurements
 from adaptive_planning.ownership import hash_token, _require_attempt_capability
@@ -18,6 +19,10 @@ from adaptive_planning.types import DomainError
 _LEDGER_INIT_LOCK = threading.Lock()
 _DROPS_LOCK = threading.Lock()
 _CANONICAL_CACHE_LOCK = threading.Lock()
+# Require the main DB file's mtime/ctime to be strictly older than coarse OS
+# filesystem ticks (~4 ms on Linux) before caching, guaranteeing any external
+# checkpointed write advances lstat past the cached metadata.
+_DB_STAT_GRACE_NS = 100_000_000
 _SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
 _CASE_KEYS = frozenset(("plan_id", "title", "status", "created_at", "steps", "lifecycle"))
 _LIFE_DICT_KEYS = frozenset(("checkpoints", "reassessments"))
@@ -103,52 +108,42 @@ def _lstat_entry(path: Path) -> tuple[int, int, int, int, int] | None:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _lstat_db_files(db_path: Path | None) -> tuple | None:
-    """Inspect DB/WAL/SHM/journal metadata with lstat() only (never open()/close() live DB FDs)."""
+def _cacheable_db_lstat(db_path: Path | None) -> tuple[int, int, int, int, int] | None:
+    """Return main-DB lstat metadata only when WAL/journal are empty and mtime/ctime are racy-clean.
+
+    Uses os.lstat() exclusively (never open()/close() on live SQLite DB or sidecars).
+    Returns None whenever -wal or -journal is non-empty, or when the main DB was modified
+    within _DB_STAT_GRACE_NS, bypassing the canonical cache completely in those cases.
+    """
     if db_path is None:
         return None
     try:
+        now_ns = time.time_ns()
+        base = str(db_path)
+        wal_stat = _lstat_entry(Path(base + "-wal"))
+        if wal_stat is not None and wal_stat[2] > 0:
+            return None
+        journal_stat = _lstat_entry(Path(base + "-journal"))
+        if journal_stat is not None and journal_stat[2] > 0:
+            return None
         db_stat = _lstat_entry(db_path)
         if db_stat is None:
             return None
-        base = str(db_path)
-        wal_stat = _lstat_entry(Path(base + "-wal"))
-        # A 0-byte -wal (created ephemerally by Store._connect() when idle) contains zero
-        # committed WAL frames; normalize empty WAL/SHM so idle reads hit the cache.
-        if wal_stat is None or wal_stat[2] == 0:
-            wal_token = None
-            shm_token = None
-        else:
-            wal_token = wal_stat
-            shm_token = _lstat_entry(Path(base + "-shm"))
-        journal_stat = _lstat_entry(Path(base + "-journal"))
-        journal_token = None if (journal_stat is None or journal_stat[2] == 0) else journal_stat
-        return (db_stat, wal_token, shm_token, journal_token)
+        mtime_ns, ctime_ns = db_stat[3], db_stat[4]
+        if mtime_ns > now_ns or ctime_ns > now_ns:
+            return None
+        if now_ns - max(mtime_ns, ctime_ns) < _DB_STAT_GRACE_NS:
+            return None
+        return db_stat
     except OSError:
         return None
 
 
 def _canonical_sql_fingerprint(db: sqlite3.Connection, epoch: str, rows: list[tuple]) -> tuple[tuple, int]:
-    """O(1)/small-table SQL fingerprint inside the already-open Store.read() snapshot."""
+    """O(1) SQL metadata fingerprint inside the already-open Store.read() snapshot."""
     schema_ver = db.execute("PRAGMA schema_version").fetchone()[0]
     store_seq = db.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone()[0]
-    plan_fp = db.execute(
-        "SELECT COUNT(*), COALESCE(MAX(revision), 0), COALESCE(MAX(updated_at), '') FROM plans"
-    ).fetchone()
-    att_fp = db.execute("SELECT COUNT(*), COALESCE(SUM(version), 0) FROM attempts").fetchone()
-    step_fp = db.execute(
-        "SELECT COUNT(*), COALESCE(SUM(state='complete'), 0), COALESCE(SUM(state='pending'), 0), "
-        "COALESCE(SUM(state='retired'), 0), COALESCE(SUM(state='blocked'), 0) FROM steps"
-    ).fetchone()
-    counts = db.execute(
-        "SELECT "
-        "(SELECT COUNT(*) FROM checkpoints), "
-        "(SELECT COUNT(*) FROM reviews), "
-        "(SELECT COUNT(*) FROM holds WHERE active=1), "
-        "(SELECT COUNT(*) FROM result_versions)"
-    ).fetchone()
-    fp = (epoch, schema_ver, store_seq, plan_fp, att_fp, step_fp, counts, tuple(rows))
-    return fp, store_seq
+    return (epoch, schema_ver, store_seq, tuple(rows)), store_seq
 
 
 def _measurement_op(service):
@@ -269,7 +264,7 @@ def read(service, plan_id=None, after=0, limit=100):
         write_gen_before = getattr(authority_store, "write_generation", None)
         # Sample write_generation and lstat BEFORE the first SQL statement acquires the WAL snapshot
         # so any concurrent commit after this point is guaranteed to mismatch the post-read check.
-        lstat_before = _lstat_db_files(db_path) if write_gen_before is not None else None
+        lstat_before = _cacheable_db_lstat(db_path) if write_gen_before is not None else None
         pid_now = os.getpid()
 
         epoch = db.execute("SELECT epoch FROM installation WHERE id=1").fetchone()[0]
@@ -298,7 +293,7 @@ def read(service, plan_id=None, after=0, limit=100):
         if write_gen_before is not None and lstat_before is not None:
             sql_fp, store_seq = _canonical_sql_fingerprint(db, epoch, rows)
             write_gen_now = getattr(authority_store, "write_generation", None)
-            lstat_now = _lstat_db_files(db_path)
+            lstat_now = _cacheable_db_lstat(db_path)
             if write_gen_now == write_gen_before and lstat_now == lstat_before:
                 cache_key = (pid_now, plan_id, write_gen_before, lstat_before, sql_fp)
                 with _CANONICAL_CACHE_LOCK:
@@ -393,7 +388,7 @@ def read(service, plan_id=None, after=0, limit=100):
 
         if cache_key is not None:
             write_gen_after = getattr(authority_store, "write_generation", None)
-            lstat_after = _lstat_db_files(db_path)
+            lstat_after = _cacheable_db_lstat(db_path)
             if write_gen_after == write_gen_before and lstat_after == lstat_before:
                 is_std = _is_standard_cases(cases)
                 detached = _fast_clone_cases(cases) if is_std else _clone_value(cases)

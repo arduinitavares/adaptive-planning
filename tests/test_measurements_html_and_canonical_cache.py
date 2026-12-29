@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+from contextlib import closing
 from copy import deepcopy
 from html.parser import HTMLParser
 from importlib.util import find_spec
@@ -11,12 +12,14 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from adaptive_planning import measurement_dashboard, measurement_lifecycle, measurement_service, measurements, schema
 from adaptive_planning.store import Store
@@ -214,16 +217,113 @@ class MeasurementHtmlGatingTests(unittest.TestCase):
             status, body = asyncio.run(call_route())
 
         self.assertEqual(status, 200)
-        self.assertEqual(render_kwargs, [{"json_bytes": expected_bytes}])
+        self.assertEqual(render_kwargs, [{"json_bytes": expected_bytes, "base_path": ""}])
         # Full report dict `data` is encoded exactly ONCE (by dashboard.py), never re-serialized in render_measurements.
         self.assertEqual(sum(obj is data for obj in dumped_objects), 1)
         self.assertEqual(len(dumped_objects), 4)
         self.assertEqual(_TagCollector(body.decode("utf-8")).pre_count, 3)
 
+    @unittest.skipUnless(find_spec("starlette"), "Starlette unavailable")
+    def test_mounted_prefix_routes_return_json_and_working_large_report_links(self):
+        from types import SimpleNamespace
+        from starlette.applications import Starlette
+        from starlette.routing import Mount
+        from adaptive_planning.dashboard import dashboard_routes
+
+        data = _build_large_report(num_plans=40, versions_per_plan=15)
+
+        def read_meas(plan_id=None, after=0, limit=100):
+            if plan_id is None:
+                return data
+            matched = [p for p in data["plans"] if p["plan_id"] == plan_id]
+            return {**data, "plans": matched}
+
+        routes = dashboard_routes(SimpleNamespace(read_measurements=read_meas))
+        mounted_app = Starlette(routes=[Mount("/tools", routes=routes)])
+        root_app = Starlette(routes=routes)
+
+        async def asgi_get(app, path: str, query: str = "", root_path: str = ""):
+            messages = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(msg):
+                messages.append(msg)
+
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                "method": "GET", "scheme": "http", "path": path,
+                "raw_path": path.encode(), "query_string": query.encode(),
+                "root_path": root_path, "headers": [], "client": ("127.0.0.1", 50000),
+                "server": ("127.0.0.1", 8790),
+            }
+            await app(scope, receive, send)
+            start = next(m for m in messages if m["type"] == "http.response.start")
+            headers = {k.decode().lower(): v.decode() for k, v in start["headers"]}
+            body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+            return start["status"], headers, body
+
+        # 1. Mounted /tools/api/measurements returns JSON (NOT HTML!) and rejects cohort= param.
+        api_status, api_headers, api_body = asyncio.run(asgi_get(mounted_app, "/tools/api/measurements"))
+        self.assertEqual(api_status, 200)
+        self.assertTrue(api_headers["content-type"].startswith("application/json"))
+        self.assertEqual(len(json.loads(api_body)["plans"]), 40)
+        bad_api_status, _, _ = asyncio.run(asgi_get(mounted_app, "/tools/api/measurements", "cohort=operational"))
+        self.assertEqual(bad_api_status, 400)
+
+        # 2. Mounted /tools/measurements on >64 KiB report emits working /tools/api/measurements links.
+        html_status, html_headers, html_body = asyncio.run(
+            asgi_get(mounted_app, "/tools/measurements", "cohort=operational&after=5&limit=25")
+        )
+        self.assertEqual(html_status, 200)
+        self.assertTrue(html_headers["content-type"].startswith("text/html"))
+        html_text = html_body.decode("utf-8")
+        self.assertNotIn('href="/api/measurements', html_text)
+        self.assertIn('href="/tools/api/measurements?after=5&amp;limit=25"', html_text)
+        self.assertIn('href="/tools/api/measurements?plan_id=plan-001&amp;after=5&amp;limit=25"', html_text)
+        self.assertIn('href="/tools/measurements?after=50&amp;limit=25&amp;cohort=operational"', html_text)
+
+        # Follow both the full JSON link and a per-plan JSON link against the mounted app.
+        parsed = _TagCollector(html_text)
+        api_hrefs = [
+            attrs["href"] for tag, attrs in parsed.tags
+            if tag == "a" and attrs.get("href") and "/api/measurements" in attrs["href"]
+        ]
+        self.assertGreater(len(api_hrefs), 10)
+        self.assertTrue(all(h.startswith("/tools/api/measurements") for h in api_hrefs), api_hrefs[:5])
+        for target_href in (api_hrefs[0], next(h for h in api_hrefs if "plan_id=plan-001" in h)):
+            parts = urlsplit(target_href)
+            st, hdrs, raw = asyncio.run(asgi_get(mounted_app, parts.path, parts.query))
+            self.assertEqual(st, 200, target_href)
+            self.assertTrue(hdrs["content-type"].startswith("application/json"), target_href)
+            payload = json.loads(raw)
+            if "plan_id=plan-001" in target_href:
+                self.assertEqual([p["plan_id"] for p in payload["plans"]], ["plan-001"])
+
+        # 3. Direct ASGI root_path="/tools" also returns JSON on /api/measurements and prefixes HTML links.
+        rp_api_st, rp_api_hdrs, _ = asyncio.run(asgi_get(root_app, "/api/measurements", root_path="/tools"))
+        self.assertEqual(rp_api_st, 200)
+        self.assertTrue(rp_api_hdrs["content-type"].startswith("application/json"))
+        rp_html_st, _, rp_html_body = asyncio.run(asgi_get(root_app, "/measurements", root_path="/tools"))
+        self.assertEqual(rp_html_st, 200)
+        self.assertIn(b'href="/tools/api/measurements"', rp_html_body)
+        self.assertIn(b'href="/tools/api/measurements?plan_id=plan-001"', rp_html_body)
+
+        # 4. Protocol-relative root_path ("//evil.com") is sanitized and never emitted.
+        evil_st, _, evil_body = asyncio.run(asgi_get(root_app, "/measurements", root_path="//evil.com"))
+        self.assertEqual(evil_st, 200)
+        self.assertNotIn(b"//evil.com", evil_body)
+        self.assertIn(b'href="/api/measurements"', evil_body)
+
     def test_measurements_css_applies_content_visibility_auto_and_print_override(self):
         css_path = Path(__file__).resolve().parent.parent / "assets" / "dashboard" / "measurements.css"
         css = css_path.read_text(encoding="utf-8")
-        self.assertIn(".plan-table tbody tr {\n  content-visibility: auto;\n  contain-intrinsic-size: auto 48px;\n}", css)
+        # Table-row content-visibility is scoped strictly above the 720px mobile stacked-card breakpoint.
+        self.assertIn(
+            "@media (min-width: 721px) {\n  .plan-table tbody tr {\n    content-visibility: auto;\n    contain-intrinsic-size: auto 48px;\n  }\n}",
+            css,
+        )
         self.assertIn(".version-plan {\n  content-visibility: auto;\n  contain-intrinsic-size: auto 48px;\n}", css)
         self.assertIn(".activity li, .plan-table tbody tr, .version-plan { content-visibility: visible; }", css)
 
@@ -288,6 +388,10 @@ class CanonicalSnapshotCacheTests(unittest.TestCase):
         self.f.accept(plan, attempt, cp)
         return plan.current_metadata.plan_id
 
+    def _wait_db_quiescent(self) -> None:
+        # Let planning.sqlite's mtime/ctime age past _DB_STAT_GRACE_NS (100 ms) so caching activates.
+        time.sleep((measurement_service._DB_STAT_GRACE_NS / 1_000_000_000) + 0.02)
+
     def test_write_generation_increments_only_on_commit(self):
         gen0 = self.f.store.write_generation
         self.f.create(creation_id="wg-1")
@@ -304,6 +408,14 @@ class CanonicalSnapshotCacheTests(unittest.TestCase):
 
     def test_warm_cache_skips_derive_batch_and_still_reflects_new_ledger_observations(self):
         pid = self._complete_reviewed("cache-hit-1")
+
+        # Immediately after a write (<100 ms grace), the racy-clean guard bypasses caching.
+        with patch.object(measurement_lifecycle, "derive_batch", wraps=measurement_lifecycle.derive_batch) as spy:
+            self.f.service.read_measurements(None)
+            self.assertIsNone(getattr(self.f.service, "_canonical_measurement_cache", None))
+            self.assertEqual(spy.call_count, 1)
+
+        self._wait_db_quiescent()
 
         with patch.object(measurement_lifecycle, "derive_batch", wraps=measurement_lifecycle.derive_batch) as spy:
             first = self.f.service.read_measurements(None)
@@ -333,8 +445,10 @@ class CanonicalSnapshotCacheTests(unittest.TestCase):
 
     def test_in_process_store_write_raw_update_invalidates_cache(self):
         pid = self._complete_reviewed("inproc-raw-upd")
+        self._wait_db_quiescent()
         first = self.f.service.read_measurements(pid)
         self.assertEqual(first["plans"][0]["lifecycle"]["accepted_with_linked_review"], 1)
+        self.assertIsNotNone(getattr(self.f.service, "_canonical_measurement_cache", None))
 
         # In-place same-length UPDATE directly via Store.write() (no new events/sequence change).
         assignee = self.f.store.read(lambda db: db.execute("SELECT assignee FROM attempts WHERE plan_id=?", (pid,)).fetchone()[0])
@@ -344,60 +458,159 @@ class CanonicalSnapshotCacheTests(unittest.TestCase):
         self.assertEqual(second["plans"][0]["lifecycle"]["accepted_with_linked_review"], 0)
         self.assertEqual(second["plans"][0]["lifecycle"]["unresolved_review_bindings"], 1)
 
-    def test_external_raw_sqlite3_wal_active_update_invalidates_cache(self):
+    def test_external_raw_sqlite3_wal_active_update_bypasses_cache(self):
         pid = self._complete_reviewed("ext-wal-active")
+        self._wait_db_quiescent()
         first = self.f.service.read_measurements(pid)
         self.assertEqual(first["plans"][0]["lifecycle"]["accepted_with_linked_review"], 1)
+        self.assertIsNotNone(getattr(self.f.service, "_canonical_measurement_cache", None))
 
         assignee = self.f.store.read(lambda db: db.execute("SELECT assignee FROM attempts WHERE plan_id=?", (pid,)).fetchone()[0])
-        ext = sqlite3.connect(self.f.store.path)
-        try:
+        with closing(sqlite3.connect(self.f.store.path)) as ext:
             ext.execute("UPDATE reviews SET reviewer=? WHERE plan_id=?", (assignee, pid))
             ext.commit()
-            # External connection remains OPEN (WAL-active!). Cache must miss and detect tamper.
-            second = self.f.service.read_measurements(pid)
-            self.assertEqual(second["plans"][0]["lifecycle"]["accepted_with_linked_review"], 0)
-            self.assertEqual(second["plans"][0]["lifecycle"]["unresolved_review_bindings"], 1)
-
-            # While external connection stays open and idle, subsequent reads still hit the cache.
+            # External connection remains OPEN (non-empty -wal). Cache MUST be bypassed completely.
             with patch.object(measurement_lifecycle, "derive_batch", wraps=measurement_lifecycle.derive_batch) as spy:
+                second = self.f.service.read_measurements(pid)
                 third = self.f.service.read_measurements(pid)
-                self.assertEqual(spy.call_count, 0)
+                self.assertEqual(spy.call_count, 2)
+                self.assertEqual(second["plans"][0]["lifecycle"]["accepted_with_linked_review"], 0)
+                self.assertEqual(second["plans"][0]["lifecycle"]["unresolved_review_bindings"], 1)
                 self.assertEqual(third["plans"][0]["lifecycle"]["accepted_with_linked_review"], 0)
 
-            # Second write on the SAME open WAL connection must invalidate again.
+            # Second write on the SAME open WAL connection is observed immediately.
             ext.execute("UPDATE reviews SET reviewer=? WHERE plan_id=?", ("distinct-rev", pid))
             ext.commit()
             fourth = self.f.service.read_measurements(pid)
             self.assertEqual(fourth["plans"][0]["lifecycle"]["accepted_with_linked_review"], 1)
             self.assertEqual(fourth["plans"][0]["lifecycle"]["unresolved_review_bindings"], 0)
-        finally:
-            ext.close()
 
-    def test_external_raw_sqlite3_closed_checkpointed_update_invalidates_cache(self):
-        pid = self._complete_reviewed("ext-closed-cp")
-        first = self.f.service.read_measurements(pid)
-        self.assertEqual(first["plans"][0]["lifecycle"]["accepted_with_linked_review"], 1)
+    def test_external_process_overlapping_wal_commit_never_caches_stale_evidence(self):
+        pid = self._complete_reviewed("ext-overlap-wal")
+        self._wait_db_quiescent()
+        # Prime cache with accepted_with_linked_review=1 while quiescent.
+        primed = self.f.service.read_measurements(pid)
+        self.assertEqual(primed["plans"][0]["lifecycle"]["accepted_with_linked_review"], 1)
+        # Clear cache so the overlapping read runs derive_batch and attempts to populate cache.
+        self.f.service._canonical_measurement_cache = None
 
         assignee = self.f.store.read(lambda db: db.execute("SELECT assignee FROM attempts WHERE plan_id=?", (pid,)).fetchone()[0])
-        if sys.platform != "darwin":
-            # Ensure coarse-clock filesystems (e.g. Linux jiffies) advance past the initial tick.
-            time.sleep(0.02)
+        real_derive_batch = measurement_lifecycle.derive_batch
+        ext_holder: list[sqlite3.Connection] = []
 
-        ext = sqlite3.connect(self.f.store.path)
+        def commit_mid_read(db, *args, **kwargs):
+            # Simulate an external SQLite writer committing UPDATE reviews SET reviewer=assignee
+            # AFTER this reader acquired its pre-commit snapshot and BEFORE it finishes derive_batch.
+            result = real_derive_batch(db, *args, **kwargs)
+            if not ext_holder:
+                ext = sqlite3.connect(self.f.store.path)
+                ext.execute("UPDATE reviews SET reviewer=? WHERE plan_id=?", (assignee, pid))
+                ext.commit()
+                ext_holder.append(ext)
+            return result
+
         try:
-            ext.execute("UPDATE reviews SET reviewer=? WHERE plan_id=?", (assignee, pid))
-            ext.commit()
-            ext.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        finally:
-            ext.close()
+            with patch.object(measurement_lifecycle, "derive_batch", side_effect=commit_mid_read):
+                in_flight = self.f.service.read_measurements(pid)
+            # In-flight read saw its consistent pre-commit snapshot, and MUST NOT have poisoned the cache.
+            self.assertEqual(in_flight["plans"][0]["lifecycle"]["accepted_with_linked_review"], 1)
+            self.assertIsNone(getattr(self.f.service, "_canonical_measurement_cache", None))
 
+            # Every subsequent read immediately sees accepted_with_linked_review=0 while WAL is active.
+            for _ in range(3):
+                after = self.f.service.read_measurements(pid)
+                self.assertEqual(after["plans"][0]["lifecycle"]["accepted_with_linked_review"], 0)
+                self.assertEqual(after["plans"][0]["lifecycle"]["unresolved_review_bindings"], 1)
+        finally:
+            for conn in ext_holder:
+                conn.close()
+
+        # Even after the external connection closes and checkpoints into planning.sqlite, reads stay accurate.
+        after_close = self.f.service.read_measurements(pid)
+        self.assertEqual(after_close["plans"][0]["lifecycle"]["accepted_with_linked_review"], 0)
+        self.assertEqual(after_close["plans"][0]["lifecycle"]["unresolved_review_bindings"], 1)
+
+    def test_external_subprocess_closed_checkpointed_update_invalidates_cache(self):
+        pid = self._complete_reviewed("ext-closed-cp")
+        self._wait_db_quiescent()
+
+        # Populate warm cache and verify cache hit before external process mutates DB.
+        with patch.object(measurement_lifecycle, "derive_batch", wraps=measurement_lifecycle.derive_batch) as spy:
+            first = self.f.service.read_measurements(pid)
+            cached = self.f.service.read_measurements(pid)
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(first["plans"][0]["lifecycle"]["accepted_with_linked_review"], 1)
+            self.assertEqual(cached, first)
+
+        assignee = self.f.store.read(lambda db: db.execute("SELECT assignee FROM attempts WHERE plan_id=?", (pid,)).fetchone()[0])
+        script = (
+            "import sqlite3, sys; "
+            "c = sqlite3.connect(sys.argv[1]); "
+            "c.execute('UPDATE reviews SET reviewer=? WHERE plan_id=?', (sys.argv[2], sys.argv[3])); "
+            "c.commit(); "
+            "c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); "
+            "c.close()"
+        )
+        subprocess.run(
+            [sys.executable, "-c", script, str(self.f.store.path), assignee, pid],
+            check=True,
+        )
+
+        # Because the cached DB lstat was >100 ms old, the external checkpoint MUST advance lstat.
         second = self.f.service.read_measurements(pid)
         self.assertEqual(second["plans"][0]["lifecycle"]["accepted_with_linked_review"], 0)
         self.assertEqual(second["plans"][0]["lifecycle"]["unresolved_review_bindings"], 1)
 
+    def test_single_plan_read_does_not_scan_unrelated_plans_steps_or_attempts(self):
+        target_pid = self._complete_reviewed("single-target")
+        other_pid = self.f.create(creation_id="single-other").current_metadata.plan_id
+
+        # Bulk-insert unrelated steps and attempts on other_pid.
+        def seed_unrelated(db: sqlite3.Connection):
+            db.executemany(
+                "INSERT INTO steps(plan_id,step_id,title,state,definition_version,payload) VALUES(?,?,?,'pending','v1','{}')",
+                ((other_pid, f"u-step-{i}", f"Unrelated {i}") for i in range(500)),
+            )
+            db.executemany(
+                "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
+                "VALUES(?,?,?,'w','cancelled',1,'v1','{}')",
+                ((other_pid, f"u-att-{i}", f"u-step-{i}") for i in range(500)),
+            )
+
+        self.f.store.write(seed_unrelated)
+        self._wait_db_quiescent()
+
+        # 1. Cold single-plan read: never executes unscoped full-table scans on plans/steps/attempts.
+        cold_sql: list[str] = []
+        orig_connect = self.f.store._connect
+
+        def traced_connect(log: list[str]):
+            def _open():
+                conn = orig_connect()
+                conn.set_trace_callback(log.append)
+                return conn
+            return _open
+
+        with patch.object(self.f.store, "_connect", traced_connect(cold_sql)):
+            first = self.f.service.read_measurements(target_pid)
+        self.assertEqual(first["plans"][0]["lifecycle"]["accepted_with_linked_review"], 1)
+        for sql in cold_sql:
+            low = sql.lower()
+            if "from steps" in low or "from attempts" in low or "from reviews" in low or "from checkpoints" in low:
+                self.assertIn("where ", low, f"Unscoped table scan in cold single-plan read: {sql}")
+
+        # 2. Warm single-plan cache hit: touches ZERO rows of steps/attempts/checkpoints/reviews/holds/result_versions.
+        warm_sql: list[str] = []
+        with patch.object(self.f.store, "_connect", traced_connect(warm_sql)):
+            second = self.f.service.read_measurements(target_pid)
+        self.assertEqual(second, first)
+        joined_warm = "\n".join(warm_sql).lower()
+        for forbidden in ("from steps", "from attempts", "from checkpoints", "from reviews", "from holds", "from result_versions"):
+            self.assertNotIn(forbidden, joined_warm, f"Unexpected scan on warm single-plan hit: {warm_sql}")
+
     def test_mutating_returned_report_does_not_poison_cache(self):
         pid = self._complete_reviewed("mutate-isolation")
+        self._wait_db_quiescent()
         r1 = self.f.service.read_measurements(None)
         expected = deepcopy(r1)
 
@@ -422,6 +635,7 @@ class CanonicalSnapshotCacheTests(unittest.TestCase):
             "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) VALUES(?,?,?,?,?,?)",
             (pid, 1, "report_activity", "worker", self.f.clock().isoformat(), json.dumps({"step_id": ["nested", {"k": 1}]})),
         ))
+        self._wait_db_quiescent()
         r3 = self.f.service.read_measurements(None)
         expected_nested = deepcopy(r3)
         r3["plans"][0]["lifecycle"]["trace"][0]["step_id"].append("mutated")
@@ -434,6 +648,7 @@ class CanonicalSnapshotCacheTests(unittest.TestCase):
     def test_thread_safe_concurrent_reads_and_writes(self):
         self._complete_reviewed("conc-1")
         self._complete_reviewed("conc-2")
+        self._wait_db_quiescent()
         baseline = self.f.service.read_measurements(None)
 
         # 12 concurrent warm readers must all observe valid, independent reports.
@@ -491,6 +706,7 @@ class CanonicalSnapshotCacheTests(unittest.TestCase):
         self._complete_reviewed("posix-lock-safe")
         # Ensure measurement ledger is initialized once before monitoring reads.
         measurement_service.ledger(self.f.service)
+        self._wait_db_quiescent()
 
         opened_paths: list[str] = []
         real_open = builtins.open
@@ -537,8 +753,10 @@ class CanonicalSnapshotCacheTests(unittest.TestCase):
 
     def test_warm_cache_still_enforces_max_rows_limit_and_not_found(self):
         pid = self._complete_reviewed("limit-warm")
+        self._wait_db_quiescent()
         # Populate canonical cache first.
         self.f.service.read_measurements(None)
+        self.assertIsNotNone(getattr(self.f.service, "_canonical_measurement_cache", None))
 
         with measurement_service.ledger(self.f.service)._connect() as db:
             db.executemany(

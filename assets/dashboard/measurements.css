@@ -809,9 +809,11 @@ progress::-moz-progress-bar { background: var(--teal-bright); border-radius: 999
   vertical-align: top;
   overflow-wrap: anywhere;
 }
-.plan-table tbody tr {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 48px;
+@media (min-width: 721px) {
+  .plan-table tbody tr {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 48px;
+  }
 }
 .plan-table tbody tr:last-child th,
 .plan-table tbody tr:last-child td {
