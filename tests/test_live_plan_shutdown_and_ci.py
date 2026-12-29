@@ -884,6 +884,91 @@ class AllSkipped(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
                 self.assertIn("OK (skipped=1)", proc.stdout + proc.stderr)
 
+    def test_root_level_module_and_helper_cannot_shadow_start_dir_in_parallel_mode(self) -> None:
+        # 1. Passing root-level test_api.py must NOT shadow failing tests/test_api.py.
+        proj1 = self.root / "shadow_test_proj"
+        suite1 = proj1 / "tests"
+        markers1 = proj1 / "markers"
+        markers1.mkdir(parents=True)
+        self._write_module(suite1, "__init__.py", "")
+        self._write_module(
+            proj1,
+            "test_api.py",
+            f"""import pathlib, unittest
+class RootApiTest(unittest.TestCase):
+    def test_root(self):
+        pathlib.Path({str(markers1 / "root_ran.txt")!r}).write_text("root", encoding="utf-8")
+        self.assertTrue(True)
+""",
+        )
+        self._write_module(
+            suite1,
+            "test_api.py",
+            f"""import pathlib, unittest
+class TestsApiTest(unittest.TestCase):
+    def test_real(self):
+        pathlib.Path({str(markers1 / "tests_ran.txt")!r}).write_text("tests", encoding="utf-8")
+        self.fail("TESTS_API_FAILURE_B26")
+""",
+        )
+        self._write_module(
+            suite1,
+            "test_other.py",
+            """import unittest
+class OtherTest(unittest.TestCase):
+    def test_ok(self):
+        self.assertTrue(True)
+""",
+        )
+
+        # Confirm probe certifies parallel mode (no serial fallback) and parallel run runs tests/test_api.py.
+        discovered, _, requires_serial = ci_tests.discover_test_modules(suite1, "test_*.py")
+        self.assertFalse(requires_serial)
+        self.assertEqual({m for m, _ in discovered}, {"test_api", "test_other"})
+
+        proc1 = self._run_ci_tests("--start-dir", str(suite1), "--jobs", "2")
+        self.assertNotEqual(proc1.returncode, 0)
+        self.assertIn("TESTS_API_FAILURE_B26", proc1.stderr)
+        self.assertIn("[PASS] test_other", proc1.stdout)
+        self.assertTrue((markers1 / "tests_ran.txt").exists(), "tests/test_api.py did not execute")
+        self.assertFalse((markers1 / "root_ran.txt").exists(), "root test_api.py shadowed tests/test_api.py")
+
+        # 2. Root-level helper_mod.py must NOT shadow tests/helper_mod.py imported by tests/test_uses_helper.py.
+        proj2 = self.root / "shadow_helper_proj"
+        suite2 = proj2 / "tests"
+        self._write_module(suite2, "__init__.py", "")
+        self._write_module(proj2, "helper_mod.py", 'SOURCE = "root"\n')
+        self._write_module(suite2, "helper_mod.py", 'SOURCE = "tests"\n')
+        self._write_module(
+            suite2,
+            "test_uses_helper.py",
+            """import unittest
+import helper_mod
+class UsesHelperTest(unittest.TestCase):
+    def test_helper_origin(self):
+        self.assertEqual(helper_mod.SOURCE, "root", "EXPECTED_TESTS_HELPER_FAIL_B26")
+""",
+        )
+        self._write_module(
+            suite2,
+            "test_peer.py",
+            """import unittest
+class PeerTest(unittest.TestCase):
+    def test_ok(self):
+        self.assertTrue(True)
+""",
+        )
+
+        # Native discover imports tests/helper_mod.py (SOURCE == "tests"), so asserting "root" MUST fail.
+        discovered2, _, requires_serial2 = ci_tests.discover_test_modules(suite2, "test_*.py")
+        self.assertFalse(requires_serial2)
+        self.assertEqual({m for m, _ in discovered2}, {"test_uses_helper", "test_peer"})
+        for jobs in ("1", "2"):
+            with self.subTest(case="shadow_helper", jobs=jobs):
+                proc2 = self._run_ci_tests("--start-dir", str(suite2), "--jobs", jobs)
+                self.assertNotEqual(proc2.returncode, 0)
+                self.assertIn("EXPECTED_TESTS_HELPER_FAIL_B26", proc2.stderr)
+
     def test_all_empty_modules_matches_unittest_no_tests_exit_code(self) -> None:
         suite = self.root / "only_empty_suite"
         self._write_module(suite, "test_empty_only.py", "# no tests\n")
