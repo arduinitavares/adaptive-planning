@@ -88,6 +88,16 @@ class PlanningService:
     def manage_plan(self, action: str, target: dict) -> dict:
         return self._run_write(lambda db: lifecycle.manage_plan(db, action, target))  # type: ignore[return-value]
 
+    def manage_plans(self, action: str, targets: list[dict]) -> list[dict]:
+        if not isinstance(action, str) or action not in lifecycle._SUMMARIES:
+            raise DomainError("invalid", "Unknown plan management action")
+        if not isinstance(targets, (list, tuple)):
+            raise DomainError("invalid", "Plan management targets must be a list")
+        if not targets:
+            self._store._check_open()
+            return []
+        return self._run_write(lambda db: lifecycle.manage_plans(db, action, targets))  # type: ignore[return-value]
+
     def _execute(self, db: sqlite3.Connection, command: Command) -> MutationReceipt:
         epoch = db.execute("SELECT epoch FROM installation WHERE id = 1").fetchone()[0]
         if command.epoch != epoch:
