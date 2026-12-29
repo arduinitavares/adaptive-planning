@@ -179,8 +179,12 @@ def _read_bounded_bytes(path: str, *, reject_symlink: bool = False) -> bytes:
 
 def _read_bounded_json(path: str, *, reject_symlink: bool = False) -> tuple[Any, bytes]:
     content = _read_bounded_bytes(path, reject_symlink=reject_symlink)
+    return _decode_json(content), content
+
+
+def _decode_json(content: bytes) -> Any:
     try:
-        return json.loads(content.decode("utf-8"), parse_constant=_reject_constant), content
+        return json.loads(content.decode("utf-8"), parse_constant=_reject_constant)
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise PlanValidationError("Plan state corrupted or unreadable") from exc
 
@@ -812,66 +816,49 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 close_fn()
         super().server_close()
 
-    def _lstat_regular_snapshot(self, canonical_path: str) -> _SnapshotKey:
+    def _lstat_regular_snapshot(self, canonical_path: str) -> _FileKey:
         st = os.lstat(canonical_path)
         if stat.S_ISLNK(st.st_mode):
             raise PermissionError("Symlinked canonical state is forbidden")
         if not stat.S_ISREG(st.st_mode):
             raise PlanValidationError("Plan state corrupted or unreadable")
-        # Windows ctime can be the creation time. Verify file bytes even if size and mtime match.
-        digest = None
-        if sys.platform == "win32":
-            digest = hashlib.sha256(_read_bounded_bytes(canonical_path, reject_symlink=True)).digest()
-        return _stat_key(st), digest
+        return _stat_key(st)
 
     def get_published_snapshot(self) -> _CachedSnapshot:
-        """Return a shared immutable validated snapshot keyed by os.lstat metadata."""
+        """Reuse a validated snapshot while its file identity is unchanged."""
         canonical_path = os.path.join(self.state_dir, "live_plan.json")
-        try:
-            key = self._lstat_regular_snapshot(canonical_path)
-        except (PlanValidationError, OSError):
-            with self._snapshot_lock:
-                self._snapshot_cache = None
-                self._snapshot_gz_cache = None
-            raise
-
-        cached = self._snapshot_cache
-        if cached is not None and cached.path == canonical_path and cached.stat_key == key:
-            return cached
+        if sys.platform != "win32":
+            cached = self._snapshot_cache
+            if cached is not None and cached.path == canonical_path:
+                if cached.stat_key == (self._lstat_regular_snapshot(canonical_path), None):
+                    return cached
 
         with self._snapshot_lock:
             try:
-                key_now = self._lstat_regular_snapshot(canonical_path)
+                metadata = self._lstat_regular_snapshot(canonical_path)
+                # Windows ctime may be creation time. Fingerprint and validate the
+                # same bounded read, even if a restore is rolled back mid-request.
+                raw = None
+                digest = None
+                if sys.platform == "win32":
+                    raw = _read_bounded_bytes(canonical_path, reject_symlink=True)
+                    digest = hashlib.sha256(raw).digest()
+                key = metadata, digest
+                cached = self._snapshot_cache
+                if cached is not None and cached.path == canonical_path and cached.stat_key == key:
+                    return cached
+
+                if raw is None:
+                    raw = _read_bounded_bytes(canonical_path, reject_symlink=True)
+                data, content = validate_published_snapshot(_decode_json(raw))
+                snapshot = _build_cached_snapshot(canonical_path, key, data, content)
+                stable = self._lstat_regular_snapshot(canonical_path) == metadata
             except (PlanValidationError, OSError):
                 self._snapshot_cache = None
                 self._snapshot_gz_cache = None
                 raise
 
-            cached = self._snapshot_cache
-            if cached is not None and cached.path == canonical_path and cached.stat_key == key_now:
-                return cached
-
-            try:
-                data, content = read_published_snapshot(canonical_path)
-            except (PlanValidationError, OSError):
-                self._snapshot_cache = None
-                self._snapshot_gz_cache = None
-                raise
-
-            snapshot = _build_cached_snapshot(canonical_path, key_now, data, content)
-            try:
-                key_after = self._lstat_regular_snapshot(canonical_path)
-            except PermissionError:
-                self._snapshot_cache = None
-                self._snapshot_gz_cache = None
-                raise
-            except (PlanValidationError, OSError):
-                key_after = None
-
-            if key_after == key_now:
-                self._snapshot_cache = snapshot
-            else:
-                self._snapshot_cache = None
+            self._snapshot_cache = snapshot if stable else None
             if self._snapshot_gz_cache is not None and self._snapshot_gz_cache[0] != snapshot.content_sha256:
                 self._snapshot_gz_cache = None
             return snapshot

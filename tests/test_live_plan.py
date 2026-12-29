@@ -63,6 +63,7 @@ from scripts.live_plan import (
     MAX_HISTORY,
     MAX_FILE_BYTES,
     read_published_snapshot,
+    validate_published_snapshot,
 )
 
 
@@ -1571,14 +1572,14 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
     def test_snapshot_stat_cache_hit_invalidation_and_coalescing(self):
         res1 = self._publish_initial()
 
-        with patch("scripts.live_plan.read_published_snapshot", wraps=read_published_snapshot) as spy:
+        with patch("scripts.live_plan.validate_published_snapshot", wraps=validate_published_snapshot) as spy:
             # First read populates cache (1 disk read + validation)
             status, _, body1 = self._request("GET", "/api/plan")
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body1), res1)
             self.assertEqual(spy.call_count, 1)
 
-            # Subsequent idle reads hit stat cache (0 additional disk reads)
+            # Idle reads reuse validation, including on Windows where bytes are rechecked
             for _ in range(10):
                 status, _, body_n = self._request("GET", "/api/plan")
                 self.assertEqual(status, 200)
@@ -1600,8 +1601,29 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
             for st, _, b in results:
                 self.assertEqual(st, 200)
                 self.assertEqual(json.loads(b), res2)
-            # Concurrent misses across 8 clients coalesced to a single read_published_snapshot call
+            # Concurrent misses across 8 clients coalesced to a single validation
             self.assertEqual(spy.call_count, 1)
+
+    def test_windows_snapshot_uses_one_read_for_cache_key_and_validation(self):
+        original = self._publish_initial()
+        with open(self.canonical_path, "rb") as stream:
+            stable = stream.read()
+        temporary = stable.replace(b"task-test-01", b"task-test-02")
+        self.assertNotEqual(stable, temporary)
+        # Model a temporary replacement on the old validation read, between
+        # fingerprint reads of the original file. The next request sees the original.
+        with patch("scripts.live_plan.sys.platform", "win32"), patch(
+            "scripts.live_plan._read_bounded_bytes", side_effect=[stable, stable, temporary, stable, stable],
+        ) as read:
+            self._request("GET", "/api/plan")
+            first_reads = read.call_count
+            read.side_effect = None
+            read.return_value = stable
+            status, _, body = self._request("GET", "/api/plan")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), original)
+        self.assertEqual(first_reads, 1)
+        self.assertEqual(read.call_count, 2)
 
     def test_windows_snapshot_cache_catches_same_size_in_place_restore(self):
         plan = self._publish_initial()
@@ -1709,7 +1731,7 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
 
         self.server.poll_hook = hook
 
-        with patch("scripts.live_plan.read_published_snapshot", wraps=read_published_snapshot) as spy:
+        with patch("scripts.live_plan.validate_published_snapshot", wraps=validate_published_snapshot) as spy:
             conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
             try:
                 conn.request("GET", "/events", headers={"Host": f"127.0.0.1:{self.port}"})
@@ -1722,7 +1744,7 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
                 self.assertEqual(ev1["event"], "plan")
                 self.assertTrue(ev1["id"].startswith("1:"))
 
-                # Wait for multiple idle SSE ticks: poll_hook fires each tick, but read count stays 1!
+                # Wait for multiple idle SSE ticks: poll_hook fires each tick, but validation count stays 1!
                 self.assertTrue(tick_event.wait(timeout=3.0))
                 self.assertGreaterEqual(poll_ticks, 3)
                 self.assertEqual(spy.call_count, 1)
