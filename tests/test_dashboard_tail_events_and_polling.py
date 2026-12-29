@@ -1073,14 +1073,65 @@ class TestDashboardTailEventsAndPolling(unittest.TestCase):
 
                     upgraded.read(verify_plans)
 
-                # Second reopen remains idempotent and keeps the exact covering plan.
-                with Store(db_path, clock, host_id="synthetic-host") as reopened:
-                    reopened.read(
-                        lambda db: self.assertIn(
-                            "COVERING INDEX idx_attempts_fence_cover",
-                            "\n".join(_eqp_lines(db, agg_sql, (target_pid,))),
+                # Two steady-state reopens MUST execute zero CREATE INDEX / ANALYZE statements and
+                # leave PRAGMA data_version untouched on an independent observer connection!
+                observer = sqlite3.connect(db_path)
+                try:
+                    ver_before = observer.execute("PRAGMA data_version").fetchone()[0]
+                    for _ in range(2):
+                        traced: list[str] = []
+                        probe = sqlite3.connect(db_path, isolation_level=None)
+                        try:
+                            probe.set_trace_callback(traced.append)
+                            self.assertEqual(schema.ensure_indexes(probe), ())
+                        finally:
+                            probe.set_trace_callback(None)
+                            probe.close()
+                        self.assertFalse(
+                            any(sql.lstrip().upper().startswith(("ANALYZE", "CREATE INDEX")) for sql in traced),
+                            f"Unexpected DDL/ANALYZE on steady-state ensure_indexes: {traced}",
                         )
+                        with Store(db_path, clock, host_id="synthetic-host") as reopened:
+                            reopened.read(
+                                lambda db: self.assertIn(
+                                    "COVERING INDEX idx_attempts_fence_cover",
+                                    "\n".join(_eqp_lines(db, agg_sql, (target_pid,))),
+                                )
+                            )
+                        self.assertEqual(observer.execute("PRAGMA data_version").fetchone()[0], ver_before)
+                finally:
+                    observer.close()
+
+        # Also verify a 1-plan analyzed fixture with empty attempts/resources/resource_uses executes
+        # zero ANALYZE / CREATE INDEX and keeps PRAGMA data_version unchanged across 2 steady-state reopens.
+        with TemporaryDirectory() as tmp_empty:
+            db_path = Path(tmp_empty) / "planning.sqlite"
+            clock = FakeClock()
+            with make_service(Path(tmp_empty), clock=clock) as fx:
+                fx.create(creation_id="analyzed-empty-tables-1")
+                fx.store.write(lambda db: db.execute("ANALYZE"))
+
+            observer = sqlite3.connect(db_path)
+            try:
+                ver_before = observer.execute("PRAGMA data_version").fetchone()[0]
+                for _ in range(2):
+                    traced_empty: list[str] = []
+                    probe = sqlite3.connect(db_path, isolation_level=None)
+                    try:
+                        probe.set_trace_callback(traced_empty.append)
+                        self.assertEqual(schema.ensure_indexes(probe), ())
+                    finally:
+                        probe.set_trace_callback(None)
+                        probe.close()
+                    self.assertFalse(
+                        any(sql.lstrip().upper().startswith(("ANALYZE", "CREATE INDEX")) for sql in traced_empty),
+                        f"Unexpected DDL/ANALYZE on empty-table steady-state ensure_indexes: {traced_empty}",
                     )
+                    with Store(db_path, clock, host_id="synthetic-host"):
+                        pass
+                    self.assertEqual(observer.execute("PRAGMA data_version").fetchone()[0], ver_before)
+            finally:
+                observer.close()
 
 
 if __name__ == "__main__":

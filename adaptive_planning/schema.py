@@ -533,12 +533,24 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
         stat_indexes = {
             row[0] for row in connection.execute("SELECT idx FROM sqlite_stat1 WHERE idx IS NOT NULL")
         }
+        nonempty_cache: dict[str, bool] = {}
+
+        def _table_has_rows(table: str) -> bool:
+            cached = nonempty_cache.get(table)
+            if cached is None:
+                cached = connection.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is not None
+                nonempty_cache[table] = cached
+            return cached
+
         for name, statement in NONUNIQUE_INDEX_STATEMENTS:
             table_name, is_partial = _index_table_and_partial(statement)
             if table_name is None or table_name in seen_tables:
                 continue
             if name in missing_names or (
-                not is_partial and table_name in analyzed_tables and name not in stat_indexes
+                not is_partial
+                and table_name in analyzed_tables
+                and name not in stat_indexes
+                and _table_has_rows(table_name)
             ):
                 seen_tables.add(table_name)
                 tables_to_analyze.append(table_name)
