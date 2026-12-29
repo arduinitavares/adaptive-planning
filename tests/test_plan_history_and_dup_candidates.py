@@ -14,13 +14,16 @@ import json
 import re
 import sqlite3
 import sys
+import tempfile
 import unittest
 import uuid
+from contextlib import closing
+from pathlib import Path
 from unittest import mock
 
 from adaptive_planning import core, plans, schema
-from adaptive_planning.types import Authorization, DomainError, PlanDraft
-from tests.service_fixtures import make_service, step
+from adaptive_planning.types import Authorization, CommandEnvelope, DomainError, FrozenDict, PlanDraft
+from tests.service_fixtures import context, make_service, step, workspace
 from tests.test_core_and_plans_fast_paths import _v1_snapshot, _v2_snapshot
 from tests.test_service_plans import set_step_state
 
@@ -250,6 +253,75 @@ class TestPlanHistoryCoveringIndexAndParity(unittest.TestCase):
         with self.assertRaises(json.JSONDecodeError):
             plans._history_for(self.con, pid_order, 2)
 
+        # 3. Invalid UTF-8 in published_at or kind must NOT mask missing-revision history_incomplete.
+        for col in ("published_at", "kind"):
+            with self.subTest(missing_rev_bad_col=col):
+                pid_utf8_miss = f"chron-utf8-miss-{col}"
+                self._seed_plan(pid_utf8_miss, revision=2)
+                if col == "published_at":
+                    self.con.execute(
+                        "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+                        "VALUES (?, 1, 'create_plan', 'orch', CAST(? AS TEXT), '{\"summary\":\"ok\"}')",
+                        (pid_utf8_miss, b"2026-10-06\xff"),
+                    )
+                else:
+                    self.con.execute(
+                        "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+                        "VALUES (?, 1, CAST(? AS TEXT), 'orch', ?, '{\"summary\":\"ok\"}')",
+                        (pid_utf8_miss, b"create_\xff", self.ts),
+                    )
+                with self.assertRaises(DomainError) as ref_ctx:
+                    plans._history_streaming_fallback(self.con, pid_utf8_miss, 2)
+                with self.assertRaises(DomainError) as got_ctx:
+                    plans._history_for(self.con, pid_utf8_miss, 2)
+                self.assertEqual(ref_ctx.exception.code, "history_incomplete")
+                self.assertEqual(got_ctx.exception.code, "history_incomplete")
+
+        # 4. Later invalid UTF-8 in published_at or kind (rev 2) must NOT mask earlier malformed JSON (rev 1).
+        for col in ("published_at", "kind"):
+            with self.subTest(later_bad_col=col):
+                pid_utf8_later = f"chron-utf8-later-{col}"
+                self._seed_plan(pid_utf8_later, revision=2)
+                self.con.execute(
+                    "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+                    "VALUES (?, 1, 'create_plan', 'orch', ?, '{bad')",
+                    (pid_utf8_later, self.ts),
+                )
+                if col == "published_at":
+                    self.con.execute(
+                        "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+                        "VALUES (?, 2, 'revise_plan', 'orch', CAST(? AS TEXT), '{\"summary\":\"ok\"}')",
+                        (pid_utf8_later, b"2026-10-06\xff"),
+                    )
+                else:
+                    self.con.execute(
+                        "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+                        "VALUES (?, 2, CAST(? AS TEXT), 'orch', ?, '{\"summary\":\"ok\"}')",
+                        (pid_utf8_later, b"revise_\xff", self.ts),
+                    )
+                with self.assertRaises(json.JSONDecodeError):
+                    plans._history_streaming_fallback(self.con, pid_utf8_later, 2)
+                with self.assertRaises(json.JSONDecodeError):
+                    plans._history_for(self.con, pid_utf8_later, 2)
+
+        # 5. Earlier invalid UTF-8 in published_at (rev 1) with clean rev 2 raises OperationalError on both.
+        pid_utf8_early = "chron-utf8-early"
+        self._seed_plan(pid_utf8_early, revision=2)
+        self.con.execute(
+            "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+            "VALUES (?, 1, 'create_plan', 'orch', CAST(? AS TEXT), '{\"summary\":\"ok\"}')",
+            (pid_utf8_early, b"2026-10-06\xff"),
+        )
+        self.con.execute(
+            "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+            "VALUES (?, 2, 'revise_plan', 'orch', ?, '{\"summary\":\"ok\"}')",
+            (pid_utf8_early, self.ts),
+        )
+        with self.assertRaises(sqlite3.OperationalError):
+            plans._history_streaming_fallback(self.con, pid_utf8_early, 2)
+        with self.assertRaises(sqlite3.OperationalError):
+            plans._history_for(self.con, pid_utf8_early, 2)
+
     def test_dynamic_int_max_str_digits_runtime_fallback(self) -> None:
         orig = sys.get_int_max_str_digits()
         try:
@@ -414,6 +486,69 @@ class TestLeanCommitProjection(unittest.TestCase):
                         f.store.write(lambda db: plans._commit_projection(db, pid, None))
                 self.assertEqual(ctx.exception.code, "invalid")
                 self.assertEqual(snap_spy.call_count, 1)
+
+    def test_string_baseline_expansion_and_lone_surrogate_step_title_fail_closed_like_base(self) -> None:
+        # 1. Stored 2,621,250-char string authorization.baseline expands into >10 MiB snapshot on start_step
+        #    and must roll back with DomainError("limit_exceeded") identically to base.
+        with make_service() as f:
+            p = f.create(steps=(step("a"), step("b")))
+            pid = p.current_metadata.plan_id
+            ws = f.register(workspace("/synthetic/b29/ws-base", 9101), p)
+            a_rec = f.service.execute(
+                f.command("assign_step", {"step_id": "a", "assignee": "worker-a", "context": context(ws)}, receipt=p)
+            )
+
+            def corrupt_baseline(db: sqlite3.Connection) -> None:
+                raw = json.loads(db.execute("SELECT payload FROM plans WHERE plan_id = ?", (pid,)).fetchone()[0])
+                raw["draft"]["authorization"]["baseline"] = "x" * 2_621_250
+                db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (json.dumps(raw), pid))
+
+            f.store.write(corrupt_baseline)
+            meta = a_rec.current_metadata
+            start_cmd = CommandEnvelope(
+                kind="start_step",
+                epoch=meta.epoch,
+                key="b29-str-baseline-start",
+                actor="worker-a",
+                plan_id=pid,
+                generation=meta.generation,
+                expected_revision=None,
+                ownership_version=None,
+                orchestrator_token=None,
+                attempt_id=a_rec.committed["attempt_id"],
+                attempt_token=a_rec.private.attempt_token,
+                attempt_version=a_rec.committed["version"],
+                definition_version=a_rec.committed["definition_version"],
+                payload=FrozenDict({"origin_worker": "worker-a", "relay": None, "observed_activity": "started"}),
+            )
+            with self.assertRaises(DomainError) as ctx:
+                f.service.execute(start_cmd)
+            self.assertEqual(ctx.exception.code, "limit_exceeded")
+            # Transaction must have rolled back cleanly (step remains pending, revision unchanged).
+            step_state = f.store.read(
+                lambda db: db.execute("SELECT state FROM steps WHERE plan_id=? AND step_id='a'", (pid,)).fetchone()[0]
+            )
+            self.assertEqual(step_state, "pending")
+
+        # 2. Stored lone surrogate in step title must fail UTF-8 canonical serialization identically to base.
+        with make_service() as f:
+            p = f.create(steps=(step("a"),))
+            pid = p.current_metadata.plan_id
+
+            def inject_surrogate(db: sqlite3.Connection) -> None:
+                raw = json.loads(
+                    db.execute("SELECT payload FROM steps WHERE plan_id=? AND step_id='a'", (pid,)).fetchone()[0]
+                )
+                raw["definition"]["title"] = "bad\ud800title"
+                db.execute(
+                    "UPDATE steps SET payload = ? WHERE plan_id=? AND step_id='a'",
+                    (json.dumps(raw, ensure_ascii=True), pid),
+                )
+
+            f.store.write(inject_surrogate)
+            with plans.service_context("http://127.0.0.1:8790", f.clock):
+                with self.assertRaises(UnicodeEncodeError):
+                    f.store.write(lambda db: plans._commit_projection(db, pid, None))
 
 
 class TestDuplicateCandidatesIndexedUnion(unittest.TestCase):
@@ -591,41 +726,100 @@ class TestDuplicateCandidatesIndexedUnion(unittest.TestCase):
             self.assertEqual(got, [p1, p2, p3])
             self.assertEqual(got, ref)
 
-            # Duplicate "objective" and "draft" keys (first=Other, last=Target Alpha; and first=Target Alpha, last=Other).
-            p_dup_hit = f.service.execute(f.command("create_plan", {
-                "creation_id": "dup-hit", "draft": self._draft("Placeholder"), "new_plan_intent": "i5",
+            # Duplicate "objective", "draft", and "workspace_refs" keys must preserve exact base 865a6e28
+            # SQLite json_extract first-key semantics.
+            p_dup_obj_last = f.service.execute(f.command("create_plan", {
+                "creation_id": "dup-obj-last", "draft": self._draft("Placeholder"), "new_plan_intent": "i5",
             })).current_metadata.plan_id
-            p_dup_miss = f.service.execute(f.command("create_plan", {
-                "creation_id": "dup-miss", "draft": self._draft("Target Alpha"), "new_plan_intent": "i6",
+            p_dup_obj_first = f.service.execute(f.command("create_plan", {
+                "creation_id": "dup-obj-first", "draft": self._draft("Target Alpha"), "new_plan_intent": "i6",
             })).current_metadata.plan_id
-            p_dup_draft_hit = f.service.execute(f.command("create_plan", {
-                "creation_id": "dup-draft-hit", "draft": self._draft("Placeholder 2"), "new_plan_intent": "i7",
+            p_dup_draft_last = f.service.execute(f.command("create_plan", {
+                "creation_id": "dup-draft-last", "draft": self._draft("Placeholder 2"), "new_plan_intent": "i7",
+            })).current_metadata.plan_id
+            p_dup_draft_first = f.service.execute(f.command("create_plan", {
+                "creation_id": "dup-draft-first", "draft": self._draft("Target Alpha"), "new_plan_intent": "i8",
+            })).current_metadata.plan_id
+            p_dup_refs_disjoint_first = f.service.execute(f.command("create_plan", {
+                "creation_id": "dup-refs-disj", "draft": self._draft("Target Alpha", ("ws-other",)), "new_plan_intent": "i9",
+            })).current_metadata.plan_id
+            p_dup_refs_match_first = f.service.execute(f.command("create_plan", {
+                "creation_id": "dup-refs-match", "draft": self._draft("Target Alpha", ("ws-1",)), "new_plan_intent": "i10",
             })).current_metadata.plan_id
 
             def inject_dups(db: sqlite3.Connection) -> None:
-                raw_hit = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p_dup_hit,)).fetchone()[0]
-                raw_hit = raw_hit.replace('"objective": "Placeholder"', '"objective":"Other","objective":"Target Alpha"')
-                raw_hit = raw_hit.replace('"objective":"Placeholder"', '"objective":"Other","objective":"Target Alpha"')
-                db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (raw_hit, p_dup_hit))
+                # 1. objective: first=Other, last=Target Alpha -> base does NOT match.
+                raw_last = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p_dup_obj_last,)).fetchone()[0]
+                raw_last = raw_last.replace('"objective": "Placeholder"', '"objective":"Other","objective":"Target Alpha"')
+                raw_last = raw_last.replace('"objective":"Placeholder"', '"objective":"Other","objective":"Target Alpha"')
+                db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (raw_last, p_dup_obj_last))
 
-                raw_miss = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p_dup_miss,)).fetchone()[0]
-                raw_miss = raw_miss.replace('"objective": "Target Alpha"', '"objective":"Target Alpha","objective":"Other"')
-                raw_miss = raw_miss.replace('"objective":"Target Alpha"', '"objective":"Target Alpha","objective":"Other"')
-                db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (raw_miss, p_dup_miss))
+                # 2. objective: first=Target Alpha, last=Other -> base MATCHES.
+                raw_first = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p_dup_obj_first,)).fetchone()[0]
+                raw_first = raw_first.replace('"objective": "Target Alpha"', '"objective":"Target Alpha","objective":"Other"')
+                raw_first = raw_first.replace('"objective":"Target Alpha"', '"objective":"Target Alpha","objective":"Other"')
+                db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (raw_first, p_dup_obj_first))
 
-                raw_d = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p_dup_draft_hit,)).fetchone()[0]
-                target_d = raw_d.replace("Placeholder 2", "Target Alpha")
-                # Duplicate top-level "draft": first has Placeholder 2, second has Target Alpha.
-                combined = '{"draft":' + json.dumps(json.loads(raw_d)["draft"]) + ',"draft":' + json.dumps(json.loads(target_d)["draft"]) + '}'
-                db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (combined, p_dup_draft_hit))
+                # 3. draft: first=Placeholder 2, last=Target Alpha -> base does NOT match.
+                raw_dl = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p_dup_draft_last,)).fetchone()[0]
+                target_dl = raw_dl.replace("Placeholder 2", "Target Alpha")
+                combined_dl = '{"draft":' + json.dumps(json.loads(raw_dl)["draft"]) + ',"draft":' + json.dumps(json.loads(target_dl)["draft"]) + '}'
+                db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (combined_dl, p_dup_draft_last))
+
+                # 4. draft: first=Target Alpha, last=Other -> base MATCHES.
+                raw_df = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p_dup_draft_first,)).fetchone()[0]
+                other_df = raw_df.replace("Target Alpha", "Other Draft")
+                combined_df = '{"draft":' + json.dumps(json.loads(raw_df)["draft"]) + ',"draft":' + json.dumps(json.loads(other_df)["draft"]) + '}'
+                db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (combined_df, p_dup_draft_first))
+
+                # 5. workspace_refs: first=["ws-other"], last=["ws-1"] -> base filters out (disjoint).
+                raw_rd = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p_dup_refs_disjoint_first,)).fetchone()[0]
+                raw_rd = raw_rd.replace('"workspace_refs": ["ws-other"]', '"workspace_refs":["ws-other"],"workspace_refs":["ws-1"]')
+                raw_rd = raw_rd.replace('"workspace_refs":["ws-other"]', '"workspace_refs":["ws-other"],"workspace_refs":["ws-1"]')
+                db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (raw_rd, p_dup_refs_disjoint_first))
+
+                # 6. workspace_refs: first=["ws-1"], last=["ws-other"] -> base MATCHES.
+                raw_rm = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p_dup_refs_match_first,)).fetchone()[0]
+                raw_rm = raw_rm.replace('"workspace_refs": ["ws-1"]', '"workspace_refs":["ws-1"],"workspace_refs":["ws-other"]')
+                raw_rm = raw_rm.replace('"workspace_refs":["ws-1"]', '"workspace_refs":["ws-1"],"workspace_refs":["ws-other"]')
+                db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (raw_rm, p_dup_refs_match_first))
 
             f.store.write(inject_dups)
+            ref_after_dups = f.store.read(lambda db: self._reference_duplicate_candidates(db, probe))
             got_after_dups = f.store.read(lambda db: plans._duplicate_candidates(db, probe))
-            self.assertEqual(got_after_dups, [p1, p2, p3, p_dup_hit, p_dup_draft_hit])
+            self.assertEqual(got_after_dups, ref_after_dups)
+            self.assertEqual(got_after_dups, [p1, p2, p3, p_dup_obj_first, p_dup_draft_first, p_dup_refs_match_first])
+
+    def test_workflow_with_objective_key_stays_out_of_fallback_index(self) -> None:
+        with make_service() as f:
+            for idx in range(25):
+                d = dataclasses.replace(
+                    self._draft(f"Workflow plan {idx}"),
+                    workflow={"objective": "track", "draft": "active"},
+                )
+                f.service.execute(f.command("create_plan", {
+                    "creation_id": f"wf-{idx}", "draft": d, "new_plan_intent": f"wf-{idx}",
+                }))
+
+            def verify(db: sqlite3.Connection) -> None:
+                fb_count = db.execute(f"SELECT COUNT(*) FROM plans WHERE {schema.PLAN_DUP_FALLBACK_EXPR}").fetchone()[0]
+                self.assertEqual(fb_count, 0)
+
+                traced: list[str] = []
+                db.set_trace_callback(traced.append)
+                try:
+                    res = plans._duplicate_candidates(db, self._draft("Unrelated objective"))
+                finally:
+                    db.set_trace_callback(None)
+                self.assertEqual(res, [])
+                # Only the single indexed UNION query runs; zero per-row lookups.
+                self.assertEqual(len(traced), 1, f"Expected 1 query, got {len(traced)}: {traced}")
+
+            f.store.read(verify)
 
     def test_invalid_utf8_and_oversized_int_parity_with_base(self) -> None:
-        # 1. Invalid UTF-8 in an UNRELATED plan must NOT break duplicate checks for another objective;
-        #    invalid UTF-8 in a MATCHING plan raises OperationalError identically to base.
+        # 1. Invalid UTF-8 in an UNRELATED plan OR a MATCHING-OBJECTIVE DISJOINT-WORKSPACE plan must return []
+        #    identically to base; invalid UTF-8 in a MATCHING-OBJECTIVE OVERLAPPING-WORKSPACE plan raises OperationalError.
         with make_service() as f:
             p_other = f.service.execute(f.command("create_plan", {
                 "creation_id": "bad-utf8-other", "draft": self._draft("Unrelated"), "new_plan_intent": "u1",
@@ -634,15 +828,24 @@ class TestDuplicateCandidatesIndexedUnion(unittest.TestCase):
             bad_bytes = raw_other.replace("Unrelated", "UnrelatedX").encode("utf-8").replace(b"UnrelatedX", b"Unrelated\xff")
             f.store.write(lambda db: db.execute("UPDATE plans SET payload = CAST(? AS TEXT) WHERE plan_id = ?", (bad_bytes, p_other)))
 
-            probe = self._draft("Clean Target")
+            p_disjoint = f.service.execute(f.command("create_plan", {
+                "creation_id": "bad-utf8-disjoint",
+                "draft": dataclasses.replace(self._draft("Clean Target", ("ws-other",)), facts=("DISJ_MARK",)),
+                "new_plan_intent": "u2",
+            })).current_metadata.plan_id
+            raw_disj = f.store.read(lambda db: db.execute("SELECT payload FROM plans WHERE plan_id=?", (p_disjoint,)).fetchone()[0])
+            bad_disj = raw_disj.encode("utf-8").replace(b"DISJ_MARK", b"DISJ\xffMARK")
+            f.store.write(lambda db: db.execute("UPDATE plans SET payload = CAST(? AS TEXT) WHERE plan_id = ?", (bad_disj, p_disjoint)))
+
+            probe = self._draft("Clean Target", ("ws-1",))
             self.assertEqual(f.store.read(lambda db: self._reference_duplicate_candidates(db, probe)), [])
             self.assertEqual(f.store.read(lambda db: plans._duplicate_candidates(db, probe)), [])
 
-            # Matching objective with invalid UTF-8 in facts raises OperationalError on both base and indexed.
+            # Overlapping workspace with invalid UTF-8 in facts raises OperationalError on both base and indexed.
             p_match = f.service.execute(f.command("create_plan", {
                 "creation_id": "bad-utf8-match",
-                "draft": dataclasses.replace(self._draft("Clean Target"), facts=("MARKER",)),
-                "new_plan_intent": "u2",
+                "draft": dataclasses.replace(self._draft("Clean Target", ("ws-1",)), facts=("MARKER",)),
+                "new_plan_intent": "u3",
             })).current_metadata.plan_id
             raw_match = f.store.read(lambda db: db.execute("SELECT payload FROM plans WHERE plan_id=?", (p_match,)).fetchone()[0])
             bad_match = raw_match.encode("utf-8").replace(b"MARKER", b"MARK\xffR")
@@ -653,7 +856,8 @@ class TestDuplicateCandidatesIndexedUnion(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 f.store.read(lambda db: plans._duplicate_candidates(db, probe))
 
-        # 2. 4301-digit integer in an UNRELATED plan does NOT raise; in a MATCHING plan raises ValueError on both.
+        # 2. 4301-digit integer in an UNRELATED plan OR MATCHING-OBJECTIVE DISJOINT-WORKSPACE plan returns [];
+        #    in a MATCHING-OBJECTIVE OVERLAPPING-WORKSPACE plan raises ValueError on both.
         with make_service() as f:
             p_big_other = f.service.execute(f.command("create_plan", {
                 "creation_id": "big-other", "draft": self._draft("Other Big"), "new_plan_intent": "b1",
@@ -664,12 +868,21 @@ class TestDuplicateCandidatesIndexedUnion(unittest.TestCase):
                 (raw_bo[:-1] + ',"big":' + ("9" * 4301) + "}", p_big_other),
             ))
 
-            probe = self._draft("Target Big")
+            p_big_disj = f.service.execute(f.command("create_plan", {
+                "creation_id": "big-disj", "draft": self._draft("Target Big", ("ws-other",)), "new_plan_intent": "b2",
+            })).current_metadata.plan_id
+            raw_bd = f.store.read(lambda db: db.execute("SELECT payload FROM plans WHERE plan_id=?", (p_big_disj,)).fetchone()[0])
+            f.store.write(lambda db: db.execute(
+                "UPDATE plans SET payload = ? WHERE plan_id = ?",
+                (raw_bd[:-1] + ',"big":' + ("9" * 4301) + "}", p_big_disj),
+            ))
+
+            probe = self._draft("Target Big", ("ws-1",))
             self.assertEqual(f.store.read(lambda db: self._reference_duplicate_candidates(db, probe)), [])
             self.assertEqual(f.store.read(lambda db: plans._duplicate_candidates(db, probe)), [])
 
             p_big_match = f.service.execute(f.command("create_plan", {
-                "creation_id": "big-match", "draft": self._draft("Target Big"), "new_plan_intent": "b2",
+                "creation_id": "big-match", "draft": self._draft("Target Big", ("ws-1",)), "new_plan_intent": "b3",
             })).current_metadata.plan_id
             raw_bm = f.store.read(lambda db: db.execute("SELECT payload FROM plans WHERE plan_id=?", (p_big_match,)).fetchone()[0])
             f.store.write(lambda db: db.execute(
@@ -737,6 +950,88 @@ class TestDuplicateCandidatesIndexedUnion(unittest.TestCase):
             con.execute(f"DROP INDEX {idx_name}")
         created = schema.ensure_indexes(con)
         self.assertEqual(set(created), {"idx_plans_dup_obj", "idx_plans_dup_fallback", "idx_events_plan_history"})
+        # Non-analyzed DB must not have sqlite_stat1 created.
+        has_stat1 = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+        ).fetchone()
+        self.assertIsNone(has_stat1)
+
+    def test_ensure_indexes_preserves_query_plans_on_upgraded_analyzed_base_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "analyzed-base.sqlite"
+            ts = "2026-10-06T12:00:00+00:00"
+            new_indexes = ("idx_plans_dup_obj", "idx_plans_dup_fallback", "idx_events_plan_history")
+
+            # Build an analyzed base DB (865a6e28 schema without the 3 new indexes) with 20 plans + 1 revision each.
+            with closing(sqlite3.connect(db_path, isolation_level=None)) as con:
+                schema.initialize_schema(con)
+                for idx_name in new_indexes:
+                    con.execute(f"DROP INDEX {idx_name}")
+                con.execute(
+                    "INSERT INTO installation VALUES (1, 'ep-1', 2, 'host-1', 'authority', 'http://127.0.0.1:8790', 0, NULL, ?)",
+                    (ts,),
+                )
+                for i in range(20):
+                    pid = f"p-{i:02d}"
+                    payload = json.dumps({"draft": {"objective": f"Obj {i}", "workspace_refs": ["ws-1"]}})
+                    con.execute(
+                        "INSERT INTO plans VALUES (?, ?, 1, 'planning', ?, 1, ?, ?, ?)",
+                        (pid, f"g-{i:02d}", f"Obj {i}", ts, ts, payload),
+                    )
+                    con.execute(
+                        "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+                        "VALUES (?, 1, 'create_plan', 'orch', ?, ?)",
+                        (pid, ts, json.dumps({"summary": "Plan created"})),
+                    )
+                con.execute("ANALYZE")
+
+                created = schema.ensure_indexes(con)
+                self.assertEqual(set(created), set(new_indexes))
+
+                def assert_all_plans_optimal(conn: sqlite3.Connection) -> None:
+                    hist_lines = _eqp_lines(conn, plans._HISTORY_COVERING_SQL, ("p-00", 1))
+                    self.assertIn("USING COVERING INDEX idx_events_plan_history", "\n".join(hist_lines))
+                    _assert_no_full_table_scan(self, hist_lines, "events")
+
+                    sum_lines = _eqp_lines(conn, plans._LATEST_SUMMARY_COVERING_SQL, ("p-00", 1))
+                    self.assertIn("USING COVERING INDEX idx_events_plan_history", "\n".join(sum_lines))
+                    _assert_no_full_table_scan(self, sum_lines, "events")
+
+                    dup_lines = _eqp_lines(conn, plans._DUP_CANDIDATES_SQL, ("Obj 0",))
+                    dup_joined = "\n".join(dup_lines)
+                    self.assertIn("MERGE (UNION)", dup_joined)
+                    self.assertIn("idx_plans_dup_obj", dup_joined)
+                    self.assertIn("idx_plans_dup_fallback", dup_joined)
+                    _assert_no_full_table_scan(self, dup_lines, "plans")
+
+                    # Existing rowid pagination must NOT regress to scanning an unrelated index + temp B-tree sort.
+                    rowid_lines = _eqp_lines(conn, "SELECT rowid, plan_id FROM plans ORDER BY rowid DESC LIMIT 26")
+                    for line in rowid_lines:
+                        self.assertNotIn("USE TEMP B-TREE", line, f"Rowid pagination temp sort:\n{rowid_lines}")
+                        self.assertNotIn("sqlite_autoindex_plans", line, f"Rowid pagination wrong index:\n{rowid_lines}")
+
+                assert_all_plans_optimal(con)
+
+            # Verify optimal plans persist across close + reopen, and second ensure_indexes() runs zero DDL/ANALYZE.
+            with closing(sqlite3.connect(db_path, isolation_level=None)) as reopened:
+                assert_all_plans_optimal(reopened)
+                ddl_log: list[str] = []
+                reopened.set_trace_callback(ddl_log.append)
+                try:
+                    second = schema.ensure_indexes(reopened)
+                finally:
+                    reopened.set_trace_callback(None)
+                self.assertEqual(second, ())
+                self.assertFalse(
+                    any("CREATE INDEX" in sql or sql.startswith("ANALYZE") for sql in ddl_log),
+                    f"Unexpected DDL/ANALYZE on already-analyzed store: {ddl_log}",
+                )
+
+                # Also verify healing when an already-upgraded analyzed DB is missing sqlite_stat1 rows for the 3 indexes.
+                reopened.execute("DELETE FROM sqlite_stat1 WHERE idx IN (?, ?, ?)", new_indexes)
+                healed = schema.ensure_indexes(reopened)
+                self.assertEqual(healed, ())
+                assert_all_plans_optimal(reopened)
 
 
 class TestFastPublication(unittest.TestCase):

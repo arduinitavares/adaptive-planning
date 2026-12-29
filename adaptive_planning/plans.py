@@ -791,19 +791,29 @@ def _history_for(connection: sqlite3.Connection, plan_id: PlanId, revision: int)
     found_current = False
     entries_desc: list[dict[str, Any] | None] = []
     fallback_rows: list[tuple[int, int, int, Any, Any]] = []
-    with contextlib.closing(cursor) as rows:
-        for seq, rev, published_at, kind, entry_json in rows:
-            if rev == revision:
-                found_current = True
-            if entry_json is not None:
-                summary, auth_note = json.loads(entry_json)
-                entry: dict[str, Any] = {"revision": rev, "timestamp": published_at, "summary": summary or kind}
-                if auth_note:
-                    entry["authorizationNote"] = auth_note
-                entries_desc.append(entry)
-            else:
-                fallback_rows.append((len(entries_desc), seq, rev, published_at, kind))
-                entries_desc.append(None)
+    was_in_tx = connection.in_transaction
+    try:
+        with contextlib.closing(cursor) as rows:
+            for seq, rev, published_at, kind, entry_json in rows:
+                if rev == revision:
+                    found_current = True
+                if entry_json is not None:
+                    summary, auth_note = json.loads(entry_json)
+                    entry: dict[str, Any] = {"revision": rev, "timestamp": published_at, "summary": summary or kind}
+                    if auth_note:
+                        entry["authorizationNote"] = auth_note
+                    entries_desc.append(entry)
+                else:
+                    fallback_rows.append((len(entries_desc), seq, rev, published_at, kind))
+                    entries_desc.append(None)
+    except sqlite3.OperationalError as exc:
+        if (
+            not (was_in_tx and not connection.in_transaction)
+            and getattr(exc, "sqlite_errorcode", None) is None
+            and "Could not decode to UTF-8 column" in str(exc)
+        ):
+            return _history_streaming_fallback(connection, plan_id, revision)
+        raise
 
     if not found_current:
         raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
@@ -2325,10 +2335,124 @@ def _previous_proposal(previous: PlanView | _CommittedProjection | Mapping[str, 
     raise TypeError(f"Unsupported previous projection: {type(previous).__name__}")
 
 
-def _history_upper_bound(history: list[dict[str, Any]]) -> int | None:
-    """Return a conservative UTF-8 JSON upper bound for history + changeSummary, or None if non-standard."""
-    total = 2
+_DRAFT_LIST_KEYS = (
+    "acceptance_criteria", "constraints", "facts", "assumptions", "documents", "workspace_refs",
+)
+_HISTORY_STANDARD_KEYS = frozenset(("revision", "timestamp", "summary", "authorizationNote"))
+
+
+def _draft_shape_is_standard(plan: _Plan) -> bool:
+    """Confirm stored draft_json/step containers have standard JSON list/dict shapes (no string expansion)."""
+    raw_draft = plan.draft_json
+    if type(raw_draft) is not dict:
+        return False
+    raw_auth = raw_draft.get("authorization")
+    if type(raw_auth) is not dict:
+        return False
+    if (type(raw_auth.get("mode")) is not str
+            or type(raw_auth.get("interval")) is not str
+            or type(raw_auth.get("note")) is not str
+            or type(raw_auth.get("since_revision")) is not int
+            or not 0 <= raw_auth["since_revision"] < (1 << 63)
+            or type(raw_auth.get("baseline")) is not list
+            or (raw_auth.get("claimed") is not None and type(raw_auth.get("claimed")) is not str)):
+        return False
+    for key in _DRAFT_LIST_KEYS:
+        if key in raw_draft and type(raw_draft[key]) is not list:
+            return False
+    roadmap = raw_draft.get("roadmap")
+    if roadmap is not None:
+        if type(roadmap) is not list:
+            return False
+        for stage in roadmap:
+            if type(stage) is not dict or type(stage.get("dependencies", [])) is not list:
+                return False
+    workflow = raw_draft.get("workflow")
+    if workflow is not None and type(workflow) is not dict:
+        return False
+    for step in plan.steps:
+        defn = step.definition
+        if (type(defn) is not dict
+                or type(defn.get("dependencies")) is not list
+                or type(step.evidence) is not list):
+            return False
+        doc = defn.get("document")
+        if doc is not None and type(doc) is not dict:
+            return False
+    return True
+
+
+def _snapshot_upper_bound(
+    plan: _Plan,
+    status: str,
+    history: list[dict[str, Any]],
+    next_step_id: str | None,
+    steps: list[dict[str, Any]],
+) -> int | None:
+    """Return a sound UTF-8 JSON byte upper bound for legacy_snapshot, or None to require exact serialization.
+
+    Validates exact standard primitive/container types and valid UTF-8 (rejecting lone surrogates
+    and sequence-from-string expansions like a string authorization baseline) across every snapshot field.
+    """
+    if not _draft_shape_is_standard(plan):
+        return None
+    raw_draft = plan.draft_json
+    raw_auth = raw_draft["authorization"]
+    obj = raw_draft.get("objective")
+    if (type(plan.generation) is not str or type(plan.revision) is not int or not 0 <= plan.revision < (1 << 63)
+            or type(plan.updated_at) is not str or type(plan.plan_id) is not str
+            or type(obj) is not str or type(status) is not str
+            or (next_step_id is not None and type(next_step_id) is not str)):
+        return None
+
+    chunks: list[str] = [plan.generation, plan.updated_at, plan.plan_id, obj, status, raw_auth["mode"]]
+    append_chunk = chunks.append
+    extend_chunks = chunks.extend
+    if raw_auth.get("claimed") is not None:
+        append_chunk(raw_auth["claimed"])
+    if next_step_id is not None:
+        append_chunk(next_step_id)
+    baseline = raw_auth["baseline"]
+    for item in baseline:
+        if type(item) is not str:
+            return None
+    if baseline:
+        extend_chunks(baseline)
+    overhead = 640 + 3 * len(baseline)
+
+    for node in steps:
+        sid = node["id"]
+        title = node["title"]
+        sst = node["status"]
+        deps = node["dependsOn"]
+        chk = node["check"]
+        ev = node["evidence"]
+        if (type(sid) is not str or type(title) is not str or type(sst) is not str
+                or type(chk) is not str or type(deps) is not list or type(ev) is not list):
+            return None
+        extend_chunks((sid, title, sst, chk))
+        if deps:
+            for d in deps:
+                if type(d) is not str:
+                    return None
+            extend_chunks(deps)
+        if ev:
+            for e in ev:
+                if type(e) is not str:
+                    return None
+            extend_chunks(ev)
+        overhead += 160 + 3 * (len(deps) + len(ev))
+        if "retiredReason" in node:
+            ret = node["retiredReason"]
+            if ret is not None:
+                if type(ret) is not str:
+                    return None
+                append_chunk(ret)
+            overhead += 24
+
     for entry in history:
+        if not _HISTORY_STANDARD_KEYS.issuperset(entry):
+            return None
         ts_val = entry["timestamp"]
         sum_val = entry["summary"]
         rev_val = entry["revision"]
@@ -2336,12 +2460,19 @@ def _history_upper_bound(history: list[dict[str, Any]]) -> int | None:
         if (type(ts_val) is not str or type(sum_val) is not str or type(rev_val) is not int
                 or not 0 <= rev_val < (1 << 63) or (note_val is not None and type(note_val) is not str)):
             return None
-        total += (
-            6 * (_utf8_len(ts_val) + _utf8_len(sum_val) + (_utf8_len(note_val) if note_val is not None else 0))
-            + 128
-        )
-    latest_summary = history[-1]["summary"]
-    return total + 6 * _utf8_len(latest_summary) + 64
+        extend_chunks((ts_val, sum_val))
+        if note_val is not None:
+            append_chunk(note_val)
+        overhead += 128
+
+    append_chunk(history[-1]["summary"])
+    overhead += 64
+    try:
+        joined = "".join(chunks)
+        utf8_bytes = len(joined) if joined.isascii() else len(joined.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
+    return 6 * utf8_bytes + overhead
 
 
 def _commit_projection(
@@ -2380,23 +2511,12 @@ def _commit_projection(
     epoch_bytes = _utf8_len(epoch)
     base_url_bytes = _utf8_len(_context().base_url)
 
-    # Provably conservative upper bounds on snapshot and PlanView envelope bytes.
-    # Avoids building full legacy_snapshot + canonical_bytes(snapshot) unless near limits.
-    history_upper = _history_upper_bound(history)
+    # Provably sound upper bounds on snapshot and PlanView envelope bytes.
+    # Avoids building full legacy_snapshot + canonical_bytes(snapshot) unless non-standard or near limits.
+    snapshot_upper = _snapshot_upper_bound(plan, status, history, next_step_id, steps)
     snapshot: dict[str, Any] | None = None
-    if history_upper is not None:
-        step_count = len(plan.steps)
-        step_id_bytes = sum(_utf8_len(s.step_id) for s in plan.steps)
-        snapshot_upper = (
-            plan.raw_bytes
-            + 6 * step_id_bytes
-            + 256 * step_count
-            + history_upper
-            + 6 * meta_bytes
-            + 6 * plan_id_bytes
-            + 2048
-        )
-        draft_upper = plan.raw_bytes + 256 * step_count + 2048
+    if snapshot_upper is not None:
+        draft_upper = plan.raw_bytes + 256 * len(plan.steps) + 2048
         view_upper = (
             2 * snapshot_upper
             + draft_upper
@@ -2409,10 +2529,9 @@ def _commit_projection(
             + 16384
         )
     else:
-        snapshot_upper = MAX_FILE_BYTES + 1
         view_upper = MAX_PAGE_BYTES
 
-    if snapshot_upper > MAX_FILE_BYTES or view_upper >= MAX_PAGE_BYTES:
+    if snapshot_upper is None or snapshot_upper > MAX_FILE_BYTES or view_upper >= MAX_PAGE_BYTES:
         snapshot = _build_snapshot(plan, status, history, next_step_id, steps)
         snap_bytes = canonical_bytes(snapshot)
         if len(snap_bytes) > MAX_FILE_BYTES:
@@ -2508,27 +2627,42 @@ _DUP_CANDIDATES_SQL = f"""
     ORDER BY 1, 2
 """
 
+_DUP_CANDIDATE_ROW_SQL = (
+    f"SELECT plan_id, {schema.PLAN_DUP_OBJ_SQL}, {schema.PLAN_DUP_REFS_SQL}, "
+    f"(NOT json_valid(payload) OR instr(CAST(payload AS BLOB), X'00') > 0 OR {schema.PLAN_DUP_ESCAPED_NUL_SQL}) "
+    f"FROM plans WHERE rowid = ?"
+)
+
 
 def _duplicate_candidates(connection: sqlite3.Connection, draft: PlanDraft) -> list[str]:
     objective = draft.objective.strip()
     refs = set(draft.workspace_refs)
     found: list[str] = []
     # Indexed 2-branch UNION ordered by (created_at, rowid) via idx_plans_dup_obj and
-    # idx_plans_dup_fallback; only matching or flagged candidate rows touch plans.payload.
+    # idx_plans_dup_fallback; preserves base's exact SQLite first-key extraction and
+    # workspace_refs filtering before any Python full-payload decode.
     candidate_rows = connection.execute(_DUP_CANDIDATES_SQL, (objective,)).fetchall()
     for _, rowid in candidate_rows:
-        row = connection.execute("SELECT plan_id, payload FROM plans WHERE rowid = ?", (rowid,)).fetchone()
-        if row is None:
+        rows = connection.execute(_DUP_CANDIDATE_ROW_SQL, (rowid,)).fetchall()
+        if not rows:
             continue
-        plan_id, raw_payload = row
-        draft_json = json.loads(raw_payload)["draft"]
-        raw_objective = draft_json["objective"]
+        plan_id, raw_objective, raw_refs, needs_full_decode = rows[0]
+        if (needs_full_decode or not isinstance(raw_objective, str) or not isinstance(raw_refs, str)
+                or "\x00" in raw_objective):
+            plan = _load_plan(connection, plan_id)
+            raw_objective = plan.draft_json["objective"]
+            existing = set(plan.draft_json["workspace_refs"])
+        else:
+            if raw_objective.strip() != objective:
+                continue
+            existing = set(json.loads(raw_refs))
+            plan = None
         if raw_objective.strip() != objective:
             continue
-        existing = set(draft_json["workspace_refs"])
         if not (existing & refs or (not existing and not refs)):
             continue
-        plan = _load_plan(connection, plan_id)
+        if plan is None:
+            plan = _load_plan(connection, plan_id)
         if _derive_status(plan, _status_facts(connection, plan)) != "complete":
             found.append(plan_id)
     return found

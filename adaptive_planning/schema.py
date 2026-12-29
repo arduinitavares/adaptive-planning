@@ -47,26 +47,20 @@ _PYTHON_ISSPACE_SQL: str = (
     "8232, 8233, 8239, 8287, 12288)"
 )
 
-# Trimmed draft objective indexed for O(log N) duplicate-candidate lookups. Nested CASE keeps
-# json_type/json_extract off malformed or NUL-bearing payloads.
-PLAN_DUP_OBJECTIVE_EXPR: str = f"""CASE
-    WHEN typeof(payload) = 'text'
-     AND instr(CAST(payload AS BLOB), X'00') = 0
-     AND json_valid(payload)
-    THEN CASE
-        WHEN json_type(payload, '$.draft.objective') = 'text'
-        THEN trim(json_extract(payload, '$.draft.objective'), {_PYTHON_ISSPACE_SQL})
-    END
-END"""
+PLAN_DUP_OBJ_SQL: str = "json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.draft.objective')"
+PLAN_DUP_REFS_SQL: str = "json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.draft.workspace_refs')"
+PLAN_DUP_ESCAPED_NUL_SQL: str = "instr(replace(payload, char(92) || char(92), ''), char(92) || 'u0000') > 0"
 
-# Rows where SQLite's first-key or escape-sensitive extraction could disagree with Python json.loads:
-# non-TEXT, raw NUL, invalid JSON, genuine \uXXXX escapes, or duplicate draft/objective keys.
-PLAN_DUP_FALLBACK_EXPR: str = """typeof(payload) != 'text'
+# Trimmed draft objective indexed for O(log N) duplicate-candidate lookups matching SQLite's
+# first-key json_extract semantics and Python's full 29-codepoint str.strip() whitespace set.
+PLAN_DUP_OBJECTIVE_EXPR: str = f"trim({PLAN_DUP_OBJ_SQL}, {_PYTHON_ISSPACE_SQL})"
+
+# Rows requiring full Python decode in _duplicate_candidates (malformed JSON, raw NUL, or
+# genuine \u0000 escapes). Valid plans (including workflow={"objective":...} and CJK/emoji) stay out.
+PLAN_DUP_FALLBACK_EXPR: str = f"""NOT json_valid(payload)
     OR instr(CAST(payload AS BLOB), X'00') > 0
-    OR NOT json_valid(payload)
-    OR instr(replace(payload, char(92) || char(92), ''), char(92) || 'u') > 0
-    OR payload GLOB '*"draft"*"draft"*'
-    OR payload GLOB '*"objective"*"objective"*'"""
+    OR {PLAN_DUP_ESCAPED_NUL_SQL}
+    OR instr({PLAN_DUP_OBJ_SQL}, char(0)) > 0"""
 
 _HISTORY_DIGITS_16: str = "[0-9]" * 16
 
@@ -546,6 +540,9 @@ WHERE plan_revision IS NOT NULL;""",
 SCHEMA_DDL: str = "\n\n".join(SCHEMA_STATEMENTS)
 
 _NONUNIQUE_INDEX_RE = re.compile(r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)\b")
+_NONUNIQUE_INDEX_TABLE_RE = re.compile(
+    r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)\s+ON\s+([A-Za-z0-9_]+)\b"
+)
 NONUNIQUE_INDEX_STATEMENTS: tuple[tuple[str, str], ...] = tuple(
     (match.group(1), statement)
     for statement in SCHEMA_STATEMENTS
@@ -562,16 +559,53 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
 def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
     """Idempotently add missing non-unique indexes to an admitted v2 authority store without leaving partial state.
 
-    When all indexes already exist, executes zero DDL statements. When indexes are missing, runs inside the
-    caller's active transaction if present; otherwise wraps creation in an explicit transaction when in manual
-    transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls back cleanly.
+    When all indexes already exist (and have stats when `sqlite_stat1` is present), executes zero DDL statements.
+    When indexes are missing (or an already-analyzed store has non-unique indexes absent from `sqlite_stat1`),
+    runs inside the caller's active transaction if present; otherwise wraps creation and targeted `ANALYZE` in
+    an explicit transaction when in manual transaction mode (`isolation_level is None`) so failures roll back cleanly.
     """
     existing = {
         row[0]
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
     }
     missing = tuple((name, statement) for name, statement in NONUNIQUE_INDEX_STATEMENTS if name not in existing)
-    if not missing:
+    has_stat1 = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+        ).fetchone()
+        is not None
+    )
+    to_analyze: list[str] = []
+    if has_stat1:
+        analyzed_indexes = {
+            row[0] for row in connection.execute("SELECT idx FROM sqlite_stat1 WHERE idx IS NOT NULL")
+        }
+        populated_analyzed_tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT DISTINCT tbl FROM sqlite_stat1 WHERE CAST(stat AS INTEGER) > 0"
+            )
+        }
+        missing_names = {name for name, _ in missing}
+        nonempty_cache: dict[str, bool] = {}
+        for name, statement in NONUNIQUE_INDEX_STATEMENTS:
+            if name in missing_names:
+                to_analyze.append(name)
+            elif name not in analyzed_indexes:
+                match = _NONUNIQUE_INDEX_TABLE_RE.match(statement)
+                if match is not None:
+                    tbl = match.group(2)
+                    if tbl in populated_analyzed_tables:
+                        nonempty = nonempty_cache.get(tbl)
+                        if nonempty is None:
+                            nonempty = bool(
+                                connection.execute(f"SELECT EXISTS(SELECT 1 FROM {tbl})").fetchone()[0]
+                            )
+                            nonempty_cache[tbl] = nonempty
+                        if nonempty:
+                            to_analyze.append(name)
+
+    if not missing and not to_analyze:
         return ()
     manage_tx = not connection.in_transaction and connection.isolation_level is None
     if manage_tx:
@@ -579,6 +613,8 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
     try:
         for _, statement in missing:
             connection.execute(statement)
+        for name in to_analyze:
+            connection.execute(f"ANALYZE {name}")
         if manage_tx:
             connection.execute("COMMIT")
     except Exception:
