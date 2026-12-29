@@ -760,6 +760,8 @@ body {
   border-radius: var(--radius-md);
   background: var(--bg-surface-elevated);
   overflow-wrap: anywhere;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 116px;
 }
 
 .roadmap-stage--in-progress { --roadmap-accent: var(--color-current-work); }
@@ -952,6 +954,7 @@ body {
   flex-direction: column;
   gap: 6px;
   overflow: hidden;
+  contain: layout style paint;
   transition: transform var(--transition-speed) ease,
               border-color var(--transition-speed) ease,
               box-shadow var(--transition-speed) ease;
@@ -1277,6 +1280,8 @@ body {
   gap: 4px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--border-subtle);
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 68px;
 }
 
 .history-item:last-child {
@@ -1323,10 +1328,14 @@ body {
   border-color: var(--color-verified-border);
 }
 
-.step-node--changed { animation: state-change 750ms ease-out; }
+@media (prefers-reduced-motion: no-preference) {
+  .step-node--changed { animation: state-change 750ms ease-out; }
+}
 @keyframes state-change {
-  0% { outline: 3px solid var(--color-current-work); outline-offset: 0; }
-  100% { outline: 0 solid transparent; outline-offset: 8px; }
+  0% { opacity: 0.45; }
+  45% { opacity: 1; }
+  75% { opacity: 0.72; }
+  100% { opacity: 1; }
 }
 
 /* ==========================================================================
@@ -1349,6 +1358,8 @@ body {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-subtle);
   overflow-wrap: anywhere;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 190px;
   transition: transform 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
 }
 
@@ -1829,6 +1840,8 @@ body {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   overflow-wrap: anywhere;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 56px;
 }
 
 .coordination-item summary, .event-item summary {
@@ -1869,6 +1882,18 @@ body {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   overflow-wrap: anywhere;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 48px;
+}
+
+@supports not (content-visibility: auto) {
+  .event-item,
+  .coordination-item,
+  .history-item,
+  .roadmap-stage,
+  .plan-card {
+    contain: layout style paint;
+  }
 }
 
 /* Responsive adjustments */
@@ -1923,5 +1948,15 @@ body {
   *, *::before, *::after {
     transition: none !important;
     animation: none !important;
+  }
+}
+
+@media print {
+  .event-item,
+  .coordination-item,
+  .history-item,
+  .roadmap-stage,
+  .plan-card {
+    content-visibility: visible;
   }
 }

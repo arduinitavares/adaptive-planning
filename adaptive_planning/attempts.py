@@ -24,6 +24,19 @@ from adaptive_planning.types import (
 
 
 _STALE_SECONDS: ContextVar[int] = ContextVar("adaptive_planning_attempt_stale_seconds", default=DEFAULT_STALE_SECONDS)
+_AUTHENTICATED_ATTEMPT: ContextVar[tuple[sqlite3.Connection, Command, AttemptView] | None] = ContextVar(
+    "adaptive_planning_authenticated_attempt", default=None
+)
+
+
+@contextmanager
+def _authenticated_attempt(connection: sqlite3.Connection, command: Command, view: AttemptView):
+    """Avoid redundant attempt-token verification when PlanningService already authenticated this command."""
+    token = _AUTHENTICATED_ATTEMPT.set((connection, command, view))
+    try:
+        yield
+    finally:
+        _AUTHENTICATED_ATTEMPT.reset(token)
 
 
 @contextmanager
@@ -76,6 +89,9 @@ def current_attempt(connection: sqlite3.Connection, plan_id: PlanId, step_id: St
 
 def require_attempt(connection: sqlite3.Connection, command: Command) -> AttemptView:
     """Authenticate epoch/generation/token before replay; NEW version/lifecycle guards belong after replay."""
+    cached = _AUTHENTICATED_ATTEMPT.get()
+    if cached is not None and cached[0] is connection and cached[1] is command:
+        return cached[2]
     if command.epoch != plans._installation_epoch(connection):
         raise DomainError("stale_epoch", "The installation epoch has changed")
     if command.kind not in WORKER_KINDS:
@@ -106,7 +122,6 @@ def assign_step(connection: sqlite3.Connection, command: Command) -> MutationRec
     require_orchestrator(connection, command)
     plan = plans._load_plan(connection, command.plan_id)
     plans._check_preconditions(plan, command)
-    previous = plans.project_plan(connection, plan.plan_id)
     step_id = command.payload["step_id"]
     definition = next((s for s in plan.steps if s.step_id == step_id), None)
     if definition is None:
@@ -118,7 +133,8 @@ def assign_step(connection: sqlite3.Connection, command: Command) -> MutationRec
     except PlanValidationError as error:
         raise DomainError("forbidden", str(error)) from error
 
-    coordination = plans._validation_coordination(connection, plan.plan_id)
+    facts = plans._status_facts(connection, plan)
+    coordination = plans._validation_coordination(connection, plan.plan_id, plan=plan, facts=facts)
     if coordination.store_hold or any(h.step_id is None or h.step_id == step_id for h in coordination.holds):
         raise DomainError("held", "Assignment is held pending explicit resolution")
     if any(a.state == "stale" for a in coordination.attempts):
@@ -136,22 +152,24 @@ def assign_step(connection: sqlite3.Connection, command: Command) -> MutationRec
             raise DomainError("invalid", "Assignment requires coherent completed prerequisites with evidence")
         if any(h.step_id == prerequisite for h in coordination.holds):
             raise DomainError("held", "A prerequisite has an unresolved hold")
+    previous = plans._proposal_for_plan(connection, plan, plans._derive_status(plan, facts))
     try:
-        validate_service_graph(plans._proposal(previous.legacy_snapshot), None, coordination)
+        validate_service_graph(previous, None, coordination)
     except PlanValidationError as error:
         raise DomainError("invalid", str(error)) from error
 
     execution = command.payload["context"]
-    resource_ids = resources.resolve_context(connection, execution)
-    if execution.writes and resources.conflicting_uses(connection, resource_ids, execution.repository_exclusive):
+    registry = resources._Registry(connection)
+    resource_ids = resources.resolve_context(connection, execution, registry=registry)
+    if execution.writes and resources.conflicting_uses(connection, resource_ids, execution.repository_exclusive, registry=registry):
         raise DomainError("resource_conflict", "Writable execution context overlaps unresolved resource use")
     execution = replace(
         execution,
         repository_id=(None if execution.repository_id is None else
-                       resources.resolve_resource_id(connection, execution.repository_id)),
+                       registry.resolve(execution.repository_id)),
         workspace_id=(None if execution.workspace_id is None else
-                      resources.resolve_resource_id(connection, execution.workspace_id)),
-        external_ids=tuple(dict.fromkeys(resources.resolve_resource_id(connection, rid)
+                      registry.resolve(execution.workspace_id)),
+        external_ids=tuple(dict.fromkeys(registry.resolve(rid)
                                         for rid in execution.external_ids)))
     attempt_id, token = str(uuid.uuid4()), secrets.token_urlsafe(32)
     revision, ts = plan.revision + 1, plans._timestamp(plan.updated_at)
@@ -170,21 +188,21 @@ def assign_step(connection: sqlite3.Connection, command: Command) -> MutationRec
          json.dumps({"attempt_id": attempt_id, "generation": plan.generation}, sort_keys=True)))
     if execution.writes:
         for resource_id in resource_ids:
-            scope = connection.execute("SELECT kind FROM resources WHERE resource_id=?", (resource_id,)).fetchone()[0]
+            scope = registry.rows[resource_id].kind
             connection.execute(
                 "INSERT INTO resource_uses(use_id,resource_id,plan_id,attempt_id,scope,status,created_at) "
                 "VALUES(?,?,?,?,?,'active',?)",
                 (str(uuid.uuid4()), resource_id, plan.plan_id, attempt_id, scope, ts))
     connection.execute(
         "UPDATE plans SET revision=?,updated_at=?,payload=? WHERE plan_id=?",
-        (revision, ts, json.dumps({"draft": plans._draft_json(plan.draft(), authorization)},
+        (revision, ts, json.dumps({"draft": plans._updated_draft_json(plan, authorization)},
                                   sort_keys=True, ensure_ascii=False), plan.plan_id))
     committed = {"attempt_id": attempt_id, "version": 1,
                  "definition_version": definition.definition["definition_version"]}
     plans._insert_event(connection, plan.plan_id, revision, "assign_step", command.actor, ts,
                         {**committed, "step_id": step_id, "assignee": command.payload["assignee"]})
     sequence = plans._store_sequence(connection)
-    namespace, _ = resources.execution_uses(connection, plan.plan_id, attempt_id)
+    namespace, _ = resources.execution_uses(connection, plan.plan_id, attempt_id, registry=registry)
     transition = resources.writer_transition(namespace, "implementation", None, "active", command, plan, sequence,
                                              "Declared implementation assignment")
     connection.execute("UPDATE events SET payload=? WHERE plan_id=? AND sequence=?",
@@ -254,16 +272,24 @@ def _audit_event(connection, plan_id, sequence, **links):
 
 def _matching_reviews(connection, plan_id, producer, artifact):
     matched = {}
+    # Adjacent reviews often repeat the same proof. Keep at most one validated
+    # pair so distinct evidence never accumulates for the duration of the scan.
+    last_proof = None
     for review_id, reviewer, verdict, raw_evidence, raw_artifact in connection.execute(
             "SELECT review_id,reviewer,verdict,evidence,artifact FROM reviews "
             "WHERE plan_id=? AND attempt_id=? AND step_id=?", (plan_id, producer[0], producer[1])):
-        try:
-            evidence, supplied = json.loads(raw_evidence), _artifact(json.loads(raw_artifact))
-        except (ValueError, TypeError, DomainError):
+        if verdict != "passed" or not _nonblank(reviewer) or reviewer == producer[2]:
             continue
-        if (verdict == "passed" and _nonblank(reviewer) and reviewer != producer[2]
-                and supplied == artifact and _passing_evidence(evidence, artifact)):
-            matched[review_id] = reviewer
+        proof = (raw_artifact, raw_evidence)
+        if proof != last_proof:
+            try:
+                if (_artifact(json.loads(raw_artifact)) != artifact
+                        or not _passing_evidence(json.loads(raw_evidence), artifact)):
+                    continue
+            except (ValueError, TypeError, DomainError):
+                continue
+            last_proof = proof
+        matched[review_id] = reviewer
     return matched
 
 
@@ -283,6 +309,8 @@ def _validate_proof_pointers(connection, plan_id, source, checkpoints, reviews, 
 
 def _review_after_invalidation(connection, plan_id, invalidation_sequence, reviews, links) -> bool:
     """Only the first exact-ID link records a review; later references cannot refresh it."""
+    if not reviews:
+        return False
     seen = set()
     for sequence, raw in connection.execute(
             "SELECT sequence,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
@@ -296,6 +324,8 @@ def _review_after_invalidation(connection, plan_id, invalidation_sequence, revie
         seen.add(review_id)
         if sequence > invalidation_sequence and _audit_links(data, **links):
             return True
+        if len(seen) == len(reviews):
+            break
     return False
 
 
@@ -308,26 +338,35 @@ def _require_valid_result(connection, plan_id, prerequisite, result_version, art
         if (data.get("result_version") == result_version
                 and data.get("producer_step_id", data.get("step_id")) == prerequisite):
             invalidations.append((sequence, data.get("invalidation_id")))
+    if not invalidations:
+        return
     ids = [identity for _, identity in invalidations]
     if any(not _nonblank(identity) for identity in ids) or len(ids) != len(set(ids)):
         raise DomainError("held", "The accepted result has ambiguous invalidation history")
+    inv_seq_by_id = {identity: seq for seq, identity in invalidations}
     links = dict(step_id=prerequisite, attempt_id=producer_id, result_version=result_version,
                  artifact=artifact, definition=definition)
-    for sequence, invalidation_id in invalidations:
-        resolution = None
-        for (raw,) in connection.execute(
-                "SELECT payload FROM events WHERE plan_id=? AND kind='resolve_invalidation' AND sequence>? ORDER BY sequence",
-                (plan_id, sequence)):
-            candidate = _object(raw, "invalidation resolution")
-            if candidate.get("invalidation_id") == invalidation_id and candidate.get("affected_step_id") == prerequisite:
-                resolution = candidate
-        if (resolution is None or resolution.get("disposition") != "revalidated"
-                or resolution.get("corrected_result_version") != result_version
-                or not _audit_links(resolution, **links)
-                or not _passing_evidence(resolution.get("evidence"), artifact)
-                or (definition["review_required"]
-                    and not _review_after_invalidation(connection, plan_id, sequence, reviews, links))):
-            raise DomainError("held", "The original accepted result requires explicit producer revalidation")
+    unresolved = set(inv_seq_by_id)
+    for res_seq, raw in connection.execute(
+            "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='resolve_invalidation' AND sequence>? ORDER BY sequence",
+            (plan_id, invalidations[0][0])):
+        candidate = _object(raw, "invalidation resolution")
+        iid = candidate.get("invalidation_id")
+        if (isinstance(iid, str) and iid in inv_seq_by_id and res_seq > inv_seq_by_id[iid]
+                and candidate.get("affected_step_id") == prerequisite):
+            # Only the latest scoped resolution counts. Never retain its evidence.
+            if (candidate.get("disposition") == "revalidated"
+                    and candidate.get("corrected_result_version") == result_version
+                    and _audit_links(candidate, **links)
+                    and _passing_evidence(candidate.get("evidence"), artifact)):
+                unresolved.discard(iid)
+            else:
+                unresolved.add(iid)
+
+    # A review after the last invalidation is fresh for all earlier ones too.
+    if unresolved or (definition["review_required"] and not _review_after_invalidation(
+            connection, plan_id, invalidations[-1][0], reviews, links)):
+        raise DomainError("held", "The original accepted result requires explicit producer revalidation")
 
 
 def _accepted_history(connection: sqlite3.Connection, plan, prerequisite: str, result_version: str):
@@ -483,7 +522,7 @@ def _require_start_scope(connection, plan, step):
         validate_execution_scope(plan.authorization, step.step_id)
     except PlanValidationError as error:
         raise DomainError("forbidden", str(error)) from error
-    coordination = plans._validation_coordination(connection, plan.plan_id)
+    coordination = plans._validation_coordination(connection, plan.plan_id, plan=plan)
     relevant = {step.step_id, *step.definition["dependencies"]}
     if (coordination.store_hold or any(hold.step_id is None or hold.step_id in relevant for hold in coordination.holds)
             or any(attempt.state == "stale" for attempt in coordination.attempts)
@@ -492,9 +531,10 @@ def _require_start_scope(connection, plan, step):
 
 
 def _require_execution_resources(connection, plan_id, attempt_id, execution, *, reacquire=False):
-    resource_ids = resources.resolve_context(connection, execution)
+    registry = resources._Registry(connection)
+    resource_ids = resources.resolve_context(connection, execution, registry=registry)
     try:
-        namespace, owned = resources.execution_uses(connection, plan_id, attempt_id)
+        namespace, owned = resources.execution_uses(connection, plan_id, attempt_id, registry=registry)
     except DomainError as error:
         if error.code == "invalid" and execution.writes and not reacquire:
             raise DomainError("resource_conflict", "Writable execution lacks coherent retained resource obligations") from error
@@ -510,7 +550,7 @@ def _require_execution_resources(connection, plan_id, attempt_id, execution, *, 
             or writer["epoch"] != plans._installation_epoch(connection)
             or writer["generation"] != plans._load_plan(connection, plan_id).generation):
         raise DomainError("resource_conflict", "The implementation writer requires explicit reacquisition")
-    if set(resources.conflicting_uses(connection, resource_ids, execution.repository_exclusive)) - retained:
+    if set(resources.conflicting_uses(connection, resource_ids, execution.repository_exclusive, registry=registry)) - retained:
         raise DomainError("resource_conflict", "Writable execution overlaps another unresolved resource use")
     return namespace, owned
 
@@ -535,7 +575,7 @@ def bind_availability(connection: sqlite3.Connection, command: Command) -> Mutat
         raise DomainError("invalid", "The consumer has malformed retained input bindings")
     data["availability_bindings"] = {**existing, **{binding.prerequisite: plans.to_jsonable(binding) for binding in bindings}}
     data["context"] = plans.to_jsonable(prepared)
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     version, revision, ts = row[4] + 1, plan.revision + 1, plans._timestamp(plan.updated_at)
     connection.execute("UPDATE attempts SET version=?,payload=? WHERE plan_id=? AND attempt_id=?",
                        (version, json.dumps(data, sort_keys=True, ensure_ascii=False), plan.plan_id, row[0]))
@@ -570,7 +610,7 @@ def _worker_progress(connection, command, *, start):
             if binding.prerequisite != prerequisite:
                 raise DomainError("invalid", "The consumer binding names a different prerequisite")
             _validate_binding(connection, plan, step.definition, execution, binding)
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     activity_ts = plans._timestamp(data["last_activity"])
     version, revision, ts = row[4] + 1, plan.revision + 1, plans._timestamp(plan.updated_at)
     data.update(last_activity=activity_ts, observed_activity=command.payload["observed_activity"])
@@ -614,7 +654,7 @@ def accept_step(connection: sqlite3.Connection, command: Command) -> MutationRec
         validate_execution_scope(plan.authorization, step.step_id)
     except PlanValidationError as error:
         raise DomainError("forbidden", str(error)) from error
-    coordination = plans._validation_coordination(connection, plan.plan_id)
+    coordination = plans._validation_coordination(connection, plan.plan_id, plan=plan)
     if [a.attempt_id for a in coordination.attempts if a.step_id == step.step_id] != [row[0]]:
         raise DomainError("invalid", "Acceptance requires exactly one current live claim on its target")
     relevant = {step.step_id, *step.definition["dependencies"]}
@@ -658,7 +698,7 @@ def accept_step(connection: sqlite3.Connection, command: Command) -> MutationRec
         checkpoints._text(reason, "Stopped implementation reason")
         canonical = {resources.resolve_resource_id(connection, rid) for rid in stopped}
         release_ids = reviews._implementation_release_ids(connection, namespace, owned, canonical)
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     result_version = str(uuid.uuid4())
     revision, version, ts = plan.revision + 1, row[4] + 1, plans._timestamp(plan.updated_at)
     links = {"step_id": step.step_id, "attempt_id": row[0], "version": version,
@@ -721,7 +761,7 @@ def reopen_attempt(connection: sqlite3.Connection, command: Command) -> Mutation
             raise DomainError("invalid", "Reopen input binding names another prerequisite")
         _validate_binding(connection, plan, step.definition, execution, binding)
     _, ended = reviews._submission(connection, plan, row, data, step, require_artifact=False)
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     revision, version, ts = plan.revision + 1, row[4] + 1, plans._timestamp(plan.updated_at)
     event = {"attempt_id": row[0], "step_id": step.step_id, "definition_version": row[5],
              "definition": step.definition, "checkpoint_sequence": ended["checkpoint_sequence"],
@@ -741,7 +781,8 @@ def reopen_attempt(connection: sqlite3.Connection, command: Command) -> Mutation
                            view.metadata, view.metadata, False, None)
 
 
-def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: AttemptId, reason: str) -> None:
+def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: AttemptId, reason: str, *,
+                   restored_proof_value=None, imported_proof_value=None) -> None:
     """Logically cancel an exact claim; unresolved writer use and scope are never released by cancellation."""
     if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > MAX_TEXT_LEN:
         raise DomainError("invalid", "Cancellation requires a bounded non-empty reason")
@@ -758,9 +799,14 @@ def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: 
         raise DomainError("invalid", "The attempt has no coherent frozen definition") from None
     epoch = plans._installation_epoch(connection)
     from adaptive_planning import recovery
-    restored=recovery.has_restored_origin(connection,plan_id,attempt_id)
+    restored = True if restored_proof_value is not None else recovery.has_restored_origin(connection, plan_id, attempt_id)
+    restored_proof_pair = None
     if restored:
-        _,_,_,_,kind=recovery.restored_proof(connection,plan_id,attempt_id)
+        if restored_proof_value is not None:
+            restored_proof_pair = restored_proof_value
+        else:
+            r_row, r_data, r_rec, r_holds, r_kind, r_imp = recovery._restored_proof_inner(connection, plan_id, attempt_id)
+            restored_proof_pair = ((r_row, r_data, r_rec, r_holds, r_kind), r_imp)
         if data.get('context') is None:
             raise DomainError('held','Restored unknown identity must be attached before cancellation')
     if (not isinstance(data, dict) or data.get("definition") != step.definition
@@ -780,13 +826,18 @@ def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: 
                 and len(secret_hash) == 64):
             capability_ids.append(cid)
     if restored:
-        recovery.clear_restored_stale(connection,plan_id,attempt_id)
+        recovery.clear_restored_stale(
+            connection, plan_id, attempt_id,
+            proof=restored_proof_pair[0], imported_proof=restored_proof_pair[1],
+        )
     elif not capability_ids:
         from adaptive_planning import recovery
-        if recovery.is_imported_attempt(connection, plan_id, attempt_id):
+        imp_proof = (imported_proof_value if imported_proof_value is not None
+                     else recovery._try_imported_proof(connection, plan_id, attempt_id))
+        if imp_proof is not None:
             if data.get("context") is None:
                 raise DomainError("held", "Imported attempts with unknown context cannot be cancelled until context is attached")
-            recovery.clear_imported_stale(connection, plan_id, attempt_id)
+            recovery.clear_imported_stale(connection, plan_id, attempt_id, proof=imp_proof)
         else:
             raise DomainError("invalid", "The claimed attempt has no bound worker capability")
     data.update(cancellation_reason=reason.strip(), cancelled_from=row[3], cancelled_at=plans._timestamp())

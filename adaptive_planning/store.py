@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable, TypeVar
 
-from adaptive_planning.schema import SCHEMA_VERSION, initialize_schema
+from adaptive_planning.schema import SCHEMA_VERSION, ensure_indexes, initialize_schema
 from adaptive_planning.types import Clock, DomainError, Epoch
 
 T = TypeVar("T")
@@ -195,6 +195,7 @@ class Store:
         self.clock = clock
         self._requested_host_id = host_id
         self._listeners: list[Callable[[int], None]] = []
+        self._measurement_ledgers: list = []
         self._lock = threading.Lock()
         self._closed = False
         self._closing = False
@@ -304,6 +305,32 @@ class Store:
                 self._operation_local.depth -= 1
                 self._lifecycle.notify_all()
 
+    @contextmanager
+    def measurement_operation(self):
+        with self._lifecycle:
+            self._check_open()
+            self._active += 1
+            self._operation_local.depth = getattr(self._operation_local, "depth", 0) + 1
+        try:
+            yield
+        finally:
+            with self._lifecycle:
+                self._active -= 1
+                self._operation_local.depth -= 1
+                self._lifecycle.notify_all()
+
+    def register_measurement_ledger(self, ledger) -> None:
+        with self._lifecycle:
+            if self._closed or (self._closing and not getattr(self._operation_local, "depth", 0)):
+                try:
+                    ledger.close(permanent=True)
+                except Exception:
+                    pass
+                raise DomainError("closed", "Store is closed")
+            with self._lock:
+                if ledger not in self._measurement_ledgers:
+                    self._measurement_ledgers.append(ledger)
+
     def close(self) -> None:
         if os.getpid() != self._birth_pid:
             raise DomainError("fenced", "Store belongs to another process")
@@ -317,6 +344,14 @@ class Store:
                 self._lifecycle.wait()
             if self._closed:
                 return
+            with self._lock:
+                ledgers = list(self._measurement_ledgers)
+                self._measurement_ledgers.clear()
+            for ledger in ledgers:
+                try:
+                    ledger.close(permanent=True)
+                except Exception:
+                    pass
             self._closed = True
             os.close(self._lease_fd)
             self._lease_fd = None
@@ -449,6 +484,13 @@ class Store:
                         "invalid",
                         f"Host ID mismatch: stored {stored_host_id!r} != requested {self._requested_host_id!r}",
                     )
+                if schema_ver == SCHEMA_VERSION and authority_kind == "authority":
+                    try:
+                        ensure_indexes(conn)
+                    except sqlite3.OperationalError as e:
+                        if "locked" in str(e).lower() or "busy" in str(e).lower():
+                            raise DomainError("busy", f"Database is busy during index initialization: {e}") from e
+                        raise
                 self._enforce_file_permissions()
                 conn.execute("COMMIT")
                 committed = True
