@@ -775,6 +775,32 @@ class TestBatchPlanActionsEndpointIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fix.store.read(lambda db: db.execute(
                 "SELECT COUNT(*) FROM events WHERE kind='archive_plan'").fetchone()[0]), 3)
 
+    async def test_sqlite_memory_rollback_isolates_the_oversized_item(self):
+        with make_service() as fix:
+            targets = [_target_for(fix.service, fix.create(creation_id=f"heap-{i}")) for i in range(3)]
+            app = Starlette(routes=[Route("/api/plan-actions", action_endpoint(fix.service), methods=["POST"])])
+            manage = lifecycle._manage_plan
+            keys = []
+
+            def exhaust_heap(db, action, target, **kwargs):
+                keys.append(target["key"])
+                result = manage(db, action, target, **kwargs)
+                if target["plan_id"] == targets[1]["plan_id"]:
+                    # Model SQLITE_NOMEM without changing the process-wide SQLite heap limit.
+                    db.execute("ROLLBACK")
+                    raise MemoryError
+                return result
+
+            with patch.object(lifecycle, "_manage_plan", side_effect=exhaust_heap):
+                _, payload = await _post_actions(app, "archive", targets)
+
+            self.assertEqual([r["ok"] for r in payload["results"]], [True, False, True])
+            self.assertEqual(payload["results"][1], lifecycle.item_error(targets[1]["plan_id"], "internal_error"))
+            self.assertEqual(keys, [t["key"] for t in targets[:2] + targets])
+            archived = fix.store.read(lambda db: db.execute(
+                "SELECT plan_id FROM events WHERE kind='archive_plan' ORDER BY sequence").fetchall())
+            self.assertEqual([row[0] for row in archived], [targets[0]["plan_id"], targets[2]["plan_id"]])
+
     async def test_uncertain_commit_outcome_does_not_retry(self):
         with make_service() as fix:
             targets = [_target_for(fix.service, fix.create(creation_id=f"unknown-{i}")) for i in range(2)]

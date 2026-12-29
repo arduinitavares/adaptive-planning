@@ -104,9 +104,9 @@ class PlanningService:
         def batch(db: sqlite3.Connection) -> list[dict]:
             try:
                 return lifecycle.manage_plans(db, action, targets)
-            except (sqlite3.OperationalError, sqlite3.IntegrityError) as error:
-                # Only the callback can distinguish an automatic rollback from
-                # a failure while committing or reporting the transaction.
+            except Exception as error:
+                # Store owns COMMIT and hasn't reached it yet. A lost transaction
+                # here means rollback, even for SQLITE_NOMEM (Python MemoryError).
                 if db.in_transaction or getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
                     raise
                 raise _BatchRolledBack from error
@@ -114,18 +114,20 @@ class PlanningService:
         try:
             return self._run_write(batch)  # type: ignore[return-value]
         except _BatchRolledBack:
-            # Store.write has released its transaction and connection. Recheck
-            # every grant and revision with the original request key, once.
-            results = []
-            for target in targets:
-                plan_id = lifecycle.target_plan_id(target)
-                try:
-                    results.append(self.manage_plan(action, target))
-                except DomainError as error:
-                    results.append(lifecycle.domain_failure(plan_id, error))
-                except Exception:
-                    results.append(lifecycle.item_error(plan_id, "internal_error"))
-            return results
+            # Release the failed batch's traceback before allocating more memory.
+            pass
+
+        # Recheck every grant and revision with the original request key, once.
+        results = []
+        for target in targets:
+            plan_id = lifecycle.target_plan_id(target)
+            try:
+                results.append(self.manage_plan(action, target))
+            except DomainError as error:
+                results.append(lifecycle.domain_failure(plan_id, error))
+            except Exception:
+                results.append(lifecycle.item_error(plan_id, "internal_error"))
+        return results
 
     def _execute(self, db: sqlite3.Connection, command: Command) -> MutationReceipt:
         epoch = db.execute("SELECT epoch FROM installation WHERE id = 1").fetchone()[0]
