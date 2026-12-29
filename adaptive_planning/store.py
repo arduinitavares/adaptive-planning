@@ -52,7 +52,7 @@ _FLOCK_BACKOFF_BASE = 0.00015
 _FLOCK_BACKOFF_FACTOR = 1.5
 _FLOCK_BACKOFF_CAP = 0.002
 _FLOCK_BACKOFF_LONG_WAIT = 0.04
-_FLOCK_BACKOFF_LONG_CAP = 0.005
+_FLOCK_BACKOFF_LONG_CAP = 0.01
 
 
 def _flock(descriptor: int, mode: int, seconds: float = LOCK_SECONDS) -> None:
@@ -72,7 +72,10 @@ def _flock(descriptor: int, mode: int, seconds: float = LOCK_SECONDS) -> None:
             if rng is None:
                 rng = random.Random(os.urandom(8))
             time.sleep(min(delay * rng.uniform(0.5, 1.0), remaining))
-            cap = _FLOCK_BACKOFF_CAP if (now - start) < _FLOCK_BACKOFF_LONG_WAIT else _FLOCK_BACKOFF_LONG_CAP
+            after = time.monotonic()
+            if after >= deadline:
+                raise DomainError("busy", "Installation coordination is busy") from error
+            cap = _FLOCK_BACKOFF_CAP if (after - start) < _FLOCK_BACKOFF_LONG_WAIT else _FLOCK_BACKOFF_LONG_CAP
             delay = min(cap, delay * _FLOCK_BACKOFF_FACTOR)
         except OSError as error:
             raise DomainError("unsupported_filesystem", "Filesystem does not support required flock coordination") from error

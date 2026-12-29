@@ -76,7 +76,35 @@ class FileLock:
     _BACKOFF_FACTOR = 1.5
     _BACKOFF_CAP = 0.002
     _BACKOFF_LONG_WAIT = 0.04
-    _BACKOFF_LONG_CAP = 0.005
+    _BACKOFF_LONG_CAP = 0.01
+    _SYMLINK_ERRNOS = frozenset(
+        err
+        for err in (
+            getattr(errno, "ELOOP", None),
+            getattr(errno, "EMLINK", None),
+            getattr(errno, "EFTYPE", None),
+        )
+        if err is not None
+    )
+    _TRANSIENT_OPEN_ERRNOS = frozenset(
+        err
+        for err in (
+            getattr(errno, "EMFILE", None),
+            getattr(errno, "ENFILE", None),
+            getattr(errno, "EINTR", None),
+            getattr(errno, "EAGAIN", None),
+            getattr(errno, "EWOULDBLOCK", None),
+            getattr(errno, "ENOENT", None),
+        )
+        if err is not None
+    )
+    _WIN32_FILE_ATTRIBUTE_DIRECTORY = 0x0010
+    _WIN32_FILE_ATTRIBUTE_DEVICE = 0x0040
+    _WIN32_FILE_ATTRIBUTE_NORMAL = 0x0080
+    _WIN32_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+    _WIN32_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    _WIN32_FILE_TYPE_DISK = 0x0001
+    _WIN32_TRANSIENT_ERRORS = frozenset({4, 5, 32, 33})
 
     def __init__(self, lock_path: str, timeout: float = 10.0, poll_interval: float = 0.05) -> None:
         self.lock_path = os.path.abspath(lock_path)
@@ -89,21 +117,145 @@ class FileLock:
             self._thread_lock = FileLock._path_locks[self.lock_path]
         self._thread_acquired = False
 
-    def __enter__(self) -> FileLock:
-        start_time = time.monotonic()
-        deadline = start_time + self.timeout
-        if self.timeout == 0:
-            acquired = self._thread_lock.acquire(blocking=False)
-        else:
-            acquired = self._thread_lock.acquire(timeout=self.timeout)
-        if not acquired:
-            raise TimeoutError(f"Could not acquire thread lock on {self.lock_path} within {self.timeout}s")
-        self._thread_acquired = True
+    @staticmethod
+    def _close_fd(fd: int, *, unlock: bool, is_win32: bool) -> None:
+        try:
+            if unlock:
+                if is_win32:
+                    import msvcrt
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                else:
+                    import fcntl
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
-        if self.timeout != 0 and time.monotonic() >= deadline:
-            self._thread_lock.release()
-            self._thread_acquired = False
-            raise TimeoutError(f"Lock timeout expired before acquiring OS lock on {self.lock_path}")
+    @classmethod
+    def _is_reparse_or_symlink(cls, path: str) -> bool:
+        if os.path.islink(path):
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None and isjunction(path):
+            return True
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        return bool(
+            stat.S_ISLNK(st.st_mode)
+            or (getattr(st, "st_file_attributes", 0) & cls._WIN32_FILE_ATTRIBUTE_REPARSE_POINT)
+        )
+
+    @classmethod
+    def _open_win32_nofollow(cls, lock_path: str, msvcrt_mod: Any) -> int:
+        import ctypes
+        from ctypes import wintypes
+
+        class _ByHandleFileInformation(ctypes.Structure):
+            _fields_ = [
+                ("dwFileAttributes", wintypes.DWORD),
+                ("ftCreationTime", wintypes.FILETIME),
+                ("ftLastAccessTime", wintypes.FILETIME),
+                ("ftLastWriteTime", wintypes.FILETIME),
+                ("dwVolumeSerialNumber", wintypes.DWORD),
+                ("nFileSizeHigh", wintypes.DWORD),
+                ("nFileSizeLow", wintypes.DWORD),
+                ("nNumberOfLinks", wintypes.DWORD),
+                ("nFileIndexHigh", wintypes.DWORD),
+                ("nFileIndexLow", wintypes.DWORD),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        create_file.restype = wintypes.HANDLE
+
+        get_file_type = kernel32.GetFileType
+        get_file_type.argtypes = [wintypes.HANDLE]
+        get_file_type.restype = wintypes.DWORD
+
+        get_file_info = kernel32.GetFileInformationByHandle
+        get_file_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ByHandleFileInformation)]
+        get_file_info.restype = wintypes.BOOL
+
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+
+        generic_rw = 0x80000000 | 0x40000000
+        share_all = 0x00000001 | 0x00000002 | 0x00000004
+        open_always = 4
+        flags = cls._WIN32_FILE_ATTRIBUTE_NORMAL | cls._WIN32_FILE_FLAG_OPEN_REPARSE_POINT
+        invalid_handle = ctypes.c_void_p(-1).value
+
+        handle = create_file(lock_path, generic_rw, share_all, None, open_always, flags, None)
+        if handle in (None, 0, invalid_handle):
+            winerr = ctypes.get_last_error()
+            if cls._is_reparse_or_symlink(lock_path):
+                raise PermissionError(f"Symlinked lock file is forbidden: {lock_path}")
+            if os.path.isdir(lock_path):
+                raise PermissionError(f"Lock path must be a regular file: {lock_path}")
+            win_error = getattr(ctypes, "WinError", None)
+            if win_error is not None:
+                raise win_error(winerr)
+            err = OSError(errno.EACCES, f"CreateFileW failed with winerror {winerr}", lock_path)
+            err.winerror = winerr
+            raise err
+
+        try:
+            if get_file_type(handle) != cls._WIN32_FILE_TYPE_DISK:
+                raise PermissionError(f"Lock path must be a regular file: {lock_path}")
+            info = _ByHandleFileInformation()
+            if not get_file_info(handle, ctypes.byref(info)):
+                winerr = ctypes.get_last_error()
+                win_error = getattr(ctypes, "WinError", None)
+                if win_error is not None:
+                    raise win_error(winerr)
+                err = OSError(errno.EACCES, f"GetFileInformationByHandle failed with winerror {winerr}", lock_path)
+                err.winerror = winerr
+                raise err
+            attrs = info.dwFileAttributes
+            if attrs & cls._WIN32_FILE_ATTRIBUTE_REPARSE_POINT:
+                raise PermissionError(f"Symlinked lock file is forbidden: {lock_path}")
+            if attrs & (cls._WIN32_FILE_ATTRIBUTE_DIRECTORY | cls._WIN32_FILE_ATTRIBUTE_DEVICE):
+                raise PermissionError(f"Lock path must be a regular file: {lock_path}")
+            fd = msvcrt_mod.open_osfhandle(handle, os.O_RDWR)
+            handle = None
+            return fd
+        except BaseException:
+            if handle is not None:
+                try:
+                    close_handle(handle)
+                except OSError:
+                    pass
+            raise
+
+    def __enter__(self) -> FileLock:
+        # Perform all fallible setup/imports before acquiring _thread_lock so
+        # no exception or interrupt between acquire() and try: can strand it.
+        is_win32 = sys.platform == "win32"
+        if is_win32:
+            import msvcrt as lock_mod
+        else:
+            import fcntl as lock_mod
 
         short_cap = max(0.0, min(self._BACKOFF_CAP, self.poll_interval))
         long_cap = max(0.0, min(self._BACKOFF_LONG_CAP, self.poll_interval))
@@ -117,152 +269,156 @@ class FileLock:
             | getattr(os, "O_CLOEXEC", 0)
             | getattr(os, "O_NOFOLLOW", 0)
         )
-        is_win32 = sys.platform == "win32"
-        if is_win32:
-            import msvcrt
-        else:
-            import fcntl
+        start_time = time.monotonic()
+        deadline = start_time + self.timeout
 
-        def _sleep_backoff(now: float, remaining: float) -> None:
+        def _wait_or_timeout(cause: BaseException | None) -> None:
             nonlocal delay, rng
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                if cause is not None:
+                    raise TimeoutError(f"Could not acquire lock on {self.lock_path} within {self.timeout}s") from cause
+                raise TimeoutError(f"Could not acquire lock on {self.lock_path} within {self.timeout}s")
             if short_cap <= 0:
                 time.sleep(0)
-                return
-            if rng is None:
-                rng = random.Random(os.urandom(8))
-            time.sleep(min(delay * rng.uniform(0.5, 1.0), remaining))
-            cap = short_cap if (now - start_time) < self._BACKOFF_LONG_WAIT else long_cap
-            delay = min(cap, delay * self._BACKOFF_FACTOR)
+            else:
+                if rng is None:
+                    rng = random.Random(os.urandom(8))
+                time.sleep(min(delay * rng.uniform(0.5, 1.0), remaining))
+            after = time.monotonic()
+            if after >= deadline:
+                if cause is not None:
+                    raise TimeoutError(f"Could not acquire lock on {self.lock_path} within {self.timeout}s") from cause
+                raise TimeoutError(f"Could not acquire lock on {self.lock_path} within {self.timeout}s")
+            if short_cap > 0:
+                cap = short_cap if (after - start_time) < self._BACKOFF_LONG_WAIT else long_cap
+                delay = min(cap, delay * self._BACKOFF_FACTOR)
+
+        acquired = (
+            self._thread_lock.acquire(blocking=False)
+            if self.timeout == 0
+            else self._thread_lock.acquire(timeout=self.timeout)
+        )
+        if not acquired:
+            raise TimeoutError(f"Could not acquire thread lock on {self.lock_path} within {self.timeout}s")
 
         try:
+            if self._fd is not None or self._thread_acquired:
+                raise RuntimeError(f"FileLock cannot be re-entered on the same instance: {self.lock_path}")
+
+            if self.timeout != 0 and time.monotonic() >= deadline:
+                raise TimeoutError(f"Lock timeout expired before acquiring OS lock on {self.lock_path}")
+
             while True:
                 if fd is None:
-                    if os.path.islink(self.lock_path):
+                    if self._is_reparse_or_symlink(self.lock_path):
                         raise PermissionError(f"Symlinked lock file is forbidden: {self.lock_path}")
-                    try:
-                        fd = os.open(self.lock_path, open_flags, 0o600)
-                    except OSError as e:
-                        if e.errno == errno.ELOOP or os.path.islink(self.lock_path):
-                            raise PermissionError(f"Symlinked lock file is forbidden: {self.lock_path}") from e
-                        if not is_win32:
+                    if is_win32:
+                        try:
+                            fd = self._open_win32_nofollow(self.lock_path, lock_mod)
+                        except OSError as e:
+                            winerr = getattr(e, "winerror", None)
+                            if (
+                                (winerr in self._WIN32_TRANSIENT_ERRORS or e.errno in self._TRANSIENT_OPEN_ERRNOS)
+                                and not self._is_reparse_or_symlink(self.lock_path)
+                                and not os.path.isdir(self.lock_path)
+                            ):
+                                _wait_or_timeout(e)
+                                continue
                             raise
-                        now = time.monotonic()
-                        remaining = deadline - now
-                        if remaining <= 0:
-                            raise TimeoutError(f"Could not acquire lock on {self.lock_path} within {self.timeout}s") from e
-                        _sleep_backoff(now, remaining)
-                        continue
+                    else:
+                        try:
+                            fd = os.open(self.lock_path, open_flags, 0o600)
+                        except IsADirectoryError as e:
+                            raise PermissionError(f"Lock path must be a regular file: {self.lock_path}") from e
+                        except OSError as e:
+                            if e.errno in self._SYMLINK_ERRNOS or self._is_reparse_or_symlink(self.lock_path):
+                                raise PermissionError(f"Symlinked lock file is forbidden: {self.lock_path}") from e
+                            if e.errno == errno.EISDIR:
+                                raise PermissionError(f"Lock path must be a regular file: {self.lock_path}") from e
+                            if e.errno in self._TRANSIENT_OPEN_ERRNOS:
+                                _wait_or_timeout(e)
+                                continue
+                            raise
                     fd_stat = os.fstat(fd)
                     if not stat.S_ISREG(fd_stat.st_mode):
                         raise PermissionError(f"Lock path must be a regular file: {self.lock_path}")
 
                 try:
                     if is_win32:
-                        try:
-                            if os.fstat(fd).st_size < 1:
-                                os.write(fd, b"\x00")
-                                os.fsync(fd)
-                        except OSError:
-                            pass
                         os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        lock_mod.locking(fd, lock_mod.LK_NBLCK, 1)
                     else:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        lock_mod.flock(fd, lock_mod.LOCK_EX | lock_mod.LOCK_NB)
                     locked = True
                 except (BlockingIOError, OSError, PermissionError) as e:
                     if not is_win32:
                         if not isinstance(e, BlockingIOError) and e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                            try:
-                                os.close(fd)
-                            except OSError:
-                                pass
+                            self._close_fd(fd, unlock=False, is_win32=False)
                             fd = None
-                    elif not isinstance(e, (BlockingIOError, PermissionError)):
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
+                    elif not isinstance(e, (BlockingIOError, PermissionError)) and e.errno != getattr(
+                        errno, "EDEADLOCK", -1
+                    ):
+                        self._close_fd(fd, unlock=False, is_win32=True)
                         fd = None
-                    now = time.monotonic()
-                    remaining = deadline - now
-                    if remaining <= 0:
-                        raise TimeoutError(f"Could not acquire lock on {self.lock_path} within {self.timeout}s") from e
-                    _sleep_backoff(now, remaining)
+                    _wait_or_timeout(e)
                     continue
 
-                if not is_win32:
-                    fd_stat = os.fstat(fd)
+                fd_stat = os.fstat(fd)
+                try:
+                    path_stat = os.lstat(self.lock_path)
+                except FileNotFoundError:
+                    path_stat = None
+                if path_stat is not None and (
+                    stat.S_ISLNK(path_stat.st_mode)
+                    or bool(getattr(path_stat, "st_file_attributes", 0) & self._WIN32_FILE_ATTRIBUTE_REPARSE_POINT)
+                ):
+                    raise PermissionError(f"Symlinked lock file is forbidden: {self.lock_path}")
+                if path_stat is not None and not stat.S_ISREG(path_stat.st_mode):
+                    raise PermissionError(f"Lock path must be a regular file: {self.lock_path}")
+                if path_stat is None or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+                    stale_fd = fd
+                    fd = None
+                    locked = False
+                    self._close_fd(stale_fd, unlock=True, is_win32=is_win32)
+                    _wait_or_timeout(None)
+                    continue
+
+                if is_win32 and fd_stat.st_size < 1:
                     try:
-                        path_stat = os.lstat(self.lock_path)
-                    except FileNotFoundError:
-                        path_stat = None
-                    if path_stat is not None and stat.S_ISLNK(path_stat.st_mode):
-                        raise PermissionError(f"Symlinked lock file is forbidden: {self.lock_path}")
-                    if path_stat is None or (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-                        locked = False
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
-                        fd = None
-                        now = time.monotonic()
-                        remaining = deadline - now
-                        if remaining <= 0:
-                            raise TimeoutError(f"Could not acquire lock on {self.lock_path} within {self.timeout}s")
-                        _sleep_backoff(now, remaining)
-                        continue
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        os.write(fd, b"\x00")
+                        os.fsync(fd)
+                    except OSError:
+                        pass
 
                 self._fd = fd
+                self._thread_acquired = True
                 fd = None
                 locked = False
                 return self
         except BaseException:
-            if fd is not None:
-                if locked and not is_win32:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            self._fd = None
-            if self._thread_acquired:
+            try:
+                if fd is not None:
+                    self._close_fd(fd, unlock=locked, is_win32=is_win32)
+            finally:
                 self._thread_lock.release()
-                self._thread_acquired = False
             raise
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        fd = self._fd
+        self._fd = None
+        is_win32 = sys.platform == "win32"
         try:
-            if self._fd is not None:
-                try:
-                    if sys.platform == "win32":
-                        import msvcrt
-                        try:
-                            os.lseek(self._fd, 0, os.SEEK_SET)
-                            msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
-                        except OSError:
-                            pass
-                    else:
-                        import fcntl
-                        try:
-                            fcntl.flock(self._fd, fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-                    os.close(self._fd)
-                except OSError:
-                    pass
-                finally:
-                    self._fd = None
+            if fd is not None:
+                self._close_fd(fd, unlock=True, is_win32=is_win32)
         finally:
             if self._thread_acquired:
-                self._thread_lock.release()
-                self._thread_acquired = False
+                try:
+                    self._thread_lock.release()
+                finally:
+                    self._thread_acquired = False
 
 
 def _reject_constant(val: str) -> None:

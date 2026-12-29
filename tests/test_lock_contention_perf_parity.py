@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import errno
 import fcntl
 import gc
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -47,6 +49,16 @@ def _mp_hold_filelock(lock_path: str, ready_ev, release_ev) -> None:
     with FileLock(lock_path, timeout=5.0):
         ready_ev.set()
         release_ev.wait(timeout=10.0)
+
+
+def _mp_try_acquire_filelock_zero(lock_path: str, out_q) -> None:
+    try:
+        with FileLock(lock_path, timeout=0):
+            out_q.put("acquired")
+    except TimeoutError:
+        out_q.put("timeout")
+    except Exception as exc:
+        out_q.put(f"error:{type(exc).__name__}:{exc}")
 
 
 def _mp_hold_flock(lock_path: str, ready_ev, release_ev) -> None:
@@ -527,6 +539,303 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def _probe_other_process_zero(self, lock_path: Path) -> str:
+        out_q = self.ctx.Queue()
+        proc = self.ctx.Process(target=_mp_try_acquire_filelock_zero, args=(str(lock_path), out_q))
+        proc.start()
+        try:
+            outcome = out_q.get(timeout=5.0)
+            proc.join(timeout=5.0)
+            self.assertEqual(proc.exitcode, 0)
+            return outcome
+        finally:
+            _stop_process(proc)
+            out_q.close()
+            out_q.join_thread()
+
+    def _probe_other_thread_zero(self, lock_path: Path) -> str:
+        result: list[str] = []
+
+        def worker() -> None:
+            try:
+                with FileLock(str(lock_path), timeout=0):
+                    result.append("acquired")
+            except TimeoutError:
+                result.append("timeout")
+            except Exception as exc:
+                result.append(f"error:{type(exc).__name__}:{exc}")
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        return result[0]
+
+    def test_interrupted_unlock_still_closes_fd_and_releases_locks(self) -> None:
+        lock_path = self.root / "interrupt_unlock.lock"
+        fd_before = _open_fd_count()
+        real_flock = fcntl.flock
+
+        def interrupt_on_unlock(fd: int, op: int) -> None:
+            if op == fcntl.LOCK_UN:
+                raise KeyboardInterrupt("simulated interrupt during unlock")
+            return real_flock(fd, op)
+
+        lock = FileLock(str(lock_path), timeout=0.5)
+        held_fd: int | None = None
+        with self.assertRaises(KeyboardInterrupt):
+            with patch.object(fcntl, "flock", side_effect=interrupt_on_unlock):
+                with lock:
+                    held_fd = lock._fd
+                    self.assertIsNotNone(held_fd)
+
+        self.assertIsNone(lock._fd)
+        self.assertFalse(lock._thread_acquired)
+        assert held_fd is not None
+        with self.assertRaises(OSError) as fstat_ctx:
+            os.fstat(held_fd)
+        self.assertEqual(fstat_ctx.exception.errno, errno.EBADF)
+        self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
+        self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
+        fd_after = _open_fd_count()
+        if fd_before >= 0 and fd_after >= 0:
+            self.assertEqual(fd_after, fd_before)
+
+    def test_interrupted_post_acquire_setup_does_not_strand_thread_lock(self) -> None:
+        lock_path = self.root / "interrupt_setup.lock"
+        real_monotonic = time.monotonic
+        calls = 0
+
+        def fail_right_after_acquire() -> float:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise KeyboardInterrupt("simulated interrupt right after thread lock acquire")
+            return real_monotonic()
+
+        lock = FileLock(str(lock_path), timeout=0.5)
+        with patch.object(lp.time, "monotonic", side_effect=fail_right_after_acquire):
+            with self.assertRaises(KeyboardInterrupt):
+                with lock:
+                    pass
+
+        self.assertIsNone(lock._fd)
+        self.assertFalse(lock._thread_acquired)
+        self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
+        self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
+
+    def test_reentering_same_instance_raises_without_leaking_outer_locks(self) -> None:
+        lock_path = self.root / "reentry.lock"
+        fd_before = _open_fd_count()
+        lock = FileLock(str(lock_path), timeout=0.5)
+        outer_fd: int | None = None
+        with lock:
+            outer_fd = lock._fd
+            self.assertIsNotNone(outer_fd)
+            with self.assertRaises(RuntimeError):
+                with lock:
+                    pass
+            # Outer FD, OS lock, and thread lock bookkeeping must remain completely intact.
+            self.assertEqual(lock._fd, outer_fd)
+            self.assertTrue(lock._thread_acquired)
+            assert outer_fd is not None
+            os.fstat(outer_fd)
+            self.assertEqual(self._probe_other_process_zero(lock_path), "timeout")
+
+        self.assertIsNone(lock._fd)
+        self.assertFalse(lock._thread_acquired)
+        assert outer_fd is not None
+        with self.assertRaises(OSError) as fstat_ctx:
+            os.fstat(outer_fd)
+        self.assertEqual(fstat_ctx.exception.errno, errno.EBADF)
+        self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
+        self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
+        fd_after = _open_fd_count()
+        if fd_before >= 0 and fd_after >= 0:
+            self.assertEqual(fd_after, fd_before)
+
+    def test_filelock_does_not_acquire_after_deadline_elapses_during_sleep(self) -> None:
+        lock_path = self.root / "post_deadline.lock"
+        fd_before = _open_fd_count()
+        clock_values = iter([100.0, 100.001, 100.002, 100.5])
+        flock_calls = 0
+
+        def busy_once_then_free(fd: int, op: int) -> None:
+            nonlocal flock_calls
+            flock_calls += 1
+            if flock_calls == 1:
+                raise BlockingIOError(errno.EAGAIN, "busy")
+
+        lock = FileLock(str(lock_path), timeout=0.05)
+        with patch.object(lp.time, "monotonic", side_effect=lambda: next(clock_values)), patch.object(
+            lp.time, "sleep"
+        ) as sleep_mock, patch.object(fcntl, "flock", side_effect=busy_once_then_free):
+            with self.assertRaises(TimeoutError) as ctx:
+                with lock:
+                    pass
+
+        self.assertEqual(flock_calls, 1, "FileLock must not attempt OS lock again after deadline elapsed")
+        self.assertEqual(sleep_mock.call_count, 1)
+        self.assertIsInstance(ctx.exception.__cause__, BlockingIOError)
+        self.assertIsNone(lock._fd)
+        self.assertFalse(lock._thread_acquired)
+        self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
+        fd_after = _open_fd_count()
+        if fd_before >= 0 and fd_after >= 0:
+            self.assertEqual(fd_after, fd_before)
+
+    def test_transient_emfile_retries_and_recovers_or_times_out(self) -> None:
+        lock_path = self.root / "emfile.lock"
+        real_open = os.open
+        attempts = 0
+
+        def fail_twice_with_emfile(path, flags, mode=0o777, *args, **kwargs):
+            nonlocal attempts
+            if os.path.abspath(os.fspath(path)) == os.path.abspath(str(lock_path)):
+                attempts += 1
+                if attempts <= 2:
+                    raise OSError(errno.EMFILE, "Too many open files")
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        with patch.object(lp.os, "open", side_effect=fail_twice_with_emfile):
+            with FileLock(str(lock_path), timeout=0.5):
+                pass
+        self.assertEqual(attempts, 3)
+
+        # Persistent EMFILE times out cleanly with original OSError as __cause__.
+        def always_emfile(path, flags, mode=0o777, *args, **kwargs):
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        with patch.object(lp.os, "open", side_effect=always_emfile):
+            with self.assertRaises(TimeoutError) as ctx:
+                with FileLock(str(lock_path), timeout=0.02):
+                    pass
+        self.assertIsInstance(ctx.exception.__cause__, OSError)
+        self.assertEqual(ctx.exception.__cause__.errno, errno.EMFILE)  # type: ignore[union-attr]
+        self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
+
+    def test_directory_and_emlink_raise_permission_error_immediately(self) -> None:
+        dir_lock = self.root / "dir_as_lock"
+        dir_lock.mkdir()
+        with patch.object(lp.time, "sleep") as sleep_mock:
+            with self.assertRaises(PermissionError):
+                with FileLock(str(dir_lock), timeout=0.5):
+                    pass
+        sleep_mock.assert_not_called()
+        self.assertEqual(self._probe_other_thread_zero(self.root / "other.lock"), "acquired")
+
+        emlink_lock = self.root / "emlink.lock"
+        emlink_err = OSError(getattr(errno, "EMLINK", errno.ELOOP), "Too many links")
+        with patch.object(lp.os, "open", side_effect=emlink_err), patch.object(lp.time, "sleep") as sleep_mock:
+            with self.assertRaises(PermissionError):
+                with FileLock(str(emlink_lock), timeout=0.5):
+                    pass
+        sleep_mock.assert_not_called()
+        self.assertEqual(self._probe_other_thread_zero(emlink_lock), "acquired")
+
+    def test_windows_reparse_point_toctou_refused_without_writing_or_creating_target(self) -> None:
+        lock_path = self.root / "win_reparse.lock"
+        dangling_target = self.root / "never_created_target.txt"
+        existing_target = self.root / "untouched_target.txt"
+        existing_target.write_bytes(b"")
+
+        opened_flags: list[int] = []
+        closed_handles: list[int] = []
+        osfhandle_calls: list[int] = []
+
+        class _FakeFn:
+            def __init__(self, impl):
+                self._impl = impl
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._impl(*args)
+
+        class _FakeKernel32:
+            def __init__(self) -> None:
+                self.CreateFileW = _FakeFn(self._create_file)
+                self.GetFileType = _FakeFn(lambda h: FileLock._WIN32_FILE_TYPE_DISK)
+                self.GetFileInformationByHandle = _FakeFn(self._get_info)
+                self.CloseHandle = _FakeFn(self._close_handle)
+
+            def _create_file(self, path, access, share, sec, disp, flags, template):
+                opened_flags.append(flags)
+                # Simulate attacker replacing lock_path with a symlink after pre-check.
+                return 0x1234
+
+            def _get_info(self, handle, info_ptr):
+                info_ptr._obj.dwFileAttributes = FileLock._WIN32_FILE_ATTRIBUTE_REPARSE_POINT
+                return 1
+
+            def _close_handle(self, handle):
+                closed_handles.append(handle)
+                return 1
+
+        fake_msvcrt = types.ModuleType("msvcrt")
+        fake_msvcrt.LK_NBLCK = 2  # type: ignore[attr-defined]
+        fake_msvcrt.LK_UNLCK = 0  # type: ignore[attr-defined]
+        fake_msvcrt.open_osfhandle = lambda h, flags: (osfhandle_calls.append(h), 999)[1]  # type: ignore[attr-defined]
+        fake_msvcrt.locking = lambda fd, mode, nbytes: None  # type: ignore[attr-defined]
+
+        lock = FileLock(str(lock_path), timeout=0.5)
+        with patch.object(lp.sys, "platform", "win32"), patch.dict(sys.modules, {"msvcrt": fake_msvcrt}), patch.object(
+            ctypes, "WinDLL", return_value=_FakeKernel32(), create=True
+        ), patch.object(lp.os, "write") as write_mock, patch.object(lp.time, "sleep") as sleep_mock:
+            with self.assertRaises(PermissionError):
+                with lock:
+                    pass
+
+        self.assertEqual(len(opened_flags), 1)
+        self.assertTrue(opened_flags[0] & FileLock._WIN32_FILE_FLAG_OPEN_REPARSE_POINT)
+        self.assertEqual(closed_handles, [0x1234], "Win32 handle must be closed when reparse point is rejected")
+        self.assertEqual(osfhandle_calls, [], "Reparse-point handle must never be wrapped into an OS fd")
+        write_mock.assert_not_called()
+        sleep_mock.assert_not_called()
+        self.assertFalse(dangling_target.exists())
+        self.assertEqual(existing_target.read_bytes(), b"")
+        self.assertIsNone(lock._fd)
+        self.assertFalse(lock._thread_acquired)
+
+    def test_windows_post_lock_symlink_swap_refused_without_writing_target(self) -> None:
+        lock_path = self.root / "win_swap.lock"
+        victim = self.root / "win_victim.txt"
+        victim.write_bytes(b"")
+        lock_path.write_bytes(b"")
+
+        locking_ops: list[int] = []
+        fake_msvcrt = types.ModuleType("msvcrt")
+        fake_msvcrt.LK_NBLCK = 2  # type: ignore[attr-defined]
+        fake_msvcrt.LK_UNLCK = 0  # type: ignore[attr-defined]
+
+        def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+            locking_ops.append(mode)
+            if mode == fake_msvcrt.LK_NBLCK:
+                # Simulate attacker swapping lock_path for a symlink right as lock completes.
+                os.unlink(lock_path)
+                os.symlink(victim, lock_path)
+
+        fake_msvcrt.locking = fake_locking  # type: ignore[attr-defined]
+        fd_before = _open_fd_count()
+        lock = FileLock(str(lock_path), timeout=0.5)
+        with patch.object(lp.sys, "platform", "win32"), patch.dict(sys.modules, {"msvcrt": fake_msvcrt}), patch.object(
+            FileLock,
+            "_open_win32_nofollow",
+            side_effect=lambda p, m: os.open(p, os.O_RDWR | getattr(os, "O_CLOEXEC", 0)),
+        ), patch.object(lp.os, "write") as write_mock:
+            with self.assertRaises(PermissionError):
+                with lock:
+                    pass
+
+        write_mock.assert_not_called()
+        self.assertEqual(victim.read_bytes(), b"")
+        self.assertEqual(locking_ops, [fake_msvcrt.LK_NBLCK, fake_msvcrt.LK_UNLCK])
+        self.assertIsNone(lock._fd)
+        self.assertFalse(lock._thread_acquired)
+        fd_after = _open_fd_count()
+        if fd_before >= 0 and fd_after >= 0:
+            self.assertEqual(fd_after, fd_before)
+
 
 class TestStoreFlockParityAndSafety(unittest.TestCase):
     def setUp(self) -> None:
@@ -620,6 +929,33 @@ class TestStoreFlockParityAndSafety(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "unsupported_filesystem")
             self.assertEqual(str(ctx.exception), "Filesystem does not support required flock coordination")
             self.assertIs(ctx.exception.__cause__, err)
+        finally:
+            os.close(fd)
+
+    def test_flock_does_not_acquire_after_deadline_elapses_during_sleep(self) -> None:
+        lock_path = self.root / "flock_post_deadline.lock"
+        lock_path.write_bytes(b"")
+        fd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        try:
+            clock_values = iter([200.0, 200.002, 200.5])
+            flock_calls = 0
+
+            def busy_once_then_free(desc: int, mode: int) -> None:
+                nonlocal flock_calls
+                flock_calls += 1
+                if flock_calls == 1:
+                    raise BlockingIOError(errno.EAGAIN, "busy")
+
+            with patch("adaptive_planning.store.time.monotonic", side_effect=lambda: next(clock_values)), patch(
+                "adaptive_planning.store.time.sleep"
+            ) as sleep_mock, patch("adaptive_planning.store.fcntl.flock", side_effect=busy_once_then_free):
+                with self.assertRaises(DomainError) as ctx:
+                    _flock(fd, fcntl.LOCK_EX, seconds=0.05)
+
+            self.assertEqual(flock_calls, 1, "_flock must not attempt flock again after deadline elapsed")
+            self.assertEqual(sleep_mock.call_count, 1)
+            self.assertEqual(ctx.exception.code, "busy")
+            self.assertIsInstance(ctx.exception.__cause__, BlockingIOError)
         finally:
             os.close(fd)
 
