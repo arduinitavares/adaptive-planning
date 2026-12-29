@@ -1,0 +1,734 @@
+"""Targeted parity and invariant regression tests for resource registry, verifiers, orphans, and restore recovery."""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import uuid
+
+from adaptive_planning import admin, recovery, resources
+from adaptive_planning.config import Config
+from adaptive_planning.types import DomainError, ExecutionContextClaims, HostWork, ResourceClaim, ResourceResolution
+from tests.service_fixtures import checkpoint, context, make_service, step, workspace
+
+
+class TestRegistryAliasAndConflictParity(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.f = self.enterContext(make_service(Path(self.tmp.name)))
+        self.p = self.f.create(steps=(step("a"), step("b"), step("c")))
+
+    def test_alias_matching_case_sensitivity_unsupported_and_redirects_parity(self):
+        # Case-sensitive paths with differing case remain distinct.
+        upper = self.f.register(workspace("/synthetic/Alpha", 101, case_insensitive=False), self.p)
+        lower = self.f.register(workspace("/synthetic/alpha", 102, case_insensitive=False), self.p)
+        self.assertNotEqual(upper, lower)
+
+        # Case-insensitive incoming claim forces folded comparison against case-sensitive stored paths.
+        with self.assertRaises(DomainError) as ci_clash:
+            self.f.register(workspace("/synthetic/ALPHA", 103, case_insensitive=True), self.p)
+        self.assertEqual(ci_clash.exception.code, "resource_conflict")
+
+        # Case-insensitive stored resource forces folded comparison against case-sensitive incoming claim.
+        beta = self.f.register(workspace("/synthetic/Beta", 104, case_insensitive=True), self.p)
+        with self.assertRaises(DomainError) as cs_clash:
+            self.f.register(workspace("/synthetic/beta", 105, case_insensitive=False), self.p)
+        self.assertEqual(cs_clash.exception.code, "resource_conflict")
+        self.assertEqual(beta, self.f.register(workspace("/synthetic/bEtA", 104, case_insensitive=True), self.p))
+
+        # Reconcile SQL-NULL retired rows one at a time so no unlisted legacy row blocks reconciliation.
+        ci_surv = self.f.register(workspace("/synthetic/SurvCI", 106, case_insensitive=True), self.p)
+        cs_surv = self.f.register(workspace("/synthetic/SurvCS", 107, case_insensitive=False), self.p)
+
+        def seed_null_one(rid, path):
+            def _ins(db):
+                db.execute(
+                    "INSERT INTO resources(resource_id,host_id,kind,canonical_path,created_at) "
+                    "VALUES(?,'synthetic-host','workspace',?,'ts')",
+                    (rid, path),
+                )
+                db.execute(
+                    "INSERT INTO aliases(alias_id,host_id,canonical_path,resource_id) "
+                    "VALUES(?,'synthetic-host',?,?)",
+                    (rid, path, rid),
+                )
+            self.f.store.write(_ins)
+
+        seed_null_one("null-ci-retired", "/synthetic/LegacyCI")
+        self.f.service.execute(self.f.command(
+            "reconcile_resources",
+            {
+                "resource_ids": ("null-ci-retired", ci_surv),
+                "canonical_claim": workspace("/synthetic/SurvCI", 106, case_insensitive=True),
+                "reason": "attach null legacy to case-insensitive survivor",
+            },
+            receipt=self.p,
+        ))
+        seed_null_one("null-cs-retired", "/synthetic/LegacyCS")
+        self.f.service.execute(self.f.command(
+            "reconcile_resources",
+            {
+                "resource_ids": ("null-cs-retired", cs_surv),
+                "canonical_claim": workspace("/synthetic/SurvCS", 107, case_insensitive=False),
+                "reason": "attach null legacy to case-sensitive survivor",
+            },
+            receipt=self.p,
+        ))
+
+        # Folded lookup hits null-ci-retired via inherited case_insensitive=True policy.
+        with self.assertRaises(DomainError) as inherited_ci:
+            self.f.register(workspace("/synthetic/legacyci", 108, case_insensitive=False), self.p)
+        self.assertEqual(inherited_ci.exception.code, "resource_conflict")
+
+        # Case-sensitive lookup misses null-cs-retired when case differs, but matches exact case.
+        distinct_cs = self.f.register(workspace("/synthetic/legacycs", 109, case_insensitive=False), self.p)
+        self.assertNotEqual(distinct_cs, cs_surv)
+        self.assertEqual(
+            self.f.register(replace(workspace("/synthetic/LegacyCS", 107, case_insensitive=False), device=None, inode=None), self.p),
+            cs_surv,
+        )
+
+        # Verify direct (1st call) and indexed (2nd+ call) matches() return identical tuples on every case,
+        # including unsupported legacy rows.
+        self.f.store.write(lambda db: db.execute(
+            "INSERT INTO resources(resource_id,host_id,kind,physical_identity,canonical_path,created_at) "
+            "VALUES('opaque-legacy','synthetic-host','workspace','opaque-v0','/synthetic/Opaque','ts')"
+        ))
+
+        def check_matches_parity(db):
+            probe_claims = [
+                workspace("/synthetic/Alpha", 101, case_insensitive=False),
+                workspace("/synthetic/ALPHA", 999, case_insensitive=True),
+                replace(workspace("/synthetic/opaque", 110, case_insensitive=False), device=None, inode=None),
+                replace(workspace("/synthetic/disjoint-path-only", 110, case_insensitive=False), device=None, inode=None),
+                workspace("/synthetic/disjoint-phys", 111, case_insensitive=False),
+                replace(workspace("/synthetic/legacyci", 112, case_insensitive=False), device=None, inode=None),
+                replace(workspace("/synthetic/legacycs", 112, case_insensitive=False), device=None, inode=None),
+                ResourceClaim("synthetic-host", "external", None, None, None, False, None, "ext-probe"),
+            ]
+            # Fresh registry for direct call, shared registry for indexed call.
+            indexed_reg = resources._Registry(db)
+            # Trigger index build by running one call first, then verify every probe matches fresh direct call.
+            first_c, first_a = resources._claim(indexed_reg, probe_claims[0])
+            indexed_reg.matches(first_c, first_a)
+            for raw_claim in probe_claims:
+                direct_reg = resources._Registry(db)
+                c1, a1 = resources._claim(direct_reg, raw_claim)
+                c2, a2 = resources._claim(indexed_reg, raw_claim)
+                direct_res = direct_reg.matches(c1, a1)
+                indexed_res = indexed_reg.matches(c2, a2)
+                self.assertEqual(direct_res, indexed_res, f"Mismatch for {raw_claim}")
+            # Confirm unsupported fail-closed rules on path-only vs physical claims:
+            c_op, a_op = resources._claim(indexed_reg, probe_claims[2])
+            self.assertEqual(indexed_reg.matches(c_op, a_op), ({"opaque-legacy"}, set(), {"opaque-legacy"}))
+            c_dp, a_dp = resources._claim(indexed_reg, probe_claims[3])
+            self.assertEqual(indexed_reg.matches(c_dp, a_dp), (set(), set(), set()))
+            c_ph, a_ph = resources._claim(indexed_reg, probe_claims[4])
+            self.assertEqual(indexed_reg.matches(c_ph, a_ph), (set(), set(), {"opaque-legacy"}))
+
+        self.f.store.read(check_matches_parity)
+
+    def test_conflicting_uses_covering_index_sorting_and_shared_registry_parity(self):
+        repo = self.f.register(replace(workspace("/synthetic/repo-x", 200), kind="repository"), self.p)
+        ws1 = self.f.register(workspace("/synthetic/repo-x/w1", 201, repository_id=repo), self.p)
+        ws2 = self.f.register(workspace("/synthetic/repo-x/w2", 202, repository_id=repo), self.p)
+        nested = self.f.register(workspace("/synthetic/repo-x/w1/sub", 203), self.p)
+        ext = self.f.register(ResourceClaim("synthetic-host", "external", None, None, None, False, None, "ext-1"), self.p)
+
+        pid = self.p.current_metadata.plan_id
+        def seed_uses(db):
+            db.execute(
+                "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
+                "VALUES(?,'att-c','a','w','accepted',1,'v1','{}')",
+                (pid,),
+            )
+            rows = [
+                ("u-zzz", ws1, pid, "att-c", None, "workspace", "active", "ts"),
+                ("u-aaa", nested, pid, "att-c", None, "workspace", "unresolved", "ts"),
+                ("u-mmm", ext, pid, "att-c", None, "external", "active", "ts"),
+                ("u-rel-1", ws1, pid, "att-c", None, "workspace", "released", "ts"),
+                ("u-rel-2", ws2, pid, "att-c", None, "workspace", "released", "ts"),
+            ]
+            db.executemany("INSERT INTO resource_uses VALUES(?,?,?,?,?,?,?,?)", rows)
+
+        self.f.store.write(seed_uses)
+
+        def check(db):
+            plan = db.execute(
+                "EXPLAIN QUERY PLAN SELECT use_id, resource_id, scope FROM resource_uses "
+                "WHERE status IN ('active', 'unresolved')"
+            ).fetchall()
+            detail = " ".join(row[3] for row in plan)
+            self.assertIn("idx_resource_uses_live_use_id", detail)
+
+            reg = resources._Registry(db)
+            for ids, excl, expected in (
+                ((ws1,), False, ("u-aaa", "u-zzz")),
+                ((ws2,), False, ()),
+                ((ws2,), True, ("u-zzz",)),
+                ((ws1, ext), False, ("u-aaa", "u-mmm", "u-zzz")),
+                ((), False, ()),
+            ):
+                self.assertEqual(resources.conflicting_uses(db, ids, excl), expected)
+                self.assertEqual(resources.conflicting_uses(db, ids, excl, registry=reg), expected)
+
+        self.f.store.read(check)
+
+    def test_decode_fast_path_and_fallback_parity(self):
+        valid_cases = [
+            '{"case_insensitive":false,"device":"7","external_identity":null,"inode":"100","v":1}',
+            '{"case_insensitive":true,"device":"0","external_identity":null,"inode":"0","v":1}',
+            '{"case_insensitive":false,"device":null,"external_identity":null,"inode":null,"v":1}',
+            '{"v":1,"device":"7","inode":"100","case_insensitive":false,"external_identity":null}',
+            '{"case_insensitive":false,"device":null,"external_identity":"ext-id","inode":null,"v":1}',
+            '{"case_insensitive":false,"device":"7","external_identity":null,"inode":"100","v":1}\n',
+        ]
+        for raw in valid_cases:
+            self.assertIsNotNone(resources._decode(raw), raw)
+
+        invalid_cases = [
+            None,
+            "{broken",
+            '{"case_insensitive":false,"device":"7","external_identity":null,"inode":null,"v":1}',
+            '{"case_insensitive":false,"device":null,"external_identity":null,"inode":"100","v":1}',
+            '{"case_insensitive":false,"device":"07","external_identity":null,"inode":"100","v":1}',
+            '{"v":1,"v":1,"device":"7","inode":"100","case_insensitive":false,"external_identity":null}',
+            '{"case_insensitive":false,"device":"7","external_identity":null,"inode":"100","v":1,"extra":1}',
+        ]
+        for raw in invalid_cases:
+            self.assertIsNone(resources._decode(raw), repr(raw))
+
+
+class TestVerifierProvenanceAndSingleScan(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.f = self.enterContext(make_service(Path(self.tmp.name)))
+        self.p = self.f.create(steps=tuple(step(f"s{i}", review_required=True) for i in range(4)))
+        self.pid = self.p.current_metadata.plan_id
+        self.attempts = []
+        self.anchors = []
+        for i in range(4):
+            imp_rid = self.f.register(workspace(f"/synthetic/ver-imp-{i}", 300 + i * 2), self.p)
+            ver_rid = self.f.register(workspace(f"/synthetic/ver-rev-{i}", 301 + i * 2), self.p)
+            a = self.f.service.execute(self.f.command(
+                "assign_step", {"step_id": f"s{i}", "assignee": "worker-a", "context": context(imp_rid)}, receipt=self.p,
+            ))
+            a = self.f.start(self.p, a)
+            self.f.submit(self.p, a, checkpoint())
+            v = self.f.service.execute(self.f.command(
+                "reserve_verification",
+                {"step_id": f"s{i}", "verifier": f"reviewer-{i}", "context": context(ver_rid),
+                 "handoff_from": None, "stopped_reason": None},
+                receipt=self.p,
+            ))
+            self.attempts.append(a.committed["attempt_id"])
+            self.anchors.append(v.committed["use_id"])
+
+    def test_reservation_projections_scans_plan_events_once_across_all_verified_attempts(self):
+        def check(db):
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                projected, hidden = resources.reservation_projections(db, self.pid)
+            finally:
+                db.set_trace_callback(None)
+            self.assertEqual(hidden, 0)
+            actors = {view.use_id: view.actor for view in projected.values()}
+            for i, anchor in enumerate(self.anchors):
+                self.assertEqual(actors[anchor], f"reviewer-{i}")
+            scans = [s for s in statements if "FROM events WHERE plan_id=" in s and "ORDER BY sequence" in s]
+            self.assertEqual(len(scans), 1)
+
+        self.f.store.read(check)
+
+    def test_cross_kind_earlier_mention_and_midstream_duplicate_key_fail_closed(self):
+        # 1. Insert a cross-kind mention of anchors[2] BEFORE its genuine reserve_verification.
+        target_anchor = self.anchors[2]
+        def plant_cross_kind(db):
+            first_seq = db.execute("SELECT MIN(sequence) FROM events WHERE plan_id=?", (self.pid,)).fetchone()[0]
+            # Replace the earliest plan event (create_plan) payload with a cross-kind use_id mention.
+            db.execute(
+                "UPDATE events SET payload=? WHERE sequence=?",
+                (json.dumps({"use_id": target_anchor, "summary": "tampered"}), first_seq),
+            )
+
+        self.f.store.write(plant_cross_kind)
+        with self.assertRaises(DomainError) as err:
+            self.f.store.read(lambda db: resources.execution_uses(db, self.pid, self.attempts[2]))
+        self.assertEqual(err.exception.code, "invalid")
+
+        # In reservation_projections, attempt 0 stays decoded while tampered attempt 2 falls back conservatively.
+        projected = self.f.store.read(lambda db: resources.reservation_projections(db, self.pid)[0])
+        by_use = {v.use_id: v for v in projected.values()}
+        self.assertEqual(by_use[self.anchors[0]].actor, "reviewer-0")
+        self.assertEqual(by_use[target_anchor].actor, "")
+
+    def test_midstream_duplicate_key_event_preserves_prior_attempts_and_fails_later_attempts(self):
+        # Plant a duplicate-key JSON payload on an event strictly between anchors[0] and anchors[3].
+        def plant_dup_key(db):
+            seq0 = db.execute(
+                "SELECT sequence FROM events WHERE plan_id=? AND kind='reserve_verification' "
+                "AND json_extract(payload,'$.use_id')=?", (self.pid, self.anchors[0])
+            ).fetchone()[0]
+            seq3 = db.execute(
+                "SELECT sequence FROM events WHERE plan_id=? AND kind='reserve_verification' "
+                "AND json_extract(payload,'$.use_id')=?", (self.pid, self.anchors[3])
+            ).fetchone()[0]
+            mid_seq = db.execute(
+                "SELECT sequence FROM events WHERE plan_id=? AND sequence > ? AND sequence < ? "
+                "AND kind='start_step' LIMIT 1", (self.pid, seq0, seq3)
+            ).fetchone()[0]
+            db.execute("UPDATE events SET payload=? WHERE sequence=?", ('{"dup":1,"dup":2}', mid_seq))
+
+        self.f.store.write(plant_dup_key)
+        # Attempt 0's anchor is before the duplicate-key event -> still succeeds.
+        self.f.store.read(lambda db: resources.execution_uses(db, self.pid, self.attempts[0]))
+        # Attempt 3's anchor is after the duplicate-key event -> must fail closed.
+        with self.assertRaises(DomainError) as err:
+            self.f.store.read(lambda db: resources.execution_uses(db, self.pid, self.attempts[3]))
+        self.assertEqual(err.exception.code, "invalid")
+
+        projected = self.f.store.read(lambda db: resources.reservation_projections(db, self.pid)[0])
+        by_use = {v.use_id: v for v in projected.values()}
+        self.assertEqual(by_use[self.anchors[0]].actor, "reviewer-0")
+        self.assertEqual(by_use[self.anchors[3]].actor, "")
+
+
+class TestOrphanMultiDeclarationAndCorruption(unittest.TestCase):
+    def restored_fixture(self, directory: Path):
+        with make_service(directory) as f:
+            backup = directory / "backup.sqlite"
+            admin.backup_database(f.store, backup)
+        admin.restore_database(Config(directory), backup, preserve_current=directory / "preserved.sqlite")
+        restored = make_service(directory)
+        self.addCleanup(restored.cleanup)
+        owner = restored.create(creation_id="owner")
+        return restored, owner
+
+    def inventory(self, f, owner, works=(), resolutions=(), complete=True):
+        return f.service.execute(f.command(
+            "resolve_store_hold",
+            {
+                "backup_cutoff": f.service.read_service_info().restore_cutoff,
+                "inventory_complete": complete,
+                "absent_work_inventory": works,
+                "resource_resolutions": resolutions,
+                "reason": "synthetic inventory test",
+            },
+            receipt=owner,
+        ))
+
+    def test_multi_orphan_single_event_scan_and_chained_attachment(self):
+        with TemporaryDirectory() as td:
+            f, owner = self.restored_fixture(Path(td))
+            works = tuple(
+                HostWork(f"w-{i}", f"actor-{i}", "running", (), (workspace(f"/synthetic/orph-{i}", 500 + i),), checkpoint().evidence)
+                for i in range(5)
+            )
+            # Also create an unknown orphan and attach identity (creates prior_producer_id chain!).
+            self.inventory(f, owner, (*works, HostWork("w-attach", "actor-attach", "unknown", (), (), checkpoint().evidence)), complete=False)
+            attached = HostWork("w-attach", "actor-attach", "running", (), (workspace("/synthetic/orph-attach", 599),), checkpoint().evidence)
+            self.inventory(f, owner, (*works, attached), complete=True)
+            unrelated = f.create(steps=(step("x"),), creation_id="unrelated")
+
+            def check(db):
+                statements = []
+                db.set_trace_callback(statements.append)
+                try:
+                    with patch.object(recovery, "_load_restore_producers", wraps=recovery._load_restore_producers) as load_rest:
+                        proj, _ = resources.reservation_projections(db, unrelated.current_metadata.plan_id)
+                finally:
+                    db.set_trace_callback(None)
+                self.assertEqual(len(proj), 6)
+                self.assertEqual(load_rest.call_count, 1)
+                decl_scans = [s for s in statements if "kind='host_work_declared'" in s]
+                self.assertEqual(len(decl_scans), 1)
+
+            f.store.read(check)
+
+    def test_orphan_duplicate_corrupt_and_wrong_actor_events_fail_closed(self):
+        for corruption in ("duplicate", "dup-key-json", "wrong-actor"):
+            with self.subTest(corruption=corruption), TemporaryDirectory() as td:
+                f, owner = self.restored_fixture(Path(td))
+                works = (
+                    HostWork("w-a", "actor-a", "running", (), (workspace("/synthetic/corrupt-a", 601),), checkpoint().evidence),
+                    HostWork("w-b", "actor-b", "running", (), (workspace("/synthetic/corrupt-b", 602),), checkpoint().evidence),
+                )
+                self.inventory(f, owner, works, complete=True)
+
+                def tamper(db):
+                    if corruption == "duplicate":
+                        row = db.execute(
+                            "SELECT actor,published_at,payload FROM events WHERE kind='host_work_declared' LIMIT 1"
+                        ).fetchone()
+                        db.execute(
+                            "INSERT INTO events(kind,actor,published_at,payload) VALUES('host_work_declared',?,?,?)",
+                            row,
+                        )
+                    elif corruption == "dup-key-json":
+                        db.execute(
+                            "INSERT INTO events(kind,actor,published_at,payload) "
+                            "VALUES('host_work_declared','local-administrator','ts','{\"producer_id\":\"x\",\"producer_id\":\"x\"}')"
+                        )
+                    else:
+                        db.execute(
+                            "UPDATE events SET actor='worker-a' WHERE sequence="
+                            "(SELECT MIN(sequence) FROM events WHERE kind='host_work_declared')"
+                        )
+
+                f.store.write(tamper)
+                with self.assertRaises(DomainError) as read_err:
+                    f.service.read_plan(owner.current_metadata.plan_id)
+                self.assertEqual(read_err.exception.code, "invalid")
+                with self.assertRaises(DomainError) as hold_err:
+                    self.inventory(f, owner, (), (), complete=False)
+                self.assertEqual(hold_err.exception.code, "invalid")
+
+    def test_resolve_store_hold_invalidates_orphan_cache_on_same_call_mutations(self):
+        with TemporaryDirectory() as td:
+            f, owner = self.restored_fixture(Path(td))
+            c1 = workspace("/synthetic/multi-1", 610)
+            c2 = workspace("/synthetic/multi-2", 611)
+            work = HostWork("w-multi", "actor-m", "running", (), (c1, c2), checkpoint().evidence)
+            self.inventory(f, owner, (work,), complete=True)
+            res_view = f.service.read_plan(owner.current_metadata.plan_id).coordination.reservations[0]
+            r1, r2 = res_view.resource_ids
+            # Stop both members in two separate resolutions within ONE resolve_store_hold call.
+            self.inventory(
+                f, owner, (work,),
+                (
+                    ResourceResolution(None, "w-multi", (r1,), "stopped", "stop first member"),
+                    ResourceResolution(None, "w-multi", (r2,), "stopped", "stop second member"),
+                ),
+                complete=True,
+            )
+            self.assertEqual(f.service.read_plan(owner.current_metadata.plan_id).coordination.reservations, ())
+
+
+class TestRestoreAncestryAndStageParity(unittest.TestCase):
+    def build_depth_chain(self, directory: Path, depth: int):
+        with make_service(directory) as f:
+            p = f.create(steps=(step("a"),))
+            pid = p.current_metadata.plan_id
+            a = f.assign(p, "a")
+            aid = a.committed["attempt_id"]
+            backup = directory / "base.sqlite"
+            admin.backup_database(f.store, backup)
+        first = admin.restore_database(Config(directory), backup, preserve_current=directory / "preserved.sqlite")
+        leaf_id = first["restore_id"]
+        with make_service(directory) as f:
+            def seed_chain(db):
+                leaf_row = db.execute(
+                    "SELECT restore_id,prior_epoch,new_epoch,host_id,source_digest,source_cutoff,payload "
+                    "FROM restore_origins WHERE restore_id=?", (leaf_id,),
+                ).fetchone()
+                leaf_origin = json.loads(leaf_row[6])
+                leaf_att = json.loads(db.execute(
+                    "SELECT payload FROM restore_attempt_origins WHERE restore_id=? AND plan_id=? AND attempt_id=?",
+                    (leaf_id, pid, aid),
+                ).fetchone()[0])
+                chain = [leaf_id]
+                prev_epoch = leaf_row[2]
+                prev_gen = leaf_origin["generations"][pid][1]
+                prev_att = leaf_att
+                prev_holds = [leaf_att["hold"], *leaf_att["source"]["owned_holds"]]
+                ts_base = datetime(2026, 10, 6, 15, 0, 0, tzinfo=timezone.utc)
+                for idx in range(1, depth):
+                    rid = f"depth-{idx:03d}"
+                    new_epoch = f"epoch-depth-{idx:03d}"
+                    new_gen = f"gen-depth-{idx:03d}"
+                    lineage = list(reversed(chain))
+                    origin = {
+                        **leaf_origin,
+                        "restore_id": rid,
+                        "source_metadata": {**leaf_origin["source_metadata"], "epoch": prev_epoch},
+                        "generations": {pid: [prev_gen, new_gen]},
+                        "lineage_restore_ids": lineage,
+                        "inherited_inventory": [f"restore-inventory:{x}" for x in lineage],
+                    }
+                    enc = json.dumps(origin, sort_keys=True)
+                    ts = (ts_base + timedelta(seconds=idx)).isoformat()
+                    db.execute("INSERT INTO restore_origins VALUES(?,?,?,?,?,?,?)",
+                               (rid, prev_epoch, new_epoch, leaf_row[3], leaf_row[4], leaf_row[5], enc))
+                    ev = dict(restore_id=rid, epoch=new_epoch, backup_cutoff=leaf_row[5],
+                              origin_digest=hashlib.sha256(enc.encode()).hexdigest())
+                    db.execute("INSERT INTO events(kind,actor,published_at,payload) VALUES('database_restored','local-administrator',?,?)",
+                               (ts, json.dumps(ev, sort_keys=True)))
+                    hold_id = uuid.uuid4().hex
+                    source_id = f"restore:{rid}:{pid}:{aid}"
+                    hold_reason = json.dumps(dict(kind="stale", step_id="a", source_id=source_id,
+                                                  reason="Restored ownership requires reconciliation."), sort_keys=True)
+                    db.execute("INSERT INTO holds VALUES(?,?,?,1,?)", (hold_id, pid, hold_reason, ts))
+                    rec = dict(
+                        format=1,
+                        source=dict(
+                            attempt_row=list(prev_att["restored_row"]),
+                            capabilities=leaf_att["source"]["capabilities"],
+                            uses=leaf_att["source"]["uses"],
+                            owned_holds=list(prev_holds),
+                        ),
+                        kind="native",
+                        prior_restore_id=chain[-1],
+                        restored_row=list(prev_att["restored_row"]),
+                        hold=[hold_id, hold_reason],
+                    )
+                    trans = dict(
+                        restore_id=rid, attempt_id=aid, step_id="a", from_state="stale",
+                        from_version=prev_att["restored_row"][5], to_state="stale",
+                        to_version=prev_att["restored_row"][5], hold_id=hold_id, source_id=source_id,
+                        record_digest=hashlib.sha256(json.dumps(rec, sort_keys=True).encode()).hexdigest(),
+                    )
+                    ev_id = db.execute(
+                        "INSERT INTO events(plan_id,kind,actor,published_at,payload) VALUES(?,'restore_attempt','local-administrator',?,?)",
+                        (pid, ts, json.dumps(trans, sort_keys=True)),
+                    ).lastrowid
+                    rec["transition"] = dict(trans, event_id=ev_id)
+                    db.execute("INSERT INTO restore_attempt_origins VALUES(?,?,?,?)",
+                               (rid, pid, aid, json.dumps(rec, sort_keys=True)))
+                    chain.append(rid)
+                    prev_epoch = new_epoch
+                    prev_gen = new_gen
+                    prev_att = rec
+                    prev_holds = [[hold_id, hold_reason], *prev_holds]
+                db.execute("UPDATE installation SET epoch=? WHERE id=1", (prev_epoch,))
+                db.execute("UPDATE plans SET generation=? WHERE plan_id=?", (prev_gen, pid))
+                return chain
+
+            chain = f.store.write(seed_chain)
+        return pid, aid, chain
+
+    def test_depth_30_restored_proof_validates_origins_once_and_catches_midchain_tamper(self):
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            pid, aid, chain = self.build_depth_chain(directory, depth=30)
+            with make_service(directory) as f:
+                with patch.object(recovery, "_load_restore_producers", wraps=recovery._load_restore_producers) as load_prod:
+                    proof = f.store.read(lambda db: recovery.restored_proof(db, pid, aid))
+                self.assertEqual(proof[4], "native")
+                self.assertEqual(load_prod.call_count, 1)
+
+                # Tamper mid-chain ancestor origin at depth 15 -> must fail closed.
+                mid_rid = chain[15]
+                f.store.write(lambda db: db.execute(
+                    "UPDATE restore_origins SET source_digest=? WHERE restore_id=?", ("0" * 64, mid_rid),
+                ))
+                with self.assertRaises(DomainError) as err:
+                    f.store.read(lambda db: recovery.restored_proof(db, pid, aid))
+                self.assertEqual(err.exception.code, "invalid")
+
+    def test_resolve_attempt_reuses_restored_proof_once_without_redundant_reproofs(self):
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            shutil.copyfile(Path(__file__).parent / "fixtures/service_v1.sqlite", directory / "planning.sqlite")
+            admin.migrate_installation(Config(directory), directory / "backups")
+            with make_service(directory) as f:
+                admin.backup_database(f.store, directory / "src.sqlite")
+            admin.restore_database(Config(directory), directory / "src.sqlite", preserve_current=directory / "pres.sqlite")
+            provenance = json.loads((Path(__file__).parent / "fixtures/service_v1_provenance.json").read_text())
+            with make_service(directory) as f:
+                # 1. Restored imported attempt with unknown context: attach-context proves once.
+                pid_unknown = provenance["named_ids"]["imported_plans"][1]
+                state = f.service.read_plan(pid_unknown)
+                takeover = f.service.execute(replace(
+                    f.command("takeover", {"expected_ownership_version": state.metadata.ownership_version, "reason": "takeover"}),
+                    plan_id=pid_unknown, generation=state.metadata.generation,
+                    expected_revision=state.metadata.revision, ownership_version=state.metadata.ownership_version,
+                ))
+                att = state.coordination.attempts[0]
+                attach_cmd = replace(
+                    f.command(
+                        "resolve_attempt",
+                        {
+                            "resolution": "attach-context",
+                            "reason": "attach context once",
+                            "next_step_state": "pending",
+                            "stopped_resource_ids": (),
+                            "replacement_assignee": None,
+                            "replacement_context": None,
+                            "attached_context": ExecutionContextClaims(
+                                "non-repository", None, workspace("/synthetic/proof-reuse-imp", 701), False, (), True, None
+                            ),
+                        },
+                        receipt=takeover,
+                    ),
+                    attempt_id=att.attempt_id, attempt_version=att.version, definition_version=att.definition_version,
+                )
+                with patch.object(recovery, "_restored_proof_inner", wraps=recovery._restored_proof_inner) as rp_mock:
+                    f.service.execute(attach_cmd)
+                self.assertEqual(rp_mock.call_count, 1)
+
+                # 2. Release that same restored imported attempt: proves once (not 3-4x).
+                att2 = f.service.read_plan(pid_unknown).coordination.attempts[0]
+                release_cmd = replace(
+                    f.command(
+                        "resolve_attempt",
+                        {
+                            "resolution": "release",
+                            "reason": "release once",
+                            "next_step_state": "pending",
+                            "stopped_resource_ids": (),
+                            "replacement_assignee": None,
+                            "replacement_context": None,
+                            "attached_context": None,
+                        },
+                        receipt=takeover,
+                    ),
+                    attempt_id=att2.attempt_id, attempt_version=att2.version, definition_version=att2.definition_version,
+                )
+                with patch.object(recovery, "_restored_proof_inner", wraps=recovery._restored_proof_inner) as rp_mock:
+                    f.service.execute(release_cmd)
+                self.assertEqual(rp_mock.call_count, 1)
+                self.assertFalse(any(h.kind in ("stale", "identity") for h in f.service.read_plan(pid_unknown).coordination.holds))
+
+    def test_restore_stage_parity_across_mixed_native_verifier_swept_imported_and_chained_attempts(self):
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            shutil.copyfile(Path(__file__).parent / "fixtures/service_v1.sqlite", directory / "planning.sqlite")
+            admin.migrate_installation(Config(directory), directory / "backups")
+            provenance = json.loads((Path(__file__).parent / "fixtures/service_v1_provenance.json").read_text())
+            with make_service(directory) as f:
+                # Attach context to the unknown-context imported plan so store_hold clears and we can
+                # also create live native attempts alongside both stale imported obligations.
+                imp_unknown_pid = provenance["named_ids"]["imported_plans"][1]
+                imp_state = f.service.read_plan(imp_unknown_pid)
+                imp_owner = f.service.execute(replace(
+                    f.command("takeover", {"expected_ownership_version": imp_state.metadata.ownership_version, "reason": "attach"}),
+                    plan_id=imp_unknown_pid, generation=imp_state.metadata.generation,
+                    expected_revision=imp_state.metadata.revision, ownership_version=imp_state.metadata.ownership_version,
+                ))
+                imp_att = imp_state.coordination.attempts[0]
+                f.service.execute(replace(
+                    f.command(
+                        "resolve_attempt",
+                        {
+                            "resolution": "attach-context",
+                            "reason": "attach imported context",
+                            "next_step_state": "pending",
+                            "stopped_resource_ids": (),
+                            "replacement_assignee": None,
+                            "replacement_context": None,
+                            "attached_context": ExecutionContextClaims(
+                                "non-repository", None, workspace("/synthetic/mix-imp-attached", 799), False, (), True, None
+                            ),
+                        },
+                        receipt=imp_owner,
+                    ),
+                    attempt_id=imp_att.attempt_id, attempt_version=imp_att.version,
+                    definition_version=imp_att.definition_version,
+                ))
+                # Add a plan with assigned, active, submitted+verifier, and swept-stale native attempts.
+                p = f.create(steps=(step("s0"), step("s1"), step("s2", review_required=True), step("s3")), creation_id="mixed")
+                pid = p.current_metadata.plan_id
+                r0 = f.register(workspace("/synthetic/mix-0", 800), p)
+                r1 = f.register(workspace("/synthetic/mix-1", 801), p)
+                r2 = f.register(workspace("/synthetic/mix-2", 802), p)
+                r2v = f.register(workspace("/synthetic/mix-2v", 803), p)
+                r3 = f.register(workspace("/synthetic/mix-3", 804), p)
+                a0 = f.service.execute(f.command("assign_step", {"step_id": "s0", "assignee": "worker-a", "context": context(r0)}, receipt=p))
+                a1 = f.start(p, f.service.execute(f.command("assign_step", {"step_id": "s1", "assignee": "worker-a", "context": context(r1)}, receipt=p)))
+                a2 = f.start(p, f.service.execute(f.command("assign_step", {"step_id": "s2", "assignee": "worker-a", "context": context(r2)}, receipt=p)))
+                f.submit(p, a2, checkpoint())
+                f.service.execute(f.command(
+                    "reserve_verification",
+                    {"step_id": "s2", "verifier": "reviewer", "context": context(r2v), "handoff_from": None, "stopped_reason": None},
+                    receipt=p,
+                ))
+                a3 = f.service.execute(f.command("assign_step", {"step_id": "s3", "assignee": "worker-a", "context": context(r3)}, receipt=p))
+                # Sweep s3 stale (advance clock, sweep all, then confirm s0/s1/s2 so s3 remains swept-stale).
+                f.clock.advance(901)
+                f.service.execute(f.command("sweep_stale", {}, receipt=p))
+                for att in (a0, a1, a2):
+                    f.service.execute(f.command(
+                        "resolve_attempt",
+                        {
+                            "resolution": "confirm-owner", "reason": "confirm active", "next_step_state": "pending",
+                            "stopped_resource_ids": (), "replacement_assignee": None,
+                            "replacement_context": None, "attached_context": None,
+                        },
+                        receipt=p, attempt=att,
+                    ))
+                first_bkp = directory / "first.sqlite"
+                admin.backup_database(f.store, first_bkp)
+
+            # First restore (processes native assigned/active/submitted+verifier/swept-stale + imported known/unknown).
+            admin.restore_database(Config(directory), first_bkp, preserve_current=directory / "pres1.sqlite")
+            with make_service(directory) as f:
+                second_bkp = directory / "second.sqlite"
+                admin.backup_database(f.store, second_bkp)
+            # Second restore (processes all of them again as chained restored attempts!).
+            admin.restore_database(Config(directory), second_bkp, preserve_current=directory / "pres2.sqlite")
+
+            with make_service(directory) as f:
+                # Every single live attempt across both native and imported plans must pass restored_proof!
+                live = f.store.read(lambda db: db.execute(
+                    "SELECT plan_id, attempt_id, state FROM attempts WHERE state IN ('assigned','active','submitted','stale')"
+                ).fetchall())
+                self.assertGreaterEqual(len(live), 6)
+                for l_pid, l_aid, l_state in live:
+                    self.assertEqual(l_state, "stale")
+                    f.store.read(lambda db, p=l_pid, a=l_aid: recovery.restored_proof(db, p, a))
+                # All capabilities revoked and no active resource_uses remain.
+                self.assertEqual(f.store.read(lambda db: db.execute("SELECT COUNT(*) FROM capabilities WHERE revoked=0").fetchone()[0]), 0)
+                self.assertEqual(f.store.read(lambda db: db.execute("SELECT COUNT(*) FROM resource_uses WHERE status='active'").fetchone()[0]), 0)
+                # Imported plans retained their exact imported kind.
+                imp_pid = provenance["named_ids"]["imported_plans"][0]
+                imp_aid = f.service.read_plan(imp_pid).coordination.attempts[0].attempt_id
+                self.assertEqual(f.store.read(lambda db: recovery.restored_proof(db, imp_pid, imp_aid)[4]), "imported")
+
+    def test_restore_stage_fails_closed_on_corrupt_assign_event_and_detached_prior_restore_id(self):
+        # 1. Corrupt assign_step event on a plan fails closed in _restore_stage (even with cached constructors).
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            with make_service(directory) as f:
+                p = f.create(steps=(step("a"), step("b")))
+                f.assign(p, "a")
+                f.assign(p, "b")
+                source = directory / "bad-assign.sqlite"
+                admin.backup_database(f.store, source)
+            with closing(sqlite3.connect(source)) as db, db:
+                db.execute("UPDATE events SET payload='{broken' WHERE kind='assign_step'")
+            with self.assertRaises(DomainError):
+                admin.restore_database(Config(directory), source, preserve_current=directory / "pres.sqlite")
+
+        # 2. Detached prior_restore_id pointing to an absent restore_id fails closed in restored_proof.
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            pid, aid, chain = self.build_depth_chain(directory, depth=3)
+            with make_service(directory) as f:
+                head_rid = chain[-1]
+                def corrupt_prior(db):
+                    raw = db.execute(
+                        "SELECT payload FROM restore_attempt_origins WHERE restore_id=? AND plan_id=? AND attempt_id=?",
+                        (head_rid, pid, aid),
+                    ).fetchone()[0]
+                    rec = json.loads(raw)
+                    rec["prior_restore_id"] = "nonexistent-restore-id"
+                    unsigned = {k: v for k, v in rec.items() if k != "transition"}
+                    rec["transition"]["record_digest"] = hashlib.sha256(
+                        json.dumps(unsigned, sort_keys=True).encode()
+                    ).hexdigest()
+                    ev_payload = {k: v for k, v in rec["transition"].items() if k != "event_id"}
+                    db.execute("UPDATE events SET payload=? WHERE sequence=?",
+                               (json.dumps(ev_payload, sort_keys=True), rec["transition"]["event_id"]))
+                    db.execute(
+                        "UPDATE restore_attempt_origins SET payload=? WHERE restore_id=? AND plan_id=? AND attempt_id=?",
+                        (json.dumps(rec, sort_keys=True), head_rid, pid, aid),
+                    )
+                f.store.write(corrupt_prior)
+                with self.assertRaises(DomainError) as err:
+                    f.store.read(lambda db: recovery.restored_proof(db, pid, aid))
+                self.assertEqual(err.exception.code, "invalid")
+
+
+if __name__ == "__main__":
+    unittest.main()

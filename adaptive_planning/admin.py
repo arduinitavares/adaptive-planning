@@ -437,14 +437,23 @@ def migrate_database(store, backup_directory: Path) -> None:
     migrate_installation(Config(directory),backup_directory)
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
 def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, source_binding: dict) -> str:
-    from adaptive_planning import recovery,attempts,plans
+    from adaptive_planning import recovery, attempts, plans, resources
     restore_id=uuid.uuid4().hex
     new_epoch='epoch-'+uuid.uuid4().hex
     now=datetime.now(timezone.utc).isoformat()
     with closing(sqlite3.connect(stage)) as db,db:
         generations={pid:[generation,'generation-'+uuid.uuid4().hex] for pid,generation in db.execute('SELECT plan_id,generation FROM plans')}
-        previous=recovery.current_restore_origin(db,source_metadata['epoch'],source_metadata['host_id'])
+        validated_origins: dict[str, tuple[dict, str, str]] = {}
+        producers_cache: list = []
+        previous=recovery.current_restore_origin(
+            db, source_metadata['epoch'], source_metadata['host_id'],
+            validated=validated_origins, producers_cache=producers_cache,
+        )
         inherited=[]
         lineage=[]
         if previous is not None:
@@ -460,55 +469,174 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
             db.execute('INSERT INTO store_hold_reasons VALUES(?,?,?,?,0,?)',('inherited-flag:'+restore_id,source_metadata['epoch'],'restore-source',json.dumps(dict(restore_id=restore_id,source_epoch=source_metadata['epoch'],source_digest=source_digest,prior_flag=True),sort_keys=True),now))
         db.execute('INSERT INTO restore_origins VALUES(?,?,?,?,?,?,?)',
                    (restore_id,source_metadata['epoch'],new_epoch,source_metadata['host_id'],source_digest,source_metadata['restore_cutoff'],json.dumps(origin,sort_keys=True)))
-        for complete in db.execute("SELECT * FROM attempts WHERE state IN ('assigned','active','submitted','stale')").fetchall():
-            pid,aid,sid,actor,state,version,definition,started,stopped,raw=complete
-            data=json.loads(raw)
-            row=attempts._attempt_row(db,pid,aid)
-            plan=plans._load_plan(db,pid)
-            if recovery.has_restored_origin(db,pid,aid):
-                _,_,prior_record,prior_holds,kind=recovery.restored_proof(db,pid,aid)
-                prior_restore_id=prior_record['transition']['restore_id']
-            else:
-                prior_restore_id=None
-                prior_holds=[]
-                try:
-                    recovery._native_origin(db,plan,row,data)
-                    kind='native'
-                    if state=='stale':
-                        marker=data.get('stale_source')
-                        recovery.linked_sweep(db,pid,row,data,marker)
-                        expected=dict(kind='stale',step_id=sid,source_id=marker['source_id'],reason='Recorded inactivity requires an explicit ownership decision')
-                        held=db.execute('SELECT reason,active FROM holds WHERE hold_id=? AND plan_id=?',(marker['hold_id'],pid)).fetchone()
-                        if held is None or held[1]!=1 or json.loads(held[0])!=expected:
-                            raise DomainError('invalid','Native sweep has no exact source-owned hold')
-                        prior_holds=[[marker['hold_id'],held[0]]]
-                except DomainError:
-                    recovery._imported_proof(db,pid,aid)
-                    kind='imported'
-            record=dict(format=1,source=dict(attempt_row=list(complete),
-                        capabilities=db.execute('SELECT * FROM capabilities WHERE plan_id=? AND json_valid(payload) AND json_extract(payload,\'$.attempt_id\')=?',(pid,aid)).fetchall(),
-                        uses=db.execute('SELECT rowid,* FROM resource_uses WHERE plan_id=? AND attempt_id=? ORDER BY rowid',(pid,aid)).fetchall(),
-                        owned_holds=prior_holds if kind=='native' else []),kind=kind,prior_restore_id=prior_restore_id)
-            if state!='stale':
-                data.update(prior_state=state,recovery_required=True)
-                version+=1
-            if kind=='imported':
-                hold=data['import_source']['stale_hold_id']
-                reason=db.execute('SELECT reason FROM holds WHERE hold_id=?',(hold,)).fetchone()[0]
-                source_id=json.loads(reason)['source_id']
-            else:
-                hold=uuid.uuid4().hex
-                source_id=f'restore:{restore_id}:{pid}:{aid}'
-                reason=json.dumps(dict(kind='stale',step_id=sid,source_id=source_id,reason='Restored ownership requires reconciliation.'),sort_keys=True)
-                db.execute('INSERT INTO holds VALUES(?,?,?,1,?)',(hold,pid,reason,now))
-            db.execute("UPDATE attempts SET state='stale',version=?,payload=? WHERE plan_id=? AND attempt_id=?",(version,json.dumps(data,sort_keys=True),pid,aid))
-            transition=dict(restore_id=restore_id,attempt_id=aid,step_id=sid,from_state=state,from_version=complete[5],to_state='stale',to_version=version,hold_id=hold,source_id=source_id)
-            record['restored_row']=list(db.execute('SELECT * FROM attempts WHERE plan_id=? AND attempt_id=?',(pid,aid)).fetchone())
-            record['hold']=[hold,reason]
-            transition['record_digest']=hashlib.sha256(json.dumps(record,sort_keys=True).encode()).hexdigest()
-            event=db.execute("INSERT INTO events(plan_id,kind,actor,published_at,payload) VALUES(?,'restore_attempt','local-administrator',?,?)",(pid,now,json.dumps(transition,sort_keys=True))).lastrowid
-            record['transition']=dict(transition,event_id=event)
-            db.execute('INSERT INTO restore_attempt_origins VALUES(?,?,?,?)',(restore_id,pid,aid,json.dumps(record,sort_keys=True)))
+        live_attempts = db.execute("SELECT * FROM attempts WHERE state IN ('assigned','active','submitted','stale')").fetchall()
+        if live_attempts:
+            source_epoch = source_metadata['epoch']
+            # Share one lazy _Registry, cached plans, pre-indexed capabilities/uses/assign events
+            # across all live attempts (none of those tables change until after this loop).
+            registry_box: list[resources._Registry] = []
+            def get_registry():
+                if not registry_box:
+                    registry_box.append(resources._Registry(db))
+                return registry_box[0]
+
+            plan_cache: dict[str, tuple[object, dict[str, object]]] = {}
+            def get_plan_and_steps(pid: str):
+                entry = plan_cache.get(pid)
+                if entry is None:
+                    pl = plans._load_plan(db, pid)
+                    entry = (pl, {node.step_id: node for node in pl.steps})
+                    plan_cache[pid] = entry
+                return entry
+
+            restored_set = {
+                (r_pid, r_aid) for r_pid, r_aid in db.execute(
+                    "SELECT a.plan_id, a.attempt_id FROM restore_attempt_origins a "
+                    "JOIN restore_origins r USING(restore_id) WHERE r.new_epoch=?",
+                    (source_epoch,),
+                )
+            }
+
+            caps_by_plan_attempt: dict[tuple[str, str], list[tuple]] = {}
+            cap_by_id: dict[str, tuple] = {}
+            for cap in db.execute("SELECT * FROM capabilities"):
+                cap_by_id[cap[0]] = cap
+                if cap[2] is not None:
+                    try:
+                        cap_data = json.loads(cap[7], parse_constant=_reject_json_constant)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(cap_data, dict):
+                        cap_aid = cap_data.get("attempt_id")
+                        if isinstance(cap_aid, str):
+                            caps_by_plan_attempt.setdefault((cap[2], cap_aid), []).append(cap)
+
+            uses_by_plan_attempt: dict[tuple[str, str], list[tuple]] = {}
+            owned_by_plan_attempt: dict[tuple[str, str], dict[str, tuple]] = {}
+            for urow in db.execute("SELECT rowid,* FROM resource_uses WHERE plan_id IS NOT NULL ORDER BY rowid"):
+                key = (urow[3], urow[4])
+                uses_by_plan_attempt.setdefault(key, []).append(urow)
+                owned_by_plan_attempt.setdefault(key, {})[urow[1]] = urow[1:] + (urow[0],)
+
+            assign_events_by_plan: dict[str, tuple[dict[str, list[dict]] | None, DomainError | None]] = {}
+            def get_assign_constructors(pid: str) -> dict[str, list[dict]]:
+                entry = assign_events_by_plan.get(pid)
+                if entry is None:
+                    by_aid: dict[str, list[dict]] = {}
+                    try:
+                        for (ev_raw,) in db.execute("SELECT payload FROM events WHERE plan_id=? AND kind='assign_step'", (pid,)):
+                            ev = attempts._object(ev_raw, "native assignment constructor")
+                            ev_aid = ev.get("attempt_id")
+                            if isinstance(ev_aid, str):
+                                by_aid.setdefault(ev_aid, []).append(ev)
+                    except DomainError as err:
+                        assign_events_by_plan[pid] = (None, err)
+                        raise
+                    assign_events_by_plan[pid] = (by_aid, None)
+                    return by_aid
+                by_aid, err = entry
+                if err is not None:
+                    raise err
+                return by_aid
+
+            origin_link_cache: dict[str, dict] = {}
+            scanners: dict[str, resources._PlanUseEventScanner] = {}
+            def get_scanner(pid: str) -> resources._PlanUseEventScanner:
+                sc = scanners.get(pid)
+                if sc is None:
+                    sc = resources._PlanUseEventScanner(db, pid)
+                    scanners[pid] = sc
+                return sc
+
+            try:
+                for complete in live_attempts:
+                    pid,aid,sid,actor,state,version,definition,started,stopped,raw=complete
+                    data=json.loads(raw)
+                    row=complete[1:8]+(complete[9],)
+                    plan,steps_by_id=get_plan_and_steps(pid)
+                    owned=owned_by_plan_attempt.get((pid,aid),{})
+                    attempt_caps=caps_by_plan_attempt.get((pid,aid),[])
+                    scanner=get_scanner(pid)
+                    if (pid,aid) in restored_set:
+                        _,_,prior_record,prior_holds,kind=recovery.restored_proof(
+                            db, pid, aid,
+                            validated_origins=validated_origins,
+                            producers_cache=producers_cache,
+                            cap_cache=cap_by_id,
+                            get_registry=get_registry,
+                            scanner=scanner,
+                            owned=owned,
+                            plan=plan,
+                            origin_link_cache=origin_link_cache,
+                            caps_count=len(attempt_caps),
+                            complete_row=complete,
+                        )
+                        prior_restore_id=prior_record['transition']['restore_id']
+                    else:
+                        prior_restore_id=None
+                        prior_holds=[]
+                        try:
+                            recovery._native_origin(
+                                db, plan, row, data,
+                                epoch=source_epoch,
+                                steps_by_id=steps_by_id,
+                                caps_for_attempt=attempt_caps,
+                                get_assign_constructors=lambda pid=pid: get_assign_constructors(pid),
+                                get_registry=get_registry,
+                                scanner=scanner,
+                                owned=owned,
+                            )
+                            kind='native'
+                            if state=='stale':
+                                marker=data.get('stale_source')
+                                recovery.linked_sweep(db,pid,row,data,marker)
+                                expected=dict(kind='stale',step_id=sid,source_id=marker['source_id'],reason='Recorded inactivity requires an explicit ownership decision')
+                                held=db.execute('SELECT reason,active FROM holds WHERE hold_id=? AND plan_id=?',(marker['hold_id'],pid)).fetchone()
+                                if held is None or held[1]!=1 or json.loads(held[0])!=expected:
+                                    raise DomainError('invalid','Native sweep has no exact source-owned hold')
+                                prior_holds=[[marker['hold_id'],held[0]]]
+                        except DomainError:
+                            imp_origin = origin_link_cache.get(pid)
+                            if imp_origin is None:
+                                imp_origin = recovery.origin_link(db, pid)
+                                origin_link_cache[pid] = imp_origin
+                            recovery._imported_proof(
+                                db, pid, aid,
+                                plan=plan,
+                                origin=imp_origin,
+                                caps_count=len(attempt_caps),
+                                get_registry=get_registry,
+                                owned=owned,
+                                attempt_row=row,
+                            )
+                            kind='imported'
+                    record=dict(format=1,source=dict(attempt_row=list(complete),
+                                capabilities=list(attempt_caps),
+                                uses=list(uses_by_plan_attempt.get((pid,aid),[])),
+                                owned_holds=prior_holds if kind=='native' else []),kind=kind,prior_restore_id=prior_restore_id)
+                    if state!='stale':
+                        data.update(prior_state=state,recovery_required=True)
+                        version+=1
+                    if kind=='imported':
+                        hold=data['import_source']['stale_hold_id']
+                        reason=db.execute('SELECT reason FROM holds WHERE hold_id=?',(hold,)).fetchone()[0]
+                        source_id=json.loads(reason)['source_id']
+                    else:
+                        hold=uuid.uuid4().hex
+                        source_id=f'restore:{restore_id}:{pid}:{aid}'
+                        reason=json.dumps(dict(kind='stale',step_id=sid,source_id=source_id,reason='Restored ownership requires reconciliation.'),sort_keys=True)
+                        db.execute('INSERT INTO holds VALUES(?,?,?,1,?)',(hold,pid,reason,now))
+                    db.execute("UPDATE attempts SET state='stale',version=?,payload=? WHERE plan_id=? AND attempt_id=?",(version,json.dumps(data,sort_keys=True),pid,aid))
+                    transition=dict(restore_id=restore_id,attempt_id=aid,step_id=sid,from_state=state,from_version=complete[5],to_state='stale',to_version=version,hold_id=hold,source_id=source_id)
+                    record['restored_row']=list(db.execute('SELECT * FROM attempts WHERE plan_id=? AND attempt_id=?',(pid,aid)).fetchone())
+                    record['hold']=[hold,reason]
+                    transition['record_digest']=hashlib.sha256(json.dumps(record,sort_keys=True).encode()).hexdigest()
+                    event=db.execute("INSERT INTO events(plan_id,kind,actor,published_at,payload) VALUES(?,'restore_attempt','local-administrator',?,?)",(pid,now,json.dumps(transition,sort_keys=True))).lastrowid
+                    record['transition']=dict(transition,event_id=event)
+                    db.execute('INSERT INTO restore_attempt_origins VALUES(?,?,?,?)',(restore_id,pid,aid,json.dumps(record,sort_keys=True)))
+            finally:
+                for sc in scanners.values():
+                    sc.close()
         for pid,(_,generation) in generations.items():
             db.execute('UPDATE plans SET generation=? WHERE plan_id=?',(generation,pid))
         db.execute('UPDATE capabilities SET revoked=1')
@@ -727,7 +855,7 @@ def export_database(store, destination: Path) -> None:
         stage.unlink(missing_ok=True)
 
 
-def _declare_inventory_work(db,work,restore_id,epoch,ts):
+def _declare_inventory_work(db,work,restore_id,epoch,ts,*,orphan_ctx=None):
     from adaptive_planning import resources,plans
     ids=[resources.resolve_resource_id(db,rid) for rid in work.resource_ids]
     claimed=[]
@@ -737,17 +865,19 @@ def _declare_inventory_work(db,work,restore_id,epoch,ts):
             raise DomainError('invalid','Inventory claims collapse to an ambiguous duplicate canonical identity')
         claimed.append(rid)
         ids.append(rid)
+    if claimed and orphan_ctx is not None:
+        orphan_ctx.invalidate_work(work.work_id, resources_changed=True)
     ids=list(dict.fromkeys(ids))
     registry=resources._Registry(db)
     known=bool(ids) and all(any((attestation:=registry.attestations[member.resource_id]) is not None and (attestation.physical is not None or attestation.external_identity is not None) for member in registry.members(rid)) for rid in ids)
     existing=db.execute('SELECT 1 FROM absent_host_work WHERE absent_work_id=?',(work.work_id,)).fetchone()
     if existing:
-        cohort=resources.orphan_cohort(db,work.work_id)
+        cohort=resources.orphan_cohort(db,work.work_id,_ctx=orphan_ctx)
         if cohort['actor']!=work.actor or cohort['record']['producer']!='inventory':
             raise DomainError('invalid','Repeated work contradicts its original actor or producer')
         if work.state in ('running','unknown') and any(row[6]=='released' for row in cohort['rows']):
             raise DomainError('invalid','Released members cannot be observed as running or unknown under the same work; declare a new work identity')
-        historical={resources.resolve_resource_id(db,row[1]) for row in cohort['rows']}
+        historical={registry.resolve(row[1]) for row in cohort['rows']}
         if not historical<=set(ids):
             raise DomainError('held','Repeated work cannot omit its original physical identities')
         identity=cohort['identity_reason_id']
@@ -761,7 +891,7 @@ def _declare_inventory_work(db,work,restore_id,epoch,ts):
         for rid in ids:
             if rid in historical:
                 continue
-            kind=db.execute('SELECT kind FROM resources WHERE resource_id=?',(rid,)).fetchone()[0]
+            kind=registry.rows[rid].kind
             uid=uuid.uuid4().hex
             db.execute('INSERT INTO absent_host_work_members VALUES(?,?,?)',(work.work_id,rid,kind))
             db.execute("INSERT INTO resource_uses(use_id,resource_id,absent_work_id,scope,status,created_at) VALUES(?,?,?,?,'unresolved',?)",(uid,rid,work.work_id,kind,ts))
@@ -777,17 +907,21 @@ def _declare_inventory_work(db,work,restore_id,epoch,ts):
         raw=json.dumps(record,sort_keys=True)
         db.execute('INSERT INTO host_work_declarations VALUES(?,?,?,?,?,?,?)',(producer,work.work_id,'inventory',work.actor,work.state,raw,ts))
         db.execute('UPDATE absent_host_work SET producer_id=?,anchor_use_id=coalesce(anchor_use_id,?) WHERE absent_work_id=?',(producer,members[0]['use_id'],work.work_id))
-        plans._insert_event(db,None,None,'host_work_declared','local-administrator',ts,dict(producer_id=producer,absent_work_id=work.work_id,actor=work.actor,record_digest=hashlib.sha256(raw.encode()).hexdigest()))
+        event=dict(producer_id=producer,absent_work_id=work.work_id,actor=work.actor,record_digest=hashlib.sha256(raw.encode()).hexdigest())
+        plans._insert_event(db,None,None,'host_work_declared','local-administrator',ts,event)
+        if orphan_ctx is not None:
+            orphan_ctx.record_declared_event('local-administrator', event)
+            orphan_ctx.invalidate_work(work.work_id)
         return True
     producer=uuid.uuid4().hex
     members=[]
-    host=db.execute('SELECT host_id FROM installation').fetchone()[0]
+    host=registry.host
     primary=ids[0] if ids else None
-    scope=db.execute('SELECT kind FROM resources WHERE resource_id=?',(primary,)).fetchone()[0] if ids else 'workspace'
+    scope=registry.rows[primary].kind if ids else 'workspace'
     db.execute('INSERT INTO absent_host_work(absent_work_id,host_id,resource_id,scope,declared_identity,status,created_at,producer_id) VALUES(?,?,?,?,?,?,?,?)',
                (work.work_id,host,primary,scope,work.actor,'unresolved',ts,producer))
     for rid in ids:
-        kind=db.execute('SELECT kind FROM resources WHERE resource_id=?',(rid,)).fetchone()[0]
+        kind=registry.rows[rid].kind
         uid=uuid.uuid4().hex
         db.execute('INSERT INTO absent_host_work_members VALUES(?,?,?)',(work.work_id,rid,kind))
         db.execute("INSERT INTO resource_uses(use_id,resource_id,absent_work_id,scope,status,created_at) VALUES(?,?,?,?,'unresolved',?)",(uid,rid,work.work_id,kind,ts))
@@ -803,6 +937,9 @@ def _declare_inventory_work(db,work,restore_id,epoch,ts):
     db.execute('INSERT INTO host_work_declarations VALUES(?,?,?,?,?,?,?)',(producer,work.work_id,'inventory',work.actor,work.state,raw,ts))
     event=dict(producer_id=producer,absent_work_id=work.work_id,actor=work.actor,record_digest=hashlib.sha256(raw.encode()).hexdigest())
     plans._insert_event(db,None,None,'host_work_declared','local-administrator',ts,event)
+    if orphan_ctx is not None:
+        orphan_ctx.record_declared_event('local-administrator', event)
+        orphan_ctx.invalidate_work(work.work_id)
     return known
 
 
@@ -818,7 +955,9 @@ def resolve_store_hold(db,command):
     if len(origins)!=1 or payload['backup_cutoff']!=cutoff:
         raise DomainError('invalid','Inventory does not identify the active restore cutoff')
     restore_id=origins[0][0]
-    origin=recovery.restore_origin(db,restore_id)
+    validated_origins={}
+    recovery._validate_restore_origin_chain(db,restore_id,validated_origins)
+    origin=validated_origins[restore_id][0]
     allowed={restore_id,*origin['lineage_restore_ids']}
     previous=plans.project_plan(db,plan.plan_id)
     ts=plans._timestamp(plan.updated_at)
@@ -828,23 +967,38 @@ def resolve_store_hold(db,command):
     for work in payload['absent_work_inventory']:
         if work.state=='stopped' and not any(resolution.absent_work_id==work.work_id and resolution.use_id is None and resolution.resolution=='stopped' for resolution in payload['resource_resolutions']):
             raise DomainError('invalid','Stopped work declaration needs an explicit exact whole-work stop resolution')
+    all_work_ids=[work_id for work_id, in db.execute('SELECT absent_work_id FROM absent_host_work')]
+    preload_ids=list(all_work_ids)
+    for resolution in payload['resource_resolutions']:
+        if resolution.absent_work_id is not None:
+            preload_ids.append(resolution.absent_work_id)
+    orphan_ctx=resources._OrphanContext(db,validated_origins=validated_origins)
+    orphan_ctx.preload(preload_ids)
+    cohorts={}
+    def get_cohort(wid):
+        hit=cohorts.get(wid)
+        if hit is None:
+            hit=resources.orphan_cohort(db,wid,_ctx=orphan_ctx)
+            cohorts[wid]=hit
+        return hit
     covered=set(declared)
     for resolution in payload['resource_resolutions']:
-        canonical=[resources.resolve_resource_id(db,rid) for rid in resolution.resource_ids]
+        canonical=[orphan_ctx.resolve_rid(rid) for rid in resolution.resource_ids]
         if len(set(canonical))!=len(canonical):
             raise DomainError('invalid','Inventory resource selectors must be distinct canonical identities')
         if resolution.absent_work_id is not None and resolution.use_id is None and resolution.resolution in ('stopped','unresolved'):
             if resolution.absent_work_id in declared:
                 continue
-            cohort=resources.orphan_cohort(db,resolution.absent_work_id)
+            cohort=get_cohort(resolution.absent_work_id)
             if not canonical or set(canonical)==set(cohort['resource_ids']):
                 covered.add(resolution.absent_work_id)
+    unresolved_reasons={rid for rid, in db.execute('SELECT reason_id FROM store_hold_reasons WHERE resolved=0')}
     required=set()
-    for work_id, in db.execute('SELECT absent_work_id FROM absent_host_work'):
-        cohort=resources.orphan_cohort(db,work_id)
+    for work_id in all_work_ids:
+        cohort=get_cohort(work_id)
         record=cohort['record']
         identity=record.get('identity_reason_id')
-        unidentified=identity is not None and db.execute('SELECT resolved FROM store_hold_reasons WHERE reason_id=?',(identity,)).fetchone()[0]==0
+        unidentified=identity is not None and identity in unresolved_reasons
         if record['producer']=='inventory' and record['restore_id'] in allowed and (cohort['remaining'] or unidentified):
             required.add(work_id)
     if payload['inventory_complete'] and not required<=covered:
@@ -853,18 +1007,20 @@ def resolve_store_hold(db,command):
     for work in payload['absent_work_inventory']:
         checkpoints._text(work.work_id,'Host work identity')
         checkpoints._text(work.actor,'Host work actor')
-        known=_declare_inventory_work(db,work,restore_id,epoch,ts) and known
+        known=_declare_inventory_work(db,work,restore_id,epoch,ts,orphan_ctx=orphan_ctx) and known
+        cohorts.pop(work.work_id,None)
         if work.state=='stopped':
-            cohort=resources.orphan_cohort(db,work.work_id)
+            cohort=resources.orphan_cohort(db,work.work_id,_ctx=orphan_ctx)
+            cohorts[work.work_id]=cohort
             if not any(resolution.absent_work_id==work.work_id and resolution.use_id is None and resolution.resolution=='stopped' and
-                       (not resolution.resource_ids or {resources.resolve_resource_id(db,rid) for rid in resolution.resource_ids}==set(cohort['resource_ids']))
+                       (not resolution.resource_ids or {orphan_ctx.resolve_rid(rid) for rid in resolution.resource_ids}==set(cohort['resource_ids']))
                        for resolution in payload['resource_resolutions']):
                 raise DomainError('invalid','Stopped work must resolve its complete exact cohort')
     for resolution in payload['resource_resolutions']:
         checkpoints._text(resolution.reason,'Inventory resolution reason')
         if resolution.absent_work_id is not None and resolution.use_id is None and resolution.resolution=='unresolved':
-            cohort=resources.orphan_cohort(db,resolution.absent_work_id)
-            selected={resources.resolve_resource_id(db,rid) for rid in resolution.resource_ids}
+            cohort=get_cohort(resolution.absent_work_id)
+            selected={orphan_ctx.resolve_rid(rid) for rid in resolution.resource_ids}
             if selected and not selected<=set(cohort['resource_ids']):
                 raise DomainError('invalid','Inventory observation selected an unrelated resource')
             identity=cohort['identity_reason_id']
@@ -873,22 +1029,26 @@ def resolve_store_hold(db,command):
             continue
         if resolution.use_id is not None and resolution.absent_work_id is None and resolution.resolution in ('stopped','unresolved'):
             reviews.release_resource_use(db,recovery._internal_command(db,command,'release_resource_use',dict(use_id=resolution.use_id,resource_ids=resolution.resource_ids,stopped=resolution.resolution=='stopped',reason=resolution.reason)))
+            orphan_ctx.invalidate_work()
+            cohorts.clear()
             plan=plans._load_plan(db,plan.plan_id)
             previous=plans.project_plan(db,plan.plan_id)
             continue
         if resolution.absent_work_id is None or resolution.use_id is not None or resolution.resolution!='stopped':
             raise DomainError('unsupported','This inventory resolution is not an explicit orphan stop')
-        cohort=resources.orphan_cohort(db,resolution.absent_work_id)
+        cohort=get_cohort(resolution.absent_work_id)
         identity=cohort['identity_reason_id']
         if identity is not None and db.execute('SELECT resolved FROM store_hold_reasons WHERE reason_id=?',(identity,)).fetchone()[0]!=1:
             raise DomainError('held','Unidentified work cannot be discharged by a stopped assertion')
         selected=resolution.resource_ids or cohort['resource_ids']
-        chosen={resources.resolve_resource_id(db,rid) for rid in selected}
+        chosen={orphan_ctx.resolve_rid(rid) for rid in selected}
         if not chosen<=set(cohort['resource_ids']):
             raise DomainError('invalid','Inventory stop selected an unrelated resource')
         for row in cohort['remaining']:
-            if resources.resolve_resource_id(db,row[1]) in chosen:
+            if orphan_ctx.resolve_rid(row[1]) in chosen:
                 db.execute("UPDATE resource_uses SET status='released' WHERE use_id=?",(row[0],))
+        orphan_ctx.invalidate_work(resolution.absent_work_id)
+        cohorts.pop(resolution.absent_work_id,None)
         plans._insert_event(db,None,None,'orphan_inventory_stopped',command.actor,ts,dict(absent_work_id=resolution.absent_work_id,resource_ids=sorted(chosen),reason=resolution.reason))
     if not payload['inventory_complete']:
         expected=json.dumps(dict(restore_id=restore_id,backup_cutoff=cutoff),sort_keys=True)

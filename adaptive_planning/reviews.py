@@ -344,14 +344,15 @@ def reserve_verification(connection: sqlite3.Connection, command: Command) -> Mu
     checkpoints._text(verifier, "Verifier label")
     if verifier == target.row[2]:
         raise DomainError("invalid", "Verifier and implementer must have distinct recorded labels")
-    execution = resources.canonical_context(connection, execution)
-    selected = resources.resolve_context(connection, execution)
+    registry = resources._Registry(connection)
+    execution = resources.canonical_context(connection, execution, registry=registry)
+    selected = resources.resolve_context(connection, execution, registry=registry)
     if not selected:
         raise DomainError("invalid", "Writable verification needs a registered resource set")
-    namespace, owned = resources.execution_uses(connection, plan.plan_id, target.row[0])
+    namespace, owned = resources.execution_uses(connection, plan.plan_id, target.row[0], registry=registry)
     originals = [item["use_id"] for item in namespace["implementation"]["members"]]
     source, reason = command.payload["handoff_from"], command.payload["stopped_reason"]
-    conflicts = set(resources.conflicting_uses(connection, selected, execution.repository_exclusive))
+    conflicts = set(resources.conflicting_uses(connection, selected, execution.repository_exclusive, registry=registry))
     source_ids = []
     if source is None:
         if reason is not None:
@@ -375,7 +376,7 @@ def reserve_verification(connection: sqlite3.Connection, command: Command) -> Mu
     revision, ts = plan.revision + 1, plans._timestamp(plan.updated_at)
     members = []
     for rid in selected:
-        scope = connection.execute("SELECT kind FROM resources WHERE resource_id=?", (rid,)).fetchone()[0]
+        scope = registry.rows[rid].kind
         use_id = str(uuid.uuid4())
         connection.execute("INSERT INTO resource_uses(use_id,resource_id,plan_id,attempt_id,scope,status,created_at) VALUES(?,?,?,?,?,'active',?)",
                            (use_id, rid, plan.plan_id, target.row[0], scope, ts))
@@ -405,16 +406,18 @@ def reserve_verification(connection: sqlite3.Connection, command: Command) -> Mu
     return MutationReceipt({"use_id": anchor, "attempt_id": target.row[0], "resource_ids": list(selected)}, view.metadata, view.metadata, False, None)
 
 
-def _implementation_release_ids(connection, namespace, owned, canonical_ids):
+def _implementation_release_ids(connection, namespace, owned, canonical_ids, *, registry=None):
     """Validate stopped original rows without publishing or stopping another actor."""
+    if registry is None:
+        registry = resources._Registry(connection)
     selected = [item["use_id"] for item in namespace["implementation"]["members"]
-                if resources.resolve_resource_id(connection, owned[item["use_id"]][1]) in canonical_ids]
-    if {resources.resolve_resource_id(connection, owned[uid][1]) for uid in selected} != canonical_ids:
+                if registry.resolve(owned[item["use_id"]][1]) in canonical_ids]
+    if {registry.resolve(owned[uid][1]) for uid in selected} != canonical_ids:
         raise DomainError("invalid", "Stopped resources must belong to the exact original implementation cohort")
     for uid in selected:
         row = owned[uid]
-        identity = resources.resolve_resource_id(connection, row[1])
-        conflicts = set(resources.conflicting_uses(connection, (identity,), row[5] == "repository"))
+        identity = registry.resolve(row[1])
+        conflicts = set(resources.conflicting_uses(connection, (identity,), row[5] == "repository", registry=registry))
         if any(uid in group["source_use_ids"] and any(item["use_id"] in conflicts for item in group["members"])
                for group in namespace["groups"].values()):
             raise DomainError("resource_conflict", "Linked verifier obligations must be stopped and released before the parent guard")
