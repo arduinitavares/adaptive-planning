@@ -654,10 +654,17 @@ class TestProjection(PlanServiceTestCase):
     def test_list_plans_filters_terminal_status(self):
         done = self.f.create(creation_id="done", steps=(step("only"),)).current_metadata.plan_id
         set_step_state(self.f.store, done, "only", "complete", ("verified",))
-        self.assertEqual({v.plan_id for v in self.f.service.list_plans()}, {self.plan_id})
+        with mock.patch.object(plans, "_snapshot", wraps=plans._snapshot) as snapshots:
+            self.assertEqual({v.plan_id for v in self.f.service.list_plans()}, {self.plan_id})
+            self.assertEqual([call.args[1].plan_id for call in snapshots.call_args_list], [self.plan_id])
         self.assertEqual({v.plan_id for v in self.f.service.list_plans(include_terminal=True)},
                          {self.plan_id, done})
         self.assertEqual(self.f.service.read_plan(done).status, "complete")
+
+        self.f.store.write(lambda db: db.execute("DELETE FROM events WHERE plan_id=?", (done,)))
+        with self.assertRaises(DomainError) as ctx:
+            self.f.service.list_plans()
+        self.assertEqual(ctx.exception.code, "history_incomplete")
 
     def test_reads_are_copies_and_mutate_no_authority(self):
         before = dump(self.f.store)
