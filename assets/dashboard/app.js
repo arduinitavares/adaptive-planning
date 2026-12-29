@@ -416,6 +416,10 @@
     const roadmapCompletedList = document.getElementById('roadmap-completed-list');
     const dependencyMap = document.getElementById('dependency-map');
     const dependencyMapToggle = document.getElementById('dependency-map-toggle');
+    const mapViews = document.getElementById('map-views');
+    const fullView = document.getElementById('map-full');
+    const executableView = document.getElementById('map-executable');
+    const provisionalKey = document.getElementById('map-provisional-key');
 
     const graphEmpty = document.getElementById('graph-empty');
     const graphViewport = document.getElementById('graph-viewport');
@@ -435,6 +439,8 @@
     let acceptedPlan = null; // latest accepted snapshot for SSE ordering
     let lastRawText = null;
     let selectedStepId = null;
+    let route = null; // Display only. The published plan and worker readiness stay concrete.
+    let executableOnly = serviceMode && globalThis.history?.state?.executableOnly === true;
     let nodeElementsMap = new Map(); // stepId -> { nodeEl, idEl, nextBadge, badgeEl, titleEl, ... }
     let edgeElementsMap = new Map(); // edgeKey -> { el, fromId, toId, d, state }
     let incidentEdgesMap = new Map(); // stepId -> Array<edgeEntry>
@@ -482,6 +488,7 @@
       blocked: { label: 'Blocked', iconType: 'blocked', class: 'blocked' },
       pending: { label: 'Pending', iconType: 'pending', class: 'pending' },
       planning: { label: 'Planning', iconType: 'planning', class: 'planning' },
+      provisional: { label: 'Provisional', iconType: 'planning', class: 'provisional' },
       stopped: { label: 'Stopped', iconType: 'stopped', class: 'stopped' },
       retired: { label: 'Retired', iconType: 'retired', class: 'retired' }
     };
@@ -696,6 +703,25 @@
       }
     }
 
+    // A long branch needs one track from its source to its last join. Reuse
+    // that track after the join, so width depends only on concurrent branches.
+    function assignTracks(layers, branches) {
+      const release = [];
+      const free = [];
+      let count = 0;
+      for (const [layer, steps] of layers.entries()) {
+        for (const track of release[layer] || []) free.push(track);
+        for (const step of steps) {
+          const branch = branches.get(step.id);
+          if (!branch || branch.last <= layer + 1) continue;
+          branch.track = free.pop() ?? ++count;
+          if (!release[branch.last]) release[branch.last] = [];
+          release[branch.last].push(branch.track);
+        }
+      }
+      return count;
+    }
+
     function computeDagLayout(steps, availableWidth) {
       const stepsById = new Map();
       for (let i = 0; i < steps.length; i++) {
@@ -738,6 +764,7 @@
       }
 
       const layers = [];
+      const branches = new Map();
       for (let i = 0; i < steps.length; i++) {
         const s = steps[i];
         const l = layerMemo.get(s.id) || 0;
@@ -745,12 +772,25 @@
           layers.push([]);
         }
         layers[l].push(s);
+        // An edge can skip a layer only when another input sets the join's depth.
+        if (!s.dependsOn || s.dependsOn.length < 2) continue;
+        for (const id of s.dependsOn) {
+          if (!branches.has(id)) branches.set(id, { targets: [], last: l });
+          const branch = branches.get(id);
+          branch.targets.push(s.id);
+          branch.last = Math.max(branch.last, l);
+        }
       }
 
       const containerEl = availableWidth == null ? document.getElementById('graph-container') : null;
       const available = availableWidth != null ? availableWidth : (containerEl ? containerEl.clientWidth : 800);
-      const padding = 24;
-      const gap = 36;
+      const padding = available < 400 ? 10 : 24;
+      // Give each 2px stroke a 4px lane, including at the turns. Reserve the
+      // 12px arrowhead and keep any overflow inside the scrollable graph.
+      const pitch = 4;
+      const gutter = (assignTracks(layers, branches) + 1) * pitch;
+      const extra = Math.max(0, gutter - padding);
+      const gap = Math.max(36, 2 * gutter + 12);
       const horizontal = layers.length * 200 + (layers.length - 1) * gap + padding * 2 <= available;
       let maxSiblings = 1;
       for (let i = 0; i < layers.length; i++) {
@@ -758,22 +798,43 @@
       }
       const nodeWidth = horizontal
         ? Math.min(248, (available - padding * 2 - gap * (Math.max(1, layers.length) - 1)) / Math.max(1, layers.length))
-        : Math.max(138, Math.min(240, (available - padding * 2 - 16 * (maxSiblings - 1)) / maxSiblings));
+        : Math.max(124, Math.min(240, (available - padding * 2 - extra - 16 * (maxSiblings - 1)) / maxSiblings));
       const nodeHeight = 128;
       const positions = new Map();
-      const totalWidth = horizontal ? available : Math.max(available, maxSiblings * (nodeWidth + 16) - 16 + padding * 2);
+      const totalWidth = horizontal ? available : Math.max(available, maxSiblings * (nodeWidth + 16) - 16 + padding * 2 + extra);
       const totalHeight = horizontal
-        ? maxSiblings * (nodeHeight + 24) - 24 + padding * 2
+        ? maxSiblings * (nodeHeight + 24) - 24 + padding * 2 + extra
         : layers.length * (nodeHeight + gap) - gap + padding * 2;
 
+      const left = (totalWidth - layers.length * nodeWidth - (layers.length - 1) * gap) / 2;
+      let margin = horizontal ? totalHeight : totalWidth;
       for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
         const layerSteps = layers[layerIdx];
-        const span = layerSteps.length * (horizontal ? nodeHeight + 24 : nodeWidth + 16) - (horizontal ? 24 : 16);
+        const width = !horizontal && layerSteps.length === 1 ? Math.min(240, totalWidth - padding * 2 - extra) : nodeWidth;
+        const span = layerSteps.length * (horizontal ? nodeHeight + 24 : width + 16) - (horizontal ? 24 : 16);
         for (let stepIdx = 0; stepIdx < layerSteps.length; stepIdx++) {
           const step = layerSteps[stepIdx];
-          const x = horizontal ? padding + layerIdx * (nodeWidth + gap) : (totalWidth - span) / 2 + stepIdx * (nodeWidth + 16);
-          const y = horizontal ? (totalHeight - span) / 2 + stepIdx * (nodeHeight + 24) : padding + layerIdx * (nodeHeight + gap);
-          positions.set(step.id, { x, y, width: nodeWidth, height: nodeHeight, layer: layerIdx });
+          const x = horizontal ? left + layerIdx * (width + gap) : (totalWidth + extra - span) / 2 + stepIdx * (width + 16);
+          const y = horizontal ? (totalHeight + extra - span) / 2 + stepIdx * (nodeHeight + 24) : padding + layerIdx * (nodeHeight + gap);
+          if (stepIdx === 0) margin = Math.min(margin, horizontal ? y : x);
+          // Spread the endpoints of forks and joins in the order of their opposite nodes.
+          const port = (stepIdx + 1) / (layerSteps.length + 1);
+          positions.set(step.id, { x, y, width, height: nodeHeight, layer: layerIdx, port });
+        }
+      }
+      // Walk sources in layout order once. The first inputs to each join arrive
+      // from the margin, followed by direct connections in sibling order.
+      for (const [id, pos] of positions) {
+        const branch = branches.get(id);
+        if (!branch) continue;
+        if (branch.track) {
+          const offset = branch.track * pitch;
+          pos.bypass = { track: margin - gutter + offset, leave: offset, enter: 12 + offset };
+        }
+        for (const targetId of branch.targets) {
+          const target = positions.get(targetId);
+          if (!target.inputs) target.inputs = new Map();
+          if (!target.inputs.has(pos)) target.inputs.set(pos, target.inputs.size + 1);
         }
       }
       return { positions, totalWidth, totalHeight, horizontal, nodeWidth, availableWidth: available };
@@ -796,10 +857,22 @@
     }
 
     function computeEdgePathData(sourcePos, targetPos, horizontal) {
-      const x1 = horizontal ? sourcePos.x + sourcePos.width : sourcePos.x + sourcePos.width / 2;
-      const y1 = horizontal ? sourcePos.y + sourcePos.height / 2 : sourcePos.y + sourcePos.height;
-      const x2 = horizontal ? targetPos.x : targetPos.x + targetPos.width / 2;
-      const y2 = horizontal ? targetPos.y + targetPos.height / 2 : targetPos.y;
+      const long = targetPos.layer > sourcePos.layer + 1;
+      // Keep the first quarter of the source free for its route to the margin.
+      const direct = sourcePos.bypass ? 0.25 + 0.75 * targetPos.port : targetPos.port;
+      const start = long ? 0.15 : direct;
+      const inputs = targetPos.inputs;
+      const end = inputs ? inputs.get(sourcePos) / (inputs.size + 1) : 0.5;
+      const x1 = horizontal ? sourcePos.x + sourcePos.width : sourcePos.x + sourcePos.width * start;
+      const y1 = horizontal ? sourcePos.y + sourcePos.height * start : sourcePos.y + sourcePos.height;
+      const x2 = horizontal ? targetPos.x : targetPos.x + targetPos.width * end;
+      const y2 = horizontal ? targetPos.y + targetPos.height * end : targetPos.y;
+      if (long) {
+        const {track, leave, enter} = sourcePos.bypass;
+        return horizontal
+          ? `M ${x1} ${y1} h ${leave} V ${track} H ${x2 - enter} V ${y2} L ${x2} ${y2}`
+          : `M ${x1} ${y1} v ${leave} H ${track} V ${y2 - enter} H ${x2} L ${x2} ${y2}`;
+      }
       const bend = Math.max(18, (horizontal ? x2 - x1 : y2 - y1) / 2);
       return horizontal
         ? `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
@@ -807,6 +880,7 @@
     }
 
     function computeEdgeState(sourceStatus, targetStatus) {
+      if (targetStatus === 'provisional') return 'provisional';
       if (targetStatus === 'in-progress') return 'active';
       if (sourceStatus === 'complete') return 'complete';
       return 'default';
@@ -815,17 +889,9 @@
     function applyEdgeState(entry, nextState) {
       if (entry.state === nextState) return;
       const el = entry.el;
-      if (entry.state === 'active') el.classList.remove('edge-path--active');
-      else if (entry.state === 'complete') el.classList.remove('edge-path--complete');
-      if (nextState === 'active') {
-        el.classList.add('edge-path--active');
-        el.setAttribute('marker-end', 'url(#arrow-active)');
-      } else if (nextState === 'complete') {
-        el.classList.add('edge-path--complete');
-        el.setAttribute('marker-end', 'url(#arrow-complete)');
-      } else {
-        el.setAttribute('marker-end', 'url(#arrow-default)');
-      }
+      if (entry.state && entry.state !== 'default') el.classList.remove('edge-path--' + entry.state);
+      if (nextState !== 'default') el.classList.add('edge-path--' + nextState);
+      el.setAttribute('marker-end', 'url(#arrow-' + nextState + ')');
       entry.state = nextState;
     }
 
@@ -965,7 +1031,7 @@
       }
     }
 
-    function renderNodes(steps, positions, plan, topologyChanged) {
+    function renderNodes(steps, positions, topologyChanged) {
       if (topologyChanged) {
         const currentStepIds = new Set();
         for (let i = 0; i < steps.length; i++) currentStepIds.add(steps[i].id);
@@ -977,8 +1043,6 @@
           }
         }
       }
-
-      const nextStepId = !serviceMode ? plan.nextStepId : null;
 
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i];
@@ -994,6 +1058,7 @@
           nodeEl.setAttribute('role', 'button');
           nodeEl.setAttribute('tabindex', '0');
           nodeEl.setAttribute('aria-pressed', 'false');
+          nodeEl.setAttribute('aria-controls', 'details-container');
 
           const headerEl = document.createElement('div');
           headerEl.className = 'node-header';
@@ -1007,9 +1072,9 @@
           idWrap.appendChild(idEl);
 
           const nextBadge = document.createElement('span');
-          nextBadge.className = 'node-next-badge';
+          nextBadge.className = serviceMode ? 'node-current-badge' : 'node-next-badge';
           nextBadge.hidden = true;
-          setText(nextBadge, 'Next');
+          setText(nextBadge, serviceMode ? 'Current' : 'Next');
           idWrap.appendChild(nextBadge);
 
           headerEl.appendChild(idWrap);
@@ -1025,11 +1090,15 @@
           nodeEl.appendChild(titleEl);
 
           const stepId = step.id;
-          nodeEl.addEventListener('click', () => selectStep(stepId));
+          const activate = () => {
+            selectStep(stepId);
+            if (nodeEl.dataset.status === 'provisional') document.getElementById('details-title')?.focus();
+          };
+          nodeEl.addEventListener('click', activate);
           nodeEl.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              selectStep(stepId);
+              activate();
             }
           });
 
@@ -1054,7 +1123,7 @@
           nodeElementsMap.set(stepId, rec);
         }
 
-        const isNext = nextStepId === step.id && step.status !== 'complete' && step.status !== 'retired';
+        const isNext = route.currentId === step.id && step.status !== 'complete' && step.status !== 'retired';
         const isSelected = step.id === selectedStepId;
         const posChanged = isNew || rec.lastX !== pos.x || rec.lastY !== pos.y;
         const sizeChanged = isNew || rec.lastWidth !== pos.width || rec.lastHeight !== pos.height;
@@ -1113,6 +1182,7 @@
 
         if (nextChanged) {
           rec.nextBadge.hidden = !isNext;
+          rec.nodeEl.setAttribute('aria-current', isNext ? 'step' : 'false');
           rec.lastIsNext = isNext;
         }
 
@@ -1202,8 +1272,8 @@
       return containerEl ? containerEl.clientWidth : 800;
     }
 
-    function renderGraph(plan, availableWidth) {
-      const allSteps = plan.steps || [];
+    function renderGraph(availableWidth) {
+      const allSteps = executableOnly ? currentPlan.steps : route.steps;
       // Retired steps are excluded from map DAG layout
       const activeSteps = [];
       const retiredSteps = [];
@@ -1212,11 +1282,18 @@
         else activeSteps.push(allSteps[i]);
       }
 
-      if (activeSteps.length === 0 && retiredSteps.length === 0) {
+      if (serviceMode && mapViews) {
+        setText(document.getElementById('map-full-count'), route.steps.length - retiredSteps.length);
+        setText(document.getElementById('map-executable-count'), currentPlan.steps.length - retiredSteps.length);
+        provisionalKey.hidden = executableOnly || route.steps.length === currentPlan.steps.length;
+      }
+
+      if (activeSteps.length === 0) {
         graphEmpty.hidden = false;
+        setText(graphEmpty, executableOnly ? 'No executable steps in this view.' : 'No active steps in this plan.');
         graphViewport.hidden = true;
         clearGraphNodesAndEdges();
-        renderRetired([]);
+        renderRetired(retiredSteps);
         return;
       }
 
@@ -1262,8 +1339,32 @@
       }
 
       renderEdges(activeSteps, cachedLayout.positions, cachedLayout.horizontal, topologyChanged, geometryChanged);
-      renderNodes(activeSteps, cachedLayout.positions, plan, topologyChanged);
+      renderNodes(activeSteps, cachedLayout.positions, topologyChanged);
       renderRetired(retiredSteps);
+    }
+
+    function showMap(selection, width) {
+      const steps = executableOnly ? currentPlan.steps : route.steps;
+      selectedStepId = steps.some(step => step.id === selection) ? selection : route.defaultId;
+      renderGraph(width);
+      renderDetails();
+    }
+
+    if (serviceMode && fullView && executableView) {
+      fullView.checked = !executableOnly;
+      executableView.checked = executableOnly;
+      const switchView = () => {
+        executableOnly = executableView.checked;
+        // Keep only the filter on this page's history entry, including across reloads.
+        try {
+          history.replaceState({...history.state, executableOnly}, '');
+        } catch {
+          // A browser may restrict history updates. The live view still works.
+        }
+        if (currentPlan) showMap(selectedStepId);
+      };
+      fullView.addEventListener('change', switchView);
+      executableView.addEventListener('change', switchView);
     }
 
     function selectStep(stepId) {
@@ -1304,23 +1405,33 @@
       renderDetails();
     }
 
-    function createDepTagEntry(depId, depStatus) {
-      const depConf = STATUS_CONFIG[depStatus] || STATUS_CONFIG.pending;
+    function prerequisiteTitle(id, title) {
+      return title && title.length <= 72 ? title : id;
+    }
+
+    function updateDepTag(entry, step) {
+      const status = step?.status || 'pending';
+      const label = entry.named ? prerequisiteTitle(entry.id, step?.title) : entry.id;
+      if (entry.status === status && entry.label === label) return;
+      const conf = STATUS_CONFIG[status] || STATUS_CONFIG.pending;
+      const name = label === entry.id ? label : `${label} [${entry.id}]`;
+      entry.btn.setAttribute('aria-label', `Jump to prerequisite step ${name} (${conf.label})`);
+      setText(entry.labelEl, label);
+      entry.badgeEl.className = `dep-status-badge badge badge--${conf.class}`;
+      renderStatusBadge(entry.badgeEl, status);
+      entry.status = status;
+      entry.label = label;
+    }
+
+    function createDepTagEntry(depId, step, named) {
       const depTag = document.createElement('button');
       depTag.type = 'button';
       depTag.className = 'dep-tag';
-      depTag.setAttribute('aria-label', `Jump to prerequisite step ${depId} (${depConf.label})`);
-
-      const depStatusBadge = document.createElement('span');
-      depStatusBadge.className = `dep-status-badge badge badge--${depConf.class}`;
-      renderStatusBadge(depStatusBadge, depStatus);
-
-      const depIdSpan = document.createElement('span');
-      depIdSpan.className = 'dep-tag-id';
-      setText(depIdSpan, depId);
-
-      depTag.appendChild(depStatusBadge);
-      depTag.appendChild(depIdSpan);
+      const badgeEl = depTag.appendChild(document.createElement('span'));
+      const labelEl = depTag.appendChild(document.createElement('span'));
+      labelEl.className = named ? 'dep-tag-title' : 'dep-tag-id';
+      const entry = {id: depId, named, btn: depTag, badgeEl, labelEl};
+      updateDepTag(entry, step);
 
       depTag.addEventListener('click', () => {
         selectStep(depId);
@@ -1328,10 +1439,10 @@
         if (targetRec && typeof targetRec.nodeEl.focus === 'function') targetRec.nodeEl.focus();
       });
 
-      return { id: depId, status: depStatus, btn: depTag, badgeEl: depStatusBadge };
+      return entry;
     }
 
-    function populateDetailPrereqs(depSec, deps, stepsById) {
+    function populateDetailPrereqs(depSec, deps, stepsById, named) {
       const depItems = [];
       let depList = null;
       let noDepsEl = null;
@@ -1343,7 +1454,7 @@
         for (let i = 0; i < deps.length; i++) {
           const depId = deps[i];
           const depStep = stepsById.get(depId);
-          const entry = createDepTagEntry(depId, depStep ? depStep.status : 'pending');
+          const entry = createDepTagEntry(depId, depStep, named);
           depItems.push(entry);
           depList.appendChild(entry.btn);
         }
@@ -1375,7 +1486,7 @@
     }
 
     function renderDetails() {
-      const steps = currentPlan && currentPlan.steps || [];
+      const steps = route.steps;
       if (steps.length === 0) {
         if (renderedDetailsEmptyState === 'empty') return;
         renderedDetailsEmptyState = 'empty';
@@ -1411,11 +1522,12 @@
       const hasRet = Boolean(step.status === 'retired' && step.retiredReason);
       const hasSum = Boolean(step.summary);
       const hasDet = Boolean(step.details);
-      const checkVal = step.check || 'None specified.';
+      const provisional = step.status === 'provisional';
+      const checkVal = provisional ? step.condition : step.check || 'None specified.';
       const deps = step.dependsOn || [];
       const evidence = step.evidence || [];
 
-      if (detailsDom && detailsDom.stepId === step.id &&
+      if (detailsDom && detailsDom.stepId === step.id && detailsDom.provisional === provisional &&
           detailsDom.hasRet === hasRet && detailsDom.hasSum === hasSum && detailsDom.hasDet === hasDet) {
         // Incremental in-place patch for the currently selected step
         if (detailsDom.lastStatus !== step.status) {
@@ -1459,24 +1571,15 @@
           }
         }
         if (depsIdSame) {
-          // Same prerequisite IDs: patch ONLY changed prerequisite badges
+          // Keep focused buttons attached when a prerequisite is renamed or promoted.
           for (let i = 0; i < deps.length; i++) {
-            const depStep = stepsById.get(deps[i]);
-            const depStatus = depStep ? depStep.status : 'pending';
-            const item = detailsDom.depItems[i];
-            if (item.status !== depStatus) {
-              const depConf = STATUS_CONFIG[depStatus] || STATUS_CONFIG.pending;
-              item.btn.setAttribute('aria-label', `Jump to prerequisite step ${item.id} (${depConf.label})`);
-              item.badgeEl.className = `dep-status-badge badge badge--${depConf.class}`;
-              renderStatusBadge(item.badgeEl, depStatus);
-              item.status = depStatus;
-            }
+            updateDepTag(detailsDom.depItems[i], stepsById.get(deps[i]));
           }
         } else {
           // Prerequisite ID list changed: reconcile depSec content
           if (detailsDom.depList) { detailsDom.depList.remove(); detailsDom.depList = null; }
           if (detailsDom.noDepsEl) { detailsDom.noDepsEl.remove(); detailsDom.noDepsEl = null; }
-          const rebuilt = populateDetailPrereqs(detailsDom.depSec, deps, stepsById);
+          const rebuilt = populateDetailPrereqs(detailsDom.depSec, deps, stepsById, provisional);
           detailsDom.depList = rebuilt.depList;
           detailsDom.noDepsEl = rebuilt.noDepsEl;
           detailsDom.depItems = rebuilt.depItems;
@@ -1618,7 +1721,7 @@
       setText(depLabel, 'Prerequisites');
       depSec.appendChild(depLabel);
 
-      const { depList, noDepsEl, depItems } = populateDetailPrereqs(depSec, deps, stepsById);
+      const { depList, noDepsEl, depItems } = populateDetailPrereqs(depSec, deps, stepsById, provisional);
       detailsContainer.appendChild(depSec);
 
       // Check
@@ -1626,7 +1729,7 @@
       checkSec.className = 'detail-section';
       const checkLabel = document.createElement('span');
       checkLabel.className = 'detail-label';
-      setText(checkLabel, 'Verification Check');
+      setText(checkLabel, provisional ? 'Ready for planning when' : 'Verification Check');
       checkSec.appendChild(checkLabel);
 
       const checkText = document.createElement('div');
@@ -1663,10 +1766,11 @@
         setText(noEvEl, step.status === 'complete' ? 'No evidence recorded.' : 'Awaiting step verification.');
         evSec.appendChild(noEvEl);
       }
-      detailsContainer.appendChild(evSec);
+      if (!provisional) detailsContainer.appendChild(evSec);
 
       detailsDom = {
         stepId: step.id,
+        provisional,
         hasRet,
         hasSum,
         hasDet,
@@ -1875,7 +1979,7 @@
           pendingSelectedStepId = null;
           updateBanner();
           if (acceptedPlan) {
-            renderAcceptedPlan(acceptedPlan, lastRawText, undefined, undefined, forceReset, nextSelected);
+            renderAcceptedPlan(acceptedPlan, lastRawText, {forceIdentityReset: forceReset, preResolvedSelection: nextSelected});
           }
         });
       }
@@ -1915,7 +2019,9 @@
       }
     }
 
-    function renderAcceptedPlan(plan, rawText, publicationIdentity, readySteps, forceIdentityReset, preResolvedSelection) {
+    function renderAcceptedPlan(plan, rawText, {
+      identity: publicationIdentity, readySteps, outline = [], forceIdentityReset, preResolvedSelection
+    } = {}) {
       if (pendingResizeRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(pendingResizeRafId);
         pendingResizeRafId = null;
@@ -1942,12 +2048,19 @@
 
       renderHeader(currentPlan);
 
-      // Preserve selection only when meaningful for new state
-      const baseSelection = preResolvedSelection !== undefined ? preResolvedSelection : selectedStepId;
-      selectedStepId = resolveSelectedStepId(baseSelection, currentPlan, readySteps);
-
-      renderGraph(currentPlan, availableGraphWidth);
-      renderDetails();
+      // Only the confirmed publication supplies the outline. Keep the same IDs on promotion.
+      const defaultId = resolveSelectedStepId(null, plan, readySteps);
+      const working = plan.steps.some(step => step.id === defaultId && step.status === 'in-progress');
+      const serviceCurrent = working || readySteps?.has(defaultId) ? defaultId : null;
+      route = {
+        steps: outline.length ? plan.steps.concat(outline.map(stage => ({
+          id: stage.stage_id, title: stage.title, status: 'provisional',
+          dependsOn: stage.dependencies, condition: stage.condition
+        }))) : plan.steps,
+        defaultId,
+        currentId: serviceMode ? serviceCurrent : plan.nextStepId
+      };
+      showMap(preResolvedSelection !== undefined ? preResolvedSelection : selectedStepId, availableGraphWidth);
       renderHistory(currentPlan);
     }
 
@@ -1962,10 +2075,7 @@
       const concrete = new Map(plan.steps.filter(step => step.status !== 'retired').map(step => [step.id, step]));
       const titles = new Map(plan.steps.map(step => [step.id, step.title]));
       for (const stage of outline) titles.set(stage.stage_id, stage.title);
-      const prerequisites = ids => ids.map(id => {
-        const title = titles.get(id);
-        return title && title.length <= 72 ? title : id;
-      });
+      const prerequisites = ids => ids.map(id => prerequisiteTitle(id, titles.get(id)));
       const stages = [], visited = new Set();
       // Visit concrete prerequisites before each published step.
       function visit(step) {
@@ -2167,8 +2277,10 @@
       if (visible !== renderedRoadmapVisible) {
         roadmapPanel.hidden = !visible;
         if (dependencyMap && dependencyMapToggle) {
-          dependencyMap.open = !visible || dependencyMap.contains(previousFocus);
+          if (!visible) dependencyMap.open = true;
           dependencyMapToggle.hidden = !visible;
+          document.getElementById('map-title').hidden = visible;
+          mapViews.hidden = !visible;
         }
         renderedRoadmapVisible = visible;
       }
@@ -3474,20 +3586,33 @@
       return /^[\x21-\x7e]{1,128}$/.test(value) ? value : null;
     }
 
-    async function fetchPublicDetailed(url, etag = null) {
+    async function fetchPublicDetailed(url, etag = null, signal = null) {
       const options = {cache: 'no-store', credentials: 'same-origin'};
+      if (signal) {
+        if (signal.aborted) throw new Error('Publication superseded');
+        options.signal = signal;
+      }
       if (etag) options.headers = {'If-None-Match': etag};
       const response = await fetch(url, options);
       const nextEtag = validResponseEtag(responseHeader(response, 'etag'));
       const fence = validPlanFence(responseHeader(response, 'x-plan-fence'));
+      if (response.status === 204) return {noContent: true, fence};
       if (response.status === 304) {
         if (!etag) throw new Error('Unexpected 304 without conditional ETag');
         if (nextEtag !== null && etagOpaque(nextEtag) !== etagOpaque(etag)) throw cursorConflict();
         return {notModified: true, etag: nextEtag || etag, fence, value: null};
       }
-      const value = await response.json();
+      let value;
+      try {
+        value = await response.json();
+      } catch {
+        const error = new Error('Public read unavailable');
+        error.status = response.status;
+        throw error;
+      }
       if (!response.ok) {
         const error = new Error('Public read unavailable');
+        error.status = response.status;
         error.code = value && value.error && value.error.code;
         throw error;
       }
@@ -3599,6 +3724,12 @@
       }
     }
 
+    const SERVICE_COORD_FALLBACK_LIMIT = 500;
+    const SERVICE_EVENTS_FALLBACK_LIMIT = 1000;
+    const SERVICE_COORD_LEGACY_LIMIT = 100;
+    const SERVICE_EVENTS_LEGACY_LIMIT = 100;
+    let bundleSupported = Boolean(bodyData.bundleUrl);
+
     function hasNonStaleLiveAttempts(view, items) {
       const counts = view && view.coordination && view.coordination.total_counts;
       if (counts && typeof counts.recorded_nonstale_live_attempts === 'number') {
@@ -3624,7 +3755,191 @@
     const MAX_BACKOFF_TICKS = 8;
     const HIDDEN_POLL_TICKS = 10;
 
-    async function readServicePublication() {
+    function matchesPublication(view, viewFence, sequence, pageFence) {
+      const start = view.coordination.store_sequence;
+      return viewFence && pageFence
+        ? viewFence === pageFence && Number.isSafeInteger(sequence) && sequence >= start
+        : sequence === start;
+    }
+
+    function validateCoordinationPage(page, view, maxLimit, viewFence = null, pageFence = null) {
+      if (!isObject(page)) throw new Error('Invalid coordination page');
+      if (page.plan_id !== view.plan_id || page.revision !== view.metadata.revision ||
+          !matchesPublication(view, viewFence, page.store_sequence, pageFence)) throw cursorConflict();
+      if (!Array.isArray(page.items) || page.items.length > maxLimit ||
+          !page.items.every(item => item && ['attempt', 'reservation', 'hold', 'review', 'invalidation'].includes(item.kind) && item.value)) {
+        throw new Error('Invalid coordination page');
+      }
+      if (page.next_cursor !== null && (typeof page.next_cursor !== 'string' || !page.next_cursor)) {
+        throw new Error('Coordination cursor made no progress');
+      }
+      return page;
+    }
+
+    function appendValidatedEvents(target, pageEvents, view, sequence, maxLimit) {
+      if (!Array.isArray(pageEvents) || pageEvents.length > maxLimit) throw new Error('Invalid event page');
+      let nextSeq = sequence;
+      for (const event of pageEvents) {
+        if (!event || !Number.isSafeInteger(event.sequence) || event.sequence <= nextSeq || event.plan_id !== view.plan_id) {
+          throw new Error('Event page made no progress');
+        }
+        if (event.sequence > view.coordination.store_sequence) throw cursorConflict();
+        target.push(event);
+        nextSeq = event.sequence;
+      }
+      return nextSeq;
+    }
+
+    function extractPlanExtras(confirmed) {
+      const outline = confirmed.draft.roadmap ?? [];
+      if (!Array.isArray(outline) || !outline.every(stage => stage &&
+          typeof stage.stage_id === 'string' && typeof stage.title === 'string' && typeof stage.condition === 'string' &&
+          Array.isArray(stage.dependencies) && stage.dependencies.every(id => typeof id === 'string'))) {
+        throw new Error('Invalid public roadmap');
+      }
+      const readyIds = confirmed.ready_step_ids;
+      const readySteps = Array.isArray(readyIds) && readyIds.every(id => typeof id === 'string') ? new Set(readyIds) : null;
+      return {outline, readySteps};
+    }
+
+    function validateOptionalWarnings(rawWarnings, view, items, viewFence = null, warningFence = null) {
+      if (!bodyData.recoveryWarningsUrl || rawWarnings === null || rawWarnings === undefined) return null;
+      try {
+        return validateServiceWarnings(rawWarnings, view, items, viewFence, warningFence);
+      } catch (error) {
+        if (error.code === 'conflict') throw error;
+        return null;
+      }
+    }
+
+    async function drainCoordinationPages(view, viewFence, firstPage, limit, signal) {
+      const items = firstPage ? firstPage.items.slice() : [];
+      const cursors = new Set();
+      let cursor = firstPage ? firstPage.next_cursor : null;
+      if (firstPage && cursor === null) return items;
+      do {
+        if (cursors.has(cursor)) throw new Error('Coordination cursor made no progress');
+        cursors.add(cursor);
+        const url = bodyData.coordinationUrl + '?' + (cursor === null ? '' : 'after=' + encodeURIComponent(cursor) + '&') + 'limit=' + limit;
+        const res = await fetchPublicDetailed(url, null, signal);
+        const page = validateCoordinationPage(res.value, view, limit, viewFence, res.fence);
+        items.push(...page.items);
+        cursor = page.next_cursor;
+      } while (cursor !== null);
+      return items;
+    }
+
+    async function drainEventPages(view, viewFence, events, sequence, limit, signal) {
+      let effectiveLimit = limit;
+      while (true) {
+        let page;
+        try {
+          const url = bodyData.eventsUrl + '?after=' + sequence + '&limit=' + effectiveLimit;
+          const res = await fetchPublicDetailed(url, null, signal);
+          if (viewFence && res.fence && res.fence !== viewFence) throw cursorConflict();
+          page = res.value;
+        } catch (error) {
+          if (error && error.status === 413 && effectiveLimit > 1) {
+            effectiveLimit = Math.max(1, Math.floor(effectiveLimit / 2));
+            continue;
+          }
+          throw error;
+        }
+        sequence = appendValidatedEvents(events, page.events, view, sequence, effectiveLimit);
+        if (page.events.length < effectiveLimit || sequence >= view.coordination.store_sequence) break;
+      }
+      return {events, sequence};
+    }
+
+    async function drainServicePages(view, viewFence, firstCoord, events, sequence, moreEvents, embeddedWarnings) {
+      // Parallel continuations belong to this publication only. Stop the other
+      // streams before a conflicting or failed attempt can start a retry.
+      const controller = new AbortController();
+      const signal = controller.signal;
+      try {
+        const [items, history, advisory] = await Promise.all([
+          drainCoordinationPages(view, viewFence, firstCoord, SERVICE_COORD_FALLBACK_LIMIT, signal),
+          moreEvents
+            ? drainEventPages(view, viewFence, events, sequence, SERVICE_EVENTS_FALLBACK_LIMIT, signal)
+            : {events, sequence},
+          embeddedWarnings === null && bodyData.recoveryWarningsUrl
+            ? fetchPublicDetailed(bodyData.recoveryWarningsUrl, null, signal).catch(error => {
+                if (error.code === 'conflict') throw error;
+                return {value: null, fence: null};
+              })
+            : {value: embeddedWarnings, fence: null}
+        ]);
+        const warnings = validateOptionalWarnings(advisory.value, view, items, viewFence, advisory.fence);
+        return {items, ...history, warnings};
+      } catch (error) {
+        controller.abort();
+        throw error;
+      }
+    }
+
+    async function unchangedPublication(view, etag, fence) {
+      // Even a byte-for-byte unchanged plan can have newly overdue attempts.
+      let warnings = serviceWarningsLast;
+      const warningsRefreshed = Boolean(bodyData.recoveryWarningsUrl && (
+        hasNonStaleLiveAttempts(view, serviceItems) || !warnings ||
+        warnings.overdue.length || warnings.unassessable_activity.length));
+      if (warningsRefreshed) warnings = await readServiceWarnings(view, serviceItems, fence);
+      return {unchanged: true, view, etag, fence, warnings, warningsRefreshed};
+    }
+
+    async function completeServicePublicationFromBundle(bundle, viewFence) {
+      if (isObject(bundle) && bundle.unchanged !== undefined) {
+        if (!serviceView || !servicePlanFence || bundle.unchanged !== servicePlanFence ||
+            (viewFence && viewFence !== servicePlanFence) || !Number.isSafeInteger(bundle.store_sequence) ||
+            bundle.store_sequence < serviceView.coordination.store_sequence) throw cursorConflict();
+        const view = bundle.store_sequence === serviceView.coordination.store_sequence ? serviceView : {
+          ...serviceView, coordination: {...serviceView.coordination, store_sequence: bundle.store_sequence}
+        };
+        return unchangedPublication(view, null, servicePlanFence);
+      }
+      if (!isObject(bundle) || !isObject(bundle.plan) || !isObject(bundle.coordination) || !isObject(bundle.events) ||
+          !(bundle.recovery_warnings === null || isObject(bundle.recovery_warnings))) {
+        throw new Error('Invalid public plan bundle');
+      }
+      const view = bundle.plan;
+      const plan = serviceSnapshot(view);
+      if (view.plan_id !== bodyData.planId) throw new Error('Unexpected public plan identity');
+      const identity = JSON.stringify([view.metadata.epoch, view.plan_id, view.metadata.generation]);
+      const warningPublication = JSON.stringify([view.metadata, viewFence || view.coordination.store_sequence]);
+      if (warningPublication !== serviceWarningPublication) renderServiceWarnings(null);
+      const full = identity !== serviceIdentity || view.coordination.store_sequence < serviceSequence;
+
+      const page = validateCoordinationPage(bundle.coordination, view, SERVICE_COORD_FALLBACK_LIMIT);
+      const history = bundle.events;
+      if (typeof history.has_more !== 'boolean') throw new Error('Invalid bundle event page');
+      // Never advance the retained history until all streams have been confirmed.
+      const events = full ? [] : serviceEvents.slice();
+      const sequence = appendValidatedEvents(events, history.events, view, full ? 0 : serviceSequence,
+        SERVICE_EVENTS_FALLBACK_LIMIT);
+      if (history.next_after !== sequence) throw new Error('Invalid bundle event cursor');
+
+      const state = {view, plan, ...extractPlanExtras(view), identity, warningPublication, fence: viewFence, etag: null};
+      if (page.next_cursor === null && !history.has_more &&
+          (bundle.recovery_warnings !== null || !bodyData.recoveryWarningsUrl)) {
+        const warnings = validateOptionalWarnings(bundle.recovery_warnings, view, page.items);
+        return {...state, items: page.items, events, sequence, warnings};
+      }
+
+      const completed = await drainServicePages(view, viewFence, page, events, sequence, history.has_more,
+        bundle.recovery_warnings);
+      // The full readiness projection may exceed the response limit. Confirm
+      // overflow against just the plan's identity, version and scoped fence.
+      const check = await fetchPublicDetailed(bodyData.bundleUrl + '?fence=1');
+      const fence = check.value;
+      if (!isObject(fence) || fence.plan_id !== view.plan_id || fence.epoch !== view.metadata.epoch ||
+          fence.generation !== view.metadata.generation || fence.revision !== view.metadata.revision ||
+          fence.ownership_version !== view.metadata.ownership_version || fence.updated_at !== view.published_at ||
+          !matchesPublication(view, viewFence, fence.store_sequence, check.fence)) throw cursorConflict();
+      view.coordination.store_sequence = fence.store_sequence;
+      return {...state, ...completed};
+    }
+
+    async function readServicePublicationFallback(upgraded) {
       const first = await fetchPublicDetailed(bodyData.planUrl, servicePlanEtag);
       const view = first.notModified ? serviceView : first.value;
       if (first.notModified) {
@@ -3644,18 +3959,7 @@
         view.coordination.store_sequence > serviceView.coordination.store_sequence &&
         JSON.stringify(view.metadata) === JSON.stringify(serviceView.metadata);
       if (first.notModified || samePlan) {
-        const nextFence = first.fence || servicePlanFence;
-        let warningsRefreshed = false;
-        let warnings = serviceWarningsLast;
-        if (bodyData.recoveryWarningsUrl && (
-            hasNonStaleLiveAttempts(serviceView, serviceItems) ||
-            serviceWarningsLast === null ||
-            (serviceWarningsLast.overdue && serviceWarningsLast.overdue.length > 0) ||
-            (serviceWarningsLast.unassessable_activity && serviceWarningsLast.unassessable_activity.length > 0))) {
-          warnings = await readServiceWarnings(view, serviceItems, nextFence);
-          warningsRefreshed = true;
-        }
-        return {unchanged: true, view, etag: first.etag, fence: nextFence, warnings, warningsRefreshed};
+        return unchangedPublication(view, first.etag, first.fence || servicePlanFence);
       }
       const viewEtag = first.etag;
       const viewFence = first.fence;
@@ -3664,50 +3968,20 @@
         ? JSON.stringify([view.metadata, viewFence])
         : JSON.stringify([view.metadata, view.coordination.store_sequence]);
       if (warningPublication !== serviceWarningPublication) renderServiceWarnings(null);
-      const full = serviceIdentity === null || identity !== serviceIdentity ||
-        view.coordination.store_sequence < serviceSequence;
-      const items = [], cursors = new Set();
-      let cursor = null;
-      do {
-        const url = bodyData.coordinationUrl + '?' + (cursor === null ? '' : 'after=' + encodeURIComponent(cursor) + '&') + 'limit=100';
-        const pageRes = await fetchPublicDetailed(url);
-        const page = pageRes.value;
-        const fencedByHeader = Boolean(viewFence && pageRes.fence);
-        if (page.plan_id !== view.plan_id || page.revision !== view.metadata.revision ||
-            (fencedByHeader ? pageRes.fence !== viewFence : page.store_sequence !== view.coordination.store_sequence)) {
-          throw cursorConflict();
-        }
-        if (!Array.isArray(page.items) || page.items.length > 100 ||
-            !page.items.every(item => item && ['attempt', 'reservation', 'hold', 'review', 'invalidation'].includes(item.kind) && item.value)) {
-          throw new Error('Invalid coordination page');
-        }
-        items.push(...page.items);
-        cursor = page.next_cursor;
-        if (cursor !== null && (typeof cursor !== 'string' || !cursor || cursors.has(cursor))) {
-          throw new Error('Coordination cursor made no progress');
-        }
-        if (cursor !== null) cursors.add(cursor);
-      } while (cursor !== null);
+      const full = identity !== serviceIdentity || view.coordination.store_sequence < serviceSequence;
 
-      const events = full ? [] : serviceEvents.slice();
+      let events = full ? [] : serviceEvents.slice();
       let sequence = full ? 0 : serviceSequence;
-      let page;
-      do {
-        const pageRes = await fetchPublicDetailed(bodyData.eventsUrl + '?after=' + sequence + '&limit=100');
-        if (viewFence && pageRes.fence && pageRes.fence !== viewFence) throw cursorConflict();
-        page = pageRes.value;
-        if (!Array.isArray(page.events) || page.events.length > 100) throw new Error('Invalid event page');
-        for (const event of page.events) {
-          if (!event || !Number.isSafeInteger(event.sequence) || event.sequence <= sequence || event.plan_id !== view.plan_id) {
-            throw new Error('Event page made no progress');
-          }
-          if (event.sequence > view.coordination.store_sequence) throw cursorConflict();
-          events.push(event);
-          sequence = event.sequence;
-        }
-      } while (page.events.length === 100);
-
-      const warnings = await readServiceWarnings(view, items, viewFence);
+      let items, warnings;
+      if (upgraded) {
+        const moreEvents = full || sequence < view.coordination.store_sequence;
+        ({items, events, sequence, warnings} = await drainServicePages(
+          view, viewFence, null, events, sequence, moreEvents, null));
+      } else {
+        items = await drainCoordinationPages(view, viewFence, null, SERVICE_COORD_LEGACY_LIMIT);
+        ({events, sequence} = await drainEventPages(view, viewFence, events, sequence, SERVICE_EVENTS_LEGACY_LIMIT));
+        warnings = await readServiceWarnings(view, items, viewFence);
+      }
 
       // A final public read fences the independently read pages. When an ETag is available,
       // If-None-Match confirms an unchanged plan with 304 instead of redownloading the payload.
@@ -3733,14 +4007,7 @@
               : confirmed.coordination.store_sequence !== view.coordination.store_sequence)) throw cursorConflict();
       }
       const plan = serviceSnapshot(confirmed);
-      const outline = confirmed.draft.roadmap ?? [];
-      if (!Array.isArray(outline) || !outline.every(stage => stage &&
-          typeof stage.stage_id === 'string' && typeof stage.title === 'string' && typeof stage.condition === 'string' &&
-          Array.isArray(stage.dependencies) && stage.dependencies.every(id => typeof id === 'string'))) {
-        throw new Error('Invalid public roadmap');
-      }
-      const readyIds = confirmed.ready_step_ids;
-      const readySteps = Array.isArray(readyIds) && readyIds.every(id => typeof id === 'string') ? new Set(readyIds) : null;
+      const {outline, readySteps} = extractPlanExtras(confirmed);
       return {
         unchanged: false, view: confirmed, plan, outline, readySteps, items, events, sequence,
         identity, warnings, warningPublication, etag: confirmedEtag, fence: confirmedFence
@@ -3757,6 +4024,35 @@
         consecutiveFailures = 0;
         ticksUntilNextPoll = (hidden ? HIDDEN_POLL_TICKS : 1) - 1;
       }
+    }
+
+    async function readServicePublication() {
+      if (!bundleSupported) return readServicePublicationFallback(Boolean(bodyData.bundleUrl));
+
+      let url = bodyData.bundleUrl;
+      if (serviceView) {
+        const {epoch, generation} = serviceView.metadata;
+        const query = new URLSearchParams({after: String(serviceSequence), epoch, generation});
+        if (servicePlanFence) {
+          query.set('known_fence', servicePlanFence);
+          query.set('known_sequence', String(serviceView.coordination.store_sequence));
+        }
+        url += '?' + query;
+      }
+      let response;
+      try {
+        response = await fetchPublicDetailed(url);
+      } catch (error) {
+        if (![404, 405, 413, 501].includes(error?.status)) throw error;
+        const fallback = await readServicePublicationFallback(true);
+        if (error.status !== 413) bundleSupported = false;
+        return fallback;
+      }
+      if (response.noContent) {
+        if (!serviceView || !servicePlanFence || response.fence !== servicePlanFence) throw cursorConflict();
+        return unchangedPublication(serviceView, null, servicePlanFence);
+      }
+      return completeServicePublicationFromBundle(response.value, response.fence);
     }
 
     async function pollService() {
@@ -3807,7 +4103,7 @@
                   serviceWarningsLast = state.warnings;
                 }
               } else {
-                renderAcceptedPlan(state.plan, JSON.stringify(state.plan), state.identity, state.readySteps);
+                renderAcceptedPlan(state.plan, JSON.stringify(state.plan), state);
                 renderRoadmap(state.plan, state.outline, state.readySteps, state.identity, state.events);
                 renderServiceState(state.view, state.items, state.events, state.sequence);
                 renderServiceWarnings(state.warnings);
@@ -3943,11 +4239,11 @@
           if (pendingResizeRafId === null) {
             pendingResizeRafId = requestAnimationFrame(() => {
               pendingResizeRafId = null;
-              if (currentPlan) renderGraph(currentPlan, lastObservedGraphWidth);
+              if (currentPlan) renderGraph(lastObservedGraphWidth);
             });
           }
         } else {
-          renderGraph(currentPlan, lastObservedGraphWidth);
+          renderGraph(lastObservedGraphWidth);
         }
       }).observe(containerEl);
     }

@@ -641,7 +641,9 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
         def read():
             plan_id = service.check_plan_shell(request.path_params["plan_id"])
             base = "/api/plans/" + quote(plan_id, safe="")
+            bundle_url = base + "/bundle"
             attrs = {"mode": "service", "plan-id": plan_id, "plan-url": base + "?readiness=1",
+                     "bundle-url": bundle_url,
                      "coordination-url": base + "/coordination", "events-url": base + "/events",
                      "recovery-warnings-url": base + "/recovery-warnings"}
             body = "<body " + " ".join(f'data-{key}="{escape(value, quote=True)}"'
@@ -649,6 +651,13 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             template = _asset("index.html").decode("utf-8")
             report = "/measurements?" + urlencode({"plan_id": plan_id})
             template = template.replace('href="/measurements"', f'href="{escape(report, quote=True)}"', 1)
+            if "</head>" not in template:
+                raise RuntimeError("Packaged dashboard head marker is missing")
+            preload = (
+                f'  <link rel="preload" as="fetch" href="{escape(bundle_url, quote=True)}" '
+                'crossorigin="anonymous">\n</head>'
+            )
+            template = template.replace("</head>", preload, 1)
             if '<body data-mode="legacy">' not in template:
                 raise RuntimeError("Packaged dashboard body marker is missing")
             marker = '<p id="recovery-state"></p>'
@@ -750,6 +759,52 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             return response
         return _public_read(read)
 
+    def api_plan_bundle(request):
+        def read():
+            plan_id = request.path_params["plan_id"]
+            poll_fields = {"after", "epoch", "generation"}
+            validators = {"known_fence", "known_sequence"}
+            values = _query(request, poll_fields | validators | {"coordination_limit", "events_limit", "fence"})
+            if "fence" in values and values != {"fence": "1"}:
+                raise DomainError("invalid", "Unknown fence option")
+            if (poll_fields | validators) & values.keys() and not all(values.get(k) for k in poll_fields):
+                raise DomainError("invalid", "An event watermark requires an epoch and generation")
+            after = _integer(values, "after", 0)
+            if not 0 <= after <= 2**63 - 1:
+                raise DomainError("invalid", "Invalid event watermark")
+            known_sequence = _integer(values, "known_sequence", -1)
+            if "known_sequence" in values and (not values.get("known_fence") or not after <= known_sequence <= 2**63 - 1):
+                raise DomainError("invalid", "Invalid cached publication")
+            coord_limit = _integer(values, "coordination_limit", projections.COORDINATION_PAGE_MAX)
+            events_limit = _integer(values, "events_limit", projections.EVENTS_LIMIT_MAX)
+
+            def run(db):
+                fence = projections.plan_fence(db, plan_id)
+                if "fence" in values:
+                    return projections.dashboard_plan_fence(db, plan_id), fence
+                return projections.dashboard_plan_bundle(
+                    db, plan_id, fence=fence, coordination_limit=coord_limit, events_limit=events_limit,
+                    stale_seconds=service._stale_seconds, after=after, epoch=values.get("epoch"),
+                    generation=values.get("generation"), known_fence=values.get("known_fence"),
+                ), fence
+
+            data, fence = service._run_read(run)
+            headers = {**HEADERS, "X-Plan-Fence": fence}
+            if data.get("unchanged") and data["store_sequence"] == known_sequence:
+                return Response(status_code=204, headers=headers)
+            encoded = json.dumps(
+                data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
+            if len(encoded) > projections.MAX_PAGE_BYTES:
+                raise DomainError("limit_exceeded", "The public result exceeds the response limit")
+            if request.method == "HEAD":
+                return Response(
+                    media_type="application/json",
+                    headers={**headers, "Content-Length": str(len(encoded))},
+                )
+            return Response(content=encoded, media_type="application/json", headers=headers)
+        return _public_read(read)
+
     def api_coordination(request):
         def read():
             plan_id = request.path_params["plan_id"]
@@ -807,6 +862,7 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             Route("/api/plans", api_plans, methods=["GET", "HEAD"]),
             Route("/api/plan-index", api_plan_index, methods=["GET", "HEAD"]),
             Route("/api/plans/{plan_id}", api_plan, methods=["GET", "HEAD"]),
+            Route("/api/plans/{plan_id}/bundle", api_plan_bundle, methods=["GET", "HEAD"]),
             Route("/api/plans/{plan_id}/coordination", api_coordination, methods=["GET", "HEAD"]),
             Route("/api/plans/{plan_id}/events", api_events, methods=["GET", "HEAD"]),
             Route("/api/plans/{plan_id}/recovery-warnings", api_recovery_warnings, methods=["GET", "HEAD"]),

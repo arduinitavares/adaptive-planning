@@ -1315,16 +1315,31 @@ def _internal_command(connection, command, kind, payload, *, row=None):
                    definition_version=None if row is None else row[5])
 
 
-def _original_stops(connection, plan, row, identities):
+def _original_stops(connection, plan, row, identities, *, scope=None):
     from adaptive_planning import reviews
     if not identities:
         return []
-    canonical = [resources.resolve_resource_id(connection, rid) for rid in identities]
+    reg = None if scope is None else scope.registry
+    if reg is not None:
+        canonical = [reg.resolve(rid) for rid in identities]
+    else:
+        canonical = [resources.resolve_resource_id(connection, rid) for rid in identities]
     if len(set(canonical)) != len(canonical):
         raise DomainError("invalid", "Stopped original resources must be distinct canonical identities")
-    namespace, owned = resources.execution_uses(connection, plan.plan_id, row[0])
-    return [(uid, resources.resolve_resource_id(connection, owned[uid][1]))
-            for uid in reviews._implementation_release_ids(connection, namespace, owned, set(canonical))]
+    reg_box = [reg] if reg is not None else []
+    def get_reg():
+        if not reg_box:
+            reg_box.append(resources._Registry(connection))
+        return reg_box[0]
+    namespace, owned = resources.execution_uses(connection, plan.plan_id, row[0], get_registry=get_reg)
+    if scope is not None and scope.registry is not None:
+        reg = scope.registry
+    elif reg_box:
+        reg = reg_box[0]
+    else:
+        reg = resources._Registry(connection)
+    return [(uid, reg.resolve(owned[uid][1]))
+            for uid in reviews._implementation_release_ids(connection, namespace, owned, set(canonical), registry=reg)]
 
 
 def _resolve_logical(connection, plan, command):
@@ -1344,36 +1359,39 @@ def _resolve_logical(connection, plan, command):
         raise DomainError("invalid", "Only replacement may declare a new assignee and context")
     if resolution == "reject" and payload["next_step_state"] != "blocked":
         raise DomainError("invalid", "Rejection leaves its logical step blocked")
-    restored=has_restored_origin(connection,plan.plan_id,command.attempt_id)
-    restored_proof_pair = None
-    imported_proof_val = None
-    if restored:
-        row, data, record, holds, kind, imp_proof = _restored_proof_inner(connection, plan.plan_id, command.attempt_id)
-        restored_proof_pair = ((row, data, record, holds, kind), imp_proof)
-        imported = False
-        _target(connection,plan,command)
-        if row[3]!='stale':
-            raise DomainError('stale','Restored recovery requires stale ownership')
-        if data.get('context') is None:
-            raise DomainError('held','Unknown restored identity must be attached first')
-        step=next(node for node in plan.steps if node.step_id==row[1])
-        marker=dict(restore_id=record['transition']['restore_id'],hold_id=record['hold'][0])
-    else:
-        imported_proof_val = _try_imported_proof(connection, plan.plan_id, command.attempt_id)
-        imported = imported_proof_val is not None
-        if imported:
-            row, data = _target(connection, plan, command)
-            if row[3] != "stale":
-                raise DomainError("stale", "Recovery requires ownership recorded stale")
-            if data.get("context") is None:
-                raise DomainError("held", "Unknown context imported attempt must be attached before resolution")
-            step = next((node for node in plan.steps if node.step_id == row[1]), None)
-            if step is None:
-                raise DomainError("not_found", "The step does not exist in this plan")
-            marker = data.get("import_source", {})
+    with resources._reuse_execution_uses(connection, plan.plan_id, command.attempt_id) as use_scope:
+        restored=has_restored_origin(connection,plan.plan_id,command.attempt_id)
+        restored_proof_pair = None
+        imported_proof_val = None
+        if restored:
+            row, data, record, holds, kind, imp_proof = _restored_proof_inner(
+                connection, plan.plan_id, command.attempt_id, get_registry=use_scope.get_registry,
+            )
+            restored_proof_pair = ((row, data, record, holds, kind), imp_proof)
+            imported = False
+            _target(connection,plan,command)
+            if row[3]!='stale':
+                raise DomainError('stale','Restored recovery requires stale ownership')
+            if data.get('context') is None:
+                raise DomainError('held','Unknown restored identity must be attached first')
+            step=next(node for node in plan.steps if node.step_id==row[1])
+            marker=dict(restore_id=record['transition']['restore_id'],hold_id=record['hold'][0])
         else:
-            row, data, step, marker = swept_target(connection, plan, command)
-    release_targets = _original_stops(connection, plan, row, payload["stopped_resource_ids"])
+            imported_proof_val = _try_imported_proof(connection, plan.plan_id, command.attempt_id)
+            imported = imported_proof_val is not None
+            if imported:
+                row, data = _target(connection, plan, command)
+                if row[3] != "stale":
+                    raise DomainError("stale", "Recovery requires ownership recorded stale")
+                if data.get("context") is None:
+                    raise DomainError("held", "Unknown context imported attempt must be attached before resolution")
+                step = next((node for node in plan.steps if node.step_id == row[1]), None)
+                if step is None:
+                    raise DomainError("not_found", "The step does not exist in this plan")
+                marker = data.get("import_source", {})
+            else:
+                row, data, step, marker = swept_target(connection, plan, command)
+        release_targets = _original_stops(connection, plan, row, payload["stopped_resource_ids"], scope=use_scope)
     for use_id, rid in release_targets:
         reviews.release_resource_use(connection, _internal_command(connection, command, "release_resource_use", {
             "use_id": use_id, "resource_ids": (rid,), "stopped": True, "reason": payload["reason"]}, row=row))
