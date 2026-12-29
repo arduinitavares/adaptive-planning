@@ -1285,29 +1285,13 @@ async def run_gated_write(service: object, fn: Callable[..., Any], *args: Any, *
       default thread-limiter admission and worker entry.
     - If repeated native `Task.cancel()` breaks out of `anyio.to_thread.run_sync`
       after the worker has already entered `fn`, keeps the writer gate held until
-      the worker thread finishes and releases it via `loop.call_soon_threadsafe`.
+      the worker thread finishes and releases it on the owning AnyIO loop.
     """
     gate = writer_gate(service)
-    await gate.acquire()
-    gate_released = False
-
-    def release_gate() -> None:
-        nonlocal gate_released
-        if not gate_released:
-            gate_released = True
-            gate.release()
-
-    try:
-        await anyio.lowlevel.checkpoint()
-    except BaseException:
-        release_gate()
-        raise
-
     state_lock = threading.Lock()
     started = False
     cancelled = False
     finished = False
-    loop = asyncio.get_running_loop()
 
     def _worker() -> Any:
         nonlocal started, finished
@@ -1321,26 +1305,25 @@ async def run_gated_write(service: object, fn: Callable[..., Any], *args: Any, *
         finally:
             with state_lock:
                 finished = True
-            if not loop.is_closed():
+                release_from_worker = cancelled
+            if release_from_worker:
                 try:
-                    loop.call_soon_threadsafe(release_gate)
-                except RuntimeError:
-                    pass
+                    anyio.from_thread.run_sync(gate.release)
+                except anyio.RunFinishedError:
+                    pass  # This gate belongs to a loop that has shut down.
 
+    await gate.acquire()
     try:
-        result = await anyio.to_thread.run_sync(_worker)
-    except BaseException:
+        await anyio.lowlevel.checkpoint()
+        return await anyio.to_thread.run_sync(_worker)
+    finally:
+        # Transfer release to the worker only if it is still executing. A
+        # worker queued behind the thread limiter must never start a late write.
         with state_lock:
-            if not started:
-                cancelled = True
-                release_now = True
-            else:
-                release_now = finished
-        if release_now:
-            release_gate()
-        raise
-    release_gate()
-    return result
+            cancelled = not finished
+            release_here = not started or finished
+        if release_here:
+            gate.release()
 
 
 def _wrap_write_tool(handler: Callable, service: PlanningService) -> Callable:

@@ -540,6 +540,43 @@ class TestWriterGate(unittest.TestCase):
 
         self.assertEqual(timeline, ["w0-start", "w0-end", "w1-start", "w1-end"])
 
+    def _exercise_two_owner_actions(self, backend):
+        svc = self.f.service
+        app = Starlette(routes=[Route("/api/plan-actions", action_endpoint(svc), methods=["POST"])])
+        targets = []
+        for i in range(2):
+            owner = self.f.create(creation_id=f"{backend}-{i}")
+            meta = owner.current_metadata
+            targets.append({
+                "plan_id": meta.plan_id, "epoch": self.f.epoch, "generation": meta.generation,
+                "revision": meta.revision, "ownership_version": meta.ownership_version,
+                "key": str(uuid.uuid4()), "orchestrator_token": owner.private.orchestrator_token,
+            })
+
+        async def exercise():
+            with anyio.fail_after(3):
+                for target in targets:
+                    status, result = await _post_plan_actions(app, "archive", [target])
+                    self.assertEqual(status, 200, result)
+                    self.assertTrue(result["results"][0]["ok"], result)
+                    self.assertFalse(transport.writer_gate(svc).locked())
+
+        with patch.object(svc, "manage_plans", wraps=svc.manage_plans) as manage:
+            anyio.run(exercise, backend=backend)
+            self.assertEqual(manage.call_count, 2)
+
+    def test_management_writer_needs_no_asyncio_loop_lookup(self):
+        with patch.object(transport, "asyncio") as aio:
+            aio.get_running_loop.side_effect = RuntimeError("no running event loop")
+            self._exercise_two_owner_actions("asyncio")
+
+    def test_two_owner_actions_on_trio(self):
+        try:
+            import trio
+        except ImportError:
+            self.skipTest("Trio is an optional AnyIO backend")
+        self._exercise_two_owner_actions("trio")
+
     def test_management_action_endpoint_shares_writer_gate_and_cancels_queued_cleanly(self):
         """POST /api/plan-actions serializes with MCP writers on writer_gate and cancels cleanly while queued."""
         svc = self.f.service
