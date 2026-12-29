@@ -535,7 +535,8 @@ class TestReadOnlyConnectAndShmConcurrencyFix(unittest.TestCase):
                 observed: dict[str, int] = {}
 
                 def large_write(db: sqlite3.Connection) -> None:
-                    # Insert >256 KB to force WAL creation/spill before commit.
+                    # Shrink page cache so uncommitted pages genuinely spill to -wal before commit.
+                    db.execute("PRAGMA cache_size = 16")
                     big_payload = '{"pad":"' + ("a" * 8000) + '"}'
                     db.executemany(
                         "INSERT INTO events (kind, actor, published_at, payload) VALUES (?, ?, ?, ?)",
@@ -545,7 +546,8 @@ class TestReadOnlyConnectAndShmConcurrencyFix(unittest.TestCase):
                     observed["db"] = stat.S_IMODE(os.stat(db_path).st_mode)
                     wal = Path(str(db_path) + "-wal")
                     shm = Path(str(db_path) + "-shm")
-                    self.assertTrue(wal.exists(), "large write should spill to WAL before commit")
+                    self.assertTrue(wal.exists(), "large write should create WAL before commit")
+                    self.assertGreater(wal.stat().st_size, 0, "large write should spill uncommitted pages to WAL")
                     observed["wal"] = stat.S_IMODE(os.stat(wal).st_mode)
                     if shm.exists():
                         observed["shm"] = stat.S_IMODE(os.stat(shm).st_mode)
@@ -659,6 +661,49 @@ class TestReadOnlyConnectAndShmConcurrencyFix(unittest.TestCase):
                 self.assertEqual(err.exception.code, "invalid")
                 self.assertFalse(dangling_target.exists())
                 sidecar.unlink()
+                self.assertEqual(store.get_store_sequence(), 0)
+
+        # 6. Missing/moved main DB before Store.write() raises DomainError(invalid) without creating a blank DB.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inst = root / "inst_missing_before"
+            db_path = inst / "planning.sqlite"
+            moved = root / "moved-away.sqlite"
+            with Store(db_path, clock) as store:
+                db_path.rename(moved)
+                self.assertFalse(db_path.exists())
+                callback_ran = False
+
+                def should_not_run(db: sqlite3.Connection) -> None:
+                    nonlocal callback_ran
+                    callback_ran = True
+
+                with self.assertRaises(DomainError) as err:
+                    store.write(should_not_run)
+                self.assertEqual(err.exception.code, "invalid")
+                self.assertFalse(callback_ran)
+                self.assertFalse(db_path.exists(), "must not create a blank SQLite file when main DB is missing")
+
+        # 7. Moving main DB during the write callback causes pre-commit enforcement to fail and roll back.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inst = root / "inst_missing_during"
+            db_path = inst / "planning.sqlite"
+            moved = root / "moved-mid-write.sqlite"
+            with Store(db_path, clock) as store:
+                def move_during_write(db: sqlite3.Connection) -> None:
+                    db.execute(
+                        "INSERT INTO events (kind, actor, published_at, payload) VALUES ('uncommitted', 't', ?, '{}')",
+                        (now,),
+                    )
+                    db_path.rename(moved)
+
+                with self.assertRaises(DomainError) as err:
+                    store.write(move_during_write)
+                self.assertEqual(err.exception.code, "invalid")
+                self.assertFalse(db_path.exists())
+                # Restoring the moved file shows the uncommitted write was rolled back.
+                moved.rename(db_path)
                 self.assertEqual(store.get_store_sequence(), 0)
 
     def test_enforce_file_permissions_ignores_only_transient_sidecar_enoent(self) -> None:

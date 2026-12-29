@@ -529,8 +529,10 @@ class Store:
         ):
             try:
                 info = os.lstat(p)
-            except FileNotFoundError:
-                continue
+            except FileNotFoundError as e:
+                if transient:
+                    continue
+                raise DomainError("invalid", f"Failed to inspect file {p}: {e}") from e
             except OSError as e:
                 raise DomainError("invalid", f"Failed to inspect file {p}: {e}") from e
             if stat.S_ISLNK(info.st_mode):
