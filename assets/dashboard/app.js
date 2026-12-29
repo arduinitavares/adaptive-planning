@@ -703,6 +703,25 @@
       }
     }
 
+    // A long branch needs one track from its source to its last join. Reuse
+    // that track after the join, so width depends only on concurrent branches.
+    function assignTracks(layers, branches) {
+      const release = [];
+      const free = [];
+      let count = 0;
+      for (const [layer, steps] of layers.entries()) {
+        for (const track of release[layer] || []) free.push(track);
+        for (const step of steps) {
+          const branch = branches.get(step.id);
+          if (!branch || branch.last <= layer + 1) continue;
+          branch.track = free.pop() ?? ++count;
+          if (!release[branch.last]) release[branch.last] = [];
+          release[branch.last].push(branch.track);
+        }
+      }
+      return count;
+    }
+
     function computeDagLayout(steps, availableWidth) {
       const stepsById = new Map();
       for (let i = 0; i < steps.length; i++) {
@@ -745,8 +764,7 @@
       }
 
       const layers = [];
-      const bypassSources = new Set();
-      const joinsBySource = new Map();
+      const branches = new Map();
       for (let i = 0; i < steps.length; i++) {
         const s = steps[i];
         const l = layerMemo.get(s.id) || 0;
@@ -754,19 +772,25 @@
           layers.push([]);
         }
         layers[l].push(s);
-        for (const id of s.dependsOn || []) {
-          if (layerMemo.get(id) < l - 1) bypassSources.add(id);
-          if (s.dependsOn.length > 1) {
-            if (!joinsBySource.has(id)) joinsBySource.set(id, []);
-            joinsBySource.get(id).push(s.id);
-          }
+        // An edge can skip a layer only when another input sets the join's depth.
+        if (!s.dependsOn || s.dependsOn.length < 2) continue;
+        for (const id of s.dependsOn) {
+          if (!branches.has(id)) branches.set(id, { targets: [], last: l });
+          const branch = branches.get(id);
+          branch.targets.push(s.id);
+          branch.last = Math.max(branch.last, l);
         }
       }
 
       const containerEl = availableWidth == null ? document.getElementById('graph-container') : null;
       const available = availableWidth != null ? availableWidth : (containerEl ? containerEl.clientWidth : 800);
       const padding = available < 400 ? 10 : 24;
-      const gap = 36;
+      // Give each 2px stroke a 4px lane, including at the turns. Reserve the
+      // 12px arrowhead and keep any overflow inside the scrollable graph.
+      const pitch = 4;
+      const gutter = (assignTracks(layers, branches) + 1) * pitch;
+      const extra = Math.max(0, gutter - padding);
+      const gap = Math.max(36, 2 * gutter + 12);
       const horizontal = layers.length * 200 + (layers.length - 1) * gap + padding * 2 <= available;
       let maxSiblings = 1;
       for (let i = 0; i < layers.length; i++) {
@@ -774,24 +798,24 @@
       }
       const nodeWidth = horizontal
         ? Math.min(248, (available - padding * 2 - gap * (Math.max(1, layers.length) - 1)) / Math.max(1, layers.length))
-        : Math.max(124, Math.min(240, (available - padding * 2 - 16 * (maxSiblings - 1)) / maxSiblings));
+        : Math.max(124, Math.min(240, (available - padding * 2 - extra - 16 * (maxSiblings - 1)) / maxSiblings));
       const nodeHeight = 128;
       const positions = new Map();
-      const totalWidth = horizontal ? available : Math.max(available, maxSiblings * (nodeWidth + 16) - 16 + padding * 2);
+      const totalWidth = horizontal ? available : Math.max(available, maxSiblings * (nodeWidth + 16) - 16 + padding * 2 + extra);
       const totalHeight = horizontal
-        ? maxSiblings * (nodeHeight + 24) - 24 + padding * 2
+        ? maxSiblings * (nodeHeight + 24) - 24 + padding * 2 + extra
         : layers.length * (nodeHeight + gap) - gap + padding * 2;
 
       const left = (totalWidth - layers.length * nodeWidth - (layers.length - 1) * gap) / 2;
       let margin = horizontal ? totalHeight : totalWidth;
       for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
         const layerSteps = layers[layerIdx];
-        const width = !horizontal && layerSteps.length === 1 ? Math.min(240, totalWidth - padding * 2) : nodeWidth;
+        const width = !horizontal && layerSteps.length === 1 ? Math.min(240, totalWidth - padding * 2 - extra) : nodeWidth;
         const span = layerSteps.length * (horizontal ? nodeHeight + 24 : width + 16) - (horizontal ? 24 : 16);
         for (let stepIdx = 0; stepIdx < layerSteps.length; stepIdx++) {
           const step = layerSteps[stepIdx];
-          const x = horizontal ? left + layerIdx * (width + gap) : (totalWidth - span) / 2 + stepIdx * (width + 16);
-          const y = horizontal ? (totalHeight - span) / 2 + stepIdx * (nodeHeight + 24) : padding + layerIdx * (nodeHeight + gap);
+          const x = horizontal ? left + layerIdx * (width + gap) : (totalWidth + extra - span) / 2 + stepIdx * (width + 16);
+          const y = horizontal ? (totalHeight + extra - span) / 2 + stepIdx * (nodeHeight + 24) : padding + layerIdx * (nodeHeight + gap);
           if (stepIdx === 0) margin = Math.min(margin, horizontal ? y : x);
           // Spread the endpoints of forks and joins in the order of their opposite nodes.
           const port = (stepIdx + 1) / (layerSteps.length + 1);
@@ -800,15 +824,14 @@
       }
       // Walk sources in layout order once. The first inputs to each join arrive
       // from the margin, followed by direct connections in sibling order.
-      const gutter = Math.min(24, margin);
-      let track = 0;
       for (const [id, pos] of positions) {
-        if (bypassSources.has(id)) {
-          // Stagger both turns in the 36px gap, leaving 12px for the arrowhead.
-          const rank = ++track / (bypassSources.size + 1);
-          pos.bypass = { track: margin - gutter * (1 - rank), leave: 3 + 10 * rank, enter: 12 + 10 * rank };
+        const branch = branches.get(id);
+        if (!branch) continue;
+        if (branch.track) {
+          const offset = branch.track * pitch;
+          pos.bypass = { track: margin - gutter + offset, leave: offset, enter: 12 + offset };
         }
-        for (const targetId of joinsBySource.get(id) || []) {
+        for (const targetId of branch.targets) {
           const target = positions.get(targetId);
           if (!target.inputs) target.inputs = new Map();
           if (!target.inputs.has(pos)) target.inputs.set(pos, target.inputs.size + 1);

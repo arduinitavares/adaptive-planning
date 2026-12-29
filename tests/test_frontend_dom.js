@@ -474,20 +474,21 @@ async function testLongDependencyMap() {
     return h.el('graph-svg').querySelectorAll('.edge-path').map(el => el.getAttribute('d'));
   }
 
+  const bypasses = lines => lines.filter(d => !d.includes(' C ')).map(d => {
+    const [x, y, leave, track, arrival] = d.match(/-?[\d.]+/g).map(Number);
+    return {departure: (d.includes(' h ') ? x : y) + leave, track, arrival};
+  });
+
   // Trace independent branches through both turns and along the margin.
   for (const width of [900, 286]) {
     const parallel = await paths(width, ['a', 'b', 'c'], [
       future('d', 'c'), future('x', 'a', 'd'), future('y', 'b', 'd')
     ]);
-    const long = parallel.filter(d => !d.includes(' C '));
+    const long = bypasses(parallel);
     assert.equal(long.length, 2);
-    const segments = long.map(d => {
-      const [x, y, leave, track, arrival] = d.match(/-?[\d.]+/g).map(Number);
-      return [(width === 900 ? x : y) + leave, track, arrival];
-    });
-    for (const part of [0, 1, 2]) {
-      assert.ok(Math.abs(segments[0][part] - segments[1][part]) >= 2,
-        `Independent paths overlap along segment ${part} at ${width}px: ${long.join(' and ')}`);
+    for (const part of ['departure', 'track', 'arrival']) {
+      assert.ok(Math.abs(long[0][part] - long[1][part]) >= 2,
+        `Independent paths overlap at ${part} at ${width}px`);
     }
   }
 
@@ -500,6 +501,32 @@ async function testLongDependencyMap() {
   for (let i = 1; i < heads.length; i++) {
     assert.ok(heads[i] - heads[i - 1] >= 12, `Overlapping 12px arrow markers at ${heads}`);
   }
+
+  // At the busiest layer all ten long prerequisites run beside one another.
+  // A second root leaves only the minimum margin on a phone.
+  const sequence = Array.from({length: 12}, (_, i) => future('s' + (i + 1), 's' + i));
+  for (let i = 0; i < 10; i++) sequence[10 + i % 2].dependencies.push('s' + i);
+  const dense = await paths(286, ['s0', 'secondary'], sequence);
+  const roots = Array.from({length: 10}, (_, i) => 's' + i);
+  const wide = await paths(900, roots, [
+    future('mid', 's0'), future('x', 'mid', ...roots.slice(0, 5)), future('y', 'mid', ...roots.slice(5))
+  ]);
+  const tracks = lines => bypasses(lines).map(edge => edge.track);
+  for (const lines of [dense, wide]) {
+    const crowded = tracks(lines).sort((a, b) => a - b);
+    assert.equal(crowded.length, 10);
+    assert.ok(crowded[0] >= 1, 'Keep outermost stroke inside the viewport');
+    for (let i = 1; i < crowded.length; i++) {
+      assert.ok(crowded[i] - crowded[i - 1] >= 2, `Overlapping 2px strokes at ${crowded}`);
+    }
+  }
+
+  // Reuse the same margin space for successive, non-overlapping dependencies.
+  const sparse = await paths(286, ['a', 'secondary'], [
+    future('b', 'a'), future('c', 'a', 'b'), future('d', 'c'), future('e', 'd', 'c')
+  ]);
+  assert.equal(tracks(sparse).length, 2);
+  assert.equal(new Set(tracks(sparse)).size, 1);
 }
 
 async function testRoadmapRevision() {
