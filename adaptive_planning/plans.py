@@ -364,28 +364,16 @@ def plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> str:
 
 
 def plan_index_watermark(connection: sqlite3.Connection) -> str:
-    """Lightweight collection watermark for /api/plan-index and /api/plans conditional GETs."""
-    state = (
-        connection.execute(
-            "SELECT epoch, store_hold, restore_cutoff, "
-            "EXISTS(SELECT 1 FROM store_hold_reasons WHERE resolved = 0) "
-            "FROM installation WHERE id = 1").fetchone(),
-        connection.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone(),
-        connection.execute(
-            "SELECT rowid, generation, revision, ownership_version, status, updated_at, title, length(payload) "
-            "FROM plans ORDER BY rowid").fetchall(),
-        connection.execute(
-            "SELECT COUNT(*), COALESCE(SUM(state='complete'), 0), COALESCE(SUM(state='in-progress'), 0), "
-            "COALESCE(SUM(state='blocked'), 0), COALESCE(SUM(state='retired'), 0) FROM steps").fetchone(),
-        connection.execute(
-            f"SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(state IN ({_LIVE_SQL})), 0), "
-            "COALESCE(SUM(started_at IS NOT NULL), 0) FROM attempts").fetchone(),
-        connection.execute(
-            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(active), 0) FROM holds").fetchone(),
-        connection.execute(
-            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(status='unresolved'), 0), "
-            "COALESCE(SUM(status!='released'), 0) FROM resource_uses").fetchone(),
-    )
+    """Read the published event version and installation state in this snapshot.
+
+    Service mutations append an event in the same transaction. Restores rotate
+    the epoch. A conditional poll needs neither plan rows nor history counts.
+    """
+    installation = connection.execute(
+        "SELECT epoch, store_hold, restore_cutoff, "
+        "EXISTS(SELECT 1 FROM store_hold_reasons WHERE resolved = 0) "
+        "FROM installation WHERE id = 1").fetchone()
+    state = (installation, _store_sequence(connection))
     return hashlib.sha256(repr(state).encode("utf-8", "surrogatepass")).hexdigest()[:32]
 
 

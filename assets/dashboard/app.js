@@ -3233,8 +3233,7 @@
       if (response.status === 304) {
         if (!etag) throw new Error('Unexpected 304 without conditional ETag');
         if (nextEtag !== null && etagOpaque(nextEtag) !== etagOpaque(etag)) throw cursorConflict();
-        const storeSequence = responseHeader(response, 'x-store-sequence');
-        return {notModified: true, etag: nextEtag || etag, fence, storeSequence, value: null};
+        return {notModified: true, etag: nextEtag || etag, fence, value: null};
       }
       const value = await response.json();
       if (!response.ok) {
@@ -3375,26 +3374,26 @@
     const MAX_BACKOFF_TICKS = 8;
     const HIDDEN_POLL_TICKS = 10;
 
-    function confirmedView(view, fence, response) {
-      if (fence && response.fence && response.fence !== fence) throw cursorConflict();
-      // Only advance the counter on a confirmed match. Older servers and
-      // intermediaries can omit these headers without invalidating the plan.
-      const raw = response.storeSequence;
-      if (!fence || response.fence !== fence || !/^[0-9]{1,16}$/.test(raw)) return view;
-      const sequence = Number(raw);
-      if (!Number.isSafeInteger(sequence) || sequence <= view.coordination.store_sequence) return view;
-      return {...view, coordination: {...view.coordination, store_sequence: sequence}};
-    }
-
     async function readServicePublication() {
       const first = await fetchPublicDetailed(bodyData.planUrl, servicePlanEtag);
+      const view = first.notModified ? serviceView : first.value;
       if (first.notModified) {
-        if (serviceView === null) {
+        if (!view) {
           servicePlanEtag = null;
           throw new Error('Unexpected 304 without cached plan');
         }
-        const view = confirmedView(serviceView, servicePlanFence, first);
-        const nextEtag = first.etag || servicePlanEtag;
+        if (servicePlanFence && first.fence && first.fence !== servicePlanFence) throw cursorConflict();
+      } else {
+        serviceSnapshot(view);
+        if (view.plan_id !== bodyData.planId) throw new Error('Unexpected public plan identity');
+      }
+
+      // A different plan can change the response sequence without invalidating
+      // this plan's coordination pages or event history.
+      const samePlan = serviceView && first.fence && first.fence === servicePlanFence &&
+        view.coordination.store_sequence > serviceView.coordination.store_sequence &&
+        JSON.stringify(view.metadata) === JSON.stringify(serviceView.metadata);
+      if (first.notModified || samePlan) {
         const nextFence = first.fence || servicePlanFence;
         let warningsRefreshed = false;
         let warnings = serviceWarningsLast;
@@ -3406,13 +3405,10 @@
           warnings = await readServiceWarnings(view, serviceItems, nextFence);
           warningsRefreshed = true;
         }
-        return {unchanged: true, view, etag: nextEtag, fence: nextFence, warnings, warningsRefreshed};
+        return {unchanged: true, view, etag: first.etag, fence: nextFence, warnings, warningsRefreshed};
       }
-      const view = first.value;
       const viewEtag = first.etag;
       const viewFence = first.fence;
-      serviceSnapshot(view);
-      if (view.plan_id !== bodyData.planId) throw new Error('Unexpected public plan identity');
       const identity = JSON.stringify([view.metadata.epoch, view.plan_id, view.metadata.generation]);
       const warningPublication = viewFence
         ? JSON.stringify([view.metadata, viewFence])
@@ -3470,7 +3466,8 @@
       let confirmedEtag = viewEtag;
       let confirmedFence = viewFence;
       if (confirmedRes.notModified) {
-        confirmed = confirmedView(view, viewFence, confirmedRes);
+        if (viewFence && confirmedRes.fence && confirmedRes.fence !== viewFence) throw cursorConflict();
+        confirmed = view;
         confirmedEtag = confirmedRes.etag || viewEtag;
         confirmedFence = confirmedRes.fence || viewFence;
       } else {

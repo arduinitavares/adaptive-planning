@@ -2106,21 +2106,17 @@ async function testEtag304IdleAndPureTimeWarnings() {
 async function testCrossPlanFenceNoLivelock() {
   const planUrl = '/api/plans/service-plan?readiness=1';
   const view = serviceView();
-  let etag = '"plan-a-v1"';
   let fence = 'fence-plan-a-v1';
   let globalSeq = 205;
   let lastConfirmedSeq;
-  let seqOverride;
   let bumpPlanAFenceOnPage2 = false;
-  const h = serviceHarness((url, _, options) => {
+  const h = serviceHarness(url => {
     // Simulate continuous unrelated Plan B writes advancing global store_sequence on every single HTTP request!
     globalSeq++;
-    const inm = options.headers && options.headers['If-None-Match'];
     if (url === planUrl) {
-      if (inm === etag) {
-        lastConfirmedSeq = globalSeq;
-        return response(null, 304, {etag, 'x-plan-fence': fence, 'x-store-sequence': seqOverride ?? String(globalSeq)});
-      }
+      // Every unrelated write rotates the response ETag. No counter header is needed.
+      lastConfirmedSeq = globalSeq;
+      const etag = '"sequence-' + globalSeq + '"';
       const snap = JSON.parse(JSON.stringify(view));
       snap.coordination.store_sequence = globalSeq;
       return response(snap, 200, {etag, 'x-plan-fence': fence});
@@ -2129,7 +2125,7 @@ async function testCrossPlanFenceNoLivelock() {
       const after = new URLSearchParams(url.split('?')[1]).get('after');
       if (after === 'p2' && bumpPlanAFenceOnPage2) {
         bumpPlanAFenceOnPage2 = false;
-        etag = '"plan-a-v2"';
+        const etag = '"plan-a-v2"';
         fence = 'fence-plan-a-v2';
         return response({error: {code: 'conflict', message: 'Plan A changed'}}, 409);
       }
@@ -2169,11 +2165,11 @@ async function testCrossPlanFenceNoLivelock() {
   assert.equal(h.el('coordination-list').children.length, 7);
   assert.equal(h.el('service-events').children.length, 2);
   assert.equal(h.el('recovery-warnings').dataset.status, 'current');
-  assert.equal(h.calls.filter(u => u === planUrl).length, 2, 'Initial load + single 304 fence, no retries');
+  assert.equal(h.calls.filter(u => u === planUrl).length, 2, 'Initial load + single confirmation, no retries');
 
   assert.equal(h.el('published-state').dataset.storeSequence, String(lastConfirmedSeq));
 
-  // Subsequent idle ticks with rising globalSeq get 304 + warnings cleanly with zero restarts.
+  // Unrelated writes refresh the summary and warnings without draining unchanged history.
   const tickStart = h.calls.length;
   await h.tick();
   assert.deepEqual(h.calls.slice(tickStart), [planUrl, '/api/plans/service-plan/recovery-warnings']);
@@ -2182,15 +2178,7 @@ async function testCrossPlanFenceNoLivelock() {
 
   assert.equal(h.el('published-state').dataset.storeSequence, String(lastConfirmedSeq));
   assert.ok(h.el('coordination-summary').textContent.startsWith('Store sequence ' + lastConfirmedSeq + ' ·'));
-  const retainedSeq = lastConfirmedSeq;
-  for (const invalid of ['bad', '9007199254740992', '1']) {
-    seqOverride = invalid;
-    await h.tick();
-    assert.equal(h.el('published-state').dataset.storeSequence, String(retainedSeq));
-  }
-  seqOverride = undefined;
   // When Plan A ITSELF changes mid-drain (409 / fence change), client retries and recovers cleanly.
-  etag = '"plan-a-v1b"';
   fence = 'fence-plan-a-v1b';
   bumpPlanAFenceOnPage2 = true;
   await h.tick();

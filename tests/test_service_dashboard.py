@@ -1062,7 +1062,7 @@ class TestService(unittest.TestCase):
         self.assertEqual(st_after, 200)
         self.assertNotEqual(dict(h_after)["etag"], tab_etag)
 
-    def test_cross_plan_writes_do_not_invalidate_dashboard_etag_fence_or_coordination_cursor(self):
+    def test_cross_plan_writes_refresh_sequence_but_preserve_fence_and_coordination_cursor(self):
         from tests.test_service_plans import foreign_orphan_release, insert_orphan_use
 
         self.warning_app()
@@ -1100,18 +1100,20 @@ class TestService(unittest.TestCase):
         self.f.service.execute(dataclasses.replace(hb, expected_revision=None, ownership_version=None))
         self.f.create(creation_id="unrelated-plan-c")
 
-        # Plan A ETag still returns 304, X-Plan-Fence is unchanged, and dashboard coordination cursor stays valid!
-        st304, h304, b304 = self.request(plan_path, query=b"readiness=1",
-                                         extra=(("if-none-match", etag_a.encode()),))
-        self.assertEqual((st304, b304), (304, b""))
-        self.assertEqual(dict(h304)["x-plan-fence"], fence_a)
+        # The response sequence changes, but the plan's paging fence stays valid.
+        refreshed, headers, body = self.request(plan_path, query=b"readiness=1",
+                                                extra=(("if-none-match", etag_a.encode()),))
+        self.assertEqual(refreshed, 200)
+        self.assertNotEqual(dict(headers)["etag"], etag_a)
+        self.assertEqual(dict(headers)["x-plan-fence"], fence_a)
+        refreshed_seq = json.loads(body)["coordination"]["store_sequence"]
 
         st_c2, h_c2, b_c2 = self.request(coord_path, query=urlencode({"after": cursor_a, "limit": 1}).encode())
         self.assertEqual(st_c2, 200)
         self.assertEqual(dict(h_c2)["x-plan-fence"], fence_a)
         self.assertEqual(json.loads(b_c2)["items"][0]["value"]["attempt_id"], "att-b")
         self.assertGreater(json.loads(b_c2)["store_sequence"], seq_before)
-        self.assertEqual(dict(h304)["x-store-sequence"], str(json.loads(b_c2)["store_sequence"]))
+        self.assertEqual(refreshed_seq, json.loads(b_c2)["store_sequence"])
 
         # Recovery warnings still report global store_sequence > seq_before while keeping Plan A's X-Plan-Fence.
         st_w2, h_w2, b_w2 = self.request(warn_path)
@@ -1180,11 +1182,13 @@ class TestService(unittest.TestCase):
         self.assertEqual(self.request(coord_path, query=urlencode({"after": bare_cursor2}).encode())[0], 200)
         self.assertEqual(len(self.f.service.read_coordination(self.plan_id, after=bare_cursor2).items), 1)
 
-        # Dashboard /api/plans/A?readiness=1 returns 304 Not Modified on its weak ETag, and its cached "f" cursor works!
+        # The readiness representation also advances, but its "f" cursor remains valid.
         st_dash2, h_dash2, b_dash2 = self.request(plan_path, query=b"readiness=1",
                                                   extra=(("if-none-match", dash_etag1.encode()),))
-        self.assertEqual((st_dash2, b_dash2), (304, b""))
-        self.assertEqual(dict(h_dash2)["etag"], dash_etag1)
+        self.assertEqual(st_dash2, 200)
+        self.assertNotEqual(dict(h_dash2)["etag"], dash_etag1)
+        self.assertEqual(json.loads(b_dash2)["coordination"]["store_sequence"],
+                         bare_body2["coordination"]["store_sequence"])
         self.assertEqual(dict(h_dash2)["cache-control"], "no-store")
         st_c, _, b_c = self.request(coord_path, query=urlencode({"after": dash_cursor1}).encode())
         self.assertEqual(st_c, 200)
@@ -1315,11 +1319,13 @@ class TestService(unittest.TestCase):
             "reason": "reconcile plan B workspaces", "device_correction": None,
         }, receipt=plan_b))
 
-        # Resource-free Plan A's fence, weak ETag, and multi-page coordination cursor MUST stay valid (304 / 200)!
-        st_a304, h_a304, b_a304 = self.request(plan_a_path, query=b"readiness=1",
-                                               extra=(("if-none-match", etag_a.encode()),))
-        self.assertEqual((st_a304, b_a304), (304, b""))
-        self.assertEqual(dict(h_a304)["x-plan-fence"], fence_a)
+        # The response includes a fresh sequence, while A's paging fence is unchanged.
+        status_a, headers_a, body_a = self.request(plan_a_path, query=b"readiness=1",
+                                                   extra=(("if-none-match", etag_a.encode()),))
+        self.assertEqual(status_a, 200)
+        self.assertNotEqual(dict(headers_a)["etag"], etag_a)
+        self.assertEqual(dict(headers_a)["x-plan-fence"], fence_a)
+        self.assertEqual(json.loads(body_a)["coordination"]["store_sequence"], self.f.store.get_store_sequence())
         st_c2, h_c2, b_c2 = self.request(coord_a_path, query=urlencode({"after": cursor_a, "limit": 1}).encode())
         self.assertEqual(st_c2, 200)
         self.assertEqual(dict(h_c2)["x-plan-fence"], fence_a)
@@ -1356,9 +1362,12 @@ class TestService(unittest.TestCase):
         self.assertNotEqual(dict(hc2)["etag"], etag_c)
         self.assertNotEqual(dict(hc2)["x-plan-fence"], fence_c)
         self.assertEqual(self.request(coord_c_path, query=urlencode({"after": cursor_c, "limit": 1}).encode())[0], 409)
-        # Meanwhile resource-free Plan A is STILL completely unaffected by reconciling Plan C's resources!
-        self.assertEqual(self.request(plan_a_path, query=b"readiness=1",
-                                      extra=(("if-none-match", etag_a.encode()),))[0], 304)
+        # A's cursor remains valid through the additional unrelated change.
+        status_a, headers_a2, _ = self.request(plan_a_path, query=b"readiness=1",
+                                              extra=(("if-none-match", dict(headers_a)["etag"].encode()),))
+        self.assertEqual(status_a, 200)
+        self.assertEqual(dict(headers_a2)["x-plan-fence"], fence_a)
+        self.assertEqual(self.request(coord_a_path, query=urlencode({"after": cursor_a}).encode())[0], 200)
 
         # Finally, reconciling a resource referenced by an orphan use MUST rotate Plan A's fence too!
         insert_orphan_use(self.f.store)  # references resource_id='res-1'
@@ -1438,6 +1447,12 @@ class TestService(unittest.TestCase):
                     plan_path, query=b"readiness=1", extra=(("if-none-match", h_p1["etag"].encode()),))
                 self.assertEqual((st_p304, b_p304), (304, b""))
 
+                # A conditional index check must also avoid scanning retained
+                # non-event rows that are unrelated to the current page.
+                fx.store.write(lambda db: db.executemany(
+                    "INSERT INTO holds(hold_id,plan_id,reason,active) VALUES(?,?,'{}',0)",
+                    ((f"past-{i}", pid) for i in range(older_count)),
+                ))
                 st_i1, h_i1, _, _ = req("/api/plan-index")
                 self.assertEqual(st_i1, 200)
                 st_i304, _, b_i304, idx_304_ops = req(

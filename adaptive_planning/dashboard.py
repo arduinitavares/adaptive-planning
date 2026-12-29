@@ -650,24 +650,18 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             wildcard, tags = _parse_if_none_match(request)
             def run(db):
                 fence = projections.plan_fence(db, plan_id)
-                # The plan can be unchanged while another plan advances the store.
-                # Return its sequence from the same read transaction, even on 304.
-                sequence = projections._store_sequence(db)
-                if readiness:
-                    etag = _make_etag(request, "plan", plan_id, True, fence, service._base_url,
-                                      projections.MAX_PAGE_BYTES, projections.COORDINATION_SUMMARY_LIMIT,
-                                      weak=True)
-                else:
-                    etag = _make_etag(request, "plan", plan_id, False, fence, sequence,
-                                      service._base_url, projections.MAX_PAGE_BYTES,
-                                      projections.COORDINATION_SUMMARY_LIMIT)
+                # The JSON includes the global sequence. Only the paging fence
+                # remains stable when an unrelated plan publishes an event.
+                etag = _make_etag(request, "plan", plan_id, readiness, fence, projections._store_sequence(db),
+                                  service._base_url, projections.MAX_PAGE_BYTES,
+                                  projections.COORDINATION_SUMMARY_LIMIT, weak=readiness)
                 if _concrete_etag_matches(tags, etag):
-                    return None, etag, fence, sequence
+                    return None, etag, fence
                 data = (projections.dashboard_plan(db, plan_id, fence=fence) if readiness
                         else projections.project_plan(db, plan_id))
-                return data, etag, fence, sequence
-            data, etag, fence, sequence = service._run_read(run)
-            headers = {"X-Plan-Fence": fence, "X-Store-Sequence": str(sequence)}
+                return data, etag, fence
+            data, etag, fence = service._run_read(run)
+            headers = {"X-Plan-Fence": fence}
             if data is None:
                 return _not_modified(etag, extra_headers=headers)
             response = _bounded_json(data, extra_headers={"ETag": etag, **headers})
