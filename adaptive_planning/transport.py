@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import is_dataclass
 import json
 import logging
@@ -18,6 +19,8 @@ from mcp import MCPError
 from mcp.server import MCPServer, ServerRequestContext
 from mcp.server.context import CallNext, HandlerResult
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.server.mcpserver.tools import Tool
+from mcp.server.mcpserver.utilities.func_metadata import func_metadata
 from mcp.types import CallToolResult, ErrorData, JSONRPCError, TextContent, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -953,10 +956,25 @@ def registered_handlers(service: PlanningService) -> Mapping[str, Callable]:
 
 def build_mcp(service: PlanningService) -> MCPServer:
     handlers = _validate_registered_handlers(registered_handlers(service))
-    server = _PlanningMCPServer("adaptive-planning", middleware=[_safe_protocol_errors])
-    server.measurement_sink = service.trace_measurement_call
     read = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
     write = ToolAnnotations(read_only_hint=False, idempotent_hint=True, open_world_hint=False)
+    tools = []
+    command_schema = None
     for name, handler in handlers.items():
-        server.tool(name=name, annotations=read if name in _READ_NAMES else write)(handler)
+        if name in _MUTATION_DESCRIPTIONS and command_schema is not None:
+            # _mutation_handler always takes the same CommandInput union. Only
+            # the schema title varies. Keep validators and bindings per handler,
+            # and give every tool its own mutable copy of the published schema.
+            metadata = func_metadata(handler)
+            parameters = deepcopy(command_schema)
+            parameters["title"] = metadata.arg_model.__name__
+            tool = Tool(fn=handler, name=name, description=handler.__doc__, annotations=write,
+                        parameters=parameters, fn_metadata=metadata, is_async=False, context_kwarg=None)
+        else:
+            tool = Tool.from_function(handler, name=name, annotations=read if name in _READ_NAMES else write)
+            if name in _MUTATION_DESCRIPTIONS:
+                command_schema = tool.parameters
+        tools.append(tool)
+    server = _PlanningMCPServer("adaptive-planning", tools=tools, middleware=[_safe_protocol_errors])
+    server.measurement_sink = service.trace_measurement_call
     return server
