@@ -15,6 +15,7 @@ from types import FunctionType
 from typing import Annotated, Any, Literal, TYPE_CHECKING
 import weakref
 
+import anyio
 from mcp import MCPError
 from mcp.server import MCPServer, ServerRequestContext
 from mcp.server.context import CallNext, HandlerResult
@@ -729,8 +730,9 @@ class _PlanningMCPServer(MCPServer):
         finally:
             sink = getattr(self, "measurement_sink", None)
             if sink is not None:
-                sink(name if isinstance(name, str) and name in _ARGUMENTS else "unknown",
-                     (time.perf_counter() - started) * 1000, outcome)
+                public_name = name if isinstance(name, str) and name in _ARGUMENTS else "unknown"
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                await anyio.to_thread.run_sync(sink, public_name, elapsed_ms, outcome)
 
     async def _dispatch_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> CallToolResult:
         # The SDK's public dispatch method owns schema validation. Returning an official

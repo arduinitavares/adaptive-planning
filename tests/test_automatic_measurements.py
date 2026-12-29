@@ -10,8 +10,11 @@ class AutomaticMeasurements(unittest.TestCase):
     def setUp(self):
         self.f = self.enterContext(make_service())
 
-    def complete(self, reviewed=False):
-        plan = self.f.create(steps=(step("a", review_required=reviewed),))
+    def complete(self, reviewed=False, creation_id=None):
+        kwargs = {"steps": (step("a", review_required=reviewed),)}
+        if creation_id is not None:
+            kwargs["creation_id"] = creation_id
+        plan = self.f.create(**kwargs)
         attempt = self.f.start(plan, self.f.assign(plan))
         value = checkpoint()
         self.f.submit(plan, attempt, value)
@@ -110,6 +113,71 @@ class AutomaticMeasurements(unittest.TestCase):
         self.assertIsNone(item["regressions"]["caught"])
         self.assertIsNone(item["rework"]["worker_seconds"]["known_sum"])
         self.assertEqual(item["lifecycle"]["accepted_steps"], 0)
+
+    def test_batched_lifecycle_preserves_fail_closed_tamper_checks_and_multiplan_parity(self):
+        from adaptive_planning.measurement_lifecycle import derive
+
+        p_valid = self.complete(reviewed=True, creation_id="tamper-valid")
+        p_unreviewed = self.complete(reviewed=False, creation_id="tamper-unreviewed")
+        p_live_conflict = self.complete(reviewed=True, creation_id="tamper-live")
+        p_bad_rv_meta = self.complete(reviewed=True, creation_id="tamper-rv")
+        p_same_reviewer = self.complete(reviewed=True, creation_id="tamper-reviewer")
+        p_bad_event_link = self.complete(reviewed=True, creation_id="tamper-event")
+        p_bad_checkpoint = self.complete(reviewed=True, creation_id="tamper-cp")
+        p_empty = self.f.create(steps=(step("a"),), creation_id="tamper-empty").current_metadata.plan_id
+
+        def tamper(db):
+            # 1. Live attempt contradicts accepted output
+            db.execute(
+                "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
+                "VALUES(?,'live-extra','a','worker','active',1,'v1','{}')",
+                (p_live_conflict,),
+            )
+            # 2. result_versions summary contradicts attempt artifact
+            db.execute("UPDATE result_versions SET summary='tampered-summary' WHERE plan_id=?", (p_bad_rv_meta,))
+            # 3. reviewer == assignee (not distinct!)
+            assignee = db.execute("SELECT assignee FROM attempts WHERE plan_id=?", (p_same_reviewer,)).fetchone()[0]
+            db.execute("UPDATE reviews SET reviewer=? WHERE plan_id=?", (assignee, p_same_reviewer))
+            # 4. Contradictory step_id on accept_step audit event
+            seq, raw = db.execute("SELECT sequence,payload FROM events WHERE plan_id=? AND kind='accept_step'", (p_bad_event_link,)).fetchone()
+            ev = json.loads(raw)
+            ev["step_id"] = "wrong-step"
+            db.execute("UPDATE events SET payload=? WHERE sequence=?", (json.dumps(ev), seq))
+            # 5. Checkpoint origin_worker corrupted
+            db.execute("UPDATE checkpoints SET origin_worker='impostor' WHERE plan_id=?", (p_bad_checkpoint,))
+
+        self.f.store.write(tamper)
+
+        overview = self.f.service.read_measurements(None)
+        by_id = {p["plan_id"]: p["lifecycle"] for p in overview["plans"]}
+
+        self.assertEqual(by_id[p_valid]["accepted_with_linked_review"], 1)
+        self.assertEqual(by_id[p_valid]["unresolved_review_bindings"], 0)
+        self.assertEqual(by_id[p_unreviewed]["accepted_with_linked_review"], 0)
+        self.assertEqual(by_id[p_unreviewed]["unresolved_review_bindings"], 0)
+        self.assertEqual(by_id[p_empty]["accepted_steps"], 0)
+
+        for tampered_pid in (p_live_conflict, p_bad_rv_meta, p_same_reviewer, p_bad_event_link, p_bad_checkpoint):
+            with self.subTest(pid=tampered_pid):
+                self.assertEqual(by_id[tampered_pid]["accepted_with_linked_review"], 0)
+                self.assertEqual(by_id[tampered_pid]["unresolved_review_bindings"], 1)
+
+        # Multi-plan overview lifecycle must match single-plan reads and single-case derive() 100% identically
+        for pid, life in by_id.items():
+            single = self.f.service.read_measurements(pid)["plans"][0]["lifecycle"]
+            self.assertEqual(life, single)
+            # Also verify direct derive(db, case) parity
+            def run_single(db):
+                row = db.execute("SELECT title,status,created_at FROM plans WHERE plan_id=?", (pid,)).fetchone()
+                steps = []
+                for sid, st in db.execute("SELECT step_id,state FROM steps WHERE plan_id=? ORDER BY step_id", (pid,)):
+                    cur = db.execute("SELECT attempt_id,payload FROM attempts WHERE plan_id=? AND step_id=? ORDER BY rowid DESC LIMIT 1", (pid, sid)).fetchone()
+                    d = json.loads(cur[1]) if cur else {}
+                    rv = d.get("result_version")
+                    acc = db.execute("SELECT created_at FROM result_versions WHERE plan_id=? AND result_version=?", (pid, rv)).fetchone() if rv else None
+                    steps.append({"step_id": sid, "state": st, "attempt_id": cur[0] if cur else None, "result_version": rv, "accepted_at": acc[0] if acc else None})
+                return derive(db, {"plan_id": pid, "title": row[0], "status": row[1], "created_at": row[2], "steps": steps})
+            self.assertEqual(life, self.f.store.read(run_single))
 
 
 if __name__ == "__main__":

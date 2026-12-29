@@ -16,33 +16,38 @@ from urllib.parse import quote, urlencode
 
 COHORTS = {"operational": "Operational", "fixture": "Fixtures", "unknown": "Unclassified", "all": "All plans"}
 TRACE_LIMIT = 20
+_INLINE_RAW_LIMIT = 64 * 1024
 
 _CAVEMAN_STOP = {
     "the", "a", "an", "into", "with", "for", "from", "by", "to", "and", "of", "in",
     "on", "at", "is", "are", "be", "been", "this", "that", "its", "their", "current",
     "future", "optional", "authorized", "remaining", "work", "system", "initial",
 }
-_CAVEMAN_SUBS = (
-    (r"\bwithout\s+(\w+)ing\b", r"no-\1"),
-    (r"\bwithout\b", "no"),
-    (r"\barchitecture\b", "arch"),
-    (r"\bconfiguration\b", "config"),
-    (r"\bcomputer vision\b", "CV"),
-    (r"\bcalibration\b", "calib"),
-    (r"\bcontinuation\b", "cont"),
-    (r"\bpersistence\b", "persist"),
-    (r"\bacceptance\b", "accept"),
-    (r"\bsynchronization\b", "sync"),
-    (r"\binspection\b", "inspect"),
-    (r"\bcontainer-specific\b", "container"),
-    (r"\bzero-downtime\b", "0-downtime"),
+_CAVEMAN_PARENS = re.compile(r"\s*\([^)]*\)")
+_CAVEMAN_SUBS = tuple(
+    (re.compile(pat, re.IGNORECASE), rep)
+    for pat, rep in (
+        (r"\bwithout\s+(\w+)ing\b", r"no-\1"),
+        (r"\bwithout\b", "no"),
+        (r"\barchitecture\b", "arch"),
+        (r"\bconfiguration\b", "config"),
+        (r"\bcomputer vision\b", "CV"),
+        (r"\bcalibration\b", "calib"),
+        (r"\bcontinuation\b", "cont"),
+        (r"\bpersistence\b", "persist"),
+        (r"\bacceptance\b", "accept"),
+        (r"\bsynchronization\b", "sync"),
+        (r"\binspection\b", "inspect"),
+        (r"\bcontainer-specific\b", "container"),
+        (r"\bzero-downtime\b", "0-downtime"),
+    )
 )
 
 
 def _caveman_ultra(text: str, max_words: int = 7) -> str:
-    cleaned = re.sub(r"\s*\([^)]*\)", "", str(text).strip()).rstrip(".")
+    cleaned = _CAVEMAN_PARENS.sub("", str(text).strip()).rstrip(".")
     for pat, rep in _CAVEMAN_SUBS:
-        cleaned = re.sub(pat, rep, cleaned, flags=re.IGNORECASE)
+        cleaned = pat.sub(rep, cleaned)
     words = [w.strip(",;:") for w in cleaned.split()]
     kept: list[str] = []
     seen: set[str] = set()
@@ -178,7 +183,7 @@ def _time(value):
 
 
 def _raw(value):
-    return '<pre>' + _e(json.dumps(value, ensure_ascii=False, indent=2)) + '</pre>'
+    return '<pre>' + escape(json.dumps(value, ensure_ascii=False, indent=2), quote=False) + '</pre>'
 
 
 def _target(path, query):
@@ -518,9 +523,28 @@ def _details(data, query, cohort, plans):
     intervals = [{"plan_id": plan["plan_id"], "measured_wall_seconds": _get(plan, "time", "measured_wall_seconds"),
                   "person_time": {key: _get(plan, "resources", key) for key in ("worker_seconds", "human_seconds", "reviewer_seconds")},
                   "estimated_resources": plan.get("estimated_resources")} for plan in plans]
+    api_href = _target("/api/measurements", api_query)
+    compact_bytes = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if compact_bytes <= _INLINE_RAW_LIMIT:
+        raw_section = _raw(data)
+    else:
+        summary = {
+            "measurement_schema": data.get("measurement_schema"),
+            "epoch": data.get("epoch"),
+            "canonical_store_sequence": data.get("canonical_store_sequence"),
+            "cohort": data.get("cohort"),
+            "service_version": data.get("service_version"),
+            "plans_in_scope": len(data.get("plans", [])),
+            "json_bytes": compact_bytes,
+        }
+        raw_section = (
+            f'<p>Full JSON report ({_number(compact_bytes)} bytes across '
+            f'{_number(len(data.get("plans", [])))} plans) is omitted inline to keep this page responsive. '
+            f'<a href="{_e(api_href)}">Open full JSON report</a>.</p>' + _raw(summary)
+        )
     return ('<section id="evidence" class="section evidence-section" aria-labelledby="evidence-title">'
             '<div class="section-heading"><h2 id="evidence-title">Source details</h2>'
-            f'<a class="text-link" href="{_e(_target("/api/measurements", api_query))}">Open full JSON report</a></div>'
+            f'<a class="text-link" href="{_e(api_href)}">Open full JSON report</a></div>'
             '<details><summary>Measured intervals, person time and estimates</summary>'
             '<p>Reported interval categories can overlap. Person time is distinct from calendar time.</p>' + _raw(intervals) + '</details>'
             f'<details><summary>Receipt trace · {len(data.get("observations", []))} on this page</summary>'
@@ -530,7 +554,7 @@ def _details(data, query, cohort, plans):
             '<p>Global across this server. Calls are not attributed to the selected cohort or plan.</p>' + _raw(calls) + '</details>'
             '<details><summary>Collection health and interpretation</summary>'
             + _raw({"collection_health": data.get("collection_health"), "limitations": data.get("limitations")}) + '</details>'
-            '<details><summary>Raw report · all cohorts in the report scope</summary>' + _raw(data) + '</details></section>')
+            '<details><summary>Raw report · all cohorts in the report scope</summary>' + raw_section + '</details></section>')
 
 
 _PAGE_START = (

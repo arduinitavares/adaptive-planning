@@ -9,10 +9,12 @@ from pathlib import Path
 import platform
 import sqlite3
 import stat
+import threading
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from adaptive_planning.store import _UMASK_LOCK
 from adaptive_planning.types import DomainError
 
 METRICS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "tool_calls",
@@ -21,6 +23,13 @@ KINDS = {"context", "outcome", "defect", "effort", "coverage"}
 VERSION_FIELDS = {"workflow_version", "skill_version", "model_id", "provider", "effort",
                   "client_name", "client_version", "client_os", "collector_version"}
 MAX_ROWS = 20000
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_INT64_MAX = (1 << 63) - 1
+_INT64_MIN = -(1 << 63)
+_ROLLUP_VERSION = 1
+_CATCHUP_CHUNK = 1000
+_READ_POOL_MAX = 8
 
 
 def timestamp(value):
@@ -31,6 +40,23 @@ def timestamp(value):
         return parsed.astimezone(timezone.utc)
     except (ValueError, TypeError, AttributeError):
         raise DomainError("invalid", "A timezone-aware timestamp is required") from None
+
+
+def _timestamp_us(value: str) -> int:
+    delta = timestamp(value) - _EPOCH_UTC
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _encode_num(val):
+    if type(val) is int and not (_INT64_MIN <= val <= _INT64_MAX):
+        return f"I:{val}"
+    return val
+
+
+def _decode_num(val):
+    if isinstance(val, str) and val.startswith("I:"):
+        return int(val[2:])
+    return val
 
 
 def _text(value, maximum=2000):
@@ -153,12 +179,384 @@ def fingerprint():
             "sqlite": sqlite3.sqlite_version}
 
 
+def _merge_us_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    points = sorted(intervals)
+    merged: list[list[int]] = [[points[0][0], points[0][1]]]
+    for start, stop in points[1:]:
+        if start <= merged[-1][1]:
+            if stop > merged[-1][1]:
+                merged[-1][1] = stop
+        else:
+            merged.append([start, stop])
+    return [(s, e) for s, e in merged]
+
+
+def _merged_us_seconds(merged: list[tuple[int, int]]) -> float:
+    total_us = 0
+    for start, stop in merged:
+        total_us += stop - start
+    return total_us / 1_000_000
+
+
+def union_seconds(intervals):
+    if not intervals:
+        return 0.0
+    merged = _merge_us_intervals([(_timestamp_us(a), _timestamp_us(b)) for a, b in intervals])
+    return _merged_us_seconds(merged)
+
+
+class _PlanAccumulator:
+    """Single-pass per-plan rollup state shared by in-memory report() and SQLite rollups."""
+    __slots__ = (
+        "last_sequence", "observation_count", "case_kind", "defect_max_seq",
+        "versions", "covered", "metrics", "money", "defects", "defect_summary",
+        "intervals_raw", "intervals_seconds", "outcomes_by_step",
+        "_new_contexts", "_new_outcomes", "_dirty_coverage", "_dirty_metrics",
+        "_dirty_money", "_dirty_defects", "_dirty_intervals", "_loaded_intervals",
+    )
+
+    def __init__(self) -> None:
+        self.last_sequence: int = 0
+        self.observation_count: int = 0
+        self.case_kind: str = "unknown"
+        self.defect_max_seq: int = 0
+        self.versions: list[dict] = []
+        self.covered: dict[str, int] = {}
+        # metric -> [all_count, all_sum, all_max_seq, rw_known_cnt, rw_unk_cnt, rw_sum, est_cnt, est_sum]
+        self.metrics: dict[str, list] = {}
+        # money_key -> [first_order, known_sum, rework_known_sum]
+        self.money: dict[str, list] = {}
+        self.defects: dict[str, tuple[str, str]] = {}
+        self.defect_summary: tuple[int, int, int, int] | None = None
+        self.intervals_raw: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        self.intervals_seconds: dict[str, float] = {}
+        self.outcomes_by_step: dict[str, list[tuple]] = defaultdict(list)
+        self._new_contexts: list[tuple[int, str]] = []
+        self._new_outcomes: list[tuple] = []
+        self._dirty_coverage: set[str] = set()
+        self._dirty_metrics: set[str] = set()
+        self._dirty_money: set[str] = set()
+        self._dirty_defects: dict[str, tuple[str, str]] = {}
+        self._dirty_intervals: set[str] = set()
+        self._loaded_intervals: set[str] = set()
+
+    def apply(self, seq: int, obs: dict, *, track_mutations: bool = False) -> None:
+        self.observation_count += 1
+        kind = obs["kind"]
+        data = obs["data"]
+        if kind == "context":
+            if "case_kind" in data:
+                self.case_kind = data["case_kind"]
+            entry = {"attempt_id": obs.get("attempt_id"), "observed_at": obs["observed_at"], **data}
+            if track_mutations:
+                self._new_contexts.append((seq, json.dumps(entry, allow_nan=False)))
+            else:
+                self.versions.append(entry)
+        elif kind == "coverage":
+            for name in data["metrics"]:
+                self.covered[name] = seq
+                if track_mutations:
+                    self._dirty_coverage.add(name)
+        elif kind == "defect":
+            if seq > self.defect_max_seq:
+                self.defect_max_seq = seq
+            did = data["defect_id"]
+            val = (data["stage"], data["status"])
+            self.defects[did] = val
+            if track_mutations:
+                self._dirty_defects[did] = val
+        elif kind == "outcome":
+            provenance = obs.get("provenance", {})
+            role = provenance.get("role") if isinstance(provenance, dict) else provenance
+            if role is not None and not isinstance(role, str):
+                role = None
+            obs_us = _timestamp_us(obs["observed_at"])
+            rec = (seq, obs_us, obs.get("attempt_id"), role, data["status"], data.get("result_version"))
+            if track_mutations:
+                self._new_outcomes.append((obs["step_id"], *rec))
+            else:
+                self.outcomes_by_step[obs["step_id"]].append(rec)
+        elif kind == "effort":
+            source = data["source"]
+            rw = data["corrective_rework"]
+            m_dict = data.get("metrics")
+            if m_dict:
+                if source != "estimate":
+                    for name, amt in m_dict.items():
+                        st = self.metrics.get(name)
+                        if st is None:
+                            st = [0, 0, 0, 0, 0, 0, 0, 0]
+                            self.metrics[name] = st
+                        st[0] += 1
+                        st[1] += amt
+                        if seq > st[2]:
+                            st[2] = seq
+                        if rw is None:
+                            st[4] += 1
+                        else:
+                            st[3] += 1
+                            if rw:
+                                st[5] += amt
+                        if track_mutations:
+                            self._dirty_metrics.add(name)
+                else:
+                    for name, amt in m_dict.items():
+                        st = self.metrics.get(name)
+                        if st is None:
+                            st = [0, 0, 0, 0, 0, 0, 0, 0]
+                            self.metrics[name] = st
+                        st[6] += 1
+                        st[7] += amt
+                        if track_mutations:
+                            self._dirty_metrics.add(name)
+            for idx, field in ((0, "billing_amount"), (1, "estimated_amount")):
+                if field in data:
+                    key = f'{field}:{data["currency"]}:{data["billing_scope"]}'
+                    amt = data[field]
+                    bucket = self.money.get(key)
+                    if bucket is None:
+                        bucket = [seq * 2 + idx, 0, 0]
+                        self.money[key] = bucket
+                    bucket[1] += amt
+                    if rw:
+                        bucket[2] += amt
+                    if track_mutations:
+                        self._dirty_money.add(key)
+            tk = data.get("time_kind")
+            if tk is not None and source != "estimate":
+                span = (_timestamp_us(data["started_at"]), _timestamp_us(data["ended_at"]))
+                self.intervals_raw[tk].append(span)
+                if track_mutations:
+                    self._dirty_intervals.add(tk)
+
+
+_EMPTY_ACC = _PlanAccumulator()
+
+
+def _build_plan_report(case: dict, acc: _PlanAccumulator) -> dict:
+    resources = {}
+    rework = {}
+    estimated = {}
+    for name in METRICS:
+        st = acc.metrics.get(name)
+        cov_seq = acc.covered.get(name)
+        if st is None:
+            all_count = all_sum = all_max_seq = rw_known_cnt = rw_unk_cnt = rw_sum = est_cnt = est_sum = 0
+        else:
+            all_count, all_sum, all_max_seq, rw_known_cnt, rw_unk_cnt, rw_sum, est_cnt, est_sum = st
+        base_complete = cov_seq is not None and all_max_seq < cov_seq
+        res_known = all_sum if (all_count > 0 or base_complete) else None
+        resources[name] = {
+            "known_sum": res_known,
+            "coverage": "client_attested_complete" if base_complete else ("partial" if all_count > 0 else "none"),
+        }
+        rw_complete = base_complete and (rw_unk_cnt == 0)
+        rw_known = rw_sum if (rw_known_cnt > 0 or rw_complete) else None
+        if rw_known == 0 and not rw_complete:
+            rw_known = None
+        rework[name] = {
+            "known_sum": rw_known,
+            "coverage": "client_attested_complete" if rw_complete else ("partial" if rw_known_cnt > 0 else "none"),
+        }
+        if est_cnt > 0:
+            estimated[name] = est_sum
+
+    counts = dict(verified=0, accepted_without_attestation=0, failed=0, blocked=0, unresolved=0)
+    elapsed = []
+    created_us = None
+    outcomes_by_step = acc.outcomes_by_step
+    for step in case["steps"]:
+        step_outcomes = outcomes_by_step.get(step["step_id"]) if outcomes_by_step else None
+        best = None
+        best_key = None
+        accepted_at = step.get("accepted_at")
+        accepted_us = _timestamp_us(accepted_at) if accepted_at else None
+        if step_outcomes:
+            step_attempt_id = step.get("attempt_id")
+            step_state = step["state"]
+            step_rv = step.get("result_version")
+            for rec in step_outcomes:
+                seq, obs_us, att_id, role, st_status, rv = rec
+                if step_attempt_id and att_id is not None and att_id != step_attempt_id:
+                    continue
+                if step_state == "complete":
+                    if role != "orchestrator":
+                        continue
+                    if st_status == "verified":
+                        if rv != step_rv:
+                            continue
+                    elif accepted_us is not None and obs_us < accepted_us:
+                        continue
+                    elif rv is not None and rv != step_rv:
+                        continue
+                elif st_status == "verified":
+                    continue
+                key = (obs_us, seq)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best = rec
+        if best is not None:
+            _, best_obs_us, _, _, best_status, best_rv = best
+            valid = (best_status == "verified" and step["state"] == "complete"
+                     and best_rv == step.get("result_version"))
+            explicit = (best_status != "verified"
+                        and (accepted_us is None or best_obs_us >= accepted_us))
+            status = ("verified" if valid else best_status if explicit
+                      else "accepted_without_attestation" if step["state"] == "complete"
+                      else "blocked" if step["state"] == "blocked" else "unresolved")
+        else:
+            valid = False
+            status = ("accepted_without_attestation" if step["state"] == "complete"
+                      else "blocked" if step["state"] == "blocked" else "unresolved")
+        counts[status] += 1
+        if valid and accepted_us is not None:
+            if created_us is None:
+                created_us = _timestamp_us(case["created_at"])
+            elapsed.append({"step_id": step["step_id"], "seconds": max(0, (accepted_us - created_us) / 1_000_000)})
+
+    money = {
+        key: {"known_sum": bucket[1], "rework_known_sum": bucket[2], "coverage": "partial"}
+        for key, bucket in acc.money.items()
+    } or None
+
+    reg_cov = acc.covered.get("regressions")
+    regression_complete = reg_cov is not None and acc.defect_max_seq < reg_cov
+    if acc.defect_summary is not None:
+        d_total, d_caught, d_escaped, d_open = acc.defect_summary
+    else:
+        d_total = len(acc.defects)
+        d_caught = sum(1 for stg, _ in acc.defects.values() if stg == "caught")
+        d_escaped = sum(1 for stg, _ in acc.defects.values() if stg == "escaped")
+        d_open = sum(1 for _, sts in acc.defects.values() if sts == "open")
+    has_defects = d_total > 0
+
+    measured_wall = {}
+    for tk in ("active", "wait", "blocked"):
+        raw_spans = acc.intervals_raw.get(tk) if acc.intervals_raw else None
+        if raw_spans:
+            measured_wall[tk] = _merged_us_seconds(_merge_us_intervals(raw_spans))
+        elif tk in acc.intervals_seconds:
+            measured_wall[tk] = acc.intervals_seconds[tk]
+        else:
+            measured_wall[tk] = None
+
+    return {
+        "plan_id": case["plan_id"],
+        "title": case.get("title", ""),
+        "status": case["status"],
+        "case_kind": acc.case_kind,
+        "versions": list(acc.versions),
+        "outcomes": {
+            **counts,
+            "denominator_steps": len(case["steps"]),
+            "verification_basis": "canonical acceptance plus client independent-verification attestation",
+        },
+        "regressions": {
+            "caught": d_caught if has_defects or regression_complete else None,
+            "escaped": d_escaped if has_defects or regression_complete else None,
+            "open": d_open if has_defects or regression_complete else None,
+            "coverage": "client_attested_complete" if regression_complete else ("partial" if has_defects else "none"),
+        },
+        "resources": resources,
+        "rework": rework,
+        "money": money,
+        "estimated_resources": estimated or None,
+        "time": {
+            "creation_to_accepted_seconds": elapsed,
+            "censored_steps": len(case["steps"]) - counts["verified"],
+            "measured_wall_seconds": measured_wall,
+            "coverage": "reported intervals only; different time categories may overlap",
+        },
+        "observation_count": acc.observation_count,
+    }
+
+
+def _assemble_report(cases: list[dict], by_plan: dict[str, _PlanAccumulator], service_version) -> dict:
+    results = [_build_plan_report(case, by_plan.get(case["plan_id"], _EMPTY_ACC)) for case in cases]
+    cohort = {"total_plans": len(results), "operational_plans": 0, "fixture_plans": 0, "unknown_plans": 0}
+    for item in results:
+        key = f'{item["case_kind"]}_plans'
+        if key in cohort:
+            cohort[key] += 1
+    return {
+        "measurement_schema": 1,
+        "service_version": service_version,
+        "plans": results,
+        "cohort": cohort,
+        "limitations": [
+            "Missing is unknown. Partial sums are lower bounds.",
+            "Client versions and independent verification are attestations, not server detection.",
+            "Compare operational cases with matching scope and versions; observational comparisons do not prove causation.",
+            "Token subsets overlap their totals; person-seconds and elapsed seconds are distinct.",
+        ],
+    }
+
+
+_SCHEMA_DDL = (
+    "CREATE TABLE IF NOT EXISTS observations("
+    "sequence INTEGER PRIMARY KEY AUTOINCREMENT, epoch TEXT NOT NULL, plan_id TEXT NOT NULL, "
+    "source_record_id TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(epoch,source_record_id))",
+    "CREATE INDEX IF NOT EXISTS observation_plan ON observations(epoch,plan_id,sequence)",
+    "CREATE INDEX IF NOT EXISTS observation_epoch_seq ON observations(epoch,sequence)",
+    "CREATE INDEX IF NOT EXISTS observation_plan_defect "
+    "ON observations(epoch,plan_id,json_extract(payload,'$.data.defect_id'),sequence) "
+    "WHERE json_extract(payload,'$.kind')='defect'",
+    "CREATE TABLE IF NOT EXISTS calls("
+    "sequence INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, tool TEXT NOT NULL, "
+    "duration_ms REAL NOT NULL, outcome TEXT NOT NULL, service_code TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS call_stats(id INTEGER PRIMARY KEY CHECK(id=1), total_count INTEGER NOT NULL)",
+    "CREATE TRIGGER IF NOT EXISTS calls_ai AFTER INSERT ON calls BEGIN "
+    "UPDATE call_stats SET total_count = total_count + 1 WHERE id = 1; END",
+    "CREATE TRIGGER IF NOT EXISTS calls_ad AFTER DELETE ON calls BEGIN "
+    "UPDATE call_stats SET total_count = total_count - 1 WHERE id = 1; END",
+    "CREATE TABLE IF NOT EXISTS rollup_state(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS rollup_epoch(epoch TEXT PRIMARY KEY, last_sequence INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS rollup_plan("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, last_sequence INTEGER NOT NULL DEFAULT 0, "
+    "observation_count INTEGER NOT NULL DEFAULT 0, case_kind TEXT NOT NULL DEFAULT 'unknown', "
+    "defect_max_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(epoch,plan_id))",
+    "CREATE TABLE IF NOT EXISTS rollup_contexts("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, sequence INTEGER NOT NULL, entry_json TEXT NOT NULL, "
+    "PRIMARY KEY(epoch,plan_id,sequence))",
+    "CREATE TABLE IF NOT EXISTS rollup_coverage("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, metric TEXT NOT NULL, max_seq INTEGER NOT NULL, "
+    "PRIMARY KEY(epoch,plan_id,metric))",
+    "CREATE TABLE IF NOT EXISTS rollup_metrics("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, metric TEXT NOT NULL, "
+    "all_count INTEGER NOT NULL DEFAULT 0, all_sum, all_max_seq INTEGER NOT NULL DEFAULT 0, "
+    "rework_known_count INTEGER NOT NULL DEFAULT 0, rework_unknown_count INTEGER NOT NULL DEFAULT 0, rework_sum, "
+    "est_count INTEGER NOT NULL DEFAULT 0, est_sum, PRIMARY KEY(epoch,plan_id,metric))",
+    "CREATE TABLE IF NOT EXISTS rollup_money("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, money_key TEXT NOT NULL, first_order INTEGER NOT NULL, "
+    "known_sum, rework_known_sum, PRIMARY KEY(epoch,plan_id,money_key))",
+    "CREATE TABLE IF NOT EXISTS rollup_defects("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, defect_id TEXT NOT NULL, stage TEXT NOT NULL, status TEXT NOT NULL, "
+    "PRIMARY KEY(epoch,plan_id,defect_id))",
+    "CREATE TABLE IF NOT EXISTS rollup_intervals("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, spans_json TEXT NOT NULL, "
+    "total_seconds REAL NOT NULL, PRIMARY KEY(epoch,plan_id,time_kind))",
+    "CREATE TABLE IF NOT EXISTS rollup_outcomes("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, step_id TEXT NOT NULL, sequence INTEGER NOT NULL, "
+    "observed_us INTEGER NOT NULL, attempt_id TEXT, role TEXT, status TEXT NOT NULL, result_version TEXT, "
+    "PRIMARY KEY(epoch,plan_id,sequence))",
+    "CREATE TRIGGER IF NOT EXISTS observations_au AFTER UPDATE ON observations BEGIN "
+    "UPDATE rollup_state SET dirty = 1 WHERE id = 1; END",
+    "CREATE TRIGGER IF NOT EXISTS observations_ad AFTER DELETE ON observations BEGIN "
+    "UPDATE rollup_state SET dirty = 1 WHERE id = 1; END",
+)
+
+_ROLLUP_TABLES = (
+    "rollup_epoch", "rollup_plan", "rollup_contexts", "rollup_coverage",
+    "rollup_metrics", "rollup_money", "rollup_defects", "rollup_intervals", "rollup_outcomes",
+)
+
+
 class Ledger:
     def __init__(self, path):
         self.path = Path(path)
-        for candidate in (self.path, Path(str(self.path) + "-journal"), Path(str(self.path) + "-wal"), Path(str(self.path) + "-shm")):
-            if candidate.is_symlink():
-                raise DomainError("invalid", "Measurement paths cannot be symbolic links")
+        self._check_no_symlinks()
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             info = os.fstat(fd)
@@ -168,24 +566,218 @@ class Ledger:
             os.close(fd)
         if os.name != "nt":
             os.chmod(self.path, 0o600)
+        self._pid = os.getpid()
+        self._write_lock = threading.RLock()
+        self._write_conn: sqlite3.Connection | None = None
+        self._write_depth = 0
+        self._pool_lock = threading.Lock()
+        self._read_pool: list[sqlite3.Connection] = []
+        self._close_gen = 0
         with self._connect() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):
                 raise DomainError("schema_newer", "Measurement schema is newer")
-            db.execute("CREATE TABLE IF NOT EXISTS observations(sequence INTEGER PRIMARY KEY AUTOINCREMENT, epoch TEXT NOT NULL, plan_id TEXT NOT NULL, source_record_id TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(epoch,source_record_id))")
-            db.execute("CREATE INDEX IF NOT EXISTS observation_plan ON observations(epoch,plan_id,sequence)")
-            db.execute("CREATE TABLE IF NOT EXISTS calls(sequence INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, tool TEXT NOT NULL, duration_ms REAL NOT NULL, outcome TEXT NOT NULL, service_code TEXT NOT NULL)")
+            for stmt in _SCHEMA_DDL:
+                db.execute(stmt)
+            if db.execute("SELECT 1 FROM call_stats WHERE id=1").fetchone() is None:
+                db.execute("INSERT OR IGNORE INTO call_stats(id,total_count) SELECT 1, COUNT(*) FROM calls")
+            state = db.execute("SELECT version FROM rollup_state WHERE id=1").fetchone()
+            if state is None:
+                db.execute("INSERT OR IGNORE INTO rollup_state(id,version,dirty) VALUES(1,?,0)", (_ROLLUP_VERSION,))
+            elif state[0] != _ROLLUP_VERSION:
+                db.execute("UPDATE rollup_state SET version=?, dirty=1 WHERE id=1", (_ROLLUP_VERSION,))
             db.execute("PRAGMA user_version=1")
+        self._enforce_sidecar_permissions()
+
+    def _sidecar_paths(self):
+        base = str(self.path)
+        return (self.path, Path(base + "-journal"), Path(base + "-wal"), Path(base + "-shm"))
+
+    def _check_no_symlinks(self) -> None:
+        for candidate in self._sidecar_paths():
+            if candidate.is_symlink():
+                raise DomainError("invalid", "Measurement paths cannot be symbolic links")
+
+    def _enforce_sidecar_permissions(self) -> None:
+        if os.name == "nt":
+            return
+        for candidate in (self.path, Path(str(self.path) + "-wal"), Path(str(self.path) + "-shm")):
+            if candidate.is_symlink():
+                raise DomainError("invalid", "Measurement paths cannot be symbolic links")
+            if candidate.exists():
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass
+
+    def _open_raw_connection(self, *, readonly: bool = False) -> sqlite3.Connection:
+        self._check_no_symlinks()
+        conn: sqlite3.Connection | None = None
+        with _UMASK_LOCK:
+            old_umask = os.umask(0o077)
+            try:
+                conn = sqlite3.connect(self.path, timeout=2.0, check_same_thread=False)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 2000")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                if readonly:
+                    conn.execute("PRAGMA query_only = ON")
+                else:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    conn.execute("PRAGMA synchronous = NORMAL")
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                raise
+            finally:
+                os.umask(old_umask)
+        if not readonly:
+            self._enforce_sidecar_permissions()
+        return conn
+
+    def _check_fork(self) -> None:
+        pid = os.getpid()
+        if pid != self._pid:
+            with self._write_lock, self._pool_lock:
+                if pid != self._pid:
+                    # Do not close inherited parent connections across fork; drop references cleanly.
+                    self._write_conn = None
+                    self._write_depth = 0
+                    self._read_pool = []
+                    self._close_gen += 1
+                    self._pid = pid
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if getattr(self, "_pid", None) != os.getpid():
+            return
+        with self._write_lock, self._pool_lock:
+            self._close_gen += 1
+            readers = self._read_pool
+            self._read_pool = []
+            writer = self._write_conn
+            self._write_conn = None
+            self._write_depth = 0
+        for conn in readers:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def _ensure_writer(self) -> sqlite3.Connection:
+        conn = self._write_conn
+        if conn is not None:
+            try:
+                _ = conn.in_transaction
+                return conn
+            except sqlite3.Error:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._write_conn = None
+        conn = self._open_raw_connection(readonly=False)
+        self._write_conn = conn
+        return conn
+
+    def _discard_writer(self) -> None:
+        conn = self._write_conn
+        self._write_conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     @contextmanager
     def _connect(self):
-        db = sqlite3.connect(self.path, timeout=2)
-        db.row_factory = sqlite3.Row
+        self._check_fork()
+        with self._write_lock:
+            conn = self._ensure_writer()
+            self._write_depth += 1
+            outer = self._write_depth == 1
+            try:
+                yield conn
+                if outer and conn.in_transaction:
+                    conn.commit()
+            except BaseException as exc:
+                if outer:
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    except Exception:
+                        self._discard_writer()
+                    if isinstance(exc, sqlite3.Error):
+                        self._discard_writer()
+                raise
+            finally:
+                self._write_depth -= 1
+
+    @contextmanager
+    def _read_connect(self):
+        self._check_fork()
+        with self._pool_lock:
+            gen = self._close_gen
+            conn = self._read_pool.pop() if self._read_pool else None
+        if conn is not None:
+            try:
+                _ = conn.in_transaction
+            except sqlite3.Error:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+        if conn is None:
+            conn = self._open_raw_connection(readonly=True)
+        broken = False
         try:
-            with db:
-                yield db
+            conn.execute("BEGIN")
+            yield conn
+        except sqlite3.Error:
+            broken = True
+            raise
         finally:
-            db.close()
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except Exception:
+                broken = True
+            if broken:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            else:
+                reused = False
+                with self._pool_lock:
+                    if gen == self._close_gen and os.getpid() == self._pid and len(self._read_pool) < _READ_POOL_MAX:
+                        self._read_pool.append(conn)
+                        reused = True
+                if not reused:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     def record(self, value, provenance, recorded_at, service_version):
         validate_observation(value)
@@ -203,153 +795,462 @@ class Ledger:
             rework = value["kind"] == "effort" and data["corrective_rework"]
             if value["kind"] == "defect" or rework:
                 defect_id = data["cause_id"] if rework else data["defect_id"]
-                for (raw,) in db.execute("SELECT payload FROM observations WHERE epoch=? AND plan_id=? ORDER BY sequence DESC",
-                                         (value["epoch"], value["plan_id"])):
-                    entry = json.loads(raw)
-                    if entry["kind"] != "defect" or entry["data"]["defect_id"] != defect_id:
-                        continue
-                    if not rework and any(entry["data"][f] != data[f] for f in ("cause", "stage")):
-                        raise DomainError("conflict", "A defect's cause and stage are immutable")
-                    break
-                else:
-                    if rework:
+                if rework:
+                    found = db.execute(
+                        "SELECT 1 FROM observations WHERE epoch=? AND plan_id=? "
+                        "AND json_extract(payload,'$.kind')='defect' "
+                        "AND json_extract(payload,'$.data.defect_id')=? "
+                        "ORDER BY sequence DESC LIMIT 1",
+                        (value["epoch"], value["plan_id"], defect_id),
+                    ).fetchone()
+                    if found is None:
                         raise DomainError("invalid", "Rework must link a recorded defect in this plan")
+                else:
+                    found = db.execute(
+                        "SELECT payload FROM observations WHERE epoch=? AND plan_id=? "
+                        "AND json_extract(payload,'$.kind')='defect' "
+                        "AND json_extract(payload,'$.data.defect_id')=? "
+                        "ORDER BY sequence DESC LIMIT 1",
+                        (value["epoch"], value["plan_id"], defect_id),
+                    ).fetchone()
+                    if found is not None:
+                        entry = json.loads(found[0])
+                        if any(entry["data"][f] != data[f] for f in ("cause", "stage")):
+                            raise DomainError("conflict", "A defect's cause and stage are immutable")
             payload = {**value, "provenance": provenance, "recorded_at": recorded_at, "service_version": service_version}
             cursor = db.execute("INSERT INTO observations(epoch,plan_id,source_record_id,digest,payload) VALUES(?,?,?,?,?)",
                                 (value["epoch"], value["plan_id"], value["source_record_id"], digest, json.dumps(payload, allow_nan=False)))
             return {"sequence": cursor.lastrowid, "replayed": False}
 
+    def check_limit(self, epoch, plan_id=None) -> None:
+        with self._read_connect() as db:
+            self._check_limit_on(db, epoch, plan_id)
+
+    @staticmethod
+    def _check_limit_on(db: sqlite3.Connection, epoch, plan_id=None) -> None:
+        scope = " FROM observations WHERE epoch=?"
+        args = [epoch]
+        if plan_id is not None:
+            scope += " AND plan_id=?"
+            args.append(plan_id)
+        if db.execute("SELECT 1" + scope + " LIMIT 1 OFFSET ?", (*args, MAX_ROWS)).fetchone():
+            raise DomainError("limit_exceeded", "Select one plan to bound measurement aggregation")
+
     def rows(self, epoch, plan_id=None):
-        with self._connect() as db:
-            scope = " FROM observations WHERE epoch=?"
-            args = [epoch]
-            if plan_id is not None:
-                scope += " AND plan_id=?"
-                args.append(plan_id)
-            # Check the limit without fetching payloads. Both reads must see the
-            # same snapshot even when another client appends a receipt.
-            db.execute("BEGIN")
+        scope = " FROM observations WHERE epoch=?"
+        args = [epoch]
+        if plan_id is not None:
+            scope += " AND plan_id=?"
+            args.append(plan_id)
+        with self._read_connect() as db:
+            # Check the limit without fetching payloads. Both reads see the
+            # same WAL snapshot even when another client appends a receipt.
             if db.execute("SELECT 1" + scope + " LIMIT 1 OFFSET ?", (*args, MAX_ROWS)).fetchone():
                 raise DomainError("limit_exceeded", "Select one plan to bound measurement aggregation")
-            rows = db.execute("SELECT sequence,payload" + scope + " ORDER BY sequence", args)
-            return [{**json.loads(r["payload"]), "sequence": r["sequence"]} for r in rows]
+            raw_rows = db.execute("SELECT sequence,payload" + scope + " ORDER BY sequence", args).fetchall()
+        return [{**json.loads(r[1]), "sequence": r[0]} for r in raw_rows]
 
     def call(self, tool, duration_ms, outcome, service_code):
         with self._connect() as db:
             db.execute("INSERT INTO calls(observed_at,tool,duration_ms,outcome,service_code) VALUES(?,?,?,?,?)",
                        (datetime.now(timezone.utc).isoformat(), tool, duration_ms, outcome, service_code))
 
+    @staticmethod
+    def _calls_on(db: sqlite3.Connection, limit=20) -> dict:
+        row = db.execute("SELECT total_count FROM call_stats WHERE id=1").fetchone()
+        total = row[0] if row is not None else db.execute("SELECT count(*) FROM calls").fetchone()[0]
+        rows = [dict(r) for r in db.execute("SELECT * FROM calls ORDER BY sequence DESC LIMIT ?", (limit,))]
+        return {"count": total, "recent": rows, "scope": "MCP tool calls observed by this server only"}
+
     def calls(self, limit=20):
+        with self._read_connect() as db:
+            return self._calls_on(db, limit)
+
+    # ------------------------------------------------------------------ incremental rollups
+    @staticmethod
+    def _load_plan_acc_for_update(db: sqlite3.Connection, epoch: str, plan_id: str) -> _PlanAccumulator:
+        acc = _PlanAccumulator()
+        row = db.execute(
+            "SELECT last_sequence,observation_count,case_kind,defect_max_seq FROM rollup_plan WHERE epoch=? AND plan_id=?",
+            (epoch, plan_id),
+        ).fetchone()
+        if row is not None:
+            acc.last_sequence, acc.observation_count, acc.case_kind, acc.defect_max_seq = row[0], row[1], row[2], row[3]
+            for metric, max_seq in db.execute(
+                "SELECT metric,max_seq FROM rollup_coverage WHERE epoch=? AND plan_id=?", (epoch, plan_id)
+            ):
+                acc.covered[metric] = max_seq
+            for (metric, all_cnt, all_sum, all_max, rwk, rwu, rw_sum, est_cnt, est_sum) in db.execute(
+                "SELECT metric,all_count,all_sum,all_max_seq,rework_known_count,rework_unknown_count,"
+                "rework_sum,est_count,est_sum FROM rollup_metrics WHERE epoch=? AND plan_id=?",
+                (epoch, plan_id),
+            ):
+                acc.metrics[metric] = [
+                    all_cnt, _decode_num(all_sum), all_max, rwk, rwu,
+                    _decode_num(rw_sum), est_cnt, _decode_num(est_sum),
+                ]
+            for key, first_order, ksum, rwsum in db.execute(
+                "SELECT money_key,first_order,known_sum,rework_known_sum FROM rollup_money "
+                "WHERE epoch=? AND plan_id=? ORDER BY first_order",
+                (epoch, plan_id),
+            ):
+                acc.money[key] = [first_order, _decode_num(ksum), _decode_num(rwsum)]
+        return acc
+
+    @staticmethod
+    def _flush_chunk_append_only(db: sqlite3.Connection, epoch: str, touched: dict[str, _PlanAccumulator]) -> None:
+        ctx_rows = []
+        out_rows = []
+        for pid, acc in touched.items():
+            if acc._new_contexts:
+                for seq, entry_json in acc._new_contexts:
+                    ctx_rows.append((epoch, pid, seq, entry_json))
+                acc._new_contexts.clear()
+            if acc._new_outcomes:
+                for step_id, seq, obs_us, att_id, role, status, rv in acc._new_outcomes:
+                    out_rows.append((epoch, pid, step_id, seq, obs_us, att_id, role, status, rv))
+                acc._new_outcomes.clear()
+        if ctx_rows:
+            db.executemany(
+                "INSERT OR REPLACE INTO rollup_contexts(epoch,plan_id,sequence,entry_json) VALUES(?,?,?,?)",
+                ctx_rows,
+            )
+        if out_rows:
+            db.executemany(
+                "INSERT OR REPLACE INTO rollup_outcomes"
+                "(epoch,plan_id,step_id,sequence,observed_us,attempt_id,role,status,result_version) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                out_rows,
+            )
+
+    def _catch_up(self, epoch: str, plan_id: str | None = None) -> None:
         with self._connect() as db:
-            total = db.execute("SELECT count(*) FROM calls").fetchone()[0]
-            rows = [dict(r) for r in db.execute("SELECT * FROM calls ORDER BY sequence DESC LIMIT ?", (limit,))]
-            return {"count": total, "recent": rows, "scope": "MCP tool calls observed by this server only"}
+            db.execute("BEGIN IMMEDIATE")
+            self._check_limit_on(db, epoch, plan_id)
+            dirty_row = db.execute("SELECT dirty FROM rollup_state WHERE id=1").fetchone()
+            if dirty_row is not None and dirty_row[0]:
+                for table in _ROLLUP_TABLES:
+                    db.execute(f"DELETE FROM {table}")
+                db.execute("UPDATE rollup_state SET dirty=0 WHERE id=1")
 
+            if plan_id is not None:
+                max_seq = db.execute(
+                    "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=? AND plan_id=?",
+                    (epoch, plan_id),
+                ).fetchone()[0]
+                row = db.execute(
+                    "SELECT last_sequence FROM rollup_plan WHERE epoch=? AND plan_id=?", (epoch, plan_id)
+                ).fetchone()
+                start_seq = row[0] if row is not None else 0
+                if max_seq <= start_seq:
+                    return
+                plan_watermarks = {plan_id: start_seq}
+            else:
+                max_seq = db.execute(
+                    "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=?", (epoch,)
+                ).fetchone()[0]
+                row = db.execute("SELECT last_sequence FROM rollup_epoch WHERE epoch=?", (epoch,)).fetchone()
+                start_seq = row[0] if row is not None else 0
+                if max_seq <= start_seq:
+                    return
+                plan_watermarks = {
+                    pid: lseq for pid, lseq in db.execute(
+                        "SELECT plan_id,last_sequence FROM rollup_plan WHERE epoch=?", (epoch,)
+                    )
+                }
 
-def union_seconds(intervals):
-    points = sorted((timestamp(a), timestamp(b)) for a, b in intervals)
-    total, end = 0.0, None
-    for start, stop in points:
-        if end is None or start > end:
-            total += (stop - start).total_seconds()
-        elif stop > end:
-            total += (stop - end).total_seconds()
-        end = max(end, stop) if end is not None else stop
-    return total
+            touched: dict[str, _PlanAccumulator] = {}
+            cursor_seq = start_seq
+            while cursor_seq < max_seq:
+                if plan_id is not None:
+                    chunk = db.execute(
+                        "SELECT sequence,plan_id,payload FROM observations "
+                        "WHERE epoch=? AND plan_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?",
+                        (epoch, plan_id, cursor_seq, max_seq, _CATCHUP_CHUNK),
+                    ).fetchall()
+                else:
+                    chunk = db.execute(
+                        "SELECT sequence,plan_id,payload FROM observations "
+                        "WHERE epoch=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?",
+                        (epoch, cursor_seq, max_seq, _CATCHUP_CHUNK),
+                    ).fetchall()
+                if not chunk:
+                    break
+                for seq, pid, raw in chunk:
+                    cursor_seq = seq
+                    if seq <= plan_watermarks.get(pid, 0):
+                        continue
+                    acc = touched.get(pid)
+                    if acc is None:
+                        acc = self._load_plan_acc_for_update(db, epoch, pid)
+                        touched[pid] = acc
+                    obs = json.loads(raw)
+                    acc.apply(seq, obs, track_mutations=True)
+                    acc.last_sequence = seq
+                    plan_watermarks[pid] = seq
+                self._flush_chunk_append_only(db, epoch, touched)
+
+            # Flush aggregated per-plan state once at commit
+            plan_rows = []
+            cov_rows = []
+            metric_rows = []
+            money_rows = []
+            defect_rows = []
+            interval_rows = []
+            for pid, acc in touched.items():
+                plan_rows.append((epoch, pid, acc.last_sequence, acc.observation_count, acc.case_kind, acc.defect_max_seq))
+                for metric in acc._dirty_coverage:
+                    cov_rows.append((epoch, pid, metric, acc.covered[metric]))
+                for metric in acc._dirty_metrics:
+                    st = acc.metrics[metric]
+                    metric_rows.append((
+                        epoch, pid, metric, st[0], _encode_num(st[1]), st[2],
+                        st[3], st[4], _encode_num(st[5]), st[6], _encode_num(st[7]),
+                    ))
+                for key in acc._dirty_money:
+                    b = acc.money[key]
+                    money_rows.append((epoch, pid, key, b[0], _encode_num(b[1]), _encode_num(b[2])))
+                for did, (stg, sts) in acc._dirty_defects.items():
+                    defect_rows.append((epoch, pid, did, stg, sts))
+                for tk in acc._dirty_intervals:
+                    spans = acc.intervals_raw[tk]
+                    existing = db.execute(
+                        "SELECT spans_json FROM rollup_intervals WHERE epoch=? AND plan_id=? AND time_kind=?",
+                        (epoch, pid, tk),
+                    ).fetchone()
+                    if existing is not None:
+                        prior = [(s, e) for s, e in json.loads(existing[0])]
+                        spans = prior + spans
+                    merged = _merge_us_intervals(spans)
+                    total_sec = _merged_us_seconds(merged)
+                    interval_rows.append((epoch, pid, tk, json.dumps(merged, separators=(",", ":")), total_sec))
+
+            if plan_rows:
+                db.executemany(
+                    "INSERT OR REPLACE INTO rollup_plan"
+                    "(epoch,plan_id,last_sequence,observation_count,case_kind,defect_max_seq) VALUES(?,?,?,?,?,?)",
+                    plan_rows,
+                )
+            if cov_rows:
+                db.executemany(
+                    "INSERT OR REPLACE INTO rollup_coverage(epoch,plan_id,metric,max_seq) VALUES(?,?,?,?)",
+                    cov_rows,
+                )
+            if metric_rows:
+                db.executemany(
+                    "INSERT OR REPLACE INTO rollup_metrics"
+                    "(epoch,plan_id,metric,all_count,all_sum,all_max_seq,rework_known_count,"
+                    "rework_unknown_count,rework_sum,est_count,est_sum) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    metric_rows,
+                )
+            if money_rows:
+                db.executemany(
+                    "INSERT OR REPLACE INTO rollup_money"
+                    "(epoch,plan_id,money_key,first_order,known_sum,rework_known_sum) VALUES(?,?,?,?,?,?)",
+                    money_rows,
+                )
+            if defect_rows:
+                db.executemany(
+                    "INSERT OR REPLACE INTO rollup_defects(epoch,plan_id,defect_id,stage,status) VALUES(?,?,?,?,?)",
+                    defect_rows,
+                )
+            if interval_rows:
+                db.executemany(
+                    "INSERT OR REPLACE INTO rollup_intervals"
+                    "(epoch,plan_id,time_kind,spans_json,total_seconds) VALUES(?,?,?,?,?)",
+                    interval_rows,
+                )
+            if plan_id is None:
+                db.execute(
+                    "INSERT OR REPLACE INTO rollup_epoch(epoch,last_sequence) VALUES(?,?)",
+                    (epoch, max_seq),
+                )
+
+    @staticmethod
+    def _load_rollups_snapshot(db: sqlite3.Connection, epoch: str, plan_id: str | None) -> dict[str, _PlanAccumulator]:
+        by_plan: dict[str, _PlanAccumulator] = {}
+
+        def get_acc(pid: str) -> _PlanAccumulator:
+            acc = by_plan.get(pid)
+            if acc is None:
+                acc = _PlanAccumulator()
+                by_plan[pid] = acc
+            return acc
+
+        where = "WHERE epoch=?" + (" AND plan_id=?" if plan_id is not None else "")
+        args = (epoch, plan_id) if plan_id is not None else (epoch,)
+
+        for pid, lseq, obs_cnt, case_kind, def_max in db.execute(
+            "SELECT plan_id,last_sequence,observation_count,case_kind,defect_max_seq FROM rollup_plan " + where, args
+        ):
+            acc = get_acc(pid)
+            acc.last_sequence = lseq
+            acc.observation_count = obs_cnt
+            acc.case_kind = case_kind
+            acc.defect_max_seq = def_max
+            acc.defect_summary = (0, 0, 0, 0)
+
+        for pid, entry_json in db.execute(
+            "SELECT plan_id,entry_json FROM rollup_contexts " + where + " ORDER BY plan_id, sequence", args
+        ):
+            get_acc(pid).versions.append(json.loads(entry_json))
+
+        for pid, metric, max_seq in db.execute(
+            "SELECT plan_id,metric,max_seq FROM rollup_coverage " + where, args
+        ):
+            get_acc(pid).covered[metric] = max_seq
+
+        for (pid, metric, all_cnt, all_sum, all_max, rwk, rwu, rw_sum, est_cnt, est_sum) in db.execute(
+            "SELECT plan_id,metric,all_count,all_sum,all_max_seq,rework_known_count,rework_unknown_count,"
+            "rework_sum,est_count,est_sum FROM rollup_metrics " + where, args
+        ):
+            get_acc(pid).metrics[metric] = [
+                all_cnt, _decode_num(all_sum), all_max, rwk, rwu,
+                _decode_num(rw_sum), est_cnt, _decode_num(est_sum),
+            ]
+
+        for pid, key, first_order, ksum, rwsum in db.execute(
+            "SELECT plan_id,money_key,first_order,known_sum,rework_known_sum FROM rollup_money "
+            + where + " ORDER BY plan_id, first_order",
+            args,
+        ):
+            get_acc(pid).money[key] = [first_order, _decode_num(ksum), _decode_num(rwsum)]
+
+        for pid, total, caught, escaped, open_cnt in db.execute(
+            "SELECT plan_id, COUNT(*), SUM(stage='caught'), SUM(stage='escaped'), SUM(status='open') "
+            "FROM rollup_defects " + where + " GROUP BY plan_id",
+            args,
+        ):
+            get_acc(pid).defect_summary = (total, caught or 0, escaped or 0, open_cnt or 0)
+
+        for pid, tk, total_sec in db.execute(
+            "SELECT plan_id,time_kind,total_seconds FROM rollup_intervals " + where, args
+        ):
+            get_acc(pid).intervals_seconds[tk] = total_sec
+
+        for pid, step_id, seq, obs_us, att_id, role, status, rv in db.execute(
+            "SELECT plan_id,step_id,sequence,observed_us,attempt_id,role,status,result_version "
+            "FROM rollup_outcomes " + where,
+            args,
+        ):
+            get_acc(pid).outcomes_by_step[step_id].append((seq, obs_us, att_id, role, status, rv))
+
+        return by_plan
+
+    @staticmethod
+    def _fold_tail_in_snapshot(db: sqlite3.Connection, epoch: str, plan_id: str | None,
+                               start_seq: int, max_seq: int, by_plan: dict[str, _PlanAccumulator]) -> None:
+        if plan_id is not None:
+            tail = db.execute(
+                "SELECT sequence,plan_id,payload FROM observations "
+                "WHERE epoch=? AND plan_id=? AND sequence>? AND sequence<=? ORDER BY sequence",
+                (epoch, plan_id, start_seq, max_seq),
+            ).fetchall()
+        else:
+            tail = db.execute(
+                "SELECT sequence,plan_id,payload FROM observations "
+                "WHERE epoch=? AND sequence>? AND sequence<=? ORDER BY sequence",
+                (epoch, start_seq, max_seq),
+            ).fetchall()
+        for seq, pid, raw in tail:
+            acc = by_plan.get(pid)
+            if acc is None:
+                acc = _PlanAccumulator()
+                by_plan[pid] = acc
+            if seq <= acc.last_sequence:
+                continue
+            obs = json.loads(raw)
+            kind = obs["kind"]
+            if kind == "defect" and acc.defect_summary is not None:
+                for did, stg, sts in db.execute(
+                    "SELECT defect_id,stage,status FROM rollup_defects WHERE epoch=? AND plan_id=?", (epoch, pid)
+                ):
+                    acc.defects[did] = (stg, sts)
+                acc.defect_summary = None
+            elif kind == "effort":
+                data = obs["data"]
+                tk = data.get("time_kind")
+                if tk is not None and data["source"] != "estimate" and tk not in acc._loaded_intervals:
+                    acc._loaded_intervals.add(tk)
+                    existing = db.execute(
+                        "SELECT spans_json FROM rollup_intervals WHERE epoch=? AND plan_id=? AND time_kind=?",
+                        (epoch, pid, tk),
+                    ).fetchone()
+                    if existing is not None:
+                        acc.intervals_raw[tk].extend((s, e) for s, e in json.loads(existing[0]))
+            acc.apply(seq, obs, track_mutations=False)
+            acc.last_sequence = seq
+
+    def aggregate_report(self, epoch: str, cases: list[dict], service_version,
+                         plan_id: str | None = None, after: int = 0, limit: int = 100) -> tuple[dict, list[dict], int | None, dict]:
+        """Compute report + paginated observations + calls in one consistent WAL snapshot."""
+        for attempt in range(2):
+            need_catchup = False
+            with self._read_connect() as db:
+                self._check_limit_on(db, epoch, plan_id)
+                dirty_row = db.execute("SELECT dirty FROM rollup_state WHERE id=1").fetchone()
+                dirty = bool(dirty_row and dirty_row[0])
+                if plan_id is not None:
+                    max_seq = db.execute(
+                        "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=? AND plan_id=?",
+                        (epoch, plan_id),
+                    ).fetchone()[0]
+                    wrow = db.execute(
+                        "SELECT last_sequence FROM rollup_plan WHERE epoch=? AND plan_id=?", (epoch, plan_id)
+                    ).fetchone()
+                else:
+                    max_seq = db.execute(
+                        "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=?", (epoch,)
+                    ).fetchone()[0]
+                    wrow = db.execute("SELECT last_sequence FROM rollup_epoch WHERE epoch=?", (epoch,)).fetchone()
+                rollup_seq = wrow[0] if wrow is not None else 0
+
+                if (dirty or max_seq > rollup_seq) and attempt == 0:
+                    need_catchup = True
+                else:
+                    if dirty:
+                        # Fallback if concurrent mutation invalidated state between attempts
+                        by_plan: dict[str, _PlanAccumulator] = {}
+                        self._fold_tail_in_snapshot(db, epoch, plan_id, 0, max_seq, by_plan)
+                    else:
+                        by_plan = self._load_rollups_snapshot(db, epoch, plan_id) if cases else {}
+                        if max_seq > rollup_seq and cases:
+                            self._fold_tail_in_snapshot(db, epoch, plan_id, rollup_seq, max_seq, by_plan)
+
+                    # Paginate observations directly in SQL inside the exact same WAL snapshot
+                    if plan_id is not None:
+                        page_raw = db.execute(
+                            "SELECT sequence,payload FROM observations "
+                            "WHERE epoch=? AND plan_id=? AND sequence>? ORDER BY sequence LIMIT ?",
+                            (epoch, plan_id, after, limit + 1),
+                        ).fetchall()
+                    else:
+                        page_raw = db.execute(
+                            "SELECT sequence,payload FROM observations "
+                            "WHERE epoch=? AND sequence>? ORDER BY sequence LIMIT ?",
+                            (epoch, after, limit + 1),
+                        ).fetchall()
+                    mcp_calls = self._calls_on(db)
+
+            if need_catchup:
+                self._catch_up(epoch, plan_id)
+                continue
+
+            page_rows = [{**json.loads(r[1]), "sequence": r[0]} for r in page_raw[:limit]]
+            next_after = page_rows[limit - 1]["sequence"] if len(page_raw) > limit else None
+            result = _assemble_report(cases, by_plan, service_version)
+            return result, page_rows, next_after, mcp_calls
+
+        raise AssertionError("Unreachable")  # pragma: no cover
 
 
 def report(cases, observations, service_version):
-    results = []
-    by_plan = defaultdict(list)
+    by_plan: dict[str, _PlanAccumulator] = {}
     for observation in observations:
-        by_plan[observation["plan_id"]].append(observation)
-    for case in cases:
-        rows = by_plan[case["plan_id"]]
-        contexts = [r for r in rows if r["kind"] == "context"]
-        classification = next((r["data"]["case_kind"] for r in reversed(contexts) if "case_kind" in r["data"]), "unknown")
-        efforts = [r for r in rows if r["kind"] == "effort"]
-        covered = {}
-        for r in rows:
-            if r["kind"] == "coverage":
-                for name in r["data"]["metrics"]:
-                    covered[name] = r["sequence"]
-        def quantities(rework=False):
-            result = {}
-            for name in METRICS:
-                items = [r for r in efforts if name in r["data"].get("metrics", {}) and r["data"]["source"] != "estimate"]
-                complete = name in covered and all(r["sequence"] < covered[name] for r in items)
-                if rework:
-                    complete = complete and all(r["data"]["corrective_rework"] is not None for r in items)
-                    items = [r for r in items if r["data"]["corrective_rework"] is not None]
-                chosen = [r for r in items if not rework or r["data"]["corrective_rework"]]
-                known = sum(r["data"]["metrics"][name] for r in chosen) if items or complete else None
-                if rework and known == 0 and not complete:
-                    known = None
-                result[name] = {"known_sum": known, "coverage": "client_attested_complete" if complete else "partial" if items else "none"}
-            return result
-        defects = {}
-        outcomes = defaultdict(list)
-        for r in rows:
-            if r["kind"] == "defect":
-                defects[r["data"]["defect_id"]] = r["data"]
-            elif r["kind"] == "outcome":
-                outcomes[r["step_id"]].append(r)
-        counts = dict(verified=0, accepted_without_attestation=0, failed=0, blocked=0, unresolved=0)
-        elapsed = []
-        for step in case["steps"]:
-            eligible = []
-            for row in outcomes.get(step["step_id"], ()):
-                data = row["data"]
-                if step.get("attempt_id") and row["attempt_id"] is not None and row["attempt_id"] != step["attempt_id"]:
-                    continue
-                if step["state"] == "complete":
-                    provenance = row.get("provenance", {})
-                    role = provenance.get("role") if isinstance(provenance, dict) else provenance
-                    if role != "orchestrator":
-                        continue
-                    if data["status"] == "verified":
-                        if data["result_version"] != step.get("result_version"):
-                            continue
-                    elif (step.get("accepted_at") and timestamp(row["observed_at"]) < timestamp(step["accepted_at"])):
-                        continue
-                    elif data.get("result_version") is not None and data["result_version"] != step.get("result_version"):
-                        continue
-                elif data["status"] == "verified":
-                    continue
-                eligible.append(row)
-            attestation = max(eligible, key=lambda r: (timestamp(r["observed_at"]), r["sequence"]), default=None)
-            valid = attestation and attestation["data"]["status"] == "verified" and step["state"] == "complete" and attestation["data"].get("result_version") == step.get("result_version")
-            explicit = attestation and attestation["data"]["status"] != "verified" and (not step.get("accepted_at") or timestamp(attestation["observed_at"]) >= timestamp(step["accepted_at"]))
-            status = "verified" if valid else attestation["data"]["status"] if explicit else "accepted_without_attestation" if step["state"] == "complete" else "blocked" if step["state"] == "blocked" else "unresolved"
-            counts[status] += 1
-            if valid and step.get("accepted_at"):
-                elapsed.append({"step_id": step["step_id"], "seconds": max(0, (timestamp(step["accepted_at"]) - timestamp(case["created_at"])).total_seconds())})
-        money = {}
-        for r in efforts:
-            d = r["data"]
-            for field in ("billing_amount", "estimated_amount"):
-                if field in d:
-                    key = f'{field}:{d["currency"]}:{d["billing_scope"]}'
-                    bucket = money.setdefault(key, {"known_sum": 0, "rework_known_sum": 0, "coverage": "partial"})
-                    bucket["known_sum"] += d[field]
-                    if d["corrective_rework"]:
-                        bucket["rework_known_sum"] += d[field]
-        regression_complete = "regressions" in covered and all(r["sequence"] < covered["regressions"] for r in rows if r["kind"] == "defect")
-        results.append({"plan_id": case["plan_id"], "title": case.get("title", ""), "status": case["status"], "case_kind": classification,
-                        "versions": [{"attempt_id": r["attempt_id"], "observed_at": r["observed_at"], **r["data"]} for r in contexts],
-                        "outcomes": {**counts, "denominator_steps": len(case["steps"]), "verification_basis": "canonical acceptance plus client independent-verification attestation"},
-                        "regressions": {"caught": sum(d["stage"] == "caught" for d in defects.values()) if defects or regression_complete else None,
-                                        "escaped": sum(d["stage"] == "escaped" for d in defects.values()) if defects or regression_complete else None,
-                                        "open": sum(d["status"] == "open" for d in defects.values()) if defects or regression_complete else None,
-                                        "coverage": "client_attested_complete" if regression_complete else "partial" if defects else "none"},
-                        "resources": quantities(), "rework": quantities(True), "money": money or None,
-                        "estimated_resources": {name: sum(r["data"]["metrics"][name] for r in efforts if r["data"]["source"] == "estimate" and name in r["data"].get("metrics", {})) for name in METRICS if any(r["data"]["source"] == "estimate" and name in r["data"].get("metrics", {}) for r in efforts)} or None,
-                        "time": {"creation_to_accepted_seconds": elapsed, "censored_steps": len(case["steps"]) - counts["verified"],
-                                 "measured_wall_seconds": {kind: union_seconds([(r["data"]["started_at"], r["data"]["ended_at"]) for r in efforts if r["data"].get("time_kind") == kind and r["data"]["source"] != "estimate"]) if any(r["data"].get("time_kind") == kind and r["data"]["source"] != "estimate" for r in efforts) else None for kind in ("active", "wait", "blocked")},
-                                 "coverage": "reported intervals only; different time categories may overlap"},
-                        "observation_count": len(rows)})
-    return {"measurement_schema": 1, "service_version": service_version, "plans": results,
-            "cohort": {"total_plans": len(results), **{f"{kind}_plans": sum(r["case_kind"] == kind for r in results) for kind in ("operational", "fixture", "unknown")}},
-            "limitations": ["Missing is unknown. Partial sums are lower bounds.", "Client versions and independent verification are attestations, not server detection.",
-                            "Compare operational cases with matching scope and versions; observational comparisons do not prove causation.",
-                            "Token subsets overlap their totals; person-seconds and elapsed seconds are distinct."]}
+        pid = observation["plan_id"]
+        acc = by_plan.get(pid)
+        if acc is None:
+            acc = _PlanAccumulator()
+            by_plan[pid] = acc
+        acc.apply(observation["sequence"], observation, track_mutations=False)
+    return _assemble_report(cases, by_plan, service_version)

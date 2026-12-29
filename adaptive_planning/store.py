@@ -195,6 +195,7 @@ class Store:
         self.clock = clock
         self._requested_host_id = host_id
         self._listeners: list[Callable[[int], None]] = []
+        self._measurement_ledgers: list = []
         self._lock = threading.Lock()
         self._closed = False
         self._closing = False
@@ -317,6 +318,14 @@ class Store:
                 self._lifecycle.wait()
             if self._closed:
                 return
+            with self._lock:
+                ledgers = list(self._measurement_ledgers)
+                self._measurement_ledgers.clear()
+            for ledger in ledgers:
+                try:
+                    ledger.close()
+                except Exception:
+                    pass
             self._closed = True
             os.close(self._lease_fd)
             self._lease_fd = None
