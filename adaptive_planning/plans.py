@@ -449,11 +449,14 @@ def _next_step_id(plan: _Plan) -> str | None:
 # Legacy snapshot projection
 # --------------------------------------------------------------------------------------
 def _history(connection: sqlite3.Connection, plan: _Plan) -> list[dict[str, Any]]:
+    import sys
+    int_limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
     if sqlite3.sqlite_version_info >= (3, 45, 0):
         rows = connection.execute(
             "SELECT sequence, plan_revision, published_at, kind, "
             "CASE "
             "WHEN typeof(payload) = 'text' "
+            "AND (? = 0 OR octet_length(payload) < ?) "
             "AND json_valid(payload) "
             "AND json_type(payload) = 'object' "
             "AND instr(CAST(payload AS BLOB), X'00') = 0 "
@@ -473,17 +476,21 @@ def _history(connection: sqlite3.Connection, plan: _Plan) -> list[dict[str, Any]
             "END "
             "FROM events "
             "WHERE plan_id = ? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
-            (plan.plan_id, plan.revision)).fetchall()
+            (int_limit, int_limit, plan.plan_id, plan.revision)).fetchall()
         if not any(revision == plan.revision for _, revision, *_ in rows):
             raise DomainError("history_incomplete", f"No event is recorded for revision {plan.revision} of this plan")
         history = []
         for sequence, revision, published_at, kind, extracted in reversed(rows):
             if extracted is None:
-                raw = connection.execute(
-                    "SELECT payload FROM events WHERE sequence = ?", (sequence,)).fetchone()[0]
+                with contextlib.closing(connection.execute(
+                    "SELECT payload FROM events WHERE sequence = ?", (sequence,)
+                )) as cursor:
+                    raw = cursor.fetchone()[0]
                 data = json.loads(raw)
+                raw = None
                 summary = data.get("summary")
                 auth_note = data.get("authorization_note")
+                data = None
             else:
                 summary, auth_note = json.loads(extracted)
             entry = {"revision": revision, "timestamp": published_at, "summary": summary or kind}
@@ -492,17 +499,23 @@ def _history(connection: sqlite3.Connection, plan: _Plan) -> list[dict[str, Any]
             history.append(entry)
         return history
     rows = connection.execute(
-        "SELECT plan_revision, published_at, kind, payload FROM events "
+        "SELECT sequence, plan_revision, published_at, kind FROM events "
         "WHERE plan_id = ? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
         (plan.plan_id, plan.revision)).fetchall()
-    if not any(revision == plan.revision for revision, *_ in rows):
+    if not any(revision == plan.revision for _, revision, *_ in rows):
         raise DomainError("history_incomplete", f"No event is recorded for revision {plan.revision} of this plan")
     history = []
-    for revision, published_at, kind, payload in reversed(rows):
-        data = json.loads(payload)
+    for sequence, revision, published_at, kind in reversed(rows):
+        with contextlib.closing(connection.execute(
+            "SELECT payload FROM events WHERE sequence = ?", (sequence,)
+        )) as cursor:
+            raw = cursor.fetchone()[0]
+        data = json.loads(raw)
+        raw = None
         entry = {"revision": revision, "timestamp": published_at, "summary": data.get("summary") or kind}
         if data.get("authorization_note"):
             entry["authorizationNote"] = data["authorization_note"]
+        data = None
         history.append(entry)
     return history
 

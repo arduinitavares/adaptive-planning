@@ -386,41 +386,64 @@ _PROPOSAL_KEYS = frozenset({
 })
 
 
-def _min_json_bytes(
+_JSON_NO_ESCAPE_BYTES = bytes(b for b in range(256) if b >= 0x20 and b not in (0x22, 0x5C))
+_JSON_TWO_BYTE_ESCAPES = b'"\\\b\t\n\f\r'
+
+
+def _exact_json_str_bytes(
+    s: str,
+    _len: Callable[[Any], int] = len,
+) -> int:
+    """Return exact compact UTF-8 JSON byte length of s (including quotes), or -1 on lone surrogate."""
+    try:
+        raw = s.encode("utf-8")
+    except UnicodeEncodeError:
+        return -1
+    rem = raw.translate(None, _JSON_NO_ESCAPE_BYTES)
+    if not rem:
+        return _len(raw) + 2
+    return _len(raw) + 2 + _len(rem) + 4 * _len(rem.translate(None, _JSON_TWO_BYTE_ESCAPES))
+
+
+def _max_json_bytes(
     obj: Any,
     limit: int,
     active: set[int],
     depth: int,
     _len: Callable[[Any], int] = len,
     _str_len: Callable[[str], int] = str.__len__,
-    _isascii: Callable[[str], bool] = str.isascii,
-    _all: Callable[[Any], bool] = all,
     _map: Any = map,
     _sum: Any = sum,
 ) -> int:
-    """Return a strict lower bound on compact UTF-8 JSON size if <= limit and safely
-    serializable, or -1 to signal that full serialization must run."""
+    """Return a sound upper bound (exact for all standard JSON types) on compact UTF-8 JSON
+    byte length when <= limit and safely serializable, or -1 to require full serialization."""
     t = type(obj)
     if t is str:
-        if obj.isascii():
-            sz = _len(obj) + 2
-        else:
-            try:
-                sz = _len(obj.encode("utf-8")) + 2
-            except UnicodeEncodeError:
-                return -1
-        return -1 if sz > limit else sz
+        if _len(obj) + 2 > limit:
+            return -1
+        sz = _exact_json_str_bytes(obj)
+        return -1 if sz < 0 or sz > limit else sz
     if t is list:
         n = _len(obj)
         if n == 0:
             return -1 if 2 > limit else 2
         if type(obj[0]) is str:
             try:
-                if _all(_map(_isascii, obj)):
-                    total = _sum(_map(_str_len, obj)) + 3 * n + 1
-                    return -1 if total > limit else total
+                char_sum = _sum(_map(_str_len, obj))
+                if char_sum + 3 * n + 1 > limit:
+                    return -1
+                joined = "".join(obj)
             except TypeError:
                 pass
+            else:
+                try:
+                    raw = joined.encode("utf-8")
+                except UnicodeEncodeError:
+                    return -1
+                rem = raw.translate(None, _JSON_NO_ESCAPE_BYTES)
+                extra = 0 if not rem else _len(rem) + 4 * _len(rem.translate(None, _JSON_TWO_BYTE_ESCAPES))
+                total = _len(raw) + 3 * n + 1 + extra
+                return -1 if total > limit else total
         if depth > 64:
             return -1
         oid = id(obj)
@@ -433,7 +456,7 @@ def _min_json_bytes(
             return -1
         next_depth = depth + 1
         for el in obj:
-            sz = _min_json_bytes(el, limit - total, active, next_depth)
+            sz = _max_json_bytes(el, limit - total, active, next_depth)
             if sz < 0:
                 active.remove(oid)
                 return -1
@@ -462,27 +485,27 @@ def _min_json_bytes(
             if type(k) is not str:
                 active.remove(oid)
                 return -1
-            if k.isascii():
-                total += _len(k) + 3
-            else:
-                try:
-                    total += _len(k.encode("utf-8")) + 3
-                except UnicodeEncodeError:
-                    active.remove(oid)
-                    return -1
+            if _len(k) + 3 > limit - total:
+                active.remove(oid)
+                return -1
+            ksz = _exact_json_str_bytes(k)
+            if ksz < 0:
+                active.remove(oid)
+                return -1
+            total += ksz + 1
             if total > limit:
                 active.remove(oid)
                 return -1
             vt = type(v)
             if vt is str:
-                if v.isascii():
-                    total += _len(v) + 2
-                else:
-                    try:
-                        total += _len(v.encode("utf-8")) + 2
-                    except UnicodeEncodeError:
-                        active.remove(oid)
-                        return -1
+                if _len(v) + 2 > limit - total:
+                    active.remove(oid)
+                    return -1
+                vsz = _exact_json_str_bytes(v)
+                if vsz < 0:
+                    active.remove(oid)
+                    return -1
+                total += vsz
             elif v is None:
                 total += 4
             elif vt is bool:
@@ -496,8 +519,13 @@ def _min_json_bytes(
                 except ValueError:
                     active.remove(oid)
                     return -1
+            elif vt is float:
+                if not math.isfinite(v):
+                    active.remove(oid)
+                    return -1
+                total += _len(repr(v))
             else:
-                sz = _min_json_bytes(v, limit - total, active, next_depth)
+                sz = _max_json_bytes(v, limit - total, active, next_depth)
                 if sz < 0:
                     active.remove(oid)
                     return -1
@@ -523,7 +551,8 @@ def _min_json_bytes(
     if t is float:
         if not math.isfinite(obj):
             return -1
-        return -1 if 1 > limit else 1
+        sz = _len(repr(obj))
+        return -1 if sz > limit else sz
     return -1
 
 
@@ -699,8 +728,11 @@ def _validate_published_snapshot_no_wire(
         else:
             _validate_v2_snapshot_structure(data, max_history=max_history)
     except PlanValidationError:
-        if _min_json_bytes(data, max_file_bytes, set(), 0) < 0:
+        if _max_json_bytes(data, max_file_bytes, set(), 0) < 0:
             _serialize_published_snapshot(data, max_file_bytes=max_file_bytes)
+        raise
+    except (ValueError, RecursionError):
+        _serialize_published_snapshot(data, max_file_bytes=max_file_bytes)
         raise
     return data
 
@@ -741,9 +773,12 @@ def _validate_existing_published_snapshot_from_bytes(
         and b"\\u" not in raw_bytes
         and _has_only_known_v2_keys(data)
     ):
-        _validate_published_snapshot_envelope(data)
-        _validate_v2_snapshot_structure(data, max_history=max_history)
-        return data
+        try:
+            _validate_published_snapshot_envelope(data)
+            _validate_v2_snapshot_structure(data, max_history=max_history)
+            return data
+        except Exception:
+            pass
     validated, _ = validate_published_snapshot(
         data, max_file_bytes=max_file_bytes, max_history=max_history
     )
@@ -1203,6 +1238,8 @@ def _prepare_publication_with_bytes(
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise PlanValidationError("Snapshot cannot be serialized as valid UTF-8 JSON") from exc
     if len(serialized) > max_file_bytes:
+        if validate_snapshot_fn is validate_published_snapshot:
+            _serialize_published_snapshot(published_state, max_file_bytes=max_file_bytes)
         raise PlanValidationError(f"Published snapshot exceeds maximum allowed size ({max_file_bytes} bytes)")
 
     return published_state, serialized

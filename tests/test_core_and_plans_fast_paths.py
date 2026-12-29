@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -61,6 +62,37 @@ def _v2_proposal(
         "nextStepId": "s0" if num_steps and status != "complete" else None,
         "changeSummary": "Initial summary",
         "steps": steps,
+    }
+
+
+def _v1_snapshot(
+    *,
+    num_steps: int = 3,
+    status: str = "planning",
+    mode: str = "complete-task",
+    evidence_count: int = 0,
+    evidence_len: int = 16,
+) -> dict:
+    prop = _v2_proposal(
+        num_steps=num_steps,
+        status=status,
+        mode=mode,
+        evidence_count=evidence_count,
+        evidence_len=evidence_len,
+    )
+    prop["schemaVersion"] = 1
+    ts = "2026-10-06T12:00:00+00:00"
+    return {
+        **prop,
+        "revision": 1,
+        "updatedAt": ts,
+        "history": [
+            {
+                "revision": 1,
+                "timestamp": ts,
+                "summary": prop["changeSummary"],
+            }
+        ],
     }
 
 
@@ -348,6 +380,106 @@ class TestValidatePublishedSnapshotFastPath(unittest.TestCase):
         with self.assertRaisesRegex(PlanValidationError, "outside baseline"):
             validate_published_snapshot(bad_plan_only)
 
+    def test_escaped_chars_and_floats_overflow_preserves_size_error_precedence_v1_and_v2(self) -> None:
+        # 1. Exact Astra reproduction: 21 steps x 50 evidence of ("x"*99 + "\n")*99
+        # Unescaped char count is ~10,400,000 (< 10 MiB), but JSON-escaped \n pushes compact bytes > 10 MiB.
+        ev_nl = ("x" * 99 + "\n") * 99
+        for version, maker in ((1, _v1_snapshot), (2, _v2_snapshot)):
+            with self.subTest(version=version, case="astra_21x50_newlines"):
+                snap = maker(num_steps=21, status="stopped")
+                snap["steps"][0]["status"] = "in-progress"
+                for step in snap["steps"]:
+                    step["evidence"] = [ev_nl for _ in range(50)]
+                actual = len(
+                    json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                )
+                self.assertGreater(actual, MAX_FILE_BYTES)
+                with self.assertRaisesRegex(PlanValidationError, "Serialized snapshot exceeds maximum allowed size"):
+                    validate_published_snapshot(snap, max_file_bytes=MAX_FILE_BYTES)
+
+        # 2. Quotes, backslashes, control chars (\x00, \x01, \t), and finite floats at exact byte boundary
+        escape_cases = [
+            ("quotes", '"' * 400),
+            ("backslashes", "\\" * 400),
+            ("nul_control", "\x00" * 100),
+            ("ctrl_x01", "\x01" * 100),
+            ("tabs_and_newlines", "\t\n\r\b\f" * 100),
+        ]
+        for version, maker in ((1, _v1_snapshot), (2, _v2_snapshot)):
+            for label, payload_str in escape_cases:
+                with self.subTest(version=version, case=label):
+                    snap = maker(num_steps=2, status="stopped")
+                    snap["steps"][0]["status"] = "in-progress"
+                    snap["steps"][1]["evidence"] = [payload_str]
+                    exact_bytes = len(
+                        json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                    )
+                    # Exact limit -> structural error without json.dumps
+                    with mock.patch("adaptive_planning.core.json.dumps", wraps=json.dumps) as spy:
+                        with self.assertRaisesRegex(PlanValidationError, "in-progress"):
+                            validate_published_snapshot(snap, max_file_bytes=exact_bytes)
+                        self.assertEqual(spy.call_count, 0)
+                    # 1 byte below exact limit -> size error takes precedence
+                    with self.assertRaisesRegex(PlanValidationError, "Serialized snapshot exceeds maximum allowed size"):
+                        validate_published_snapshot(snap, max_file_bytes=exact_bytes - 1)
+
+            with self.subTest(version=version, case="finite_float_boundary"):
+                snap_f = maker(num_steps=2, status="stopped")
+                snap_f["steps"][0]["status"] = "in-progress"
+                snap_f["steps"][1]["extra"] = [1.7976931348623157e308] * 20
+                exact_bytes = len(
+                    json.dumps(snap_f, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                )
+                with mock.patch("adaptive_planning.core.json.dumps", wraps=json.dumps) as spy:
+                    with self.assertRaisesRegex(PlanValidationError, "in-progress"):
+                        validate_published_snapshot(snap_f, max_file_bytes=exact_bytes)
+                    self.assertEqual(spy.call_count, 0)
+                with self.assertRaisesRegex(PlanValidationError, "Serialized snapshot exceeds maximum allowed size"):
+                    validate_published_snapshot(snap_f, max_file_bytes=exact_bytes - 1)
+
+    def test_huge_int_and_deep_nesting_in_evidence_and_deps_preserve_serialization_precedence(self) -> None:
+        huge = 10**5000
+        for version, maker in ((1, _v1_snapshot), (2, _v2_snapshot)):
+            # 10**5000 in evidence -> formatting error would raise ValueError unless caught & serialized first
+            with self.subTest(version=version, field="evidence_huge_int"):
+                snap = maker(num_steps=2, status="planning")
+                snap["steps"][0]["evidence"] = [huge]
+                with self.assertRaisesRegex(PlanValidationError, "cannot be serialized as valid UTF-8 JSON"):
+                    validate_published_snapshot(snap)
+
+            # 10**5000 in dependsOn -> formatting error would raise ValueError unless caught & serialized first
+            with self.subTest(version=version, field="dependsOn_huge_int"):
+                snap = maker(num_steps=2, status="planning")
+                snap["steps"][0]["dependsOn"] = [huge]
+                with self.assertRaisesRegex(PlanValidationError, "cannot be serialized as valid UTF-8 JSON"):
+                    validate_published_snapshot(snap)
+
+            # Deeply nested evidence triggering real RecursionError in repr() and json.dumps()
+            with self.subTest(version=version, field="evidence_deep_nesting"):
+                snap = maker(num_steps=2, status="planning")
+                deep: list = []
+                cur = deep
+                for _ in range(10000):
+                    nxt: list = []
+                    cur.append(nxt)
+                    cur = nxt
+                snap["steps"][0]["evidence"] = [deep]
+                with self.assertRaisesRegex(PlanValidationError, "cannot be serialized as valid UTF-8 JSON"):
+                    validate_published_snapshot(snap)
+
+            # Moderately nested evidence exceeding max_file_bytes -> size error takes precedence
+            with self.subTest(version=version, field="evidence_nested_oversize"):
+                snap = maker(num_steps=2, status="planning")
+                nested: list = []
+                cur = nested
+                for _ in range(300):
+                    nxt: list = []
+                    cur.append(nxt)
+                    cur = nxt
+                snap["steps"][0]["evidence"] = [nested]
+                with self.assertRaisesRegex(PlanValidationError, "Serialized snapshot exceeds maximum allowed size"):
+                    validate_published_snapshot(snap, max_file_bytes=500)
+
 
 class TestPreparePublicationAndPublishFastPath(unittest.TestCase):
     def setUp(self) -> None:
@@ -437,6 +569,73 @@ class TestPreparePublicationAndPublishFastPath(unittest.TestCase):
         with open(canonical_path, "wb") as f:
             f.write(bad_raw.encode("utf-8"))
         with self.assertRaisesRegex(RuntimeError, "Failed to read existing state"):
+            live_plan.publish(
+                state_dir, input_path, expected_revision=1, expected_generation=snap["generation"]
+            )
+
+    def test_prepare_publication_compact_vs_indented_size_error_precedence(self) -> None:
+        prop = _v2_proposal(num_steps=5, evidence_count=2, evidence_len=40)
+        pub = prepare_publication(
+            prop,
+            None,
+            timestamp="2026-10-06T12:00:00+00:00",
+            generation="11111111-1111-1111-1111-111111111111",
+            expected_revision=0,
+            expected_generation=None,
+            authorization_note="Init",
+            max_file_bytes=MAX_FILE_BYTES,
+            max_history=MAX_HISTORY,
+        )
+        compact_len = len(json.dumps(pub, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+        indented_len = len(json.dumps(pub, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        self.assertLess(compact_len, indented_len)
+
+        # Compact ALSO exceeds limit -> must report compact "Serialized snapshot exceeds maximum allowed size"
+        with self.assertRaisesRegex(PlanValidationError, "Serialized snapshot exceeds maximum allowed size"):
+            prepare_publication(
+                prop,
+                None,
+                timestamp="2026-10-06T12:00:00+00:00",
+                generation="11111111-1111-1111-1111-111111111111",
+                expected_revision=0,
+                expected_generation=None,
+                authorization_note="Init",
+                max_file_bytes=compact_len - 1,
+                max_history=MAX_HISTORY,
+            )
+
+        # Compact fits (== compact_len) while indented exceeds -> reports "Published snapshot exceeds maximum allowed size"
+        with self.assertRaisesRegex(PlanValidationError, "Published snapshot exceeds maximum allowed size"):
+            prepare_publication(
+                prop,
+                None,
+                timestamp="2026-10-06T12:00:00+00:00",
+                generation="11111111-1111-1111-1111-111111111111",
+                expected_revision=0,
+                expected_generation=None,
+                authorization_note="Init",
+                max_file_bytes=compact_len,
+                max_history=MAX_HISTORY,
+            )
+
+    def test_live_plan_publish_existing_file_1e999_title_preserves_serialization_diagnostic(self) -> None:
+        state_dir = os.path.join(self.tmp_dir, "inf-existing")
+        os.makedirs(state_dir, exist_ok=True)
+        canonical_path = os.path.join(state_dir, "live_plan.json")
+        input_path = os.path.join(self.tmp_dir, "in.json")
+
+        snap = _v2_snapshot(num_steps=2)
+        # Replace step 0 title string with raw JSON 1e999, which json.loads parses as float('inf').
+        raw_with_inf = json.dumps(snap, ensure_ascii=False).replace('"Step 0"', "1e999", 1)
+        with open(canonical_path, "wb") as f:
+            f.write(raw_with_inf.encode("utf-8"))
+
+        prop = _v2_proposal(num_steps=2)
+        prop["changeSummary"] = "Update"
+        with open(input_path, "w", encoding="utf-8") as f:
+            json.dump(prop, f)
+
+        with self.assertRaisesRegex(RuntimeError, "Snapshot cannot be serialized as valid UTF-8 JSON"):
             live_plan.publish(
                 state_dir, input_path, expected_revision=1, expected_generation=snap["generation"]
             )
@@ -743,6 +942,51 @@ class TestHistorySelectiveExtractionParity(unittest.TestCase):
         plan = self._insert_single_event_plan("hist-old-sqlite", '{"summary":"legacy","authorization_note":"ok"}')
         with mock.patch("adaptive_planning.plans.sqlite3.sqlite_version_info", (3, 40, 0)):
             self.assertEqual(plans._history(self.con, plan), self._reference_history(self.con, plan))
+
+    def test_int_max_str_digits_enforced_and_tracks_dynamic_limit(self) -> None:
+        original_limit = sys.get_int_max_str_digits()
+        try:
+            # 1. Exact Astra reproduction: 4,301-digit integer under default limit (4300)
+            sys.set_int_max_str_digits(4300)
+            plan_4301 = self._insert_single_event_plan(
+                "hist-int-4301", '{"summary":"ok","big":' + ("9" * 4301) + "}"
+            )
+            with self.assertRaises(ValueError):
+                self._reference_history(self.con, plan_4301)
+            with self.assertRaises(ValueError):
+                plans._history(self.con, plan_4301)
+
+            # 2. Dynamic lower limit (640): 641 digits fails, 640 digits succeeds
+            sys.set_int_max_str_digits(640)
+            plan_641 = self._insert_single_event_plan(
+                "hist-int-641", '{"summary":"ok","big":' + ("7" * 641) + "}"
+            )
+            plan_640 = self._insert_single_event_plan(
+                "hist-int-640", '{"summary":"ok","big":' + ("7" * 640) + "}"
+            )
+            with self.assertRaises(ValueError):
+                self._reference_history(self.con, plan_641)
+            with self.assertRaises(ValueError):
+                plans._history(self.con, plan_641)
+            self.assertEqual(plans._history(self.con, plan_640), self._reference_history(self.con, plan_640))
+
+            # 3. Dynamic unlimited (0): 4,301-digit integer succeeds and uses SQLite fast path
+            sys.set_int_max_str_digits(0)
+            fallback_queries: list[str] = []
+            self.con.set_trace_callback(
+                lambda sql: fallback_queries.append(sql)
+                if sql.startswith("SELECT payload FROM events WHERE sequence")
+                else None
+            )
+            try:
+                got = plans._history(self.con, plan_4301)
+            finally:
+                self.con.set_trace_callback(None)
+            self.assertEqual(got, self._reference_history(self.con, plan_4301))
+            if sqlite3.sqlite_version_info >= (3, 45, 0):
+                self.assertEqual(len(fallback_queries), 0)
+        finally:
+            sys.set_int_max_str_digits(original_limit)
 
 
 if __name__ == "__main__":
