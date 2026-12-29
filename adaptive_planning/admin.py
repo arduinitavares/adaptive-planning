@@ -189,20 +189,111 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+_IDENTITY_JSON_ENCODE = json.JSONEncoder(sort_keys=True).encode
+
+
+def _unlink_sqlite_files(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(str(path) + suffix).unlink(missing_ok=True)
+
+
+def _has_no_sidecars_regular(path: Path) -> bool:
+    """Validate path and sidecars; return True iff path is a nonempty regular file with no sidecars."""
+    path = Path(path)
+    has_sidecar = False
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        source = Path(str(path) + suffix)
+        if source.is_symlink():
+            raise DomainError("invalid", "Installation image or sidecar cannot be a symlink")
+        if source.exists():
+            if not source.is_file():
+                raise DomainError("invalid", "Installation sidecar is not regular")
+            if suffix:
+                has_sidecar = True
+    if has_sidecar or not path.exists():
+        return False
+    return path.stat().st_size > 0
+
+
+def _stream_logical_identity(db: sqlite3.Connection, *, original_metadata: dict | None = None) -> str:
+    db.execute("PRAGMA temp_store=MEMORY")
+    db.execute("PRAGMA cache_size=-65536")
+    target_cutoff = None
+    if original_metadata is not None:
+        target_cutoff = original_metadata["restore_cutoff"]
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND lower(name)='installation'"
+        ).fetchone() is None:
+            raise sqlite3.OperationalError("no such table: installation")
+        db.execute("SELECT authority_kind, restore_cutoff, ? FROM installation LIMIT 0", (target_cutoff,))
+        if target_cutoff is not None and not isinstance(target_cutoff, (str, bytes)):
+            target_cutoff = db.execute("SELECT CAST(? AS TEXT)", (target_cutoff,)).fetchone()[0]
+    schema = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+    tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
+    encode = _IDENTITY_JSON_ENCODE
+    hasher = hashlib.sha256()
+    hasher.update(b"[")
+    hasher.update(encode(schema).encode())
+    hasher.update(b", [")
+    first_table = True
+    for (name,) in tables:
+        if first_table:
+            first_table = False
+        else:
+            hasher.update(b", ")
+        hasher.update(b"[")
+        hasher.update(encode(name).encode())
+        hasher.update(b", [")
+        quoted = '"' + name.replace('"', '""') + '"'
+        with closing(db.execute(f"SELECT rowid,* FROM {quoted} ORDER BY rowid")) as cursor:
+            kind_idx = cutoff_idx = None
+            if original_metadata is not None and name.lower() == "installation":
+                cols = [col[0].lower() for col in cursor.description]
+                kind_idx = cols.index("authority_kind", 1)
+                cutoff_idx = cols.index("restore_cutoff", 1)
+            first_batch = True
+            while True:
+                batch = cursor.fetchmany(128)
+                if not batch:
+                    break
+                if kind_idx is not None:
+                    updated = []
+                    for row in batch:
+                        mutable = list(row)
+                        mutable[kind_idx] = "authority"
+                        mutable[cutoff_idx] = target_cutoff
+                        updated.append(mutable)
+                    batch = updated
+                if first_batch:
+                    first_batch = False
+                else:
+                    hasher.update(b", ")
+                hasher.update(memoryview(encode(batch).encode())[1:-1])
+        hasher.update(b"]]")
+    hasher.update(b"]]")
+    return hasher.hexdigest()
+
+
+@contextmanager
+def _open_cold_image(path: Path):
+    """Read a quiesced image directly, or replay its sidecars on a private copy."""
+    path = Path(path)
+    if _has_no_sidecars_regular(path):
+        resolved = Path(os.path.realpath(path.parent)) / path.name
+        if resolved.is_symlink() or not resolved.is_file():
+            raise DomainError("invalid", "Installation image or sidecar cannot be a symlink")
+        uri = resolved.as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            yield db
+    else:
+        with _clone_image(path) as clone, closing(sqlite3.connect(clone)) as db:
+            yield db
+
+
 def _logical_identity(path: Path, *, original_metadata: dict | None = None) -> str:
     """Bind a quiesced main/WAL image across SQLite journal normalization."""
-    with _clone_image(path) as clone,closing(sqlite3.connect(clone)) as db:
-        if original_metadata is not None:
-            # Compare a marked backup with the authority it claims to preserve.
-            # Only the disposable clone is changed.
-            db.execute("UPDATE installation SET authority_kind='authority',restore_cutoff=?",
-                       (original_metadata["restore_cutoff"],))
-        schema=db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
-        data=[]
-        for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
-            quoted='"'+name.replace('"','""')+'"'
-            data.append([name,db.execute(f'SELECT rowid,* FROM {quoted} ORDER BY rowid').fetchall()])
-        return hashlib.sha256(json.dumps([schema,data],sort_keys=True).encode()).hexdigest()
+    with _open_cold_image(path) as db:
+        return _stream_logical_identity(db, original_metadata=original_metadata)
 
 
 def _manifest_write(directory: Path, manifest: dict) -> None:
@@ -275,14 +366,23 @@ def _retain_backup(directory: Path, manifest: dict) -> tuple[Path, dict]:
 def _replace_authority(authority: Path, stage: Path, preserved: Path, metadata: dict, kind: str,
                        preserved_digest: str) -> dict:
     from adaptive_planning.store import inspect_image
-    manifest=dict(format=1,operation_id=uuid.uuid4().hex,kind=kind,host_id=metadata['host_id'],
-                  target=str(authority),stage=str(stage),preserved=str(preserved),phase='prepared',
-                  original_metadata=metadata,original_identity=_logical_identity(authority),
-                  original_file_identity=[authority.stat().st_dev,authority.stat().st_ino],
-                  preserved_sha256=preserved_digest,stage_sha256=_digest(stage),
-                  stage_metadata=inspect_image(stage))
+    original_identity = _logical_identity(authority)
+    stage_sha256 = _digest(stage)
+    stage_metadata = inspect_image(stage)
+    manifest = dict(
+        format=1, operation_id=uuid.uuid4().hex, kind=kind, host_id=metadata['host_id'],
+        target=str(authority), stage=str(stage), preserved=str(preserved), phase='prepared',
+        original_metadata=metadata, original_identity=original_identity,
+        original_file_identity=[authority.stat().st_dev, authority.stat().st_ino],
+        preserved_sha256=preserved_digest, stage_sha256=stage_sha256,
+        stage_metadata=stage_metadata,
+    )
     _, manifest["preserved_metadata"] = _retain_backup(authority.parent, manifest)
+    if stage.is_symlink():
+        raise DomainError("invalid", "Staged authority cannot be a symlink")
     _fsync_file(stage)
+    if stage.is_symlink() or _digest(stage) != stage_sha256:
+        raise DomainError("invalid", "Staged authority changed before publication")
     _manifest_write(authority.parent,manifest)
     _normalize_target(authority)
     manifest['phase']='normalized'
@@ -314,9 +414,10 @@ def recover_maintenance(config: Config, *, operation_id: str, decision: str) -> 
             inspect_image(authority,versions=(1,2),host_id=manifest['host_id'])
             current=_logical_identity(authority)
             is_original=current==manifest['original_identity']
-            is_published=_digest(authority)==manifest['stage_sha256']
+            authority_digest=_digest(authority)
+            is_published=authority_digest==manifest['stage_sha256']
             resolution=manifest.get('resolution_stage')
-            is_rollback=bool(resolution and _digest(authority)==manifest['resolution_sha256'])
+            is_rollback=bool(resolution and authority_digest==manifest['resolution_sha256'])
             if not (is_original or is_published or is_rollback):
                 raise ValueError('Current authority is not a recorded adjacent phase')
             if decision=='finish':
@@ -357,7 +458,7 @@ def recover_maintenance(config: Config, *, operation_id: str, decision: str) -> 
             raise DomainError('invalid','Maintenance operation or image proof is invalid') from error
 
 
-def _copy(source, stage: Path, *, retain_cutoff: bool = False) -> dict:
+def _copy(source, stage: Path, *, retain_cutoff: bool = False, verify: bool = True) -> dict | None:
     from adaptive_planning.store import inspect_image
     deadline = time.monotonic() + BACKUP_SECONDS
     def progress(status, remaining, total):
@@ -365,12 +466,19 @@ def _copy(source, stage: Path, *, retain_cutoff: bool = False) -> dict:
             raise DomainError("busy", "Coherent backup deadline expired")
     progress(0, 0, 0)
     with closing(sqlite3.connect(stage)) as target:
-        source.backup(target, pages=128, progress=progress, sleep=0.01)
-        epoch, sequence, original_cutoff = target.execute("SELECT epoch,(SELECT coalesce(max(sequence),0) FROM events),restore_cutoff FROM installation").fetchone()
+        target.execute("PRAGMA synchronous=OFF")
+        target.execute("PRAGMA journal_mode=MEMORY")
+        target.execute("PRAGMA temp_store=MEMORY")
+        source.backup(target, pages=1024, progress=progress, sleep=0.01)
+        epoch, sequence, original_cutoff = target.execute(
+            "SELECT epoch,(SELECT coalesce(max(sequence),0) FROM events),restore_cutoff FROM installation"
+        ).fetchone()
         cutoff = original_cutoff if retain_cutoff else f"{epoch}:{sequence}:{uuid.uuid4().hex}"
         target.execute("UPDATE installation SET authority_kind='backup',restore_cutoff=?", (cutoff,))
         target.commit()
         target.execute("PRAGMA journal_mode=DELETE")
+    if not verify:
+        return None
     return inspect_image(stage, versions=(1, 2), authority_kind="backup")
 
 
@@ -379,35 +487,119 @@ def _cold_backup(authority: Path, destination: Path) -> str:
     destination = _destination(authority, destination)
     stage = _stage(destination.parent, ".planning-backup-")
     try:
-        with _clone_image(authority) as clone:
-            with closing(sqlite3.connect(clone)) as db:
-                _copy(db, stage)
+        with _open_cold_image(authority) as db:
+            _copy(db, stage)
         digest = _digest(stage)
         _publish(stage, destination)
         return digest
     finally:
-        stage.unlink(missing_ok=True)
+        _unlink_sqlite_files(stage)
+
+
+def _resolve_migration_resource_id(
+    rid: str,
+    host: str,
+    lookup,
+    roots: dict[str, tuple[str, str]],
+) -> str:
+    """Resolve a resource redirect chain in amortized O(1) per node with exact error parity."""
+    cached = roots.get(rid)
+    if cached is not None:
+        return cached[0]
+    origin = lookup(rid)
+    if origin is None:
+        raise DomainError("not_found", "The resource is not registered")
+    if origin[0] != host:
+        raise DomainError("invalid", "The resource belongs to a different host")
+    origin_kind = origin[1]
+    visited: set[str] = set()
+    current = rid
+    row = origin
+    while True:
+        if current in visited or row is None or row[0] != host or row[1] != origin_kind:
+            raise DomainError("held", "Resource redirects are not consistent")
+        visited.add(current)
+        status, target = row[2], row[3]
+        if (
+            (status == "active" and target is not None)
+            or (status == "retired" and target is None)
+            or status not in ("active", "retired")
+        ):
+            raise DomainError("held", "Resource canonical status is not consistent")
+        if target is None:
+            resolved = (current, origin_kind)
+            for item in visited:
+                roots[item] = resolved
+            return current
+        cached_next = roots.get(target)
+        if cached_next is not None:
+            if cached_next[1] != origin_kind:
+                raise DomainError("held", "Resource redirects are not consistent")
+            for item in visited:
+                roots[item] = cached_next
+            return cached_next[0]
+        current = target
+        row = lookup(current)
 
 
 def _migrate_stage(stage: Path, metadata: dict) -> None:
     from adaptive_planning.schema import SCHEMA_STATEMENTS, initialize_schema
-    from adaptive_planning import resources
     with closing(sqlite3.connect(stage, isolation_level=None)) as db:
         db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("PRAGMA synchronous=OFF")
+        # Rebuilding work tables can journal most of the original image.
+        db.execute("PRAGMA journal_mode=DELETE")
         db.execute("BEGIN IMMEDIATE")
         try:
             parents = db.execute("SELECT rowid,* FROM absent_host_work ORDER BY rowid").fetchall()
-            uses = db.execute("SELECT rowid,* FROM resource_uses ORDER BY rowid").fetchall()
-            for parent in parents:
-                _, work_id, host, resource, scope, actor, status, created = parent
-                members = [row for row in uses if row[5] == work_id]
-                if not resource or host != metadata['host_id'] or not isinstance(actor,str) or not actor.strip() or not members:
-                    raise DomainError("invalid", "Legacy orphan declaration cannot prove its cohort")
-                original = resources.resolve_resource_id(db, resource)
-                for row in members:
-                    info = db.execute("SELECT host_id,kind FROM resources WHERE resource_id=?",(row[2],)).fetchone()
-                    if (info != (host, scope) or row[6] != scope or resources.resolve_resource_id(db,row[2]) != original):
-                        raise DomainError("invalid", "Legacy orphan members contradict their declaration")
+            members_by_work: dict[str, list[tuple]] = {}
+            if parents:
+                for row in db.execute(
+                    "SELECT rowid,* FROM resource_uses WHERE absent_work_id IS NOT NULL ORDER BY rowid"
+                ):
+                    members_by_work.setdefault(row[5], []).append(row)
+                inst_host: str | None = None
+                resource_info: dict[str, tuple[str, str, str, str | None]] = {}
+                roots: dict[str, tuple[str, str]] = {}
+
+                def resolve(rid: str) -> str:
+                    return _resolve_migration_resource_id(rid, inst_host, resource_info.get, roots)
+
+                for parent in parents:
+                    _, work_id, host, resource, scope, actor, status, created = parent
+                    members = members_by_work.get(work_id)
+                    if not resource or host != metadata['host_id'] or not isinstance(actor, str) or not actor.strip() or not members:
+                        raise DomainError("invalid", "Legacy orphan declaration cannot prove its cohort")
+                    if inst_host is None:
+                        inst_host = db.execute("SELECT host_id FROM installation WHERE id=1").fetchone()[0]
+                        # Only load the cohort and reachable redirect chains. UNION
+                        # terminates on cycles, leaving error ordering to resolve().
+                        resource_info = {
+                            rid: (r_host, r_kind, r_status, target)
+                            for rid, r_host, r_kind, r_status, target in db.execute(
+                                """SELECT r.resource_id, r.host_id, r.kind, r.status, d.survivor_id
+                                   FROM resources r LEFT JOIN resource_redirects d ON d.retired_id=r.resource_id
+                                   WHERE r.resource_id IN (
+                                       WITH RECURSIVE cohort(id) AS (
+                                           SELECT resource_id FROM absent_host_work
+                                           UNION SELECT resource_id FROM resource_uses WHERE absent_work_id IS NOT NULL
+                                           UNION SELECT d.survivor_id FROM resource_redirects d
+                                                 JOIN cohort c ON d.retired_id=c.id
+                                       )
+                                       SELECT id FROM cohort
+                                   )"""
+                            )
+                        }
+                    original = resolve(resource)
+                    for row in members:
+                        res = resource_info.get(row[2])
+                        if (
+                            res is None
+                            or (res[0], res[1]) != (host, scope)
+                            or row[6] != scope
+                            or resolve(row[2]) != original
+                        ):
+                            raise DomainError("invalid", "Legacy orphan members contradict their declaration")
             for table in ("absent_host_work", "resource_uses"):
                 statement = next(s for s in SCHEMA_STATEMENTS if s.startswith(f"CREATE TABLE IF NOT EXISTS {table} ("))
                 db.execute(statement.replace(f"EXISTS {table} (", f"EXISTS _migration_{table} (", 1))
@@ -418,18 +610,48 @@ def _migrate_stage(stage: Path, metadata: dict) -> None:
             db.execute("ALTER TABLE _migration_absent_host_work RENAME TO absent_host_work")
             db.execute("ALTER TABLE _migration_resource_uses RENAME TO resource_uses")
             initialize_schema(db)
-            for parent in parents:
-                _, work_id, host, resource, scope, actor, status, created = parent
-                members = [row for row in uses if row[5] == work_id]
-                producer = "migration:" + work_id
-                anchor = members[0][1] if members else None
-                for row in members:
-                    db.execute("INSERT OR IGNORE INTO absent_host_work_members VALUES(?,?,?)", (work_id, row[2], row[6]))
-                declaration = dict(format=1, producer="migration", original_parent=list(parent[1:]),
-                                   members=[dict(use_id=row[1], resource_id=row[2], scope=row[6], created_at=row[8]) for row in members])
-                db.execute("UPDATE absent_host_work SET anchor_use_id=?,producer_id=? WHERE absent_work_id=?", (anchor, producer, work_id))
-                db.execute("INSERT INTO host_work_declarations VALUES(?,?,?,?,?,?,?)",
-                           (producer, work_id, "migration", actor, "unknown", json.dumps(declaration, sort_keys=True), created))
+            if parents:
+                encode = _IDENTITY_JSON_ENCODE
+                seen_members: set[tuple[str, str, str]] = set()
+                member_rows: list[tuple[str, str, str]] = []
+                parent_updates: list[tuple[str | None, str, str]] = []
+                for parent in parents:
+                    _, work_id, host, resource, scope, actor, status, created = parent
+                    members = members_by_work[work_id]
+                    producer = "migration:" + work_id
+                    anchor = members[0][1] if members else None
+                    for row in members:
+                        key = (work_id, row[2], row[6])
+                        if key not in seen_members:
+                            seen_members.add(key)
+                            member_rows.append(key)
+                    parent_updates.append((anchor, producer, work_id))
+                db.executemany("INSERT OR IGNORE INTO absent_host_work_members VALUES(?,?,?)", member_rows)
+                db.executemany(
+                    "UPDATE absent_host_work SET anchor_use_id=?,producer_id=? WHERE absent_work_id=?",
+                    parent_updates,
+                )
+
+                def iter_declarations():
+                    for parent in parents:
+                        _, work_id, host, resource, scope, actor, status, created = parent
+                        members = members_by_work[work_id]
+                        producer = "migration:" + work_id
+                        declaration = dict(
+                            format=1,
+                            producer="migration",
+                            original_parent=list(parent[1:]),
+                            members=[
+                                dict(use_id=row[1], resource_id=row[2], scope=row[6], created_at=row[8])
+                                for row in members
+                            ],
+                        )
+                        yield (producer, work_id, "migration", actor, "unknown", encode(declaration), created)
+
+                db.executemany(
+                    "INSERT INTO host_work_declarations VALUES(?,?,?,?,?,?,?)",
+                    iter_declarations(),
+                )
             db.execute("UPDATE installation SET schema_version=2,authority_kind='authority',restore_cutoff=?", (metadata["restore_cutoff"],))
             db.execute("INSERT INTO events(kind,actor,published_at,payload) VALUES('schema_migrated','local-administrator',?,?)",
                        (datetime.now(timezone.utc).isoformat(), json.dumps(dict(from_schema=1,to_schema=2), sort_keys=True)))
@@ -437,11 +659,12 @@ def _migrate_stage(stage: Path, metadata: dict) -> None:
                 raise DomainError("invalid", "Migration foreign key validation failed")
             db.execute("COMMIT")
         except BaseException:
-            db.execute("ROLLBACK")
+            if db.in_transaction:
+                db.execute("ROLLBACK")
             raise
         finally:
             db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("PRAGMA journal_mode=DELETE")
 
 
 def migrate_installation(config: Config, backup_directory: Path) -> None:
@@ -463,11 +686,10 @@ def migrate_installation(config: Config, backup_directory: Path) -> None:
             if _digest(stage) != digest:
                 raise DomainError("invalid", "Migration backup changed before staging")
             _migrate_stage(stage, metadata)
-            inspect_image(stage)
-            _replace_authority(authority,stage,backup,metadata,'migration',digest)
+            _replace_authority(authority, stage, backup, metadata, 'migration', digest)
         finally:
             if not (authority.parent/MANIFEST_FILENAME).exists():
-                stage.unlink(missing_ok=True)
+                _unlink_sqlite_files(stage)
 
 
 def migrate_database(store, backup_directory: Path) -> None:
@@ -833,16 +1055,15 @@ def restore_database(config: Config, source: Path, *, preserve_current: Path) ->
                 # Admission and bounded backup use the same private recovered
                 # snapshot; never recopy the raw main file after admission.
                 with closing(sqlite3.connect(clone)) as db:
-                    _copy(db,stage,retain_cutoff=True)
+                    _copy(db,stage,retain_cutoff=True,verify=False)
                 if source_metadata['schema_version']==1:
                     _migrate_stage(stage,source_metadata)
                 restore_id=_restore_stage(stage,source_metadata,source_digest,source_binding)
-                inspect_image(stage)
                 _replace_authority(authority,stage,preserve_current,metadata,'restore',digest)
                 return dict(restore_id=restore_id,restore_cutoff=source_metadata['restore_cutoff'])
             finally:
                 if not (authority.parent/MANIFEST_FILENAME).exists():
-                    stage.unlink(missing_ok=True)
+                    _unlink_sqlite_files(stage)
 
 
 def backup_database(store, destination: Path) -> dict:
@@ -855,7 +1076,7 @@ def backup_database(store, destination: Path) -> dict:
         _publish(stage, destination)
         return metadata
     finally:
-        stage.unlink(missing_ok=True)
+        _unlink_sqlite_files(stage)
 
 
 _PUBLIC_ARTIFACT=dict(kind=str,identity=str,version=str,digest=('optional',str),summary=str)
