@@ -48,6 +48,8 @@ from adaptive_planning.core import (
     validate_plan,
     validate_published_snapshot as _core_validate_published_snapshot,
     prepare_publication,
+    _prepare_publication_with_bytes,
+    _validate_existing_published_snapshot_from_bytes,
 )
 
 SCHEMA_VERSION = 2
@@ -602,16 +604,21 @@ def publish(
     with _publication_lock(state_dir):
         existing: dict[str, Any] | None = None
         current_revision = 0
-        is_migration = False
 
         if os.path.lexists(canonical_path):
             try:
-                existing, _ = read_published_snapshot(canonical_path)
+                existing_data, existing_raw = _read_bounded_json(canonical_path, reject_symlink=True)
+                existing = _validate_existing_published_snapshot_from_bytes(
+                    existing_data,
+                    existing_raw,
+                    max_file_bytes=MAX_FILE_BYTES,
+                    max_history=MAX_HISTORY,
+                )
                 current_revision = existing["revision"]
             except Exception as e:
                 raise RuntimeError(f"Failed to read existing state at {canonical_path}: {e}") from e
 
-        published_state = prepare_publication(
+        published_state, serialized = _prepare_publication_with_bytes(
             proposed,
             existing,
             timestamp=datetime.now(timezone.utc).isoformat(),
@@ -623,15 +630,9 @@ def publish(
             max_file_bytes=MAX_FILE_BYTES,
             max_history=MAX_HISTORY,
             validate_plan_fn=validate_plan,
-            validate_snapshot_fn=validate_published_snapshot,
+            validate_snapshot_fn=_core_validate_published_snapshot,
+            copy_proposal=False,
         )
-
-        try:
-            serialized = json.dumps(published_state, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        except (ValueError, UnicodeError, RecursionError) as exc:
-            raise PlanValidationError("Snapshot cannot be serialized as valid UTF-8 JSON") from exc
-        if len(serialized) > MAX_FILE_BYTES:
-            raise PlanValidationError(f"Published snapshot exceeds maximum allowed size ({MAX_FILE_BYTES} bytes)")
 
         # Atomic commit via temporary file in the same directory
         tmp_path = os.path.join(state_dir, f"live_plan.json.tmp.{os.getpid()}.{time.time_ns()}")
@@ -1081,7 +1082,107 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._snapshot_gz_cache: tuple[bytes, bytes, str] | None = None
         self._asset_lock = threading.Lock()
         self._asset_cache: dict[tuple[str, str], _CachedAsset] = {}
+        self._serve_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._serving = False
+        self._serve_tid: int | None = None
+        self._shutdown_requested = False
+        self._wakeup_loop_active = False
+        self._closed = False
+        self._deferred_close = False
+        self._sockets_closed = False
+        self._is_shut_down = threading.Event()
+        self._is_shut_down.set()
         super().__init__(server_address, RequestHandlerClass)
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        """Handle requests until shutdown, waking immediately via stop_event.wakeup_sock."""
+        stop_ev = getattr(self, "stop_event", None)
+        with self._serve_lock:
+            if self._closed or self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                self._shutdown_requested = False
+                self._is_shut_down.set()
+                return
+            wakeup_sock = getattr(stop_ev, "wakeup_sock", None) if stop_ev is not None else None
+            selector: selectors.BaseSelector | None = None
+            if wakeup_sock is not None:
+                try:
+                    sel = selectors.DefaultSelector()
+                    try:
+                        sel.register(self, selectors.EVENT_READ, data="server")
+                        sel.register(wakeup_sock, selectors.EVENT_READ, data="wakeup")
+                    except BaseException:
+                        sel.close()
+                        raise
+                    selector = sel
+                except (OSError, ValueError):
+                    if self._closed or self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                        self._shutdown_requested = False
+                        self._is_shut_down.set()
+                        return
+                    selector = None
+            self._serving = True
+            self._serve_tid = threading.get_ident()
+            self._wakeup_loop_active = selector is not None
+            self._is_shut_down.clear()
+
+        should_close_now = False
+        try:
+            if selector is None:
+                super().serve_forever(poll_interval=poll_interval)
+            else:
+                with selector:
+                    while not self._closed and not self._shutdown_requested and not (stop_ev is not None and stop_ev.is_set()):
+                        try:
+                            ready = selector.select(poll_interval)
+                        except (OSError, ValueError):
+                            if self._closed or self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                                break
+                            raise
+                        if self._closed or self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                            break
+                        if ready:
+                            for key, _ in ready:
+                                if key.data == "server":
+                                    if self._closed or self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                                        break
+                                    self._handle_request_noblock()
+                                elif key.data == "wakeup":
+                                    if self._closed or self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                                        break
+                                    # Only drain spurious bytes when not stopping; SSE handlers
+                                    # share wakeup_sock and rely on it remaining readable on stop.
+                                    try:
+                                        wakeup_sock.recv(1024)
+                                    except OSError:
+                                        pass
+                        self.service_actions()
+        finally:
+            with self._serve_lock:
+                self._serving = False
+                self._serve_tid = None
+                self._wakeup_loop_active = False
+                self._shutdown_requested = False
+                self._is_shut_down.set()
+                if self._deferred_close:
+                    self._deferred_close = False
+                    should_close_now = True
+            if should_close_now:
+                self._close_sockets_and_sse()
+
+    def shutdown(self) -> None:
+        """Stop serve_forever immediately without waiting for poll_interval."""
+        stop_ev = getattr(self, "stop_event", None)
+        with self._serve_lock:
+            self._shutdown_requested = True
+            wait_for_loop = self._serving
+            call_base_shutdown = self._serving and not self._wakeup_loop_active
+        if stop_ev is not None:
+            stop_ev.set()
+        if call_base_shutdown:
+            super().shutdown()
+        if wait_for_loop:
+            self._is_shut_down.wait()
 
     def server_bind(self) -> None:
         if sys.platform == "win32":
@@ -1089,40 +1190,87 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
-    def server_close(self) -> None:
-        stop_ev = getattr(self, "stop_event", None)
-        if stop_ev is not None:
-            stop_ev.set()
-        waiters_cond = getattr(self, "_sse_waiters_cond", None)
-        if waiters_cond is not None:
-            with waiters_cond:
-                active_sockets = list(getattr(self, "_active_sse_sockets", ()))
-            for sock in active_sockets:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except (OSError, AttributeError):
-                    pass
-            with waiters_cond:
-                deadline = time.monotonic() + 2.0
-                while getattr(self, "_sse_waiters", 0) > 0:
-                    pending_sockets = list(getattr(self, "_active_sse_sockets", ()))
-                    for sock in pending_sockets:
-                        try:
-                            sock.shutdown(socket.SHUT_RDWR)
-                        except (OSError, AttributeError):
-                            pass
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    waiters_cond.wait(timeout=min(remaining, 0.05))
+    def _close_sockets_and_sse(self) -> None:
+        close_lock = getattr(self, "_close_lock", None)
+        if close_lock is not None:
+            close_lock.acquire()
+        try:
+            if getattr(self, "_sockets_closed", False):
+                return
+            self._sockets_closed = True
+            stop_ev = getattr(self, "stop_event", None)
+            if stop_ev is not None:
+                stop_ev.set()
+            waiters_cond = getattr(self, "_sse_waiters_cond", None)
+            if waiters_cond is not None:
+                with waiters_cond:
+                    active_sockets = list(getattr(self, "_active_sse_sockets", ()))
+                for sock in active_sockets:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except (OSError, AttributeError):
+                        pass
+                with waiters_cond:
+                    deadline = time.monotonic() + 2.0
+                    while getattr(self, "_sse_waiters", 0) > 0:
+                        pending_sockets = list(getattr(self, "_active_sse_sockets", ()))
+                        for sock in pending_sockets:
+                            try:
+                                sock.shutdown(socket.SHUT_RDWR)
+                            except (OSError, AttributeError):
+                                pass
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        waiters_cond.wait(timeout=min(remaining, 0.05))
+                    close_fn = getattr(stop_ev, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+            elif stop_ev is not None:
                 close_fn = getattr(stop_ev, "close", None)
                 if callable(close_fn):
                     close_fn()
-        elif stop_ev is not None:
-            close_fn = getattr(stop_ev, "close", None)
-            if callable(close_fn):
-                close_fn()
-        super().server_close()
+            super().server_close()
+        finally:
+            if close_lock is not None:
+                close_lock.release()
+
+    def server_close(self) -> None:
+        serve_lock = getattr(self, "_serve_lock", None)
+        stop_ev = getattr(self, "stop_event", None)
+        if serve_lock is None:
+            self._close_sockets_and_sse()
+            return
+
+        defer_to_wakeup_loop = False
+        mark_base_shutdown = False
+        with serve_lock:
+            self._closed = True
+            self._shutdown_requested = True
+            loop_active = self._serving
+            wakeup_active = self._wakeup_loop_active
+            on_serving_thread = loop_active and threading.get_ident() == self._serve_tid
+            if on_serving_thread:
+                if wakeup_active:
+                    self._deferred_close = True
+                    defer_to_wakeup_loop = True
+                else:
+                    # Fallback super().serve_forever() on the serving thread (e.g.
+                    # called from service_actions()): tell BaseServer to exit its
+                    # loop and close sockets immediately without deadlocking.
+                    mark_base_shutdown = True
+            call_base_shutdown = loop_active and not wakeup_active and not on_serving_thread
+        if stop_ev is not None:
+            stop_ev.set()
+        if mark_base_shutdown:
+            self._BaseServer__shutdown_request = True
+        if call_base_shutdown:
+            super().shutdown()
+        if defer_to_wakeup_loop:
+            return
+        if loop_active and not on_serving_thread:
+            self._is_shut_down.wait()
+        self._close_sockets_and_sse()
 
     def _lstat_regular_snapshot(self, canonical_path: str) -> _FileKey:
         st = os.lstat(canonical_path)

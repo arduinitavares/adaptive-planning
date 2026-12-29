@@ -5,6 +5,102 @@ import sqlite3
 
 SCHEMA_VERSION: int = 2
 
+# Fail-closed partial expression index predicates for per-attempt checkpoint,
+# invalidation-id, and active-hold source lookups. Each expression returns the
+# extracted text key ONLY when every selected column is provably printable-ASCII
+# NUL-free TEXT (or integer/NULL where applicable) and the JSON payload/reason
+# is strict RFC-8259 object JSON with no \u escapes, no duplicate target key,
+# and no 16+ digit run when >= 4300 bytes. Every anomalous, non-ASCII, corrupt,
+# duplicate-key, escaped, or oversized-integer row evaluates to NULL and enters
+# the indexed IS NULL sentinel bucket so readers stay 100% fail-closed. Nested
+# CASE enforces evaluation order so json_type/json_extract only run on validated
+# JSON text. Readers fall back to a full scan if runtime
+# sys.get_int_max_str_digits() is lowered below SAFE_JSON_BYTE_LIMIT (4300).
+SAFE_JSON_BYTE_LIMIT: int = 4300
+_SAFE_JSON_DIGIT16: str = "[0-9]" * 16
+
+
+def _safe_ascii_text(column: str, *, nullable: bool = False) -> str:
+    cond = (
+        f"(typeof({column}) = 'text' "
+        f"AND instr(CAST({column} AS BLOB), X'00') = 0 "
+        f"AND {column} NOT GLOB '*[^ -~]*')"
+    )
+    return f"({column} IS NULL OR {cond})" if nullable else cond
+
+
+def _single_json_key_guard(column: str, key: str) -> str:
+    lit = f'"{key}"'
+    return (
+        f"instr({column}, '{lit}') > 0 "
+        f"AND instr(substr({column}, instr({column}, '{lit}') + 1), '{lit}') = 0"
+    )
+
+
+EVENTS_CHECKPOINT_ATTEMPT_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('actor')} "
+    f"AND {_safe_ascii_text('origin_worker', nullable=True)} "
+    f"AND {_safe_ascii_text('relay', nullable=True)} "
+    f"AND {_safe_ascii_text('published_at')} "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'attempt_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    "THEN json_extract(payload, '$.attempt_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+EVENTS_INVALIDATION_ID_EXPR: str = (
+    "CASE WHEN (plan_revision IS NULL OR typeof(plan_revision) = 'integer') "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'invalidation_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.invalidation_id') = 'text' "
+    "THEN json_extract(payload, '$.invalidation_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+HOLDS_SOURCE_ID_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('hold_id')} "
+    f"AND {_safe_ascii_text('reason')} "
+    f"AND (length(CAST(reason AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR reason NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(reason, '\u') = 0 "
+    f"AND {_single_json_key_guard('reason', 'kind')} "
+    f"AND {_single_json_key_guard('reason', 'source_id')} "
+    "AND json_valid(reason) "
+    "THEN CASE WHEN json_type(reason) = 'object' "
+    "AND json_type(reason, '$.kind') = 'text' "
+    "AND trim(json_extract(reason, '$.kind'), char(9, 10, 12, 13, 32)) != '' "
+    "AND json_type(reason, '$.source_id') = 'text' "
+    "AND trim(json_extract(reason, '$.source_id'), char(9, 10, 12, 13, 32)) != '' "
+    "THEN json_extract(reason, '$.source_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+# Review-provenance partial expression index predicates. Placing each 0/1 CASE
+# expression as the second index key column lets SQLite seek directly without
+# ANALYZE or INDEXED BY while remaining portable to unindexed :memory: tables.
+# The 4300-byte threshold matches Python's default sys.get_int_max_str_digits();
+# readers fall back to a full scan if a process lowers that limit below 4300.
+EVENTS_BAD_JSON_BYTE_LIMIT: int = 4300
+EVENTS_BAD_JSON_EXPR: str = (
+    "CASE WHEN typeof(payload) != 'text' OR NOT json_valid(payload) "
+    "OR json_type(payload) != 'object' "
+    "OR instr(CAST(payload AS BLOB), X'00') > 0 "
+    "OR payload GLOB '*[^ -~]*' "
+    f"OR length(CAST(payload AS BLOB)) >= {EVENTS_BAD_JSON_BYTE_LIMIT} THEN 1 ELSE 0 END"
+)
+EVENTS_REVIEW_REF_EXPR: str = (
+    "CASE WHEN typeof(payload) = 'text' AND (instr(payload, 'review_id') > 0 "
+    r"OR instr(payload, '\u') > 0) THEN 1 ELSE 0 END"
+)
+
 # Identity indexes decode only the strictly shaped v1 attestation. CASE, rather
 # than AND evaluation order, keeps historical opaque/malformed text readable.
 _RESOURCE_ATTESTATION = "CASE WHEN json_valid(physical_identity) THEN physical_identity ELSE '{}' END"
@@ -38,6 +134,67 @@ _RESOURCE_V1 = f"""
     AND json_remove({_RESOURCE_ATTESTATION}, '$.v', '$.device', '$.inode',
                     '$.case_insensitive', '$.external_identity') = '{{}}'
 """
+
+_DIGITS_16 = "[0-9]" * 16
+
+# Flag any step payload that cannot safely use the SQLite short-circuit fast path:
+# non-text storage, raw NUL or non-printable/non-ASCII bytes (including invalid UTF-8),
+# \u escapes (escaped keys, \u0000, lone surrogates, escaped Unicode whitespace),
+# duplicate top-level/nested keys, >=4300-byte payloads containing long digit runs,
+# invalid JSON (malformed, NaN/Infinity, >1000 nesting), or non-normative object/array shapes.
+# CASE guarantees json_type() never runs on malformed JSON during INSERT/UPDATE/CREATE INDEX.
+STEPS_BAD_PAYLOAD_EXPR: str = f"""(CASE
+    WHEN typeof(step_id) != 'text' OR instr(CAST(step_id AS BLOB), X'00') > 0 OR step_id GLOB '*[^ -~]*' THEN 1
+    WHEN typeof(state) != 'text' OR instr(CAST(state AS BLOB), X'00') > 0 OR state GLOB '*[^ -~]*' THEN 1
+    WHEN typeof(payload) != 'text' THEN 1
+    WHEN instr(CAST(payload AS BLOB), X'00') > 0 THEN 1
+    WHEN payload GLOB '*[^ -~]*' THEN 1
+    WHEN instr(payload, char(92) || 'u') > 0 THEN 1
+    WHEN payload GLOB '*"definition"*"definition"*' THEN 1
+    WHEN payload GLOB '*"dependencies"*"dependencies"*' THEN 1
+    WHEN payload GLOB '*"evidence"*"evidence"*' THEN 1
+    WHEN length(CAST(payload AS BLOB)) >= 4300 AND payload GLOB '*{_DIGITS_16}*' THEN 1
+    WHEN NOT json_valid(payload) THEN 1
+    WHEN json_type(payload) IS NOT 'object' THEN 1
+    WHEN json_type(payload, '$.definition') IS NOT 'object' THEN 1
+    WHEN json_type(payload, '$.definition.dependencies') IS NOT 'array' THEN 1
+    WHEN json_type(payload, '$.evidence') IS NOT NULL
+         AND json_type(payload, '$.evidence') IS NOT 'array' THEN 1
+    ELSE 0
+END)"""
+
+# Skip only the flat report_activity shape written by _insert_activity_event.
+# SQLite releases disagree on whether json_patch preserves duplicate keys.
+# Comparing the original bytes against a reconstruction with fixed keys and
+# scalar values keeps every other shape in the ordered Python audit scan.
+EVENTS_USE_AUDIT_EXPR: str = (
+    "CASE WHEN kind = 'report_activity' "
+    "AND typeof(actor) = 'text' "
+    "AND instr(CAST(actor AS BLOB), X'00') = 0 "
+    "AND actor NOT GLOB '*[^ -~]*' "
+    "AND typeof(published_at) = 'text' "
+    "AND instr(CAST(published_at AS BLOB), X'00') = 0 "
+    "AND published_at NOT GLOB '*[^ -~]*' "
+    "AND typeof(payload) = 'text' "
+    "AND length(CAST(payload AS BLOB)) < 4300 "
+    "AND instr(CAST(payload AS BLOB), X'00') = 0 "
+    "AND payload NOT GLOB '*[^ -~]*' "
+    "AND instr(payload, '\\u') = 0 "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload, '$.attempt_id') = 'text' "
+    "AND json_type(payload, '$.definition_version') = 'text' "
+    "AND json_type(payload, '$.observed_activity') = 'text' "
+    "AND json_type(payload, '$.step_id') = 'text' "
+    "AND json_type(payload, '$.version') = 'integer' "
+    "AND payload = printf("
+    """'{"attempt_id": %s, "definition_version": %s, "observed_activity": %s, "step_id": %s, "version": %d}', """
+    "json_quote(json_extract(payload, '$.attempt_id')), "
+    "json_quote(json_extract(payload, '$.definition_version')), "
+    "json_quote(json_extract(payload, '$.observed_activity')), "
+    "json_quote(json_extract(payload, '$.step_id')), "
+    "json_extract(payload, '$.version')) "
+    "THEN 0 ELSE 1 END ELSE 1 END"
+)
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS restore_origins (
@@ -95,6 +252,12 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 );""",
     """CREATE INDEX IF NOT EXISTS idx_steps_unfinished ON steps (plan_id)
 WHERE state NOT IN ('complete', 'retired');""",
+    """CREATE INDEX IF NOT EXISTS idx_steps_unfinished_state ON steps (plan_id, state)
+WHERE state NOT IN ('complete', 'retired');""",
+    """CREATE INDEX IF NOT EXISTS idx_steps_plan_state ON steps (plan_id, state, step_id);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_steps_plan_bad_payload
+ON steps (plan_id, {STEPS_BAD_PAYLOAD_EXPR}, step_id)
+WHERE {STEPS_BAD_PAYLOAD_EXPR} = 1;""",
     # 4. attempts
     """CREATE TABLE IF NOT EXISTS attempts (
     plan_id TEXT NOT NULL,
@@ -129,6 +292,13 @@ WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
     """CREATE INDEX IF NOT EXISTS idx_capabilities_lookup ON capabilities (plan_id, role, epoch, secret_hash);""",
     """CREATE INDEX IF NOT EXISTS idx_capabilities_active_orch ON capabilities (plan_id, role, revoked)
 WHERE revoked = 0;""",
+    """CREATE INDEX IF NOT EXISTS idx_capabilities_active_attempt ON capabilities (
+    epoch,
+    plan_id,
+    json_extract(payload, '$.attempt_id'),
+    json_extract(payload, '$.generation')
+)
+WHERE role = 'attempt' AND revoked = 0 AND valid_until IS NULL AND json_valid(payload);""",
     # 6. resources
     """CREATE TABLE IF NOT EXISTS resources (
     resource_id TEXT PRIMARY KEY,
@@ -390,6 +560,9 @@ END;""",
 );""",
     """CREATE INDEX IF NOT EXISTS idx_holds_plan_active ON holds (plan_id, active)
 WHERE active = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_holds_plan_active_source
+ON holds (plan_id, active, ({HOLDS_SOURCE_ID_EXPR}))
+WHERE active = 1;""",
     # 15. reviews
     """CREATE TABLE IF NOT EXISTS reviews (
     review_id TEXT PRIMARY KEY,
@@ -436,9 +609,24 @@ WHERE active = 1;""",
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE SET NULL
 );""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan ON events (plan_id);""",
+    """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_published ON events (plan_id, kind, published_at);""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_use_audit ON events (plan_id, ({EVENTS_USE_AUDIT_EXPR}), sequence)
+WHERE ({EVENTS_USE_AUDIT_EXPR}) = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_checkpoint_attempt
+ON events (plan_id, ({EVENTS_CHECKPOINT_ATTEMPT_EXPR}), sequence DESC)
+WHERE kind = 'record_checkpoint';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_invalidation_id
+ON events (plan_id, ({EVENTS_INVALIDATION_ID_EXPR}), sequence)
+WHERE kind = 'invalidate_result';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_bad_json
+ON events (plan_id, {EVENTS_BAD_JSON_EXPR}, sequence)
+WHERE {EVENTS_BAD_JSON_EXPR} = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_review_ref
+ON events (plan_id, {EVENTS_REVIEW_REF_EXPR}, sequence)
+WHERE {EVENTS_REVIEW_REF_EXPR} = 1;""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,

@@ -208,7 +208,7 @@ class TestService(unittest.TestCase):
         self.assertEqual(attrs["data-events-url"], "/api/plans/" + self.plan_id + "/events")
         self.assertEqual(attrs["data-recovery-warnings-url"], "/api/plans/" + self.plan_id + "/recovery-warnings")
         self.assertEqual(len([attrs for _, attrs in page.tags if attrs.get("id") == "recovery-warnings"]), 1)
-        self.assertEqual([a for t, a in page.tags if t == "script"], [{"src": "/app.js"}])
+        self.assertEqual([a for t, a in page.tags if t == "script"], [{"defer": None, "src": "/app.js"}])
         self.assertIn("Host edits are not controlled", body.decode())
         self.assertIn("read-only", body.decode().lower())
         self.assertNotIn(self.p.private.orchestrator_token, body.decode())

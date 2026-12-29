@@ -725,19 +725,31 @@ def _next_step_id(plan: _Plan) -> str | None:
 # Legacy snapshot projection
 # --------------------------------------------------------------------------------------
 def _history_for(connection: sqlite3.Connection, plan_id: PlanId, revision: int) -> list[dict[str, Any]]:
-    rows = connection.execute(
-        "SELECT plan_revision, published_at, kind, payload FROM events "
-        "WHERE plan_id = ? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
-        (plan_id, revision)).fetchall()
-    if not any(rev == revision for rev, *_ in rows):
-        raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
+    # Bound and check the window using only event IDs and revisions. Stream payloads
+    # in chronological order so a missing revision wins over any JSON decode error.
     history = []
-    for rev, published_at, kind, payload in reversed(rows):
-        data = json.loads(payload)
-        entry = {"revision": rev, "timestamp": published_at, "summary": data.get("summary") or kind}
-        if data.get("authorization_note"):
-            entry["authorizationNote"] = data["authorization_note"]
-        history.append(entry)
+    with contextlib.closing(connection.execute(
+        """
+        WITH recent AS (
+            SELECT sequence, plan_revision FROM events
+            WHERE plan_id = ?1 AND plan_revision BETWEEN 1 AND ?2
+            ORDER BY sequence DESC LIMIT 100
+        )
+        SELECT plan_revision, published_at, kind, payload FROM events
+        WHERE sequence IN (SELECT sequence FROM recent)
+          AND EXISTS (SELECT 1 FROM recent WHERE plan_revision = ?2)
+        ORDER BY sequence
+        """, (plan_id, revision),
+    )) as rows:
+        for rev, published_at, kind, payload in rows:
+            data = json.loads(payload)
+            entry = {"revision": rev, "timestamp": published_at, "summary": data.get("summary") or kind}
+            if data.get("authorization_note"):
+                entry["authorizationNote"] = data["authorization_note"]
+            history.append(entry)
+            del payload, data
+    if not history:
+        raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
     return history
 
 
@@ -1270,6 +1282,220 @@ def dashboard_plan(connection: sqlite3.Connection, plan_id: PlanId, *, fence: st
     return {**vars(view), **extra}
 
 
+def dashboard_plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> dict[str, Any]:
+    """Return a compact, single-snapshot publication fence for verifying overflow drains."""
+    row = connection.execute(
+        "SELECT generation, revision, ownership_version, updated_at FROM plans WHERE plan_id = ?",
+        (plan_id,),
+    ).fetchone()
+    if row is None:
+        raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
+    return {
+        "epoch": _installation_epoch(connection),
+        "plan_id": plan_id,
+        "generation": row[0],
+        "revision": row[1],
+        "ownership_version": row[2],
+        "updated_at": row[3],
+        "store_sequence": _store_sequence(connection),
+    }
+
+
+def dashboard_plan_bundle(
+    connection: sqlite3.Connection,
+    plan_id: PlanId,
+    *,
+    fence: str,
+    after: int = 0,
+    epoch: str | None = None,
+    generation: str | None = None,
+    known_fence: str | None = None,
+    coordination_limit: int = COORDINATION_PAGE_MAX,
+    events_limit: int = EVENTS_LIMIT_MAX,
+    stale_seconds: int | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Assemble plan, first coordination page, first events page and recovery warnings in one snapshot.
+
+    Runs inside the caller's single read transaction so every section shares one consistent SQLite
+    snapshot and store_sequence. If the combined payload would exceed MAX_PAGE_BYTES, coordination
+    and events pages (and, if necessary, recovery_warnings) are gracefully trimmed with valid
+    continuation cursors/watermarks so the client can drain overflow pages without failing with 413.
+    """
+    from adaptive_planning import recovery
+    from adaptive_planning.config import DEFAULT_STALE_SECONDS
+    from adaptive_planning.lifecycle import is_archived
+
+    if type(coordination_limit) is not int or not 1 <= coordination_limit <= COORDINATION_PAGE_MAX:
+        raise DomainError("invalid", f"coordination_limit must be an integer between 1 and {COORDINATION_PAGE_MAX}")
+    if type(events_limit) is not int or not 1 <= events_limit <= EVENTS_LIMIT_MAX:
+        raise DomainError("invalid", f"events_limit must be an integer between 1 and {EVENTS_LIMIT_MAX}")
+
+    metadata = _metadata(connection, plan_id)
+    sequence = _store_sequence(connection)
+    same_history = (epoch, generation) == (metadata.epoch, metadata.generation) and after <= sequence
+    if not same_history:
+        after = 0
+    has_any_events = bool(connection.execute(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE plan_id = ? AND sequence > ?)", (plan_id, after)
+    ).fetchone()[0])
+    if same_history and known_fence == fence and not has_any_events:
+        # Only a fully consumed publication can skip projection. The dashboard
+        # refreshes time-based warnings separately for active attempts.
+        return {"unchanged": fence, "store_sequence": sequence}
+
+    plan = _load_plan(connection, plan_id)
+    agg = _aggregates(connection, plan)
+    status = _derive_status(plan, agg)
+    snapshot = _snapshot(connection, plan, status)
+    ready_step_ids = [] if is_archived(connection, plan_id) else list(agg.ready_step_ids)
+
+    # Omit unused legacy_publication (duplicate of legacy_snapshot) and redundant 50-item summary
+    # preview arrays on plan.coordination because bundle["coordination"]["items"] carries the page.
+    plan_view = PlanView(
+        plan_id=plan_id,
+        metadata=metadata,
+        draft=plan.draft(),
+        legacy_snapshot=snapshot,
+        legacy_publication=None,
+        coordination=_coordination_view(connection, plan, agg, [], None, store_sequence=sequence),
+        status=status,
+        published_at=snapshot["updatedAt"],
+    )
+    plan_payload = to_jsonable({**vars(plan_view), "ready_step_ids": ready_step_ids})
+
+    observed_now = _now() if now is None else now
+    threshold = DEFAULT_STALE_SECONDS if stale_seconds is None else stale_seconds
+    warnings_payload: dict[str, Any] | None = recovery.recovery_warnings(connection, plan_id, observed_now, threshold)
+
+    empty_coordination: dict[str, Any] = {
+        "plan_id": plan_id,
+        "revision": plan.revision,
+        "store_sequence": sequence,
+        "items": [],
+        "next_cursor": None,
+        "total_counts": dict(agg.counts),
+    }
+    # Budget the exact minimum continuation envelope ("has_more":true is 4 bytes when events exist,
+    # "has_more":false is 5 bytes only when zero events exist) so an exact MAX_PAGE_BYTES response fits.
+    min_events: dict[str, Any] = {
+        "events": [],
+        "has_more": has_any_events,
+        "next_after": after,
+    }
+
+    def _envelope_bytes(warnings_value: dict[str, Any] | None) -> int:
+        return len(
+            json.dumps(
+                {
+                    "plan": plan_payload,
+                    "coordination": empty_coordination,
+                    "events": min_events,
+                    "recovery_warnings": warnings_value,
+                },
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        )
+
+    base_size = _envelope_bytes(warnings_payload)
+    if base_size > MAX_PAGE_BYTES and warnings_payload is not None:
+        warnings_payload = None
+        base_size = _envelope_bytes(None)
+    if base_size > MAX_PAGE_BYTES:
+        raise DomainError("limit_exceeded", "The plan bundle exceeds the 10MB response limit")
+
+    def first_page(size: int) -> tuple[list[CoordinationItem], str | None, int]:
+        return _coordination_page_with_size(
+            connection, plan, _START_KEY, coordination_limit, size, agg=agg, strict=False,
+            per_kind_arrays=False, epoch=metadata.epoch, sequence=sequence, fence=fence,
+        )
+
+    try:
+        coord_items, next_cursor, used = first_page(base_size)
+    except DomainError as error:
+        if error.code != "limit_exceeded" or warnings_payload is None:
+            raise
+        # Coordination rows exist and even the _START_KEY cursor could not fit alongside
+        # recovery_warnings; defer recovery_warnings to free space before failing with 413.
+        warnings_payload = None
+        base_size = _envelope_bytes(None)
+        coord_items, next_cursor, used = first_page(base_size)
+
+    coordination_payload: dict[str, Any] = {
+        "plan_id": plan_id,
+        "revision": plan.revision,
+        "store_sequence": sequence,
+        "items": [to_jsonable(item) for item in coord_items],
+        "next_cursor": next_cursor,
+        "total_counts": dict(agg.counts),
+    }
+
+    non_events_bytes = used - len(canonical_bytes(min_events))
+
+    has_more_events = False
+    included_events: list[dict[str, Any]] = []
+    included_events_bytes = 0
+    next_after = after
+
+    if has_any_events:
+        # Stream events with a single SQLite cursor and 1-row lookahead so oversized histories
+        # stop immediately at the byte ceiling without materializing 1,001 payloads in RAM.
+        event_cursor = connection.execute(
+            "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+            "FROM events WHERE plan_id = ? AND sequence > ? ORDER BY sequence LIMIT ?",
+            (plan_id, after, events_limit + 1),
+        )
+        try:
+            current_row = event_cursor.fetchone()
+            emitted = 0
+            while current_row is not None and emitted < events_limit:
+                next_row = event_cursor.fetchone()
+                more_after = next_row is not None
+                event_dict = {
+                    "sequence": current_row[0],
+                    "plan_revision": current_row[1],
+                    "plan_id": current_row[2],
+                    "kind": current_row[3],
+                    "actor": current_row[4],
+                    "origin_worker": current_row[5],
+                    "relay": current_row[6],
+                    "published_at": current_row[7],
+                    "payload": json.loads(current_row[8]),
+                }
+                event_size = len(
+                    json.dumps(event_dict, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                ) + (1 if included_events else 0)
+                wrapper_size = len(
+                    f'{{"events":[],"has_more":{"true" if more_after else "false"},"next_after":{current_row[0]}}}'
+                )
+                if non_events_bytes + wrapper_size + included_events_bytes + event_size > MAX_PAGE_BYTES:
+                    has_more_events = True
+                    break
+                included_events.append(event_dict)
+                included_events_bytes += event_size
+                next_after = current_row[0]
+                emitted += 1
+                current_row = next_row
+            else:
+                if current_row is not None:
+                    has_more_events = True
+        finally:
+            event_cursor.close()
+
+    return {
+        "plan": plan_payload,
+        "coordination": coordination_payload,
+        "events": {
+            "events": included_events,
+            "has_more": has_more_events,
+            "next_after": next_after,
+        },
+        "recovery_warnings": warnings_payload,
+    }
+
+
 def list_plans(
     connection: sqlite3.Connection, include_terminal: bool = False, *, max_bytes: int | None = None,
 ) -> tuple[PlanView, ...]:
@@ -1400,6 +1626,8 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
     """Batch-hydrate compact summaries through _status_kernel with O(1) draft retention."""
     if not plan_ids:
         return []
+    import sys
+    from adaptive_planning.schema import STEPS_BAD_PAYLOAD_EXPR
     from adaptive_planning.store import store_is_held
 
     store_hold = store_is_held(connection)
@@ -1531,49 +1759,161 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
     has_executable_pending: set[str] = set()
     if needs_ready_check:
         ready_ids = list(dict.fromkeys(needs_ready_check))
-        rc_placeholders = ",".join("?" for _ in ready_ids)
+        ready_auth = {pid: _authorization(plan_meta[pid][6]) for pid in ready_ids}
+        int_limit = sys.get_int_max_str_digits()
+        fast_path_allowed = int_limit == 0 or int_limit >= 4300
+        fast_ids: list[str] = []
+        fallback_ids: list[str] = []
+        for pid in ready_ids:
+            auth = ready_auth[pid]
+            if (fast_path_allowed and "\x00" not in pid and hold_counts.get(pid, 0) == 0
+                    and auth.mode == "complete-task" and not auth.baseline):
+                fast_ids.append(pid)
+            else:
+                fallback_ids.append(pid)
 
-        def _evaluate_plan_ready(pid: str, step_rows: list[tuple[str, str, tuple[str, ...], bool]]) -> None:
-            auth = _authorization(plan_meta[pid][6])
-            held_steps = referenced_steps.get(pid, ())
-            nodes = {sid: (st, has_ev) for sid, st, _, has_ev in step_rows}
-            for sid, st, deps, _ in step_rows:
-                if st != "pending" or sid in held_steps:
-                    continue
-                if any(
-                    dep in held_steps
-                    or dep not in nodes
-                    or nodes[dep][0] != "complete"
-                    or not nodes[dep][1]
-                    for dep in deps
+        if fast_ids:
+            # Every plan that passes the O(1) idx_steps_plan_bad_payload covering pre-check is
+            # guaranteed to contain only clean printable-ASCII, NUL-free, \u-free, non-duplicate,
+            # RFC-8259 JSON objects with normative definition.dependencies arrays and optional
+            # evidence arrays across ALL step states. A non-text dependency must reach the
+            # ordered Python fallback even if another dependency would block the step.
+            # Otherwise rule out missing or unfinished prerequisites before inspecting
+            # evidence. Python checks the first candidate's evidence once per prerequisite
+            # below and falls back to the full evaluator if that candidate is not ready.
+            definitely_blocked_sql = (
+                "CASE WHEN EXISTS ("
+                "  SELECT 1 FROM json_each(s.payload, '$.definition.dependencies') dep "
+                "  WHERE dep.type IS NOT 'text'"
+                ") THEN 0 ELSE EXISTS ("
+                "  SELECT 1 FROM json_each(s.payload, '$.definition.dependencies') dep "
+                "  LEFT JOIN steps p ON p.plan_id = s.plan_id AND p.step_id = dep.value "
+                "  WHERE p.step_id IS NULL OR p.state != 'complete'"
+                ") END"
+            )
+
+            candidate_steps: list[tuple[str, str, tuple[Any, ...]]] = []
+            needed_prereq_pairs: list[tuple[str, str]] = []
+            for offset in range(0, len(fast_ids), 450):
+                chunk = fast_ids[offset:offset + 450]
+                values_sql = ",".join("(?)" for _ in chunk)
+                for pid, sid, raw_step_payload, is_bad in connection.execute(
+                    f"WITH targets(plan_id) AS (VALUES {values_sql}), "
+                    f"checked(plan_id, is_bad) AS MATERIALIZED ("
+                    f"  SELECT t.plan_id, "
+                    f"    EXISTS ("
+                    f"      SELECT 1 FROM steps s "
+                    f"      WHERE s.plan_id = t.plan_id AND {STEPS_BAD_PAYLOAD_EXPR} = 1"
+                    f"    ) "
+                    f"  FROM targets t"
+                    f"), "
+                    f"candidates(plan_id, step_id, is_bad) AS MATERIALIZED ("
+                    f"  SELECT c.plan_id, "
+                    f"    CASE WHEN c.is_bad THEN NULL ELSE ("
+                    f"      SELECT s.step_id FROM steps s "
+                    f"      WHERE s.plan_id = c.plan_id AND s.state = 'pending' "
+                    f"        AND ({definitely_blocked_sql}) = 0 "
+                    f"      ORDER BY s.step_id "
+                    f"      LIMIT 1"
+                    f"    ) END, "
+                    f"    c.is_bad "
+                    f"  FROM checked c"
+                    f") "
+                    f"SELECT c.plan_id, c.step_id, s.payload, c.is_bad "
+                    f"FROM candidates c "
+                    f"LEFT JOIN steps s ON s.plan_id = c.plan_id AND s.step_id = c.step_id",
+                    chunk,
                 ):
-                    continue
-                try:
-                    validate_execution_scope(auth, sid)
-                except PlanValidationError:
-                    continue
-                has_executable_pending.add(pid)
-                return
+                    if is_bad:
+                        fallback_ids.append(pid)
+                        continue
+                    if sid is None:
+                        continue
+                    if "\x00" in sid:
+                        fallback_ids.append(pid)
+                        continue
+                    step_data = json.loads(raw_step_payload)
+                    deps = tuple(step_data["definition"]["dependencies"])
+                    list(step_data.get("evidence", []))
+                    del raw_step_payload, step_data
+                    if any(not isinstance(dep, str) or "\x00" in dep for dep in deps):
+                        fallback_ids.append(pid)
+                        continue
+                    candidate_steps.append((pid, sid, deps))
+                    for dep in deps:
+                        needed_prereq_pairs.append((pid, dep))
 
-        current_pid: str | None = None
-        current_steps: list[tuple[str, str, tuple[str, ...], bool]] = []
-        for pid, sid, state, raw_step_payload in connection.execute(
-            f"SELECT plan_id, step_id, state, payload FROM steps "
-            f"WHERE plan_id IN ({rc_placeholders}) ORDER BY plan_id",
-            ready_ids,
-        ):
-            if current_pid is not None and pid != current_pid:
+            prereq_info: dict[tuple[str, str], tuple[str, bool]] = {}
+            if needed_prereq_pairs:
+                unique_prereq_pairs = list(dict.fromkeys(needed_prereq_pairs))
+                for offset in range(0, len(unique_prereq_pairs), 450):
+                    chunk = unique_prereq_pairs[offset:offset + 450]
+                    values_sql = ",".join("(?,?)" for _ in chunk)
+                    flat_params = [item for pair in chunk for item in pair]
+                    for pid, dep_sid, state, raw_dep_payload in connection.execute(
+                        f"WITH wanted(plan_id, step_id) AS (VALUES {values_sql}) "
+                        f"SELECT s.plan_id, s.step_id, s.state, s.payload "
+                        f"FROM wanted w "
+                        f"JOIN steps s ON s.plan_id = w.plan_id AND s.step_id = w.step_id",
+                        flat_params,
+                    ):
+                        dep_data = json.loads(raw_dep_payload)
+                        tuple(dep_data["definition"]["dependencies"])
+                        ev = list(dep_data.get("evidence", []))
+                        has_valid_ev = bool(ev) and all(isinstance(item, str) and item.strip() for item in ev)
+                        prereq_info[(pid, dep_sid)] = (state, has_valid_ev)
+                        del raw_dep_payload, dep_data
+
+            for pid, _, deps in candidate_steps:
+                if all(prereq_info.get((pid, dep)) == ("complete", True) for dep in deps):
+                    has_executable_pending.add(pid)
+                else:
+                    fallback_ids.append(pid)
+
+        if fallback_ids:
+            fb_placeholders = ",".join("?" for _ in fallback_ids)
+
+            def _evaluate_plan_ready(pid: str, step_rows: list[tuple[str, str, tuple[str, ...], bool]]) -> None:
+                auth = ready_auth[pid]
+                held_steps = referenced_steps.get(pid, ())
+                nodes = {sid: (st, has_ev) for sid, st, _, has_ev in step_rows}
+                for sid, st, deps, _ in step_rows:
+                    if st != "pending" or sid in held_steps:
+                        continue
+                    if any(
+                        dep in held_steps
+                        or dep not in nodes
+                        or nodes[dep][0] != "complete"
+                        or not nodes[dep][1]
+                        for dep in deps
+                    ):
+                        continue
+                    try:
+                        validate_execution_scope(auth, sid)
+                    except PlanValidationError:
+                        continue
+                    has_executable_pending.add(pid)
+                    return
+
+            current_pid: str | None = None
+            current_steps: list[tuple[str, str, tuple[str, ...], bool]] = []
+            for pid, sid, state, raw_step_payload in connection.execute(
+                f"SELECT plan_id, step_id, state, payload FROM steps "
+                f"WHERE plan_id IN ({fb_placeholders}) ORDER BY plan_id, step_id",
+                fallback_ids,
+            ):
+                if current_pid is not None and pid != current_pid:
+                    _evaluate_plan_ready(current_pid, current_steps)
+                    current_steps = []
+                current_pid = pid
+                step_data = json.loads(raw_step_payload)
+                deps = tuple(step_data["definition"]["dependencies"])
+                ev = list(step_data.get("evidence", []))
+                has_valid_ev = bool(ev) and all(isinstance(item, str) and item.strip() for item in ev)
+                current_steps.append((sid, state, deps, has_valid_ev))
+                del raw_step_payload, step_data
+            if current_pid is not None:
                 _evaluate_plan_ready(current_pid, current_steps)
-                current_steps = []
-            current_pid = pid
-            step_data = json.loads(raw_step_payload)
-            deps = tuple(step_data["definition"]["dependencies"])
-            ev = list(step_data.get("evidence", []))
-            has_valid_ev = bool(ev) and all(isinstance(item, str) and item.strip() for item in ev)
-            current_steps.append((sid, state, deps, has_valid_ev))
-            del raw_step_payload, step_data
-        if current_pid is not None:
-            _evaluate_plan_ready(current_pid, current_steps)
 
     summaries: list[dict[str, Any]] = []
     for plan_id, revision, updated_at, objective, stop, block, has_roadmap, _ in ordered_plans:
@@ -1990,10 +2330,11 @@ def create_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
     from adaptive_planning.reviews import validate_final_gate
     validate_final_gate(draft)
 
-    candidates = _duplicate_candidates(connection, draft)
-    if candidates and not (intent and intent.strip()):
-        raise DomainError("duplicate_candidate", "Possible duplicate of existing plan(s): " + ", ".join(candidates)
-                          + "; supply new_plan_intent to create a separate plan")
+    if not (intent and intent.strip()):
+        candidates = _duplicate_candidates(connection, draft)
+        if candidates:
+            raise DomainError("duplicate_candidate", "Possible duplicate of existing plan(s): " + ", ".join(candidates)
+                              + "; supply new_plan_intent to create a separate plan")
 
     plan_id, generation, ts = str(uuid.uuid4()), str(uuid.uuid4()), _timestamp()
     authorization = Authorization(
@@ -2104,6 +2445,8 @@ def _apply_steps(connection: sqlite3.Connection, plan: _Plan, draft: PlanDraft) 
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (plan.plan_id, step.step_id, definition.title, step.state, definition.definition_version,
                  _step_payload(step)))
+            continue
+        if current.definition == data and current.ordinal == ordinal:
             continue
         if current.state in ("complete", "retired") and current.definition != data:
             raise DomainError("invalid", f"{current.state.capitalize()} step {current.step_id!r} cannot be altered")

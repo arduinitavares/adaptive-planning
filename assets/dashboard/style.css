@@ -839,9 +839,76 @@ body {
 }
 
 .dependency-map[open] > summary:not([hidden]) {
-  margin-bottom: 8px;
+  border-bottom: 0;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
 }
 
+.dependency-map > summary:not([hidden]) + .panel--graph {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.map-views {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 3px;
+  background: var(--bg-surface);
+}
+
+.map-views label {
+  position: relative;
+  flex: 1 0 auto;
+  cursor: pointer;
+}
+
+.map-views input {
+  position: absolute;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+}
+
+.map-views label > span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.map-views label:hover > span {
+  background: var(--bg-subtle);
+}
+
+.map-views input:checked + span {
+  background: var(--color-selection);
+  color: white;
+}
+
+.map-count {
+  min-width: 1.6em;
+  text-align: center;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.map-views input:checked + span .map-count {
+  background: rgb(255 255 255 / 20%);
+}
+
+.map-views input:focus-visible + span,
+.graph-container:focus-visible,
 .roadmap-scroll:focus-visible,
 .roadmap-step-title:focus-visible,
 .dependency-map > summary:focus-visible {
@@ -849,7 +916,8 @@ body {
   outline-offset: 2px;
 }
 
-.roadmap-scroll:focus-visible {
+.roadmap-scroll:focus-visible,
+.graph-container:focus-visible {
   outline-offset: -3px;
 }
 
@@ -874,6 +942,7 @@ body {
   position: relative;
   flex: 1;
   min-height: 180px;
+  max-height: clamp(42rem, 75vh, 54rem);
   overflow: auto;
   background-color: #f8fafc;
   background-image: radial-gradient(#cbd5e1 1px, transparent 1px);
@@ -957,6 +1026,12 @@ body {
   opacity: 0.28;
 }
 
+.edge-path--provisional {
+  stroke: var(--color-planning);
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+}
+
 .graph-nodes {
   position: absolute;
   top: 0;
@@ -988,8 +1063,8 @@ body {
   flex-direction: column;
   gap: 6px;
   overflow: hidden;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 240px auto 128px;
+  contain: layout style paint;
+  /* Positions must update in the same frame as the SVG connections. */
   transition: border-color var(--transition-speed) ease,
               box-shadow var(--transition-speed) ease;
   user-select: none;
@@ -1011,7 +1086,8 @@ body {
   box-shadow: var(--shadow-node-active);
 }
 
-.node-next-badge {
+.node-next-badge,
+.node-current-badge {
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
@@ -1040,6 +1116,21 @@ body {
 
 .step-node--pending {
   border-left-color: #94a3b8;
+}
+
+.step-node--provisional {
+  border: 2px dashed var(--color-planning);
+  background: #fafaff;
+}
+
+.badge--provisional {
+  color: var(--color-planning);
+  background: var(--color-planning-bg);
+  border: 1px dashed var(--color-planning);
+}
+
+.step-node[aria-current="step"] {
+  background: var(--color-selection-bg);
 }
 
 .step-node--retired {
@@ -1288,6 +1379,12 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+
+.dep-tag-title {
+  text-align: left;
+  overflow-wrap: anywhere;
+  color: var(--ink-primary);
 }
 
 /* History Panel */
@@ -2002,6 +2099,22 @@ body {
 }
 
 @media (max-width: 640px) {
+  .panel--graph .panel-header {
+    padding: 10px;
+  }
+  .map-views {
+    width: 100%;
+  }
+  .map-views label > span {
+    padding: 8px 4px;
+    gap: 4px;
+  }
+  .step-node {
+    padding: 10px 8px;
+  }
+  .node-title[data-caveman]::before {
+    -webkit-line-clamp: 3;
+  }
   .header-inner {
     flex-wrap: wrap;
     padding: 10px 16px;
