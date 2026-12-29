@@ -7,7 +7,7 @@ import json
 import sqlite3
 import uuid
 
-from adaptive_planning import attempts, checkpoints, plans, resources
+from adaptive_planning import attempts, checkpoints, plans, resources, schema
 from adaptive_planning.core import MAX_EVIDENCE_ITEMS
 from adaptive_planning.types import (
     ArtifactRef, AttemptId, Command, DefinitionVersion, DomainError, MutationReceipt, PlanDraft, PlanId, StepId, _to_review,
@@ -39,11 +39,34 @@ class _Target:
 def _checkpoint_sequences(connection, plan_id, attempt_id):
     sequences = {row[0] for row in connection.execute(
         "SELECT sequence FROM checkpoints WHERE plan_id=? AND attempt_id=?", (plan_id, attempt_id))}
-    for sequence, raw in connection.execute(
-            "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence", (plan_id,)):
-        data = attempts._object(raw, "checkpoint publication")
-        if data.get("attempt_id") == attempt_id:
-            sequences.add(sequence)
+    if type(attempt_id) is not str or checkpoints._int_str_digits_below_limit():
+        sql = (
+            "SELECT sequence,payload FROM events "
+            "WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence"
+        )
+        params = (plan_id,)
+    elif attempt_id.isascii() and "\x00" not in attempt_id:
+        sql = (
+            "SELECT sequence,payload FROM events "
+            f"WHERE plan_id=? AND kind='record_checkpoint' AND ({schema.EVENTS_CHECKPOINT_ATTEMPT_EXPR})=? "
+            "UNION ALL "
+            "SELECT sequence,payload FROM events "
+            f"WHERE plan_id=? AND kind='record_checkpoint' AND ({schema.EVENTS_CHECKPOINT_ATTEMPT_EXPR}) IS NULL "
+            "ORDER BY sequence"
+        )
+        params = (plan_id, attempt_id, plan_id)
+    else:
+        sql = (
+            "SELECT sequence,payload FROM events "
+            f"WHERE plan_id=? AND kind='record_checkpoint' AND ({schema.EVENTS_CHECKPOINT_ATTEMPT_EXPR}) IS NULL "
+            "ORDER BY sequence"
+        )
+        params = (plan_id,)
+    with contextlib.closing(connection.execute(sql, params)) as cursor:
+        for sequence, raw in cursor:
+            data = attempts._object(raw, "checkpoint publication")
+            if data.get("attempt_id") == attempt_id:
+                sequences.add(sequence)
     return sorted(sequences)
 
 
@@ -240,15 +263,36 @@ def _validate_review_cycle(connection, source, cycle, supplied_artifact, before_
     elif cycle.get("kind") == "accepted-invalidation":
         if set(cycle) != {"kind", *scoped, "result_version", "boundary", "invalidations"} or type(cycle["boundary"]) is not int:
             raise DomainError("invalid", "Verifier invalidation cycle is malformed")
-        plan = plans._load_plan(connection, source["plan_id"])
-        hist = attempts._accepted_history(connection, plan, source["step_id"], cycle["result_version"])
-        accepted, aid, definition, _ = hist
-        expected, _ = _accepted_cycle(connection, plan, source["step_id"], aid, definition,
-                                      cycle["result_version"], boundary=cycle["boundary"],
-                                      accepted_cache={(source["step_id"], cycle["result_version"]): hist})
+        plan_id, step_id = source["plan_id"], source["step_id"]
+        result_version, boundary = cycle["result_version"], cycle["boundary"]
+        cacheable = type(plan_id) is str and type(step_id) is str and type(result_version) is str
+        cycle_key = ("_accepted_cycle", plan_id, step_id, result_version, boundary) if cacheable else None
+        cached = submissions.get(cycle_key) if cycle_key is not None else None
+        if cached is None:
+            plan_key = ("_plan", plan_id) if type(plan_id) is str else None
+            plan = submissions.get(plan_key) if plan_key is not None else None
+            if plan is None:
+                plan = plans._load_plan(connection, plan_id)
+                if plan_key is not None:
+                    submissions[plan_key] = plan
+            hist_key = ("_accepted_history", plan_id, step_id, result_version) if cacheable else None
+            hist = submissions.get(hist_key) if hist_key is not None else None
+            if hist is None:
+                hist = attempts._accepted_history(connection, plan, step_id, result_version)
+                if hist_key is not None:
+                    submissions[hist_key] = hist
+            accepted, aid, definition, _ = hist
+            expected, _ = _accepted_cycle(connection, plan, step_id, aid, definition,
+                                          result_version, boundary=boundary,
+                                          accepted_cache={(step_id, result_version): hist})
+            cached = (accepted, aid, definition, expected)
+            if cycle_key is not None:
+                submissions[cycle_key] = cached
+        else:
+            accepted, aid, definition, expected = cached
         if accepted != artifact or aid != source["attempt_id"] or definition != source["definition"] or cycle != expected:
             raise DomainError("invalid", "Verifier artifact contradicts accepted invalidation history")
-        sequence = cycle["boundary"]
+        sequence = boundary
     else:
         raise DomainError("invalid", "Verifier review cycle is unknown")
     if sequence >= before_sequence:
@@ -485,17 +529,72 @@ def _implementation_release_ids(connection, namespace, owned, canonical_ids, *, 
     """Validate stopped original rows without publishing or stopping another actor."""
     if registry is None:
         registry = resources._Registry(connection)
-    selected = [item["use_id"] for item in namespace["implementation"]["members"]
-                if registry.resolve(owned[item["use_id"]][1]) in canonical_ids]
-    if {registry.resolve(owned[uid][1]) for uid in selected} != canonical_ids:
+    selected = []
+    selected_identities = []
+    covered = set()
+    for item in namespace["implementation"]["members"]:
+        uid = item["use_id"]
+        identity = registry.resolve(owned[uid][1])
+        if identity in canonical_ids:
+            selected.append(uid)
+            selected_identities.append((uid, identity))
+            covered.add(identity)
+    if covered != canonical_ids:
         raise DomainError("invalid", "Stopped resources must belong to the exact original implementation cohort")
-    for uid in selected:
-        row = owned[uid]
-        identity = registry.resolve(row[1])
-        conflicts = set(resources.conflicting_uses(connection, (identity,), row[5] == "repository", registry=registry))
-        if any(uid in group["source_use_ids"] and any(item["use_id"] in conflicts for item in group["members"])
-               for group in namespace["groups"].values()):
-            raise DomainError("resource_conflict", "Linked verifier obligations must be stopped and released before the parent guard")
+    if not selected:
+        return selected
+    for (rid,) in connection.execute(
+            "SELECT DISTINCT resource_id FROM resource_uses WHERE status IN ('active', 'unresolved')"):
+        registry.resolve(rid)
+    groups = namespace["groups"]
+    if not groups:
+        return selected
+    selected_set = set(selected)
+    linked_groups = [
+        (set(group["source_use_ids"]), [item["use_id"] for item in group["members"]])
+        for group in groups.values()
+        if any(uid in selected_set for uid in group["source_use_ids"])
+    ]
+    if not linked_groups:
+        return selected
+    member_uids = list(dict.fromkeys(muid for _, members in linked_groups for muid in members))
+    if not member_uids:
+        return selected
+    live_members = {
+        muid: (registry.resolve(mrid), mscope)
+        for muid, mrid, mscope in connection.execute(
+            "SELECT use_id, resource_id, scope FROM resource_uses "
+            "WHERE status IN ('active', 'unresolved') "
+            "AND use_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(member_uids),),
+        )
+    }
+    if not live_members:
+        return selected
+    groups_by_source: dict[str, list[tuple[str, str]]] = {}
+    for source_ids, members in linked_groups:
+        live_targets = [live_members[muid] for muid in members if muid in live_members]
+        if not live_targets:
+            continue
+        for uid in source_ids:
+            if uid in selected_set:
+                groups_by_source.setdefault(uid, []).extend(live_targets)
+    if not groups_by_source:
+        return selected
+    overlap_cache: dict[tuple[str, bool, str, str], bool] = {}
+    for uid, identity in selected_identities:
+        targets = groups_by_source.get(uid)
+        if not targets:
+            continue
+        is_repo = owned[uid][5] == "repository"
+        for m_identity, m_scope in targets:
+            key = (identity, is_repo, m_identity, m_scope)
+            hit = overlap_cache.get(key)
+            if hit is None:
+                hit = resources._resource_overlap(registry, identity, m_identity, is_repo, m_scope)
+                overlap_cache[key] = hit
+            if hit:
+                raise DomainError("resource_conflict", "Linked verifier obligations must be stopped and released before the parent guard")
     return selected
 
 

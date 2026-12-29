@@ -48,6 +48,8 @@ from adaptive_planning.core import (
     validate_plan,
     validate_published_snapshot as _core_validate_published_snapshot,
     prepare_publication,
+    _prepare_publication_with_bytes,
+    _validate_existing_published_snapshot_from_bytes,
 )
 
 SCHEMA_VERSION = 2
@@ -602,16 +604,21 @@ def publish(
     with _publication_lock(state_dir):
         existing: dict[str, Any] | None = None
         current_revision = 0
-        is_migration = False
 
         if os.path.lexists(canonical_path):
             try:
-                existing, _ = read_published_snapshot(canonical_path)
+                existing_data, existing_raw = _read_bounded_json(canonical_path, reject_symlink=True)
+                existing = _validate_existing_published_snapshot_from_bytes(
+                    existing_data,
+                    existing_raw,
+                    max_file_bytes=MAX_FILE_BYTES,
+                    max_history=MAX_HISTORY,
+                )
                 current_revision = existing["revision"]
             except Exception as e:
                 raise RuntimeError(f"Failed to read existing state at {canonical_path}: {e}") from e
 
-        published_state = prepare_publication(
+        published_state, serialized = _prepare_publication_with_bytes(
             proposed,
             existing,
             timestamp=datetime.now(timezone.utc).isoformat(),
@@ -623,15 +630,9 @@ def publish(
             max_file_bytes=MAX_FILE_BYTES,
             max_history=MAX_HISTORY,
             validate_plan_fn=validate_plan,
-            validate_snapshot_fn=validate_published_snapshot,
+            validate_snapshot_fn=_core_validate_published_snapshot,
+            copy_proposal=False,
         )
-
-        try:
-            serialized = json.dumps(published_state, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        except (ValueError, UnicodeError, RecursionError) as exc:
-            raise PlanValidationError("Snapshot cannot be serialized as valid UTF-8 JSON") from exc
-        if len(serialized) > MAX_FILE_BYTES:
-            raise PlanValidationError(f"Published snapshot exceeds maximum allowed size ({MAX_FILE_BYTES} bytes)")
 
         # Atomic commit via temporary file in the same directory
         tmp_path = os.path.join(state_dir, f"live_plan.json.tmp.{os.getpid()}.{time.time_ns()}")

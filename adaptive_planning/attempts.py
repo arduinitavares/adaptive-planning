@@ -1258,19 +1258,24 @@ def accept_step(connection: sqlite3.Connection, command: Command) -> MutationRec
             or not step.evidence or any(not _nonblank(item) for item in step.evidence)):
         raise DomainError("invalid", "Acceptance requires the current full artifact and passing checkpoint evidence")
     target = reviews._Target(plan, row, data, step, artifact, cycle)
-    selected = reviews._selected_review(connection, target) if step.definition["review_required"] else None
-    if step.definition["review_required"] and selected is None:
-        raise DomainError("invalid", "Acceptance requires the latest original passing review of this exact submission")
-    # Decode ALL retained rows, including released originals and verifier groups. Acceptance never reacquires writing.
-    namespace, owned = resources.execution_uses(connection, plan.plan_id, row[0])
-    stopped, reason = command.payload["stopped_resource_ids"], command.payload["stopped_reason"]
-    if not stopped and reason is not None:
-        raise DomainError("invalid", "A stopped reason without named implementation resources asserts no release")
-    release_ids = []
-    if stopped:
-        checkpoints._text(reason, "Stopped implementation reason")
-        canonical = {resources.resolve_resource_id(connection, rid) for rid in stopped}
-        release_ids = reviews._implementation_release_ids(connection, namespace, owned, canonical)
+    with resources._reuse_execution_uses(connection, plan.plan_id, row[0]) as use_scope:
+        selected = reviews._selected_review(connection, target) if step.definition["review_required"] else None
+        if step.definition["review_required"] and selected is None:
+            raise DomainError("invalid", "Acceptance requires the latest original passing review of this exact submission")
+        # Decode ALL retained rows, including released originals and verifier groups. Acceptance never reacquires writing.
+        namespace, owned = resources.execution_uses(connection, plan.plan_id, row[0])
+        stopped, reason = command.payload["stopped_resource_ids"], command.payload["stopped_reason"]
+        if not stopped and reason is not None:
+            raise DomainError("invalid", "A stopped reason without named implementation resources asserts no release")
+        release_ids = []
+        if stopped:
+            checkpoints._text(reason, "Stopped implementation reason")
+            reg = use_scope.registry
+            if reg is not None:
+                canonical = {reg.resolve(rid) for rid in stopped}
+            else:
+                canonical = {resources.resolve_resource_id(connection, rid) for rid in stopped}
+            release_ids = reviews._implementation_release_ids(connection, namespace, owned, canonical, registry=reg)
     previous = plans._snapshot_proposal(plan)
     result_version = str(uuid.uuid4())
     revision, version, ts = plan.revision + 1, row[4] + 1, plans._timestamp(plan.updated_at)
