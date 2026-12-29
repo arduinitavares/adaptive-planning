@@ -249,7 +249,9 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
             ("non_text_int", 42),
             ("non_text_real", 3.14),
             ("int_4301_digits", '{"n":' + "1" * 4301 + "}"),
-            ("deep_nested_10000", '{"":' * 10000 + "1" + "}" * 10000),
+            # Depth alone is valid JSON and some decoders handle 10,000 levels.
+            # The duplicate at the leaf must fail even on those runtimes.
+            ("deep_nested_duplicate", '{"":' * 10000 + '{"n":1,"n":2}' + "}" * 10000),
         ]
         self.assertGreaterEqual(len(cases), 30)
 
@@ -774,7 +776,6 @@ class TestStrictJsonEqParity(unittest.TestCase):
             ("shared_dag", dag_a, dag_b, True),
             ("deep_250_eq", deep_250_a, deep_250_b, True),
             ("deep_250_type_diff", deep_250_a, deep_250_c, False),
-            ("deep_10000_recursion", deep_10000, deep_10000, False),
         ]
 
         for label, left, right, expected in cases:
@@ -783,6 +784,12 @@ class TestStrictJsonEqParity(unittest.TestCase):
                 actual = resources._strict_json_eq(left, right)
                 self.assertEqual(ref, expected, f"Reference mismatch on {label}")
                 self.assertEqual(actual, ref, f"_strict_json_eq mismatch vs _canon on {label}")
+
+        # The encoder's nesting limit varies across supported Python runtimes.
+        self.assertEqual(
+            resources._strict_json_eq(deep_10000, deep_10000),
+            _reference_canon_eq(deep_10000, deep_10000),
+        )
 
         # Lowered int_max_str_digits parity on 700-digit int
         big_700 = 10**700
