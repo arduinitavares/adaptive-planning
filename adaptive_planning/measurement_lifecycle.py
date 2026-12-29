@@ -150,41 +150,39 @@ def _load_attempt_summary(
                 accepted_attempt_parsed[(pid, sid)].append((aid, assignee, def_ver, data))
         return latest_attempt, attempt_count, closed_by_plan, live_steps, accepted_attempt_parsed
 
-    rows = db.execute(
+    cursor = db.execute(
         "SELECT rowid,plan_id,attempt_id,step_id,assignee,state,definition_version,"
         f"started_at,stopped_at,{schema.ATTEMPT_RESULT_VERSION_EXPR} "
-        f"FROM attempts INDEXED BY idx_attempts_meas_summary "
-        f"WHERE plan_id IN ({in_plans}) AND typeof(plan_id) <> 'null'",
+        "FROM attempts INDEXED BY idx_attempts_meas_summary "
+        f"WHERE plan_id IN ({in_plans}) AND typeof(plan_id) <> 'null' ORDER BY plan_id, rowid",
         plan_ids,
-    ).fetchall()
-    # Preserve exact SQLite `ORDER BY plan_id, rowid` semantics while keeping a 100% covering index scan.
-    rows.sort(key=lambda r: (r[1], r[0]))
-
-    fallback = _attempt_payloads(db, [r[0] for r in rows if r[9] is None])
+    )
     parsed_by_rowid: dict[int, Any] = {}
     accepted_meta: dict[tuple[str, str], list[tuple[int, str, str, str, Any, bool]]] = defaultdict(list)
 
-    for rid, pid, aid, sid, assignee, state, def_ver, start, stop, rv_enc in rows:
-        if rv_enc is None:
-            obj = json.loads(next(fallback))
-            if state == "accepted" and (pid, sid) in complete_step_raw:
-                parsed_by_rowid[rid] = obj
-            rv = obj.get("result_version") if isinstance(obj, dict) else None
-            was_fallback = True
-        else:
-            rv = None if type(rv_enc) is int else rv_enc
-            was_fallback = False
-        latest_attempt[(pid, sid)] = (aid, rv)
-        attempt_count[pid] += 1
-        rv_key = (pid, rv) if isinstance(rv, str) and rv else None
-        end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
-        seconds = _span(start, end_ts)
-        if seconds is not None:
-            closed_by_plan[pid].append(seconds)
-        if state in _LIVE_STATES:
-            live_steps.add((pid, sid))
-        elif state == "accepted" and (pid, sid) in complete_step_raw:
-            accepted_meta[(pid, sid)].append((rid, aid, assignee, def_ver, rv, was_fallback))
+    # Preserve insertion order for latest-attempt selection and elapsed spans
+    # without keeping a second, sorted copy of the history in Python.
+    while rows := cursor.fetchmany(_ATTEMPT_PAYLOAD_CHUNK):
+        fallback = _attempt_payloads(db, [r[0] for r in rows if r[9] is None])
+        for rid, pid, aid, sid, assignee, state, def_ver, start, stop, rv_enc in rows:
+            if rv_enc is None:
+                obj = json.loads(next(fallback))
+                rv = obj.get("result_version") if isinstance(obj, dict) else None
+            else:
+                rv = None if type(rv_enc) is int else rv_enc
+            latest_attempt[(pid, sid)] = (aid, rv)
+            attempt_count[pid] += 1
+            rv_key = (pid, rv) if isinstance(rv, str) and rv else None
+            end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
+            seconds = _span(start, end_ts)
+            if seconds is not None:
+                closed_by_plan[pid].append(seconds)
+            if state in _LIVE_STATES:
+                live_steps.add((pid, sid))
+            elif state == "accepted" and (pid, sid) in complete_step_raw:
+                if rv_enc is None:
+                    parsed_by_rowid[rid] = obj
+                accepted_meta[(pid, sid)].append((rid, aid, assignee, def_ver, rv, rv_enc is None))
 
     to_fetch_rowids: list[int] = []
     pending_winners: list[tuple[tuple[str, str], tuple[int, str, str, str]]] = []

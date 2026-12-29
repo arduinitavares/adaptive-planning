@@ -173,7 +173,7 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                         "SELECT rowid,plan_id,attempt_id,step_id,assignee,state,definition_version,"
                         f"started_at,stopped_at,{rv_expr} "
                         f"FROM attempts INDEXED BY idx_attempts_meas_summary "
-                        f"WHERE plan_id IN ({in_c}) AND typeof(plan_id) <> 'null'"
+                        f"WHERE plan_id IN ({in_c}) AND typeof(plan_id) <> 'null' ORDER BY plan_id, rowid"
                     )
                     qp = _eqp_lines(db, att_sql, sub)
                     self.assertTrue(
@@ -403,6 +403,42 @@ class TestCheckpointDispositionParityAndCorruption(unittest.TestCase):
 
 
 class TestAttemptSummaryRowidOrderSingleParseAndCorruption(unittest.TestCase):
+    def test_large_attempt_history_keeps_only_a_batch_of_metadata(self):
+        with make_service() as f:
+            plan = f.create(steps=(step("a"), step("b")), creation_id="large-history")
+            pid = plan.current_metadata.plan_id
+            start = f.clock()
+            count = 8000
+
+            def seed(db):
+                db.executemany(
+                    "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,"
+                    "started_at,stopped_at,payload) VALUES(?,?,?,'w','rejected',1,'v1',?,?,'{}')",
+                    ((pid, f"att-{count - i}", "ab"[i % 2], start.isoformat(),
+                      (start + timedelta(seconds=i % 61)).isoformat()) for i in range(count)),
+                )
+
+            f.store.write(seed)
+
+            def read(db):
+                return measurement_lifecycle._load_attempt_summary(db, [pid], {}, {})
+
+            with patch.object(measurement_lifecycle, "_can_use_json_index_expr", return_value=False):
+                legacy = f.store.read(read)
+            gc.collect()
+            tracemalloc.start()
+            try:
+                current = f.store.read(read)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(current, legacy)
+            self.assertEqual(current[0][pid, "b"], ("att-1", None))
+            self.assertEqual(current[1][pid], count)
+            self.assertEqual(len(current[2][pid]), count)
+            # The output durations grow with history. The metadata need not.
+            self.assertLess(peak, 2 * 1024 * 1024)
+
     def test_fallback_history_releases_old_payloads_and_keeps_completion_proof(self):
         with make_service() as f:
             plan = f.create(steps=(step("a", review_required=True),), creation_id="fallback-history")
