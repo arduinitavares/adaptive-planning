@@ -201,6 +201,27 @@ Workers must report observable progress at least once every five minutes
 15 minutes reaches the stale threshold, requiring explicit administrative
 sweep and recovery before new progress can occur.
 
+### Waiting for work
+
+If the host already monitors a check and guarantees completion
+notifications across reconnects, skip only duplicate polls for that
+result. Keep all existing deadlines and checks of canonical attempt
+state, including fresh reads to confirm an owner sweep. Continue
+independent eligible work. Verify the result and required evidence
+before advancing.
+
+Keep the last processed event sequence with the private plan binding
+(connection, `host_id`, `epoch`, `plan_id`). For `read_events`, set `after`
+to zero unless you have a saved sequence for the same binding and have
+verified it. A new epoch always starts at zero.
+
+After each read, confirm the host and epoch with `read_service_info` on
+the bound connection before using even an empty page. If verification fails,
+discard only the page. Follow the identity, outage and recovery rules
+before resuming. Advance the sequence only through events processed in
+order. An empty page cannot establish readiness. Keep all required fresh
+reads, activity reports, reviews and owner acceptance checks.
+
 ## Execution loop
 
 The framework-neutral instruction contract follows six generic stages:
