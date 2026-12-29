@@ -462,32 +462,25 @@ def _next_step_id(plan: _Plan) -> str | None:
 # --------------------------------------------------------------------------------------
 # Legacy snapshot projection
 # --------------------------------------------------------------------------------------
-def _check_history_integrity(connection: sqlite3.Connection, plan_id: PlanId, revision: int) -> None:
-    rows = connection.execute(
-        "SELECT plan_revision, payload FROM events "
-        "WHERE plan_id = ? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
-        (plan_id, revision)).fetchall()
-    if not any(rev == revision for rev, _ in rows):
-        raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
-    for _, payload in rows:
-        json.loads(payload)
-
-
-def _history(connection: sqlite3.Connection, plan: _Plan) -> list[dict[str, Any]]:
+def _history_for(connection: sqlite3.Connection, plan_id: PlanId, revision: int) -> list[dict[str, Any]]:
     rows = connection.execute(
         "SELECT plan_revision, published_at, kind, payload FROM events "
         "WHERE plan_id = ? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
-        (plan.plan_id, plan.revision)).fetchall()
-    if not any(revision == plan.revision for revision, *_ in rows):
-        raise DomainError("history_incomplete", f"No event is recorded for revision {plan.revision} of this plan")
+        (plan_id, revision)).fetchall()
+    if not any(rev == revision for rev, *_ in rows):
+        raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
     history = []
-    for revision, published_at, kind, payload in reversed(rows):
+    for rev, published_at, kind, payload in reversed(rows):
         data = json.loads(payload)
-        entry = {"revision": revision, "timestamp": published_at, "summary": data.get("summary") or kind}
+        entry = {"revision": rev, "timestamp": published_at, "summary": data.get("summary") or kind}
         if data.get("authorization_note"):
             entry["authorizationNote"] = data["authorization_note"]
         history.append(entry)
     return history
+
+
+def _history(connection: sqlite3.Connection, plan: _Plan) -> list[dict[str, Any]]:
+    return _history_for(connection, plan.plan_id, plan.revision)
 
 
 def _snapshot(connection: sqlite3.Connection, plan: _Plan, status: str) -> dict[str, Any]:
@@ -742,55 +735,83 @@ def _coordination_page_with_size(
         "p": plan.plan_id, "a": key[0], "b": key[1], "c": key[2], "n": limit + 1 + hidden}).fetchall()
     rows = [row for row in physical if row[3] != "reservation" or row[2] in reservations]
     page_rows = rows[:limit]
-    resolutions = _page_resolutions(connection, plan.plan_id, page_rows)
     if epoch is None:
         epoch = _installation_epoch(connection)
     if sequence is None:
         sequence = _store_sequence(connection)
-    attempts_by_rid, holds_by_rid, reviews_by_rid, invs_by_rid = _batch_fetch_page_rows(connection, page_rows)
     step_ids = {s.step_id for s in plan.steps}
 
     def cursor_for(position: tuple[int, int, int]) -> str:
         return encode_cursor(epoch, plan.plan_id, plan.revision, sequence, position)
 
     max_cursor_growth = len(cursor_for((1, 4, 9223372036854775807))) - 2
+    resolutions = _page_resolutions(connection, plan.plan_id, page_rows)
     items: list[CoordinationItem] = []
     filled: set[str | None] = set()
     used = base_size
     last = key
     fits = True
     total_rows = len(rows)
-    for index, (prio, kind_rank, rid, kind) in enumerate(page_rows):
-        if kind == "reservation":
-            item = CoordinationItem("reservation", reservations[rid])
-        elif kind == "attempt":
-            item = CoordinationItem("attempt", _attempt_view(attempts_by_rid[rid]))
-        elif kind == "hold":
-            hold_id, reason = holds_by_rid[rid]
-            item = CoordinationItem("hold", _hold_view(hold_id, reason, step_ids))
-        elif kind == "review":
-            item = _build_review_item(plan.plan_id, rid, reviews_by_rid[rid])
-        else:
-            item = _build_invalidation_item(rid, invs_by_rid[rid], resolutions)
-        array = kind if per_kind_arrays else None
-        if per_kind_arrays and kind == "invalidation":
-            delta = 0  # the plan view carries no invalidation array
-        else:
-            delta = len(canonical_bytes(item.value if per_kind_arrays else item)) + (1 if array in filled else 0)
-        position = (prio, kind_rank, rid)
-        more_follow = index < total_rows - 1
-        if more_follow:
-            if used + delta + max_cursor_growth > MAX_PAGE_BYTES:
-                if used + delta + (len(cursor_for(position)) - 2) > MAX_PAGE_BYTES:
-                    fits = False
-                    break
-        elif used + delta > MAX_PAGE_BYTES:
-            fits = False
-            break
-        items.append(item)
-        filled.add(array)
-        used += delta
-        last = position
+    # Hydrate in adaptive bounded homogeneous-kind chunks so large rows never spike memory far beyond MAX_PAGE_BYTES.
+    offset = 0
+    chunk_size = 1
+    prev_kind: str | None = None
+    while offset < len(page_rows) and fits:
+        row_kind = page_rows[offset][3]
+        if row_kind != prev_kind:
+            chunk_size = 1
+            prev_kind = row_kind
+        end = min(len(page_rows), offset + chunk_size)
+        while end > offset + 1 and page_rows[end - 1][3] != row_kind:
+            end -= 1
+        chunk = page_rows[offset:end]
+        attempts_by_rid, holds_by_rid, reviews_by_rid, invs_by_rid = _batch_fetch_page_rows(connection, chunk)
+        chunk_bytes = 0
+        chunk_count = 0
+        for sub_index, (prio, kind_rank, rid, kind) in enumerate(chunk):
+            index = offset + sub_index
+            if kind == "reservation":
+                item = CoordinationItem("reservation", reservations[rid])
+            elif kind == "attempt":
+                item = CoordinationItem("attempt", _attempt_view(attempts_by_rid.pop(rid)))
+            elif kind == "hold":
+                hold_id, reason = holds_by_rid.pop(rid)
+                item = CoordinationItem("hold", _hold_view(hold_id, reason, step_ids))
+            elif kind == "review":
+                item = _build_review_item(plan.plan_id, rid, reviews_by_rid.pop(rid))
+            else:
+                item = _build_invalidation_item(rid, invs_by_rid.pop(rid), resolutions)
+            array = kind if per_kind_arrays else None
+            if per_kind_arrays and kind == "invalidation":
+                delta = 0  # the plan view carries no invalidation array
+            else:
+                delta = len(canonical_bytes(item.value if per_kind_arrays else item)) + (1 if array in filled else 0)
+            position = (prio, kind_rank, rid)
+            more_follow = index < total_rows - 1
+            if more_follow:
+                if used + delta + max_cursor_growth > MAX_PAGE_BYTES:
+                    if used + delta + (len(cursor_for(position)) - 2) > MAX_PAGE_BYTES:
+                        fits = False
+                        break
+            elif used + delta > MAX_PAGE_BYTES:
+                fits = False
+                break
+            items.append(item)
+            filled.add(array)
+            used += delta
+            last = position
+            chunk_bytes += delta
+            chunk_count += 1
+        del attempts_by_rid, holds_by_rid, reviews_by_rid, invs_by_rid
+        offset += len(chunk)
+        if fits and offset < len(page_rows):
+            remaining = max(0, MAX_PAGE_BYTES - used)
+            if chunk_bytes == 0:
+                chunk_size = min(32, chunk_size * 4)
+            else:
+                avg = max(1, chunk_bytes // max(1, chunk_count))
+                budget_rows = max(1, min(remaining, max(1, MAX_PAGE_BYTES // 8)) // avg)
+                chunk_size = max(1, min(32, chunk_size * 4, budget_rows))
     if fits and total_rows <= limit:
         return items, None, used
     cursor = cursor_for(last)
@@ -974,17 +995,25 @@ def list_plans(
     views: list[PlanView] = []
     # Lower bound on compact UTF-8 JSON for {"plans":[...]}.
     running_bytes = len(b'{"plans":[]}')
-    for plan_id, revision, raw_payload in connection.execute(
-            "SELECT plan_id, revision, payload FROM plans ORDER BY created_at, rowid").fetchall():
+    # Load only lightweight identities up front; fetch each draft payload on demand to bound peak RAM.
+    plan_identities = connection.execute(
+        "SELECT plan_id, revision FROM plans ORDER BY created_at, rowid"
+    ).fetchall()
+    for plan_id, revision in plan_identities:
         if not include_terminal and plan_id in archived_ids:
             continue
         if not include_terminal and plan_id in sql_terminal_ids:
+            raw_payload = connection.execute("SELECT payload FROM plans WHERE plan_id = ?", (plan_id,)).fetchone()[0]
             draft_json = json.loads(raw_payload)["draft"]
-            if (draft_json.get("stop_reason") is None
-                    and draft_json.get("block_reason") is None
-                    and not draft_json.get("roadmap")):
-                # Preserve the current-revision integrity check without loading steps or aggregates.
-                _check_history_integrity(connection, plan_id, revision)
+            is_unblocked_terminal = (
+                draft_json.get("stop_reason") is None
+                and draft_json.get("block_reason") is None
+                and not draft_json.get("roadmap")
+            )
+            del raw_payload, draft_json
+            if is_unblocked_terminal:
+                # Preserve exact _history validation without loading steps or aggregates.
+                _history_for(connection, plan_id, revision)
                 continue
         plan = _load_plan(connection, plan_id)
         facts = _status_facts(connection, plan, store_hold=store_hold, restore_cutoff=restore_cutoff)
@@ -996,6 +1025,7 @@ def list_plans(
         agg = _aggregates_from_facts(connection, plan, facts, orphan_uses=orphan_uses, get_registry=get_registry)
         view, view_bytes = _plan_view_with_size(
             connection, plan, agg, status, epoch=epoch, store_sequence=store_sequence)
+        del plan, facts, agg
         if max_bytes is not None:
             running_bytes += view_bytes + (1 if views else 0)
             if running_bytes > max_bytes:
@@ -1034,24 +1064,34 @@ _VALID_STEP_STATES = frozenset({"pending", "in-progress", "blocked", "complete",
 
 
 def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> list[dict[str, Any]]:
-    """Batch-hydrate compact summaries with 100% parity against _status_kernel."""
+    """Batch-hydrate compact summaries with 100% parity against _status_kernel and O(1) draft retention."""
     if not plan_ids:
         return []
     from adaptive_planning.store import store_is_held
 
     store_hold = store_is_held(connection)
-    restore_cutoff = connection.execute("SELECT restore_cutoff FROM installation WHERE id = 1").fetchone()[0]
     base_url = _context().base_url
     unique_ids = list(dict.fromkeys(plan_ids))
     placeholders = ",".join("?" for _ in unique_ids)
 
-    plan_rows = {
-        row[0]: (row[1], row[2], row[3])
-        for row in connection.execute(
-            f"SELECT plan_id, revision, updated_at, payload FROM plans WHERE plan_id IN ({placeholders})",
-            unique_ids,
+    # Stream plans rows and retain only tiny summary/status fields so large drafts are freed immediately.
+    plan_meta: dict[str, tuple[int, str, Any, Any, Any, bool, Any]] = {}
+    for pid, revision, updated_at, raw_payload in connection.execute(
+        f"SELECT plan_id, revision, updated_at, payload FROM plans WHERE plan_id IN ({placeholders})",
+        unique_ids,
+    ):
+        draft_json = json.loads(raw_payload)["draft"]
+        plan_meta[pid] = (
+            revision,
+            updated_at,
+            draft_json.get("objective"),
+            draft_json.get("stop_reason"),
+            draft_json.get("block_reason"),
+            bool(draft_json.get("roadmap")),
+            draft_json.get("authorization"),
         )
-    }
+        del raw_payload, draft_json
+
     step_counts: dict[str, dict[str, int]] = {}
     for pid, state, count in connection.execute(
         f"SELECT plan_id, state, COUNT(*) FROM steps WHERE plan_id IN ({placeholders}) GROUP BY plan_id, state",
@@ -1082,23 +1122,19 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
         unique_ids,
     ))
 
-    # Pre-validate plans and gather which ones need global-hold resolution.
-    parsed_plans: list[tuple[str, int, str, str, dict[str, Any]]] = []
+    # Validate summaries in page order and collect plans needing global-hold resolution.
+    validated_plans: list[tuple[str, int, str, str, Any, Any, bool, Any]] = []
     needs_hold_check: list[str] = []
     for plan_id in plan_ids:
-        row = plan_rows.get(plan_id)
-        if row is None:
+        meta = plan_meta.get(plan_id)
+        if meta is None:
             raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
-        revision, updated_at, raw_payload = row
-        draft_json = json.loads(raw_payload)["draft"]
-        stop = draft_json.get("stop_reason")
-        block = draft_json.get("block_reason")
+        revision, updated_at, objective, stop, block, has_roadmap, auth_data = meta
         if any(reason is not None and (not isinstance(reason, str) or not reason.strip()) for reason in (stop, block)):
             raise DomainError("invalid", "Derived status controls must be meaningful strings or null")
-        objective = draft_json.get("objective")
         if not isinstance(objective, str) or type(revision) is not int or not isinstance(updated_at, str):
             raise DomainError("invalid", "A plan summary requires a text objective, integer revision and publication time")
-        parsed_plans.append((plan_id, revision, updated_at, objective, draft_json))
+        validated_plans.append((plan_id, revision, updated_at, objective, stop, block, has_roadmap, auth_data))
         sc = step_counts.get(plan_id, {})
         total_steps = sum(sc.values())
         all_terminal = total_steps > 0 and (sc.get("complete", 0) + sc.get("retired", 0) == total_steps)
@@ -1109,12 +1145,12 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
                 and (nonstale_live > 0 or (live == 0 and started and sc.get("pending", 0) > 0))):
             needs_hold_check.append(plan_id)
 
-    # Resolve global holds via active holds + PK step existence without loading full step payloads.
+    # Resolve global holds and step-level held sets via active holds + PK step checks.
     has_global_hold: set[str] = set()
+    referenced_steps: dict[str, set[str]] = {}
     if needs_hold_check:
         hold_check_ids = list(dict.fromkeys(needs_hold_check))
         hc_placeholders = ",".join("?" for _ in hold_check_ids)
-        referenced_steps: dict[str, set[str]] = {}
         for pid, hold_id, reason in connection.execute(
             f"SELECT plan_id, hold_id, reason FROM holds WHERE plan_id IN ({hc_placeholders}) AND active = 1",
             hold_check_ids,
@@ -1148,10 +1184,68 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
             if pid not in has_global_hold and not sids <= existing_pairs.get(pid, set()):
                 has_global_hold.add(pid)
 
+    # Batch-check logical_executable_pending_steps > 0 in one streamed steps query for started plans.
+    needs_ready_check: list[str] = []
+    for plan_id, _, _, _, stop, block, _, _ in validated_plans:
+        sc = step_counts.get(plan_id, {})
+        total_steps = sum(sc.values())
+        all_terminal = total_steps > 0 and (sc.get("complete", 0) + sc.get("retired", 0) == total_steps)
+        live, nonstale_live, started_attempts = attempt_stats.get(plan_id, (0, 0, 0))
+        started = started_attempts > 0 or sc.get("in-progress", 0) > 0 or sc.get("complete", 0) > 0
+        if (not stop and not block and not store_hold and plan_id not in has_global_hold
+                and not all_terminal and nonstale_live == 0 and live == 0
+                and started and sc.get("pending", 0) > 0):
+            needs_ready_check.append(plan_id)
+
+    has_executable_pending: set[str] = set()
+    if needs_ready_check:
+        ready_ids = list(dict.fromkeys(needs_ready_check))
+        rc_placeholders = ",".join("?" for _ in ready_ids)
+
+        def _evaluate_plan_ready(pid: str, step_rows: list[tuple[str, str, tuple[str, ...], bool]]) -> None:
+            auth = _authorization(plan_meta[pid][6])
+            held_steps = referenced_steps.get(pid, ())
+            nodes = {sid: (st, has_ev) for sid, st, _, has_ev in step_rows}
+            for sid, st, deps, _ in step_rows:
+                if st != "pending" or sid in held_steps:
+                    continue
+                if any(
+                    dep in held_steps
+                    or dep not in nodes
+                    or nodes[dep][0] != "complete"
+                    or not nodes[dep][1]
+                    for dep in deps
+                ):
+                    continue
+                try:
+                    validate_execution_scope(auth, sid)
+                except PlanValidationError:
+                    continue
+                has_executable_pending.add(pid)
+                return
+
+        current_pid: str | None = None
+        current_steps: list[tuple[str, str, tuple[str, ...], bool]] = []
+        for pid, sid, state, raw_step_payload in connection.execute(
+            f"SELECT plan_id, step_id, state, payload FROM steps "
+            f"WHERE plan_id IN ({rc_placeholders}) ORDER BY plan_id",
+            ready_ids,
+        ):
+            if current_pid is not None and pid != current_pid:
+                _evaluate_plan_ready(current_pid, current_steps)
+                current_steps = []
+            current_pid = pid
+            step_data = json.loads(raw_step_payload)
+            deps = tuple(step_data["definition"]["dependencies"])
+            ev = list(step_data.get("evidence", []))
+            has_valid_ev = bool(ev) and all(isinstance(item, str) and item.strip() for item in ev)
+            current_steps.append((sid, state, deps, has_valid_ev))
+            del raw_step_payload, step_data
+        if current_pid is not None:
+            _evaluate_plan_ready(current_pid, current_steps)
+
     summaries: list[dict[str, Any]] = []
-    for plan_id, revision, updated_at, objective, draft_json in parsed_plans:
-        stop = draft_json.get("stop_reason")
-        block = draft_json.get("block_reason")
+    for plan_id, revision, updated_at, objective, stop, block, has_roadmap, _ in validated_plans:
         sc = step_counts.get(plan_id, {})
         total_steps = sum(sc.values())
         pending_steps = sc.get("pending", 0)
@@ -1162,7 +1256,6 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
         live, nonstale_live, started_attempts = attempt_stats.get(plan_id, (0, 0, 0))
         holds_count = hold_counts.get(plan_id, 0)
         nonreleased_uses = use_counts.get(plan_id, 0)
-        has_roadmap = bool(draft_json.get("roadmap"))
         has_obligations = bool(live or nonreleased_uses or holds_count)
         started = started_attempts > 0 or in_progress_steps > 0 or complete_steps > 0
 
@@ -1175,9 +1268,7 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
         elif nonstale_live > 0:
             status = "running"
         elif live == 0 and started and pending_steps > 0:
-            plan = _load_plan(connection, plan_id)
-            status = _derive_status(
-                plan, _status_facts(connection, plan, store_hold=store_hold, restore_cutoff=restore_cutoff))
+            status = "running" if plan_id in has_executable_pending else "blocked"
         elif started or has_obligations:
             status = "blocked"
         else:
@@ -1402,11 +1493,13 @@ def _duplicate_candidates(connection: sqlite3.Connection, draft: PlanDraft) -> l
     refs = set(draft.workspace_refs)
     found = []
     # Pre-filter in SQL without touching steps: exact match after ASCII whitespace trim,
-    # plus a sound fallback whenever leading/trailing non-ASCII characters could strip in Python.
+    # plus a sound fallback whenever embedded NUL or leading/trailing non-ASCII characters could strip in Python.
     rows = connection.execute(
         f"SELECT plan_id, {_PLAN_OBJ_SQL}, {_PLAN_REFS_SQL} "
         f"FROM plans "
         f"WHERE NOT json_valid(payload) "
+        f"   OR instr(payload, char(0)) > 0 "
+        f"   OR instr({_PLAN_OBJ_SQL}, char(0)) > 0 "
         f"   OR {_PLAN_OBJ_TRIM_SQL} = ?1 "
         f"   OR (instr({_PLAN_OBJ_SQL}, ?1) > 0 "
         f"       AND (unicode(substr({_PLAN_OBJ_TRIM_SQL}, 1, 1)) > 127 "
@@ -1415,7 +1508,7 @@ def _duplicate_candidates(connection: sqlite3.Connection, draft: PlanDraft) -> l
         (objective,),
     ).fetchall()
     for plan_id, raw_objective, raw_refs in rows:
-        if not isinstance(raw_objective, str) or not isinstance(raw_refs, str):
+        if not isinstance(raw_objective, str) or not isinstance(raw_refs, str) or "\x00" in raw_objective:
             plan = _load_plan(connection, plan_id)
             raw_objective = plan.draft_json["objective"]
             existing = set(plan.draft_json["workspace_refs"])

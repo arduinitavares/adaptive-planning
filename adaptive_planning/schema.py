@@ -8,9 +8,6 @@ SCHEMA_VERSION: int = 2
 # Identity indexes decode only the strictly shaped v1 attestation. CASE, rather
 # than AND evaluation order, keeps historical opaque/malformed text readable.
 _RESOURCE_ATTESTATION = "CASE WHEN json_valid(physical_identity) THEN physical_identity ELSE '{}' END"
-_EVENT_PAYLOAD = "CASE WHEN json_valid(payload) THEN payload ELSE '{}' END"
-_EVENT_REVIEW_ID = f"json_extract({_EVENT_PAYLOAD}, '$.review_id')"
-_EVENT_VALID_OBJECT = f"json_valid(payload) AND json_type({_EVENT_PAYLOAD}) = 'object'"
 _DEVICE = f"json_extract({_RESOURCE_ATTESTATION}, '$.device')"
 _INODE = f"json_extract({_RESOURCE_ATTESTATION}, '$.inode')"
 _EXTERNAL = f"json_extract({_RESOURCE_ATTESTATION}, '$.external_identity')"
@@ -440,12 +437,6 @@ WHERE active = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
-    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_review_id
-ON events (plan_id, {_EVENT_REVIEW_ID}, sequence)
-WHERE {_EVENT_VALID_OBJECT} AND json_type({_EVENT_PAYLOAD}, '$.review_id') = 'text';""",
-    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_invalid_payload
-ON events (plan_id, sequence)
-WHERE NOT json_valid(payload) OR json_type({_EVENT_PAYLOAD}) != 'object';""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,

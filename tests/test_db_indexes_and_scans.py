@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import gc
 import json
 import sqlite3
+import tracemalloc
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -36,8 +38,6 @@ class TestCoreSqliteIndexes(unittest.TestCase):
         "idx_capabilities_active_orch",
         "idx_events_plan_kind_seq",
         "idx_events_lifecycle",
-        "idx_events_plan_review_id",
-        "idx_events_plan_invalid_payload",
         "idx_reviews_plan_step_attempt",
         "idx_reviews_plan_attempt_step",
         "idx_holds_plan_active",
@@ -64,6 +64,8 @@ class TestCoreSqliteIndexes(unittest.TestCase):
                 }
                 for name in self.EXPECTED_INDEXES:
                     self.assertIn(name, existing)
+                self.assertNotIn("idx_events_plan_review_id", existing)
+                self.assertNotIn("idx_events_plan_invalid_payload", existing)
 
                 cases = (
                     ("requests", "idx_requests_plan",
@@ -102,16 +104,6 @@ class TestCoreSqliteIndexes(unittest.TestCase):
                      "SELECT import_id FROM imports WHERE plan_id = ?", (pid,)),
                     ("result_versions_step", "idx_result_versions_plan_step",
                      "SELECT result_version FROM result_versions WHERE plan_id = ? AND step_id = ?", (pid, "a")),
-                    ("events_review_id", "idx_events_plan_review_id",
-                     f"SELECT sequence, payload FROM events WHERE plan_id = ? AND json_valid(payload) "
-                     f"AND json_type({attempts._EVENT_PAYLOAD_SQL}) = 'object' "
-                     f"AND json_type({attempts._EVENT_PAYLOAD_SQL}, '$.review_id') = 'text' "
-                     f"AND json_extract({attempts._EVENT_PAYLOAD_SQL}, '$.review_id') IN (SELECT value FROM json_each(?))",
-                     (pid, '["rev-1"]')),
-                    ("events_invalid_payload", "idx_events_plan_invalid_payload",
-                     f"SELECT 1 FROM events WHERE plan_id = ? "
-                     f"AND (NOT json_valid(payload) OR json_type({attempts._EVENT_PAYLOAD_SQL}) != 'object') LIMIT 1",
-                     (pid,)),
                 )
                 for label, expected_idx, sql, params in cases:
                     with self.subTest(label=label):
@@ -185,6 +177,23 @@ class TestDuplicateCandidatesUnicode(unittest.TestCase):
             with mock.patch.object(plans, "_load_plan", wraps=plans._load_plan) as load_spy:
                 self.assertEqual(f.store.read(lambda db: plans._duplicate_candidates(db, unique)), [])
                 self.assertEqual(load_spy.call_count, 0)
+
+    def test_embedded_nul_with_unicode_whitespace_triggers_python_fallback(self):
+        with make_service() as f:
+            def create_with(creation_id: str, objective: str, intent: str | None = None):
+                return f.service.execute(f.command("create_plan", {
+                    "creation_id": creation_id,
+                    "draft": dataclasses.replace(draft(), objective=objective, workspace_refs=("ws-nul",)),
+                    "new_plan_intent": intent,
+                }))
+
+            p_trailing = create_with("nul-1", "ok\x00ok\u2003")
+            p_leading = create_with("nul-2", "\u2003ok\x00ok", "second embedded nul")
+            create_with("nul-other", "different objective")
+
+            probe = dataclasses.replace(draft(), objective="ok\x00ok", workspace_refs=("ws-nul",))
+            candidates = f.store.read(lambda db: plans._duplicate_candidates(db, probe))
+            self.assertEqual(candidates, [p_trailing.current_metadata.plan_id, p_leading.current_metadata.plan_id])
 
 
 class TestPlanIndexAndTabStatusParity(unittest.TestCase):
@@ -278,6 +287,83 @@ class TestPlanIndexAndTabStatusParity(unittest.TestCase):
             insert_store_hold(f.store, f.epoch)
             assert_parity()
 
+    def test_plan_summaries_stream_large_drafts_without_retaining_full_payloads(self):
+        with make_service() as f:
+            blob = "x" * (1024 * 1024)
+            for idx in range(25):
+                large = dataclasses.replace(
+                    draft(), objective=f"Large summary plan {idx}", facts=(blob,),
+                )
+                f.service.execute(f.command("create_plan", {
+                    "creation_id": f"large-sum-{idx}", "draft": large, "new_plan_intent": f"distinct {idx}",
+                }))
+
+            gc.collect()
+            tracemalloc.start()
+            try:
+                page = f.service.read_plan_index(limit=25)
+                _, index_peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(len(page["plans"]), 25)
+            # Peak memory stays O(1) drafts instead of retaining all 25 x 1 MiB drafts (~50 MiB).
+            self.assertLess(index_peak, 10 * 1024 * 1024)
+
+            gc.collect()
+            tracemalloc.start()
+            try:
+                tab = f.service._run_read(lambda db: plan_tabs.read_tab(db, "open", None, None, 25))
+                _, tab_peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(len(tab["plans"]), 25)
+            self.assertLess(tab_peak, 10 * 1024 * 1024)
+
+    def test_plan_summaries_batches_step_hydration_for_started_plans_awaiting_assignment(self):
+        with make_service() as f:
+            plan_ids = []
+            for idx in range(25):
+                mode = "plan-only" if idx == 24 else "complete-task"
+                d = dataclasses.replace(
+                    draft(mode=mode, steps=(step("a"), step("b", ("a",)))),
+                    objective=f"Started plan {idx}",
+                )
+                rec = f.service.execute(f.command("create_plan", {
+                    "creation_id": f"started-{idx}", "draft": d, "new_plan_intent": f"started {idx}",
+                }))
+                pid = rec.current_metadata.plan_id
+                plan_ids.append(pid)
+                if idx in (20, 21):
+                    # Complete without evidence -> b not logically executable -> blocked.
+                    set_step_state(f.store, pid, "a", "complete", ())
+                else:
+                    set_step_state(f.store, pid, "a", "complete", ("verified",))
+                if idx == 22:
+                    # Step hold on b -> blocked.
+                    insert_hold(f.store, pid, f"h-b-{idx}", "b")
+                elif idx == 23:
+                    # Step hold on prerequisite a -> blocked.
+                    insert_hold(f.store, pid, f"h-a-{idx}", "a")
+
+            expected = {pid: f.service.read_plan(pid).status for pid in plan_ids}
+            self.assertEqual(sum(st == "running" for st in expected.values()), 20)
+            self.assertEqual(sum(st == "blocked" for st in expected.values()), 5)
+
+            sql_log: list[str] = []
+
+            def run_traced(db: sqlite3.Connection):
+                db.set_trace_callback(sql_log.append)
+                try:
+                    return plans.read_plan_index(db, None, None, 25)
+                finally:
+                    db.set_trace_callback(None)
+
+            index_page = f.service._run_read(run_traced)
+            actual = {item["plan_id"]: item["status"] for item in index_page["plans"]}
+            self.assertEqual(actual, expected)
+            # Batched summary + batched step hydration uses ~10 queries instead of 200+ per-plan loads.
+            self.assertLessEqual(len(sql_log), 15, f"Too many SQL statements ({len(sql_log)}): {sql_log}")
+
 
 class TestListPlansBudgetAndEarlyStop(unittest.TestCase):
     def test_list_plans_early_stop_parity_and_export_unbounded(self):
@@ -338,6 +424,54 @@ class TestListPlansBudgetAndEarlyStop(unittest.TestCase):
                 exported = json.loads(export_path.read_text())
                 self.assertEqual(len(exported["plans"]), 5)
 
+    def test_list_plans_bounded_streams_drafts_without_eager_memory_spike(self):
+        with make_service() as f:
+            blob = "z" * (1024 * 1024)
+            archived_ids = []
+            for idx in range(24):
+                large = dataclasses.replace(
+                    draft(), objective=f"Huge bounded plan {idx}", facts=(blob,),
+                )
+                rec = f.service.execute(f.command("create_plan", {
+                    "creation_id": f"huge-bound-{idx}", "draft": large, "new_plan_intent": f"huge {idx}",
+                }))
+                pid = rec.current_metadata.plan_id
+                if idx < 12:
+                    f.store.write(lambda db, pid=pid: plans._insert_event(
+                        db, pid, None, "archive_plan", "owner", f.clock().isoformat(), {"summary": "Plan archived"},
+                    ))
+                    archived_ids.append(pid)
+
+            for include_terminal in (False, True):
+                with self.subTest(include_terminal=include_terminal):
+                    gc.collect()
+                    tracemalloc.start()
+                    try:
+                        with self.assertRaises(DomainError) as ctx:
+                            f.service.list_plans(include_terminal=include_terminal, max_bytes=plans.MAX_PAGE_BYTES)
+                        _, peak = tracemalloc.get_traced_memory()
+                    finally:
+                        tracemalloc.stop()
+                    self.assertEqual(ctx.exception.code, "limit_exceeded")
+                    # With 24 x 1 MiB drafts, on-demand fetch stops near the 10 MiB budget without loading all 24.
+                    self.assertLess(peak, 22 * 1024 * 1024)
+
+    def test_omitted_completed_plan_rejects_non_object_history_payload_identically_to_read_plan(self):
+        with make_service() as f:
+            done = f.create(creation_id="done-bad-hist")
+            pid = done.current_metadata.plan_id
+            complete_all_steps(f.store, pid)
+            f.store.write(lambda db: db.execute(
+                "UPDATE events SET payload = '[]' "
+                "WHERE plan_id = ? AND plan_revision = (SELECT revision FROM plans WHERE plan_id = ?)",
+                (pid, pid),
+            ))
+
+            with self.assertRaises(AttributeError):
+                f.service.read_plan(pid)
+            with self.assertRaises(AttributeError):
+                f.service.list_plans(include_terminal=False)
+
 
 class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
     def _seed_submitted_with_review(self, f):
@@ -355,13 +489,13 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
         return p, pid, active, cp, rev_rec.committed["review_id"]
 
     def test_selected_review_fails_closed_on_malformed_or_non_object_earlier_event(self):
-        for bad_payload in ("{broken-json", "[1,2,3]", "123", "null"):
+        for bad_payload in ("{broken-json", "[1,2,3]", "123", "null", "{}\x00junk"):
             with self.subTest(bad_payload=bad_payload), make_service() as f:
                 p, pid, active, cp, _ = self._seed_submitted_with_review(f)
                 self.assertTrue(f.store.read(lambda db: reviews.review_satisfied(
                     db, pid, "a", active.committed["attempt_id"], "v1", cp.artifact)))
 
-                # Insert malformed JSON on an unrelated heartbeat event.
+                # Insert malformed JSON (including SQLite-accepted trailing NUL garbage) on an unrelated event.
                 f.store.write(lambda db: db.execute(
                     "INSERT INTO events(plan_id, kind, actor, published_at, payload) "
                     "VALUES(?, 'report_activity', 'worker-a', '2026-01-01T00:00:00Z', ?)",
@@ -369,6 +503,113 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
                 ))
                 self.assertFalse(f.store.read(lambda db: reviews.review_satisfied(
                     db, pid, "a", active.committed["attempt_id"], "v1", cp.artifact)))
+                with self.assertRaises(DomainError) as ctx:
+                    f.accept(p, active, cp)
+                self.assertEqual(ctx.exception.code, "invalid")
+
+    def test_duplicate_review_id_key_and_trailing_nul_fail_closed_on_accept_and_resolve_invalidation(self):
+        # 1) Duplicate "review_id" key before record_review: SQLite json_extract picks the FIRST key ("other"),
+        #    while Python json.loads picks the LAST key (real review_id), so accept_step must fail closed.
+        with make_service() as f:
+            p = f.create(steps=(step("a", review_required=True),))
+            pid = p.current_metadata.plan_id
+            a = f.assign(p, "a")
+            active = f.start(p, a)
+            cp = checkpoint()
+            f.submit(p, active, cp)
+
+            rid = "rev-dup-accept"
+
+            def seed_dup_accept(db: sqlite3.Connection):
+                plan = plans._load_plan(db, pid)
+                target = reviews._resolve_review_target(db, plan, "a")
+                db.execute(
+                    "INSERT INTO reviews(review_id,plan_id,attempt_id,step_id,reviewer,verdict,findings,evidence,artifact,created_at) "
+                    "VALUES(?,?,?,?,?,'passed','[]',?,?,?)",
+                    (rid, pid, active.committed["attempt_id"], "a", "reviewer-1",
+                     json.dumps(plans.to_jsonable(cp.evidence)),
+                     json.dumps(plans.to_jsonable(cp.artifact)), f.clock().isoformat()),
+                )
+                # Raw JSON with duplicate key: SQLite sees "other", Python sees rid with no valid links.
+                raw_dup = f'{{"review_id":"other","review_id":"{rid}","summary":"premature"}}'
+                db.execute(
+                    "INSERT INTO events(plan_id, plan_revision, kind, actor, published_at, payload) "
+                    "VALUES(?, NULL, 'generic_note', 'owner', ?, ?)",
+                    (pid, f.clock().isoformat(), raw_dup),
+                )
+                plans._insert_event(db, pid, None, "record_review", "owner", f.clock().isoformat(),
+                                    {**reviews._links(target), "review_id": rid, "reviewer": "reviewer-1",
+                                     "verification_use_id": None, "verdict": "passed"})
+
+            f.store.write(seed_dup_accept)
+            self.assertFalse(f.store.read(lambda db: reviews.review_satisfied(
+                db, pid, "a", active.committed["attempt_id"], "v1", cp.artifact)))
+            with self.assertRaises(DomainError) as ctx:
+                f.accept(p, active, cp)
+            self.assertEqual(ctx.exception.code, "invalid")
+
+        # 2) Duplicate "review_id" key before invalidate_result + trailing NUL on record_review:
+        #    resolve_invalidation and _require_valid_result must both fail closed identically to main.
+        with make_service() as f:
+            p = f.create(steps=(step("a", review_required=True), step("b", ("a",))))
+            pid = p.current_metadata.plan_id
+            a = f.assign(p, "a")
+            active = f.start(p, a)
+            cp = checkpoint()
+            f.submit(p, active, cp)
+            f.service.execute(f.command("record_review", {"step_id": "a", "review": Review(
+                "reviewer-1", cp.artifact, "passed", (), cp.evidence, None)}, receipt=p))
+            acc = f.accept(p, active, cp)
+            rv = acc.committed["result_version"]
+
+            rid_dup = "rev-dup-inv"
+            rid_nul = "rev-nul-inv"
+            # Premature duplicate-key mention BEFORE invalidate_result.
+            f.store.write(lambda db: db.execute(
+                "INSERT INTO events(plan_id, plan_revision, kind, actor, published_at, payload) "
+                "VALUES(?, NULL, 'generic_note', 'owner', ?, ?)",
+                (pid, f.clock().isoformat(), f'{{"review_id":"other","review_id":"{rid_dup}"}}'),
+            ))
+            inv = f.service.execute(f.command("invalidate_result", {
+                "step_id": "a", "result_version": rv, "reason": "re-check", "evidence": cp.evidence,
+            }, receipt=p)).committed["invalidation_id"]
+
+            def seed_post_inv_reviews(db: sqlite3.Connection):
+                plan = plans._load_plan(db, pid)
+                target = reviews._resolve_review_target(db, plan, "a")
+                links = reviews._links(target)
+                for rid in (rid_dup, rid_nul):
+                    db.execute(
+                        "INSERT INTO reviews(review_id,plan_id,attempt_id,step_id,reviewer,verdict,findings,evidence,artifact,created_at) "
+                        "VALUES(?,?,?,?,?,'passed','[]',?,?,?)",
+                        (rid, pid, active.committed["attempt_id"], "a", "reviewer-2",
+                         json.dumps(plans.to_jsonable(cp.evidence)),
+                         json.dumps(plans.to_jsonable(cp.artifact)), f.clock().isoformat()),
+                    )
+                # Legitimate post-invalidation record_review for rid_dup cannot override premature first-seen mention.
+                plans._insert_event(db, pid, None, "record_review", "owner", f.clock().isoformat(),
+                                    {**links, "review_id": rid_dup, "reviewer": "reviewer-2",
+                                     "verification_use_id": None, "verdict": "passed"})
+                # Trailing NUL payload for rid_nul is invalid JSON in Python and must not authorize revalidation.
+                nul_payload = json.dumps({**links, "review_id": rid_nul, "reviewer": "reviewer-2",
+                                          "verification_use_id": None, "verdict": "passed"}) + "\x00junk"
+                db.execute(
+                    "INSERT INTO events(plan_id, plan_revision, kind, actor, published_at, payload) "
+                    "VALUES(?, NULL, 'record_review', 'owner', ?, ?)",
+                    (pid, f.clock().isoformat(), nul_payload),
+                )
+
+            f.store.write(seed_post_inv_reviews)
+            with self.assertRaises(DomainError) as ctx:
+                f.service.execute(f.command("resolve_invalidation", {
+                    "invalidation_id": inv, "affected_step_id": "a", "disposition": "revalidated",
+                    "corrective_step_id": None, "corrected_result_version": rv,
+                    "evidence": cp.evidence, "reason": "attempt invalid reval",
+                }, receipt=p))
+            self.assertEqual(ctx.exception.code, "invalid")
+            with self.assertRaises(DomainError) as ctx2:
+                f.store.read(lambda db: attempts._accepted_output(db, plans._load_plan(db, pid), "a", rv))
+            self.assertEqual(ctx2.exception.code, "held")
 
     def test_non_review_event_mentioning_review_id_first_blocks_later_record_review(self):
         with make_service() as f:
@@ -567,6 +808,53 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
                     break
                 cursor = page.next_cursor
             self.assertEqual(stepped, list(full.items))
+
+    def test_read_coordination_adaptive_chunking_bounds_peak_memory_on_large_reviews(self):
+        with make_service() as f:
+            p = f.create(steps=(step("a", review_required=True),))
+            pid = p.current_metadata.plan_id
+            a = f.assign(p, "a")
+            active = f.start(p, a)
+            cp = checkpoint()
+            f.submit(p, active, cp)
+
+            # Seed 80 large (~384 KiB) reviews plus small attempts ahead of them (tests kind-boundary reset too).
+            big_finding = "f" * (384 * 1024)
+            findings_json = json.dumps([big_finding])
+            ev_json = json.dumps(plans.to_jsonable(cp.evidence))
+            art_json = json.dumps(plans.to_jsonable(cp.artifact))
+            att_id = active.committed["attempt_id"]
+            now = f.clock().isoformat()
+
+            def seed_reviews(db: sqlite3.Connection):
+                for idx in range(5):
+                    db.execute(
+                        "INSERT INTO attempts(attempt_id,plan_id,step_id,assignee,state,version,definition_version,"
+                        "started_at,payload) VALUES(?,?,?,'w','failed',1,'v1',?,'{}')",
+                        (f"small-att-{idx}", pid, "a", now),
+                    )
+                for idx in range(80):
+                    db.execute(
+                        "INSERT INTO reviews(review_id,plan_id,attempt_id,step_id,reviewer,verdict,"
+                        "findings,evidence,artifact,created_at) VALUES(?,?,?,?,?,'passed',?,?,?,?)",
+                        (f"big-rev-{idx}", pid, att_id, "a", "reviewer-1", findings_json, ev_json, art_json, now),
+                    )
+
+            f.store.write(seed_reviews)
+
+            gc.collect()
+            tracemalloc.start()
+            try:
+                page = f.service.read_coordination(pid, limit=100)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            self.assertIsNotNone(page.next_cursor)
+            self.assertLess(len(page.items), 40)
+            self.assertLessEqual(len(plans.canonical_bytes(page)), plans.MAX_PAGE_BYTES)
+            # Adaptive chunking keeps peak Python memory close to the 10 MiB page instead of 48+ MiB.
+            self.assertLess(peak, 20 * 1024 * 1024)
 
 
 if __name__ == "__main__":

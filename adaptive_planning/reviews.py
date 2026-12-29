@@ -318,13 +318,6 @@ def _selected_review(connection: sqlite3.Connection, target: _Target) -> tuple[s
     """Return the original successful review pointer under the current verdict policy."""
     try:
         plan_id, step_id, attempt_id = target.plan.plan_id, target.step.step_id, target.row[0]
-        # Fail closed if any event on this plan has malformed or non-object JSON payload.
-        if connection.execute(
-            f"SELECT 1 FROM events WHERE plan_id = ? "
-            f"AND (NOT json_valid(payload) OR json_type({attempts._EVENT_PAYLOAD_SQL}) != 'object') LIMIT 1",
-            (plan_id,),
-        ).fetchone() is not None:
-            return None
         rows = {}
         artifact_ok: dict[str, bool] = {}
         for row in connection.execute(
@@ -347,7 +340,8 @@ def _selected_review(connection: sqlite3.Connection, target: _Target) -> tuple[s
         links = _links(target)
         namespace = None
         latest, seen = None, set()
-        for sequence, raw in attempts._review_events_for_ids(connection, plan_id, rows):
+        for sequence, raw in connection.execute(
+            "SELECT sequence,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
             event = attempts._object(raw, "review provenance")
             identity = event.get("review_id")
             if not isinstance(identity, str) or identity not in rows or identity in seen:

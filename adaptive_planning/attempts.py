@@ -252,26 +252,6 @@ def _audit_event(connection, plan_id, sequence, **links):
     return data
 
 
-_EVENT_PAYLOAD_SQL = "CASE WHEN json_valid(payload) THEN payload ELSE '{}' END"
-
-
-def _review_events_for_ids(connection: sqlite3.Connection, plan_id: str, review_ids) -> list[tuple[int, str]]:
-    """Fetch all same-plan events (any kind) mentioning any review_id in `review_ids`, ordered by sequence."""
-    if not review_ids:
-        return []
-    rows = connection.execute(
-        f"SELECT sequence, payload FROM events "
-        f"WHERE plan_id = ? "
-        f"AND json_valid(payload) "
-        f"AND json_type({_EVENT_PAYLOAD_SQL}) = 'object' "
-        f"AND json_type({_EVENT_PAYLOAD_SQL}, '$.review_id') = 'text' "
-        f"AND json_extract({_EVENT_PAYLOAD_SQL}, '$.review_id') IN (SELECT value FROM json_each(?))",
-        (plan_id, json.dumps(list(review_ids))),
-    ).fetchall()
-    rows.sort(key=lambda item: item[0])
-    return rows
-
-
 def _matching_reviews(connection, plan_id, producer, artifact):
     matched = {}
     artifact_ok: dict[str, bool] = {}
@@ -318,9 +298,12 @@ def _validate_proof_pointers(connection, plan_id, source, checkpoints, reviews, 
 
 def _max_valid_review_sequence(connection, plan_id, reviews, links) -> int:
     """Return the highest first-seen sequence among valid scoped review events, or -1 if none."""
+    if not reviews:
+        return -1
     seen = set()
     max_seq = -1
-    for sequence, raw in _review_events_for_ids(connection, plan_id, reviews):
+    for sequence, raw in connection.execute(
+            "SELECT sequence,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
         try:
             data = _object(raw, "review audit event")
         except DomainError:

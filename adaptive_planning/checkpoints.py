@@ -595,7 +595,8 @@ def invalidation_review_satisfied(connection: sqlite3.Connection, plan_id: PlanI
     links = dict(step_id=step_id, attempt_id=attempt_id, result_version=data.get("result_version"),
                  artifact=artifact, definition=definition)
     seen, latest = set(), None
-    for sequence, raw in attempts._review_events_for_ids(connection, plan_id, reviews):
+    for sequence, raw in connection.execute(
+            "SELECT sequence,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
         try:
             event = attempts._object(raw, "review provenance")
         except DomainError:
