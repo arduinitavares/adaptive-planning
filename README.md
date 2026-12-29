@@ -241,10 +241,11 @@ example, after changing receipt accounting, run this from the repository root.
 uv run --frozen --python 3.13 python -B -m unittest tests.test_measurements
 ```
 
-Before sharing a check, compare the commit, uncommitted changes, untracked
-inputs, command and environment across worktrees. Reuse a result only if
-the exact candidate and all relevant inputs match. Run the check locally
-if you cannot confirm a match or an independent run is required.
+Use the execution context specified for each check. If it is unavailable,
+record the blocker. Reuse prior results only for optional feedback when the
+candidate, command, environment and all relevant inputs match, including
+uncommitted changes and untracked inputs. Always run required checks and
+independent reviews on the exact candidate.
 
 Keep raw logs private. In the checkpoint, name the failing test and
 assertion when available. Summarize what you expected and what happened

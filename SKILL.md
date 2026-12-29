@@ -248,14 +248,13 @@ Preserve the selected execution workflow and its review gates.
 
 3. **Act and verify.**
    - Execute one bounded step with checkable verification.
-   - Run the specified completion check and collect concrete evidence.
-   - For fast feedback, run the smallest check that exercises the change.
-     Reuse a result only after confirming that the exact candidate, command,
-     environment and all relevant inputs match. Compare uncommitted changes
-     and untracked inputs even when the commit is identical. If you cannot
-     confirm a match, run the check locally.
-     Always run required final checks and independent reviews on the exact
-     candidate. A focused pass cannot establish full coverage.
+   - Run each check in its declared execution context. Record a blocker if
+     that context is unavailable. Collect concrete evidence for the specified
+     completion check. Always run required final checks and independent
+     reviews on the exact candidate.
+   - For optional feedback, reuse a focused result only when the exact
+     candidate, command, environment and all relevant inputs match,
+     including uncommitted changes and untracked inputs.
    - Do not batch subsequent dependent steps. If material evidence invalidates
      the approach mid-step, pause and reassess before further dependent actions.
    - A successful tool call is not proof of the intended outcome. Failed
