@@ -391,6 +391,29 @@ class TestImportPlanBatchParity(unittest.TestCase):
         ))
         self.assertIsNotNone(ok_disjoint.private)
 
+    def test_read_only_aliases_index_each_reserved_path_once(self):
+        reserved = self.f.register(workspace("/synthetic/reserved", 5490), self.seed)
+        seed_orphan_use(self.f, reserved)
+
+        def check(db):
+            batch = imports._BatchImportState(db, resources._Registry(db))
+            index = batch.get_conflict_index()
+            for i in range(12):
+                claim = workspace(f"/synthetic/alias-{i}", 5490)
+                read = ExecutionContextClaims("read-only", None, claim, False, (), False, None)
+                resolved = imports.resolve_context_claims(db, read, _batch=batch)
+                self.assertEqual(resolved.workspace_id, reserved)
+
+            self.assertCountEqual(index._all_active_norm_paths, batch.registry.norm_paths(reserved))
+            child = batch.register_claim(workspace("/synthetic/alias-11/child", 5491))
+            self.assertNotEqual(child, reserved)
+            self.assertTrue(index.has_conflict((child,), False))
+            adjacent = batch.register_claim(workspace("/synthetic/alias-110", 5492))
+            self.assertFalse(index.has_conflict((adjacent,), False))
+
+        with plans.service_context("http://127.0.0.1:8790", self.f.clock):
+            self.f.store.read(check)
+
     def test_batch_conflict_index_exact_matrix_parity_with_conflicting_uses(self):
         """Directly verify _BatchConflictIndex.has_conflict matches bool(resources.conflicting_uses) across all combinations."""
         info = self.f.service.read_service_info()

@@ -75,7 +75,7 @@ class _BatchConflictIndex:
         self._ci_folded_ancestors: set[str] = set()
         self._all_folded_paths: set[str] = set()
         self._all_folded_ancestors: set[str] = set()
-        self._all_active_norm_paths: list[tuple[str, str, str, str, bool | None]] = []
+        self._all_active_norm_paths: set[tuple[str, str, str, str, bool | None]] = set()
         self._fallback_norm_paths: list[tuple[str, str, str, str, bool | None]] = []
         self._indexed_canonicals_paths: set[str] = set()
 
@@ -90,8 +90,11 @@ class _BatchConflictIndex:
 
     def _index_norm_paths(self, norm_paths: tuple[tuple[str, str, str, str, bool | None], ...]) -> None:
         for bp in norm_paths:
+            # Alias updates include the full history. Index each path and case policy once.
+            if bp in self._all_active_norm_paths:
+                continue
+            self._all_active_norm_paths.add(bp)
             exact, _, folded, _, bcase = bp
-            self._all_active_norm_paths.append(bp)
             if not (resources._canonical_path(exact) and resources._canonical_path(folded)):
                 self._fallback_norm_paths.append(bp)
                 continue
