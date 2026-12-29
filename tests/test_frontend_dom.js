@@ -2585,7 +2585,131 @@ async function testServiceEventsWindowingAndReuse() {
   assert.equal(lList.children.length, 101, 'Generation change resets expanded window to latest 100 + control');
   assert.equal(lList.children[0].querySelector('button').textContent, 'Show older events (505 remaining)');
   assert.deepEqual(hLarge.errors, []);
-  console.log('Service events windowing, load-more expansion, bounded polling reuse, and identity reset regressions passed');
+
+  // 3. Native browser focus-loss regressions: removing a focused event row must not drop focus to document.body
+  function focusDropEventsFixture(initialCount) {
+    const state = {view: serviceView(), eventCount: initialCount};
+    state.view.coordination.store_sequence = initialCount;
+    state.view.coordination.next_cursor = null;
+    let droppedFocus = null;
+    const h = serviceHarness(url => {
+      if (url === '/api/plans/service-plan') return response(state.view);
+      if (url.startsWith('/api/plans/service-plan/coordination')) {
+        return response({plan_id: state.view.plan_id, revision: state.view.metadata.revision,
+          store_sequence: state.view.coordination.store_sequence,
+          total_counts: state.view.coordination.total_counts, items: [], next_cursor: null});
+      }
+      if (url.startsWith('/api/plans/service-plan/events')) {
+        const after = Number(new URLSearchParams(url.split('?')[1]).get('after'));
+        return response({events: Array.from(
+          {length: Math.min(100, Math.max(0, state.eventCount - after))},
+          (_, i) => event(after + i + 1)
+        )});
+      }
+      assert.fail('Unexpected endpoint ' + url);
+    }, {setup: ({el, body, context}) => {
+      const doc = context.document;
+      body.ownerDocument = doc;
+      const list = el('service-events');
+      const remove = list.removeChild.bind(list);
+      // Model Chromium dropping activeElement to document.body whenever a focused node/ancestor is removed.
+      list.removeChild = child => {
+        if (doc.activeElement && child.contains(doc.activeElement)) {
+          droppedFocus = doc.activeElement;
+          doc.activeElement = body;
+        }
+        return remove(child);
+      };
+      body.appendChild(list);
+      body.appendChild(el('details-title'));
+    }});
+    return {h, state, droppedFocus: () => droppedFocus, resetDroppedFocus: () => { droppedFocus = null; }};
+  }
+
+  // Case 3a: 300 -> 301 after expanding twice (event #1 focused & opened, then evicted by #301)
+  {
+    const {h, state, droppedFocus, resetDroppedFocus} = focusDropEventsFixture(300);
+    await h.settle();
+    const list = h.el('service-events');
+    const btn = list.children[0].querySelector('button');
+    assert.equal(btn.textContent, 'Show older events (200 remaining)');
+    btn.focus();
+    btn.listeners.click();
+    assert.equal(btn.textContent, 'Show older events (100 remaining)');
+    assert.equal(h.context.document.activeElement, btn);
+    btn.listeners.click();
+    assert.equal(list.children.length, 300);
+    assert.equal(list.querySelector('button'), null);
+    assert.equal(droppedFocus(), btn, 'Removing exhausted load-more control triggers native focus drop');
+    const row1 = list.children[0];
+    const details1 = eventDetails(h, 1);
+    const summary1 = details1.querySelector('summary');
+    assert.equal(h.context.document.activeElement, summary1, 'Final click focuses event #1 summary');
+
+    // Open event #1 and let event #301 arrive -> #1 is evicted, focus transfers to surviving load-more button
+    details1.open = true;
+    resetDroppedFocus();
+    state.eventCount = 301;
+    state.view.coordination.store_sequence = 301;
+    await h.tick();
+    assert.equal(row1.parent, null, 'Evicted event #1 row stays strictly bounded and detached');
+    assert.equal(list.children.length, 301, 'Window stays bounded at 300 events + 1 load-more control');
+    assert.equal(list.querySelectorAll('details').length, 300);
+    assert.equal(droppedFocus(), summary1, 'Eviction of event #1 triggered native focus drop');
+    const restoredBtn = list.children[0].querySelector('button');
+    assert.equal(restoredBtn.textContent, 'Show older events (1 remaining)');
+    assert.equal(h.context.document.activeElement, restoredBtn,
+      'Focus transfers to surviving Show older events button instead of document.body');
+    assert.notEqual(h.context.document.activeElement, h.body);
+    assert.deepEqual(h.errors, []);
+  }
+
+  // Case 3b: 250 -> 251 threshold crossing with event #1 focused, plus unwindowed fallback & external focus non-interference
+  {
+    const {h, state, droppedFocus, resetDroppedFocus} = focusDropEventsFixture(250);
+    await h.settle();
+    const list = h.el('service-events');
+    assert.equal(list.children.length, 250);
+    const row1 = list.children[0];
+    const summary1 = eventDetails(h, 1).querySelector('summary');
+    summary1.focus();
+    assert.equal(h.context.document.activeElement, summary1);
+
+    state.eventCount = 251;
+    state.view.coordination.store_sequence = 251;
+    await h.tick();
+    assert.equal(row1.parent, null, 'Evicted event #1 row is detached on 250->251 crossing');
+    assert.equal(list.children.length, 101, 'Window stays bounded at 100 events + 1 load-more control');
+    assert.equal(droppedFocus(), summary1, 'Threshold crossing eviction triggered native focus drop');
+    const btn = list.children[0].querySelector('button');
+    assert.equal(btn.textContent, 'Show older events (151 remaining)');
+    assert.equal(h.context.document.activeElement, btn,
+      'Focus transfers to Show older events button on 250->251 crossing instead of document.body');
+
+    // When no load-more button survives (identity reset to <= 250 events), focus moves to nearest visible <summary>
+    const summary251 = eventDetails(h, 251).querySelector('summary');
+    summary251.focus();
+    resetDroppedFocus();
+    state.view.metadata.epoch = 'epoch-small-reset';
+    state.eventCount = 5;
+    state.view.coordination.store_sequence = 5;
+    await h.tick();
+    assert.equal(list.children.length, 5);
+    assert.equal(list.querySelector('button'), null);
+    assert.equal(droppedFocus(), summary251);
+    assert.equal(h.context.document.activeElement, eventDetails(h, 5).querySelector('summary'),
+      'Without a load-more button, focus falls back to the nearest visible event <summary>');
+
+    // Focus outside #service-events must never be stolen when events evict
+    const outside = h.el('details-title');
+    outside.focus();
+    state.eventCount = 260;
+    state.view.coordination.store_sequence = 260;
+    await h.tick();
+    assert.equal(h.context.document.activeElement, outside, 'External focus must not be stolen during window eviction');
+    assert.deepEqual(h.errors, []);
+  }
+  console.log('Service events windowing, load-more expansion, bounded polling reuse, focus transfer, and identity reset regressions passed');
 }
 
 function testResizeObserverAndRafCoalescing() {

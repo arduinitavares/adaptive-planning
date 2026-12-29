@@ -2975,10 +2975,9 @@
         btn.setAttribute('aria-controls', 'service-events');
         btn.addEventListener('click', () => {
           if (!serviceEventsLastRender) return;
-          const btnHadFocus = document.activeElement === btn;
           serviceEventsVisibleLimit += SERVICE_EVENTS_WINDOW_SIZE;
           const { events, sequence, identity, identityKey } = serviceEventsLastRender;
-          renderServiceEventsList(events, sequence, identity, identityKey, btnHadFocus);
+          renderServiceEventsList(events, sequence, identity, identityKey);
         });
         li.appendChild(btn);
         serviceEventsLoadMoreRow = { li, btn };
@@ -2986,7 +2985,41 @@
       return serviceEventsLoadMoreRow;
     }
 
-    function renderServiceEventsList(events, sequence, identity, identityKey, restoreFocusIfButtonRemoved) {
+    function nearestVisibleEventSummary(events, startIndex, focusedSeq) {
+      let target = null;
+      if (Number.isFinite(focusedSeq)) {
+        for (let i = startIndex; i < events.length; i++) {
+          if (events[i].sequence >= focusedSeq) {
+            target = serviceEventRowMap.get(events[i].sequence);
+            break;
+          }
+        }
+        if (!target && events.length > startIndex) {
+          target = serviceEventRowMap.get(events[events.length - 1].sequence);
+        }
+      } else if (events.length > startIndex) {
+        target = serviceEventRowMap.get(events[startIndex].sequence);
+      }
+      return target ? target.summary : null;
+    }
+
+    function renderServiceEventsList(events, sequence, identity, identityKey) {
+      const eventList = document.getElementById('service-events');
+      const activeEl = document.activeElement;
+      const focusInsideEventList = Boolean(
+        activeEl && typeof eventList.contains === 'function' && eventList.contains(activeEl)
+      );
+      const focusedLoadMore = Boolean(
+        focusInsideEventList && serviceEventsLoadMoreRow && activeEl === serviceEventsLoadMoreRow.btn
+      );
+      let focusedSeq = NaN;
+      if (focusInsideEventList && !focusedLoadMore && typeof activeEl.closest === 'function') {
+        const focusedRow = activeEl.closest('.event-item');
+        if (focusedRow && focusedRow.dataset && focusedRow.dataset.eventSequence != null) {
+          focusedSeq = Number(focusedRow.dataset.eventSequence);
+        }
+      }
+
       if (serviceEventsWindowIdentity !== identityKey) {
         serviceEventsWindowIdentity = identityKey;
         serviceEventsVisibleLimit = SERVICE_EVENTS_WINDOW_SIZE;
@@ -3005,10 +3038,9 @@
         : `${totalCount} committed events · last plan event sequence ${sequence}. All pages consumed for this published state.`;
       setText(document.getElementById('events-summary'), summaryText);
 
-      const eventList = document.getElementById('service-events');
       const visibleSequences = new Set();
       const desiredNodes = [];
-      let firstNewlyRevealedDetails = null;
+      let firstNewlyRevealedSummary = null;
 
       if (hiddenCount > 0) {
         const control = ensureServiceEventsLoadMoreRow();
@@ -3021,8 +3053,8 @@
         visibleSequences.add(event.sequence);
         const existed = serviceEventRowMap.has(event.sequence);
         const rec = ensureServiceEventRow(event, identity);
-        if (!existed && !firstNewlyRevealedDetails) {
-          firstNewlyRevealedDetails = rec.details;
+        if (!existed && !firstNewlyRevealedSummary) {
+          firstNewlyRevealedSummary = rec.summary;
         }
         desiredNodes.push(rec.li);
       }
@@ -3036,10 +3068,19 @@
 
       syncChildrenOrder(eventList, desiredNodes);
 
-      if (restoreFocusIfButtonRemoved && hiddenCount === 0 && firstNewlyRevealedDetails) {
-        const summary = firstNewlyRevealedDetails.querySelector('summary');
-        if (summary && typeof summary.focus === 'function') {
-          summary.focus({ preventScroll: true });
+      const focusLost = focusInsideEventList &&
+        (!document.activeElement || !eventList.contains(document.activeElement));
+      if (focusLost) {
+        let fallbackFocus = null;
+        if (hiddenCount > 0 && serviceEventsLoadMoreRow) {
+          fallbackFocus = serviceEventsLoadMoreRow.btn;
+        } else if (focusedLoadMore && firstNewlyRevealedSummary) {
+          fallbackFocus = firstNewlyRevealedSummary;
+        } else {
+          fallbackFocus = nearestVisibleEventSummary(events, startIndex, focusedSeq) || firstNewlyRevealedSummary;
+        }
+        if (fallbackFocus && typeof fallbackFocus.focus === 'function') {
+          fallbackFocus.focus({ preventScroll: true });
         }
       }
     }
@@ -3082,7 +3123,7 @@
       if (coord.has_unresolved_uses) recovery.push('Outstanding reservations require host work reconciliation.');
       if (coord.has_plan_holds) recovery.push('Plan holds require explicit resolution.');
       setText(document.getElementById('recovery-state'), recovery.join(' '));
-      renderServiceEventsList(events, sequence, identity, identityKey, false);
+      renderServiceEventsList(events, sequence, identity, identityKey);
     }
 
     async function fetchPublic(url) {

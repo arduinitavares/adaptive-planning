@@ -1912,7 +1912,7 @@ body {
 
 .service-events-load-more:focus-visible {
   outline: 2px solid var(--color-selection);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 @supports not (content-visibility: auto) {
