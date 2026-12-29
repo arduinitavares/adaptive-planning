@@ -359,71 +359,76 @@ def _require_new_artifact_version(connection, plan_id, attempt_id, artifact, *, 
     if not sequences:
         return
     latest_seq = sequences[-1]
-    latest_artifact_row = connection.execute(
-        "SELECT sequence FROM checkpoints "
-        "WHERE plan_id=? AND attempt_id=? AND artifact IS NOT NULL "
-        "ORDER BY sequence DESC LIMIT 1",
-        (plan_id, attempt_id),
-    ).fetchone()
-    cutoff = None if latest_artifact_row is None else latest_artifact_row[0]
-    row_filter = (
-        "SELECT c.sequence, "
-        "CASE "
-        "WHEN c.artifact IS NOT NULL THEN 1 "
-        "WHEN e.sequence IS NULL OR e.kind != 'record_checkpoint' THEN 1 "
-        "WHEN e.origin_worker IS NOT c.origin_worker OR e.relay IS NOT c.relay "
-        "OR e.published_at IS NOT c.created_at "
-        "OR e.actor IS NOT COALESCE(NULLIF(c.relay, ''), c.origin_worker) THEN 1 "
-        "WHEN typeof(c.evidence) != 'text' OR NOT json_valid(c.evidence) "
-        "OR typeof(c.reassessment) != 'text' OR NOT json_valid(c.reassessment) THEN 1 "
-        "WHEN typeof(e.payload) != 'text' OR NOT json_valid(e.payload) THEN 1 "
-        "WHEN json_type(e.payload, '$.checkpoint.artifact') IS NOT 'null' THEN 1 "
-        "ELSE 0 END "
-        "FROM checkpoints c "
-        "LEFT JOIN events e ON e.sequence = c.sequence AND e.plan_id = c.plan_id "
-        "WHERE c.plan_id=? AND c.attempt_id=?"
-    )
-    if cutoff is None:
-        table_rows = connection.execute(
-            row_filter + " ORDER BY c.sequence DESC",
-            (plan_id, attempt_id),
-        ).fetchall()
-        relevant_sequences = sequences
-    else:
-        table_rows = connection.execute(
-            row_filter + " AND c.sequence >= ? ORDER BY c.sequence DESC",
-            (plan_id, attempt_id, cutoff),
-        ).fetchall()
-        relevant_sequences = [seq for seq in sequences if seq >= cutoff]
-    table_seqs = {row[0] for row in table_rows}
-    candidates = [row[0] for row in table_rows if row[1]]
-    event_only = [seq for seq in relevant_sequences if seq not in table_seqs]
-    if event_only:
-        candidates = sorted((*candidates, *event_only), reverse=True)
-    for sequence in candidates:
-        previous, _ = _linked_checkpoint(connection, plan_id, str(sequence))
-        if previous.artifact is not None:
-            if attempts._artifact(previous.artifact).version == artifact.version:
-                if (checkpoint is not None and active_target is not None and sequence == latest_seq
-                        and _classification_only(previous, checkpoint, material_classified=(
-                            previous.reassessment.disposition == "material"
-                            and _material_correction_classified(connection, plan_id, sequence)))
-                        and _exact_reopen(connection, plan_id, sequence, active_target)):
-                    attempts._require_execution_resources(connection, plan_id, attempt_id,
-                                                         _to_execution_context(active_target[1]["context"]))
-                    return
+    previous, _ = _linked_checkpoint(connection, plan_id, str(latest_seq))
+    if previous.artifact is not None:
+        if attempts._artifact(previous.artifact).version == artifact.version:
+            if (checkpoint is not None and active_target is not None
+                    and _classification_only(previous, checkpoint, material_classified=(
+                        previous.reassessment.disposition == "material"
+                        and _material_correction_classified(connection, plan_id, latest_seq)))
+                    and _exact_reopen(connection, plan_id, latest_seq, active_target)):
+                attempts._require_execution_resources(connection, plan_id, attempt_id,
+                                                     _to_execution_context(active_target[1]["context"]))
+                return
+            raise DomainError("invalid", "A new explicit checkpoint artifact must change its previous explicit version")
+        return
+    remaining = sequences[:-1]
+    if not remaining:
+        return
+    valid_remaining = [seq for seq in remaining if type(seq) is int and 1 <= seq <= 2**63 - 1]
+    events_by_seq: dict[int, tuple] = {}
+    rows_by_seq: dict[int, list[tuple]] = {}
+    if valid_remaining:
+        seq_json = json.dumps(valid_remaining)
+        for ev_row in connection.execute(
+                "SELECT sequence,kind,actor,origin_worker,relay,published_at,payload "
+                "FROM events WHERE plan_id=? AND sequence IN (SELECT value FROM json_each(?))",
+                (plan_id, seq_json)):
+            events_by_seq[ev_row[0]] = ev_row[1:]
+        for cp_row in connection.execute(
+                "SELECT c.sequence,c.attempt_id,c.outcome,c.check_name,c.evidence,c.origin_worker,c.relay,"
+                "c.artifact,c.reassessment,c.created_at,a.step_id,a.assignee,a.definition_version,a.payload "
+                "FROM checkpoints c "
+                "JOIN attempts a ON a.plan_id=c.plan_id AND a.attempt_id=c.attempt_id "
+                "WHERE c.plan_id=? AND c.sequence IN (SELECT value FROM json_each(?))",
+                (plan_id, seq_json)):
+            rows_by_seq.setdefault(cp_row[0], []).append(cp_row[1:])
+    parsed_attempts: dict[tuple[str, object], dict] = {}
+    for sequence in reversed(remaining):
+        checkpoint_id = str(sequence)
+        if (re.fullmatch(r"[1-9][0-9]*", checkpoint_id) is None
+                or len(checkpoint_id) > 19 or int(checkpoint_id) > 2**63 - 1):
+            raise DomainError("invalid", "Checkpoint ID must be a canonical positive event sequence")
+        event = events_by_seq.get(sequence)
+        rows = rows_by_seq.get(sequence, ())
+        if event is None or event[0] != "record_checkpoint" or len(rows) != 1:
+            raise DomainError("invalid", "Checkpoint ID has no coherent scoped checkpoint event and row")
+        row = rows[0]
+        try:
+            value = _to_checkpoint({"outcome": row[1], "check": row[2], "evidence": json.loads(row[3]),
+                                    "origin_worker": row[4], "relay": row[5],
+                                    "artifact": None if row[6] is None else json.loads(row[6]),
+                                    "reassessment": json.loads(row[7])})
+        except (ValueError, TypeError):
+            raise DomainError("invalid", "The durable checkpoint is malformed") from None
+        payload = attempts._object(event[5], "checkpoint event")
+        attempt_key = (row[0], row[12])
+        attempt = parsed_attempts.get(attempt_key)
+        if attempt is None:
+            attempt = attempts._object(row[12], "checkpoint attempt")
+            parsed_attempts[attempt_key] = attempt
+        links = {"checkpoint_id": checkpoint_id, "attempt_id": row[0], "step_id": row[9],
+                 "definition_version": row[11], "definition": attempt.get("definition"),
+                 "checkpoint": plans.to_jsonable(value)}
+        if (any(payload.get(key) != expected for key, expected in links.items())
+                or (event[1], event[2], event[3], event[4]) != (value.relay or value.origin_worker,
+                                                                  value.origin_worker, value.relay, row[8])
+                or value.origin_worker != row[10]):
+            raise DomainError("invalid", "Checkpoint audit links or attribution contradict durable history")
+        if value.artifact is not None:
+            if attempts._artifact(value.artifact).version == artifact.version:
                 raise DomainError("invalid", "A new explicit checkpoint artifact must change its previous explicit version")
             return
-    if cutoff is not None:
-        # Fallback if the latest non-NULL checkpoints.artifact column decoded to JSON null.
-        for sequence in reversed(sequences):
-            if sequence >= cutoff:
-                continue
-            previous, _ = _linked_checkpoint(connection, plan_id, str(sequence))
-            if previous.artifact is not None:
-                if attempts._artifact(previous.artifact).version == artifact.version:
-                    raise DomainError("invalid", "A new explicit checkpoint artifact must change its previous explicit version")
-                return
 
 
 def record_checkpoint(connection: sqlite3.Connection, command: Command) -> MutationReceipt:

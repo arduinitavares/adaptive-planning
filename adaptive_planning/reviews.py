@@ -38,29 +38,8 @@ class _Target:
 def _checkpoint_sequences(connection, plan_id, attempt_id):
     sequences = {row[0] for row in connection.execute(
         "SELECT sequence FROM checkpoints WHERE plan_id=? AND attempt_id=?", (plan_id, attempt_id))}
-    safe_aid = (
-        isinstance(attempt_id, str)
-        and bool(attempt_id)
-        and all(ord(ch) >= 0x20 and ch not in '"\\/' for ch in attempt_id)
-    )
-    for sequence, raw, valid in connection.execute(
-            "SELECT sequence, payload, "
-            "CASE WHEN typeof(payload) = 'text' AND substr(payload, 1, 1) = '{' "
-            "THEN json_valid(payload) ELSE 0 END "
-            "FROM events WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence", (plan_id,)):
-        if valid and "\x00" not in raw:
-            if sequence in sequences:
-                continue
-            if safe_aid and attempt_id not in raw:
-                pos = raw.find("\\")
-                has_unicode_escape = False
-                while pos != -1:
-                    if pos + 1 < len(raw) and raw[pos + 1] == "u":
-                        has_unicode_escape = True
-                        break
-                    pos = raw.find("\\", pos + 1)
-                if not has_unicode_escape:
-                    continue
+    for sequence, raw in connection.execute(
+            "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence", (plan_id,)):
         data = attempts._object(raw, "checkpoint publication")
         if data.get("attempt_id") == attempt_id:
             sequences.add(sequence)
@@ -443,8 +422,13 @@ def _implementation_release_ids(connection, namespace, owned, canonical_ids, *, 
             covered.add(identity)
     if covered != canonical_ids:
         raise DomainError("invalid", "Stopped resources must belong to the exact original implementation cohort")
+    if not selected:
+        return selected
+    for (rid,) in connection.execute(
+            "SELECT DISTINCT resource_id FROM resource_uses WHERE status IN ('active', 'unresolved')"):
+        registry.resolve(rid)
     groups = namespace["groups"]
-    if not groups or not selected:
+    if not groups:
         return selected
     selected_set = set(selected)
     linked_groups = [

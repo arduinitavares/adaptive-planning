@@ -4,8 +4,7 @@ Covers:
 1. checkpoints.affected_closure
 2. checkpoints.install_holds
 3. checkpoints._require_new_artifact_version
-4. reviews._checkpoint_sequences
-5. reviews._implementation_release_ids
+4. reviews._implementation_release_ids
 """
 from __future__ import annotations
 
@@ -58,19 +57,6 @@ def _reference_affected_closure(snapshot, steps):
         if consumers <= affected:
             return tuple(sid for sid in dependencies if sid in affected)
         affected.update(consumers)
-
-
-def _reference_checkpoint_sequences(connection, plan_id, attempt_id):
-    """Exact pre-optimization _checkpoint_sequences implementation for oracle parity checks."""
-    sequences = {row[0] for row in connection.execute(
-        "SELECT sequence FROM checkpoints WHERE plan_id=? AND attempt_id=?", (plan_id, attempt_id))}
-    for sequence, raw in connection.execute(
-            "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence",
-            (plan_id,)):
-        data = attempts._object(raw, "checkpoint publication")
-        if data.get("attempt_id") == attempt_id:
-            sequences.add(sequence)
-    return sorted(sequences)
 
 
 def _reference_implementation_release_ids(connection, namespace, owned, canonical_ids, *, registry=None):
@@ -368,126 +354,6 @@ class TestInstallHoldsParity(unittest.TestCase):
         self.assertEqual(installed, ["b", "c"])
 
 
-class TestCheckpointSequencesParity(unittest.TestCase):
-    def setUp(self):
-        self.f = make_service()
-        self.addCleanup(self.f.cleanup)
-        self.p = self.f.create(steps=(step("a"), step("b")))
-        self.plan_id = self.p.current_metadata.plan_id
-        a1 = self.f.start(self.p, self.f.assign(self.p, "a"))
-        self.f.submit(self.p, a1, checkpoint("passed"))
-        self.target_aid = a1.committed["attempt_id"]
-        a2 = self.f.start(self.p, self.f.assign(self.p, "b"))
-        self.f.submit(self.p, a2, checkpoint("passed"))
-        self.other_aid = a2.committed["attempt_id"]
-
-    _DEFAULT = object()
-
-    def _assert_oracle_parity(self, aid=_DEFAULT):
-        target = self.target_aid if aid is self._DEFAULT else aid
-        opt = self.f.store.read(lambda db: _call_outcome(lambda: reviews._checkpoint_sequences(db, self.plan_id, target)))
-        ref = self.f.store.read(lambda db: _call_outcome(lambda: _reference_checkpoint_sequences(db, self.plan_id, target)))
-        self.assertEqual(opt, ref)
-        return opt
-
-    def _insert_raw_event(self, payload, *, also_in_checkpoints_for=None):
-        def op(db):
-            cur = db.execute(
-                "INSERT INTO events(plan_id,plan_revision,kind,actor,origin_worker,relay,published_at,payload) "
-                "VALUES(?,99,'record_checkpoint','worker-a','worker-a',NULL,'2026-10-06T12:20:00+00:00',?)",
-                (self.plan_id, payload),
-            )
-            seq = cur.lastrowid
-            if also_in_checkpoints_for is not None:
-                db.execute(
-                    "INSERT INTO checkpoints(plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,"
-                    "relay,artifact,reassessment,created_at) VALUES(?,?,?,?,?,?,?,?,NULL,?,?)",
-                    (self.plan_id, also_in_checkpoints_for, seq, "passed", "c", "[]", "worker-a", None, "{}", "2026-10-06T12:20:00+00:00"),
-                )
-            return seq
-        return self.f.store.write(op)
-
-    def _delete_event(self, seq):
-        def op(db):
-            db.execute("DELETE FROM checkpoints WHERE plan_id=? AND sequence=?", (self.plan_id, seq))
-            db.execute("DELETE FROM events WHERE plan_id=? AND sequence=?", (self.plan_id, seq))
-        self.f.store.write(op)
-
-    def test_adversarial_json_payloads_match_oracle_exactly(self):
-        t = self.target_aid
-        o = self.other_aid
-        # Escape first char of target_aid via \uXXXX so literal target_aid is NOT a substring
-        esc_target = f"\\u{ord(t[0]):04x}{t[1:]}"
-        cases = [
-            # Duplicate keys (both orders, with and without checkpoints row for other)
-            ("dup_other_then_target_evonly", f'{{"attempt_id":"{o}","attempt_id":"{t}"}}', None),
-            ("dup_other_then_target_in_cp", f'{{"attempt_id":"{o}","attempt_id":"{t}"}}', o),
-            ("dup_target_then_other_evonly", f'{{"attempt_id":"{t}","attempt_id":"{o}"}}', None),
-            # Escaped key and escaped value
-            ("escaped_key", f'{{"\\u0061ttempt_id":"{t}"}}', None),
-            ("dup_escaped_key", f'{{"attempt_id":"{o}","\\u0061ttempt_id":"{t}"}}', o),
-            ("escaped_value", f'{{"attempt_id":"{esc_target}"}}', None),
-            # Escaped NUL inside value
-            ("escaped_nul_val", f'{{"attempt_id":"{t}\\u0000suffix"}}', None),
-            # Raw trailing NUL & embedded NUL (including on row already in checkpoints!)
-            ("trailing_nul_evonly", "{}\x00junk", None),
-            ("trailing_nul_in_cp_target", f'{{"attempt_id":"{t}"}}\x00junk', t),
-            ("trailing_nul_in_cp_other", f'{{"attempt_id":"{o}"}}\x00junk', o),
-            ("embedded_nul_in_str", f'{{"attempt_id":"{o}","x":"a\x00b"}}', o),
-            # Non-object JSON (including on row already in checkpoints!)
-            ("array_evonly", "[]", None),
-            ("array_in_cp_target", "[]", t),
-            ("null_json", "null", o),
-            ("int_json", "123", None),
-            ("str_json", '"hello"', None),
-            # Malformed JSON / JSON5 / BOM (including on row already in checkpoints!)
-            ("truncated_json", "{bad", o),
-            ("json5_single_quote", f"{{'attempt_id':'{o}'}}", o),
-            ("json5_trailing_comma", f'{{"attempt_id":"{o}",}}', o),
-            ("utf8_bom", f'\ufeff{{"attempt_id":"{t}"}}', None),
-            ("unescaped_newline", f'{{"attempt_id":"{o}","x":"a\nb"}}', o),
-            # Python-accepted NaN / Infinity / leading whitespace
-            ("nan_value_target", f'{{"attempt_id":"{t}","x":NaN}}', None),
-            ("inf_value_other", f'{{"attempt_id":"{o}","x":Infinity}}', o),
-            ("neg_inf_value", f'{{"attempt_id":"{t}","x":-Infinity}}', None),
-            ("leading_ws", f'  \n\t{{"attempt_id":"{t}"}}', None),
-            # Non-TEXT SQLite storage classes
-            ("blob_valid_json", f'{{"attempt_id":"{t}"}}'.encode("utf-8"), None),
-            ("blob_bad_utf8", b'{"attempt_id":"\xff"}', None),
-            ("integer_col", 42, None),
-            # Plain missing-checkpoints event-only row
-            ("event_only_match", f'{{"attempt_id":"{t}"}}', None),
-            ("event_only_other", f'{{"attempt_id":"{o}"}}', None),
-            # Normal payload with backslashes (\n, \") that are NOT \u escapes
-            ("backslashes_no_u", f'{{"attempt_id":"{o}","x":"line1\\n\\"quoted\\""}}', o),
-        ]
-        for name, payload, cp_aid in cases:
-            with self.subTest(case=name):
-                seq = self._insert_raw_event(payload, also_in_checkpoints_for=cp_aid)
-                try:
-                    self._assert_oracle_parity()
-                finally:
-                    self._delete_event(seq)
-
-    def test_special_attempt_id_characters_and_types_match_oracle(self):
-        for special_aid, payload in (
-            ("slash/aid", '{"attempt_id":"slash\\/aid"}'),
-            ('quote"aid', '{"attempt_id":"quote\\"aid"}'),
-            ("nul\x00aid", '{"attempt_id":"nul\\u0000aid"}'),
-            ("", '{"attempt_id":""}'),
-            (None, '{"attempt_id":null}'),
-            (None, '{"other":1}'),
-        ):
-            with self.subTest(special_aid=special_aid, payload=payload):
-                seq = self._insert_raw_event(payload)
-                try:
-                    res = self._assert_oracle_parity(special_aid)
-                    self.assertEqual(res[0], "ok")
-                    self.assertIn(seq, res[1])
-                finally:
-                    self._delete_event(seq)
-
-
 class TestRequireNewArtifactVersionParity(unittest.TestCase):
     def setUp(self):
         self.f = make_service()
@@ -544,13 +410,22 @@ class TestRequireNewArtifactVersionParity(unittest.TestCase):
 
         return self.f.store.write(op)
 
-    def test_artifactless_streak_checks_latest_artifact_and_skips_null_rows(self):
+    def test_artifactless_streak_batches_sql_queries_and_enforces_version(self):
         self.f.submit(self.p, self.a, checkpoint("passed", artifact_version="v1"))
         self._seed_artifactless_streak(40)
 
-        with mock.patch.object(checkpoints, "_linked_checkpoint", wraps=checkpoints._linked_checkpoint) as spy:
-            self.f.store.read(lambda db: checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v2))
-            self.assertEqual(spy.call_count, 1)
+        def run_traced(db):
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v2)
+            finally:
+                db.set_trace_callback(None)
+            return statements
+
+        statements = self.f.store.read(run_traced)
+        # 2 queries in _checkpoint_sequences + 2 in _linked_checkpoint(latest) + 2 batched queries = 6 SQL queries total
+        self.assertLessEqual(len(statements), 8)
 
         with self.assertRaises(DomainError) as err:
             self.f.store.read(lambda db: checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v1))
@@ -561,9 +436,93 @@ class TestRequireNewArtifactVersionParity(unittest.TestCase):
 
     def test_artifactless_only_attempt_accepts_first_explicit_artifact(self):
         self._seed_artifactless_streak(20)
-        with mock.patch.object(checkpoints, "_linked_checkpoint", wraps=checkpoints._linked_checkpoint) as spy:
-            self.f.store.read(lambda db: checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v1))
-            self.assertEqual(spy.call_count, 0)
+        self.f.store.read(lambda db: checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v1))
+
+    def test_artifactless_adversarial_tampering_fails_closed(self):
+        """Regression tests for Astra Ultra Round 1 finding #1:
+        mutated event attempt_id, duplicate escaped artifact key, and NUL+junk stored evidence
+        on an artifactless checkpoint after an explicit artifact must all fail closed.
+        """
+        self.f.submit(self.p, self.a, checkpoint("passed", artifact_version="v1"))
+        seqs = self._seed_artifactless_streak(5)
+        # Target an interior artifactless row (traversed via the batched loop, not just latest_seq)
+        mid_seq = seqs[2]
+        orig_event_payload = self.f.store.read(
+            lambda db: db.execute("SELECT payload FROM events WHERE sequence=?", (mid_seq,)).fetchone()[0]
+        )
+        orig_evidence = self.f.store.read(
+            lambda db: db.execute("SELECT evidence FROM checkpoints WHERE plan_id=? AND sequence=?", (self.plan_id, mid_seq)).fetchone()[0]
+        )
+
+        def restore():
+            def op(db):
+                db.execute("UPDATE events SET payload=? WHERE sequence=?", (orig_event_payload, mid_seq))
+                db.execute(
+                    "UPDATE checkpoints SET evidence=? WHERE plan_id=? AND sequence=?",
+                    (orig_evidence, self.plan_id, mid_seq),
+                )
+            self.f.store.write(op)
+
+        # 1. Mutated event attempt_id on artifactless checkpoint
+        mutated = json.loads(orig_event_payload)
+        mutated["attempt_id"] = "other-attempt"
+        self.f.store.write(
+            lambda db: db.execute("UPDATE events SET payload=? WHERE sequence=?", (json.dumps(mutated, sort_keys=True), mid_seq))
+        )
+        try:
+            with self.assertRaises(DomainError) as err:
+                self.f.store.read(lambda db: checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v2))
+            self.assertEqual(err.exception.code, "invalid")
+        finally:
+            restore()
+
+        # 2. Duplicate escaped artifact key ("artifact": null, "\u0061rtifact": {}) in events.payload
+        self.assertIn('"artifact": null', orig_event_payload)
+        dup_escaped_payload = orig_event_payload.replace(
+            '"artifact": null',
+            '"artifact": null, "\\u0061rtifact": {}',
+            1,
+        )
+        self.f.store.write(
+            lambda db: db.execute("UPDATE events SET payload=? WHERE sequence=?", (dup_escaped_payload, mid_seq))
+        )
+        try:
+            with self.assertRaises(DomainError) as err:
+                self.f.store.read(lambda db: checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v2))
+            self.assertEqual(err.exception.code, "invalid")
+        finally:
+            restore()
+
+        # 3. NUL + junk stored evidence in checkpoints.evidence
+        self.f.store.write(
+            lambda db: db.execute(
+                "UPDATE checkpoints SET evidence=? WHERE plan_id=? AND sequence=?",
+                (orig_evidence + "\x00junk", self.plan_id, mid_seq),
+            )
+        )
+        try:
+            with self.assertRaises(DomainError) as err:
+                self.f.store.read(lambda db: checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v2))
+            self.assertEqual(err.exception.code, "invalid")
+        finally:
+            restore()
+
+        # Confirm clean state passes after restore
+        self.f.store.read(lambda db: checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v2))
+
+    def test_stops_at_explicit_artifact_without_failing_on_older_corrupt_history(self):
+        # Corrupt older artifactless checkpoint precedes a valid explicit v1 artifact checkpoint
+        old_seqs = self._seed_artifactless_streak(2)
+        self.f.submit(self.p, self.a, checkpoint("passed", artifact_version="v1"))
+        self._seed_artifactless_streak(2)
+        self.f.store.write(
+            lambda db: db.execute(
+                "UPDATE checkpoints SET evidence=? WHERE plan_id=? AND sequence=?",
+                ("[]\x00junk", self.plan_id, old_seqs[0]),
+            )
+        )
+        # Traversal stops at the valid v1 checkpoint, never reaching old_seqs[0]
+        self.f.store.read(lambda db: checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v2))
 
     def test_event_only_and_divergent_checkpoints_fail_closed(self):
         self.f.submit(self.p, self.a, checkpoint("passed", artifact_version="v1"))
@@ -858,6 +817,79 @@ class TestImplementationReleaseIdsParity(unittest.TestCase):
         bad_res = self._assert_parity(ns, owned, {ext_a})
         self.assertEqual(bad_res[0], "err")
         self.assertEqual(bad_res[1], "invalid")
+
+    def test_unrelated_cross_host_live_external_use_is_rejected_identically_to_main(self):
+        """Regression test for Astra Ultra Round 1 finding #3:
+        even when namespace['groups'] is empty, an unrelated live external resource_use
+        referencing another host must still be rejected by _implementation_release_ids
+        and release_resource_use identically to main.
+        """
+        ext_id = self.f.register(
+            ResourceClaim("synthetic-host", "external", None, None, None, False, None, "local-ext"),
+            self.p,
+        )
+        assigned = self.f.service.execute(
+            self.f.command(
+                "assign_step",
+                {"step_id": "a", "assignee": "worker-a", "context": context(None, external_ids=(ext_id,), writes=True)},
+                receipt=self.p,
+            )
+        )
+        active = self.f.start(self.p, assigned)
+        self.f.submit(self.p, active, checkpoint("passed"))
+        aid = active.committed["attempt_id"]
+        ns, owned = self.f.store.read(lambda db: resources.execution_uses(db, self.plan_id, aid))
+        self.assertEqual(ns["groups"], {})
+        local_use_id = ns["implementation"]["members"][0]["use_id"]
+
+        # Seed an unrelated active external use on another plan referencing a resource from another host
+        other_plan = self.f.create(steps=(step("other"),), creation_id="foreign-use-plan")
+        other_plan_id = other_plan.current_metadata.plan_id
+        other_attempt = self.f.assign(other_plan, "other")
+        other_aid = other_attempt.committed["attempt_id"]
+
+        def seed_cross_host_live_use(db):
+            ts = "2026-10-06T12:20:00+00:00"
+            db.execute(
+                "INSERT INTO resources(resource_id,host_id,kind,repository_id,physical_identity,canonical_path,status,created_at) "
+                "VALUES('foreign-ext','other-host','external',NULL,?,NULL,'active',?)",
+                (json.dumps({"v": 1, "device": None, "inode": None, "case_insensitive": False, "external_identity": "remote-ext"}), ts),
+            )
+            db.execute(
+                "INSERT INTO resource_uses(use_id,resource_id,plan_id,attempt_id,absent_work_id,scope,status,created_at) "
+                "VALUES('foreign-use','foreign-ext',?,?,NULL,'external','active',?)",
+                (other_plan_id, other_aid, ts),
+            )
+
+        self.f.store.write(seed_cross_host_live_use)
+
+        # Direct helper parity against reference implementation (empty groups)
+        res = self._assert_parity(ns, owned, {ext_id})
+        self.assertEqual(res[0], "err")
+        self.assertEqual(res[1], "invalid")
+        self.assertIn("different host", res[2])
+
+        # Empty canonical_ids still returns [] without scanning live uses (matching main)
+        empty_res = self._assert_parity(ns, owned, set())
+        self.assertEqual(empty_res, ("ok", []))
+
+        # End-to-end release_resource_use also rejects identically
+        with self.assertRaises(DomainError) as err:
+            self.f.service.execute(
+                self.f.command(
+                    "release_resource_use",
+                    {
+                        "use_id": local_use_id,
+                        "resource_ids": (ext_id,),
+                        "stopped": True,
+                        "reason": "stop local external use",
+                    },
+                    receipt=self.p,
+                    attempt=active,
+                )
+            )
+        self.assertEqual(err.exception.code, "invalid")
+        self.assertIn("different host", str(err.exception))
 
 
 if __name__ == "__main__":
