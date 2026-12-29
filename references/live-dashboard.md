@@ -151,14 +151,18 @@ and ask for the missing confirmation. Once the calendar confirms a free slot,
 record the user's check and its source in `draft.facts`. Retire `availability`
 with a reason, remove that dependency from `reserve`, update its definition
 version and set `draft.next_check` to reserving the slot. Keep `verify`
-dependent on `reserve`. Read back the revision
-before recommending the reservation. Repeated proof needs no new revision.
+dependent on `reserve`. Read back the revision before recommending the
+reservation. Repeated proof needs no new revision.
 
 On resume, check the service binding, events, ownership and current plan
 again. When the user's receipt confirms the reservation, retain earlier
-facts and add the observation below. Keep the step IDs. Remove the satisfied
-dependency from `verify`, update its definition version, and set the next check
-to verifying the workspace. Include these fields alongside the full updated
+facts and add the observation below. Name the receipt as the source. Leave
+the booking code and email out of the plan and all revision and retirement
+reasons.
+
+Keep the step IDs. Remove the satisfied dependency from `verify`, update
+its definition version, and set the next check to verifying the workspace.
+Include these fields alongside the full updated
 `draft` in the same `revise_plan` payload.
 
 ```json
