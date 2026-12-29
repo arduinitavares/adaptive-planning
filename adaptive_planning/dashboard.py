@@ -1,6 +1,7 @@
 """Dashboard projections and the localhost owner action route."""
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import datetime
 from html import escape
@@ -12,7 +13,7 @@ from urllib.parse import quote, urlencode
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from adaptive_planning import plans as projections
+from adaptive_planning import plans as projections, recovery
 from adaptive_planning.types import DomainError, PlanView
 from adaptive_planning.plan_tabs import TABS, read_tab
 
@@ -241,11 +242,35 @@ def render_plan_index_restart(tab: str, limit: int | None = None, cursor: tuple[
                            _index_navigation([("first", "First", _index_target("/", limit, tab=tab))]), tab=tab, limit=limit)
 
 
-def _bounded_json(value) -> JSONResponse:
-    response = JSONResponse(projections.to_jsonable(value), headers=HEADERS)
+def _bounded_json(value, *, extra_headers: dict[str, str] | None = None) -> JSONResponse:
+    headers = HEADERS if not extra_headers else {**HEADERS, **extra_headers}
+    response = JSONResponse(projections.to_jsonable(value), headers=headers)
     if len(response.body) > projections.MAX_PAGE_BYTES:
         raise DomainError("limit_exceeded", "The public result exceeds the response limit")
     return response
+
+
+def _make_etag(*parts) -> str:
+    digest = hashlib.sha256(repr(parts).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return f'"{digest}"'
+
+
+def _etag_matches(request, etag: str) -> bool:
+    for header in request.headers.getlist("if-none-match"):
+        for raw_tag in header.split(","):
+            tag = raw_tag.strip()
+            if tag.startswith("W/"):
+                tag = tag[2:].strip()
+            if tag == etag:
+                return True
+    return False
+
+
+def _not_modified(etag: str, *, fence: str | None = None) -> Response:
+    headers = {**HEADERS, "ETag": etag}
+    if fence is not None:
+        headers["X-Plan-Fence"] = fence
+    return Response(status_code=304, headers=headers)
 
 
 def _public_read(operation):
@@ -361,47 +386,113 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def api_plans(request):
         def read():
             _query(request, set())
-            return _bounded_json({"plans": service.list_plans(include_terminal=True)})
+            def run(db):
+                wm = projections.plan_index_watermark(db)
+                etag = _make_etag("plans", wm, service._base_url, projections.MAX_PAGE_BYTES)
+                if _etag_matches(request, etag):
+                    return None, etag
+                return {"plans": projections.list_plans(db, include_terminal=True)}, etag
+            data, etag = service._run_read(run)
+            if data is None:
+                return _not_modified(etag)
+            return _bounded_json(data, extra_headers={"ETag": etag})
         return _public_read(read)
 
     def api_plan_index(request):
         def read():
             values = _query(request, {"limit", "after", "before", "tab"})
             after, before, limit = _plan_index_arguments(values)
-            if "tab" in values:
-                return _bounded_json(tab_page(values["tab"], after, before, limit))
-            return _bounded_json(service.read_plan_index(after=after, before=before, limit=limit))
+            has_tab = "tab" in values
+            tab = values.get("tab")
+            if has_tab and tab not in TABS:
+                raise DomainError("invalid", "Unknown plan tab or invalid page size")
+            if type(limit) is not int or not 1 <= limit <= projections.PLAN_INDEX_MAX:
+                raise DomainError("invalid", f"limit must be an integer between 1 and {projections.PLAN_INDEX_MAX}")
+            if after is not None:
+                projections._decode_plan_index_cursor(after, "after")
+            elif before is not None:
+                projections._decode_plan_index_cursor(before, "before")
+            def run(db):
+                wm = projections.plan_index_watermark(db)
+                etag = _make_etag("plan-index", tab if has_tab else None, after, before, limit, wm,
+                                  service._base_url, projections.MAX_PAGE_BYTES)
+                if _etag_matches(request, etag):
+                    return None, etag
+                page = (read_tab(db, tab, after, before, limit) if has_tab
+                        else projections.read_plan_index(db, after, before, limit))
+                return page, etag
+            data, etag = service._run_read(run)
+            if data is None:
+                return _not_modified(etag)
+            return _bounded_json(data, extra_headers={"ETag": etag})
         return _public_read(read)
 
     def api_plan(request):
         def read():
             plan_id = request.path_params["plan_id"]
             values = _query(request, {"readiness"})
-            if not values:
-                return _bounded_json(service.read_plan(plan_id))
-            if values["readiness"] != "1":
-                raise DomainError("invalid", "Unknown readiness option")
-            return _bounded_json(service._run_read(lambda db: projections.dashboard_plan(db, plan_id)))
+            readiness = False
+            if values:
+                if values["readiness"] != "1":
+                    raise DomainError("invalid", "Unknown readiness option")
+                readiness = True
+            def run(db):
+                fence = projections.plan_fence(db, plan_id)
+                etag = _make_etag("plan", plan_id, readiness, fence, service._base_url,
+                                  projections.MAX_PAGE_BYTES, projections.COORDINATION_SUMMARY_LIMIT)
+                if _etag_matches(request, etag):
+                    return None, etag, fence
+                data = (projections.dashboard_plan(db, plan_id, fence=fence) if readiness
+                        else projections.project_plan(db, plan_id))
+                return data, etag, fence
+            data, etag, fence = service._run_read(run)
+            if data is None:
+                return _not_modified(etag, fence=fence)
+            return _bounded_json(data, extra_headers={"ETag": etag, "X-Plan-Fence": fence})
         return _public_read(read)
 
     def api_coordination(request):
         def read():
+            plan_id = request.path_params["plan_id"]
             values = _query(request, {"after", "limit"})
-            return _bounded_json(service.read_coordination(request.path_params["plan_id"],
-                                 after=values.get("after"), limit=_integer(values, "limit", 100)))
+            after = values.get("after")
+            limit = _integer(values, "limit", 100)
+            def run(db):
+                if type(limit) is not int or not 1 <= limit <= projections.COORDINATION_PAGE_MAX:
+                    raise DomainError("invalid", f"limit must be an integer between 1 and {projections.COORDINATION_PAGE_MAX}")
+                if after is not None:
+                    projections.decode_cursor(after)
+                fence = projections.plan_fence(db, plan_id)
+                page = projections.read_coordination_page(db, plan_id, after, limit, plan_scoped_fence=True, fence=fence)
+                return page, fence
+            page, fence = service._run_read(run)
+            return _bounded_json(page, extra_headers={"X-Plan-Fence": fence})
         return _public_read(read)
 
     def api_events(request):
         def read():
+            plan_id = request.path_params["plan_id"]
             values = _query(request, {"after", "limit"})
-            return _bounded_json({"events": service.read_events(request.path_params["plan_id"],
-                                  after=_integer(values, "after", 0), limit=_integer(values, "limit", 100))})
+            after = _integer(values, "after", 0)
+            limit = _integer(values, "limit", 100)
+            def run(db):
+                events = projections.read_events(db, plan_id, after, limit)
+                fence = projections.plan_fence(db, plan_id)
+                return {"events": events}, fence
+            data, fence = service._run_read(run)
+            return _bounded_json(data, extra_headers={"X-Plan-Fence": fence})
         return _public_read(read)
 
     def api_recovery_warnings(request):
         def read():
+            plan_id = request.path_params["plan_id"]
             _query(request, set())
-            response = _bounded_json(service.read_recovery_warnings(request.path_params["plan_id"]))
+            def run(db):
+                data = recovery.recovery_warnings(db, plan_id, service._clock(), service._stale_seconds)
+                fence = projections.plan_fence(db, plan_id)
+                return data, fence
+            data, fence = service._run_read(run)
+            response = _bounded_json(data, extra_headers={"X-Plan-Fence": fence})
             if request.method == "HEAD":
                 return Response(headers=dict(response.headers))
             return response

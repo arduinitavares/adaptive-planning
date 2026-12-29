@@ -1292,42 +1292,109 @@
       return planId.length > 16 ? `${planId.slice(0, 8)}…${planId.slice(-4)}` : planId;
     }
 
+    function nextPrettyTimeMs(isoString, nowMs) {
+      const parsed = Date.parse(isoString);
+      if (isNaN(parsed)) return Infinity;
+      const diffSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+      if (diffSec < 60) return parsed + (diffSec + 1) * 1000;
+      if (diffSec < 3600) return parsed + (Math.floor(diffSec / 60) + 1) * 60000;
+      if (diffSec < 86400) return parsed + (Math.floor(diffSec / 3600) + 1) * 3600000;
+      return parsed + (Math.floor(diffSec / 86400) + 1) * 86400000;
+    }
+
+    const serviceIndexCards = new Map();
+    let serviceIndexEmptyNode = null;
+
     function renderServiceIndex(views) {
       const list = document.getElementById('plan-list');
-      list.textContent = '';
+      const nowMs = Date.now();
+      const nextCards = new Map();
+      const nodes = [];
       for (const view of views) {
-        const card = textElement('article', 'plan-card', '');
-        card.dataset.planId = view.plan_id;
-        card.dataset.status = view.status;
-        card.setAttribute('data-status', view.status);
-        card.setAttribute('data-full-objective', view.draft.objective);
-        const heading = textElement('h2', '', '');
-        const link = textElement('a', '', view.draft.objective);
-        link.setAttribute('href', '/plans/' + encodeURIComponent(view.plan_id));
-        link.setAttribute('data-caveman', cavemanUltra(view.draft.objective));
-        heading.appendChild(link);
-        card.appendChild(heading);
-        const meta = textElement('p', 'plan-card-meta', `${view.status} · Rev #${view.metadata.revision}`);
-        meta.dataset.status = view.status;
-        meta.setAttribute('data-status', view.status);
-        card.appendChild(meta);
-        const published = textElement('p', 'plan-card-published', 'Published: ');
-        const time = textElement('time', '', view.published_at);
-        time.setAttribute('datetime', view.published_at);
-        time.setAttribute('data-pretty', formatCardTime(view.published_at));
-        published.appendChild(time);
-        card.appendChild(published);
-        const code = textElement('code', 'task-id-code', view.plan_id);
-        code.setAttribute('title', view.plan_id);
-        code.setAttribute('data-short-id', shortPlanId(view.plan_id));
-        card.appendChild(code);
-        if (view.draft.workflow !== null && view.draft.workflow !== undefined) {
-          card.appendChild(textElement('p', 'workflow-info', 'Workflow: ' +
-            Object.entries(view.draft.workflow).map(([key, value]) => `${key}: ${value}`).join('; ')));
+        let entry = serviceIndexCards.get(view.plan_id);
+        if (!entry) {
+          const card = textElement('article', 'plan-card', '');
+          card.dataset.planId = view.plan_id;
+          const heading = textElement('h2', '', '');
+          const link = textElement('a', '', '');
+          link.setAttribute('href', '/plans/' + encodeURIComponent(view.plan_id));
+          heading.appendChild(link);
+          card.appendChild(heading);
+          const meta = textElement('p', 'plan-card-meta', '');
+          card.appendChild(meta);
+          const published = textElement('p', 'plan-card-published', 'Published: ');
+          const time = textElement('time', '', '');
+          published.appendChild(time);
+          card.appendChild(published);
+          const code = textElement('code', 'task-id-code', view.plan_id);
+          code.setAttribute('title', view.plan_id);
+          code.setAttribute('data-short-id', shortPlanId(view.plan_id));
+          card.appendChild(code);
+          entry = {
+            card, link, meta, time, code, workflowEl: null,
+            objective: undefined, status: undefined, revision: undefined,
+            published_at: undefined, prettyNextAt: 0, workflowText: null
+          };
         }
-        list.appendChild(card);
+        const {card, link, meta, time} = entry;
+        if (entry.status !== view.status) {
+          entry.status = view.status;
+          card.dataset.status = view.status;
+          card.setAttribute('data-status', view.status);
+          meta.dataset.status = view.status;
+          meta.setAttribute('data-status', view.status);
+          setText(meta, `${view.status} · Rev #${view.metadata.revision}`);
+          entry.revision = view.metadata.revision;
+        } else if (entry.revision !== view.metadata.revision) {
+          entry.revision = view.metadata.revision;
+          setText(meta, `${view.status} · Rev #${view.metadata.revision}`);
+        }
+        if (entry.objective !== view.draft.objective) {
+          entry.objective = view.draft.objective;
+          setText(link, view.draft.objective);
+          card.setAttribute('data-full-objective', view.draft.objective);
+          link.setAttribute('data-caveman', cavemanUltra(view.draft.objective));
+        }
+        if (entry.published_at !== view.published_at) {
+          entry.published_at = view.published_at;
+          setText(time, view.published_at);
+          time.setAttribute('datetime', view.published_at);
+          time.setAttribute('data-pretty', formatCardTime(view.published_at));
+          entry.prettyNextAt = nextPrettyTimeMs(view.published_at, nowMs);
+        } else if (nowMs >= entry.prettyNextAt) {
+          const pretty = formatCardTime(view.published_at);
+          if (time.getAttribute('data-pretty') !== pretty) time.setAttribute('data-pretty', pretty);
+          entry.prettyNextAt = nextPrettyTimeMs(view.published_at, nowMs);
+        }
+        const workflowText = view.draft.workflow !== null && view.draft.workflow !== undefined
+          ? 'Workflow: ' + Object.entries(view.draft.workflow).map(([key, value]) => `${key}: ${value}`).join('; ')
+          : null;
+        if (workflowText !== entry.workflowText) {
+          entry.workflowText = workflowText;
+          if (workflowText === null) {
+            if (entry.workflowEl) {
+              entry.workflowEl.remove();
+              entry.workflowEl = null;
+            }
+          } else {
+            if (!entry.workflowEl) {
+              entry.workflowEl = textElement('p', 'workflow-info', workflowText);
+              card.appendChild(entry.workflowEl);
+            } else {
+              setText(entry.workflowEl, workflowText);
+            }
+          }
+        }
+        nextCards.set(view.plan_id, entry);
+        nodes.push(card);
       }
-      if (!views.length) list.appendChild(textElement('p', 'empty-message', 'No committed plans.'));
+      serviceIndexCards.clear();
+      for (const [id, entry] of nextCards) serviceIndexCards.set(id, entry);
+      if (!views.length) {
+        if (!serviceIndexEmptyNode) serviceIndexEmptyNode = textElement('p', 'empty-message', 'No committed plans.');
+        nodes.push(serviceIndexEmptyNode);
+      }
+      syncServiceChildren(list, nodes);
     }
 
     // Compact pages remain separate from the backward-compatible full-plan index.
@@ -1410,15 +1477,27 @@
       };
     }
 
+    let compactIndexEtag = null;
+
     async function readCompactIndex() {
-      const response = await fetch(compactIndexUrl, {cache: 'no-store', credentials: 'same-origin'});
+      const options = {cache: 'no-store', credentials: 'same-origin'};
+      if (compactIndexEtag) options.headers = {'If-None-Match': compactIndexEtag};
+      const response = await fetch(compactIndexUrl, options);
+      const nextEtag = responseHeader(response, 'etag');
+      if (response.status === 304 && compactIndexEtag !== null) {
+        if (nextEtag) compactIndexEtag = nextEtag;
+        return null;
+      }
       if (response.status === 409) {
+        compactIndexEtag = null;
         const error = new Error('The plan list changed');
         error.code = 'plan_index_conflict';
         throw error;
       }
       if (!response.ok) throw compactIndexUnavailable();
-      return prepareCompactIndex(await response.json());
+      const prepared = prepareCompactIndex(await response.json());
+      compactIndexEtag = nextEtag;
+      return prepared;
     }
 
     function compactIndexNavigation() {
@@ -1451,52 +1530,90 @@
       return anchor;
     }
 
+    const compactCardCache = new WeakMap();
+    let compactIndexEmptyNode = null;
+    let planTabCountRefs = null;
+
     function compactIndexCard(card, plan, href) {
-      let heading = card && card.querySelector('h2');
-      let link = heading && heading.querySelector('a');
-      let meta = card && card.querySelector('.plan-card-meta');
-      let time = card && card.querySelector('time');
-      let code = card && card.querySelector('.task-id-code');
-      let published = card && Array.from(card.children).find(node =>
-        node.tagName.toLowerCase() === 'p' && node.querySelector('time') === time);
-      if (!link || !meta || !time || !code || !published || published.textContent !== 'Published: ' + time.textContent) {
-        card = textElement('article', 'plan-card', '');
-        card.dataset.planId = plan.plan_id;
-        card.setAttribute('data-plan-id', plan.plan_id);
-        heading = textElement('h2', '', '');
-        link = textElement('a', '', '');
-        heading.appendChild(link);
-        meta = textElement('p', 'plan-card-meta', '');
-        published = textElement('p', 'plan-card-published', 'Published: ');
-        time = textElement('time', '', '');
-        published.appendChild(time);
-        code = textElement('code', 'task-id-code', '');
-        card.appendChild(heading);
-        card.appendChild(meta);
-        card.appendChild(published);
-        card.appendChild(code);
+      const nowMs = Date.now();
+      let refs = card ? compactCardCache.get(card) : null;
+      if (!refs) {
+        let heading = card && card.querySelector('h2');
+        let link = heading && heading.querySelector('a');
+        let meta = card && card.querySelector('.plan-card-meta');
+        let time = card && card.querySelector('time');
+        let code = card && card.querySelector('.task-id-code');
+        let published = card && Array.from(card.children).find(node =>
+          node.tagName.toLowerCase() === 'p' && node.querySelector('time') === time);
+        if (!link || !meta || !time || !code || !published || published.textContent !== 'Published: ' + time.textContent) {
+          card = textElement('article', 'plan-card', '');
+          card.dataset.planId = plan.plan_id;
+          card.setAttribute('data-plan-id', plan.plan_id);
+          heading = textElement('h2', '', '');
+          link = textElement('a', '', '');
+          heading.appendChild(link);
+          meta = textElement('p', 'plan-card-meta', '');
+          published = textElement('p', 'plan-card-published', 'Published: ');
+          time = textElement('time', '', '');
+          published.appendChild(time);
+          code = textElement('code', 'task-id-code', '');
+          card.appendChild(heading);
+          card.appendChild(meta);
+          card.appendChild(published);
+          card.appendChild(code);
+        }
+        published.className = 'plan-card-published';
+        refs = {
+          link, meta, published, time, code,
+          objective: undefined, href: undefined, status: undefined,
+          revision: undefined, paused: undefined, published_at: undefined,
+          plan_id: undefined, prettyNextAt: 0
+        };
+        compactCardCache.set(card, refs);
       }
+      const {link, meta, time, code} = refs;
       // Equality checks preserve matching SSR descendants, including their text nodes.
-      setText(link, plan.objective);
-      if (link.getAttribute('href') !== href) link.setAttribute('href', href);
-      const caveman = cavemanUltra(plan.objective);
-      if (link.getAttribute('data-caveman') !== caveman) link.setAttribute('data-caveman', caveman);
-      if (card.getAttribute('data-full-objective') !== plan.objective) card.setAttribute('data-full-objective', plan.objective);
+      if (refs.objective !== plan.objective) {
+        refs.objective = plan.objective;
+        setText(link, plan.objective);
+        const caveman = cavemanUltra(plan.objective);
+        if (link.getAttribute('data-caveman') !== caveman) link.setAttribute('data-caveman', caveman);
+        if (card.getAttribute('data-full-objective') !== plan.objective) card.setAttribute('data-full-objective', plan.objective);
+      }
+      if (refs.href !== href) {
+        refs.href = href;
+        if (link.getAttribute('href') !== href) link.setAttribute('href', href);
+      }
       const paused = compactIndexTab !== null && plan.paused;
-      setText(meta, `${plan.status} · Rev #${plan.revision}${paused ? ' · Paused' : ''}`);
-      setText(time, plan.published_at);
-      if (time.getAttribute('datetime') !== plan.published_at) time.setAttribute('datetime', plan.published_at);
-      setText(code, plan.plan_id);
-      card.dataset.status = plan.status;
-      if (card.getAttribute('data-status') !== plan.status) card.setAttribute('data-status', plan.status);
-      meta.dataset.status = plan.status;
-      if (meta.getAttribute('data-status') !== plan.status) meta.setAttribute('data-status', plan.status);
-      published.className = 'plan-card-published';
-      const pretty = formatCardTime(plan.published_at);
-      if (time.getAttribute('data-pretty') !== pretty) time.setAttribute('data-pretty', pretty);
-      const shortId = shortPlanId(plan.plan_id);
-      if (code.getAttribute('data-short-id') !== shortId) code.setAttribute('data-short-id', shortId);
-      if (code.getAttribute('title') !== plan.plan_id) code.setAttribute('title', plan.plan_id);
+      if (refs.status !== plan.status || refs.revision !== plan.revision || refs.paused !== paused) {
+        refs.status = plan.status;
+        refs.revision = plan.revision;
+        refs.paused = paused;
+        setText(meta, `${plan.status} · Rev #${plan.revision}${paused ? ' · Paused' : ''}`);
+        card.dataset.status = plan.status;
+        if (card.getAttribute('data-status') !== plan.status) card.setAttribute('data-status', plan.status);
+        meta.dataset.status = plan.status;
+        if (meta.getAttribute('data-status') !== plan.status) meta.setAttribute('data-status', plan.status);
+      }
+      if (refs.published_at !== plan.published_at) {
+        refs.published_at = plan.published_at;
+        setText(time, plan.published_at);
+        if (time.getAttribute('datetime') !== plan.published_at) time.setAttribute('datetime', plan.published_at);
+        const pretty = formatCardTime(plan.published_at);
+        if (time.getAttribute('data-pretty') !== pretty) time.setAttribute('data-pretty', pretty);
+        refs.prettyNextAt = nextPrettyTimeMs(plan.published_at, nowMs);
+      } else if (nowMs >= refs.prettyNextAt) {
+        const pretty = formatCardTime(plan.published_at);
+        if (time.getAttribute('data-pretty') !== pretty) time.setAttribute('data-pretty', pretty);
+        refs.prettyNextAt = nextPrettyTimeMs(plan.published_at, nowMs);
+      }
+      if (refs.plan_id !== plan.plan_id) {
+        refs.plan_id = plan.plan_id;
+        setText(code, plan.plan_id);
+        const shortId = shortPlanId(plan.plan_id);
+        if (code.getAttribute('data-short-id') !== shortId) code.setAttribute('data-short-id', shortId);
+        if (code.getAttribute('title') !== plan.plan_id) code.setAttribute('title', plan.plan_id);
+      }
       return card;
     }
 
@@ -1506,7 +1623,7 @@
       const nav = compactIndexNavigation();
       const keepFocus = focused && (list.contains(focused) || nav.contains(focused) || ownerToolbar?.region.contains(focused));
       const cards = new Map();
-      for (const card of Array.from(list.children)) {
+      for (const card of list.children) {
         if (!card.classList.contains('plan-card')) continue;
         const id = card.getAttribute('data-plan-id') || card.dataset.planId;
         if (!cards.has(id)) cards.set(id, card);
@@ -1518,7 +1635,8 @@
         renderOwnerPage(page, nodes);
       }
       if (!nodes.length) {
-        const empty = list.querySelector('.empty-message') || textElement('p', 'empty-message', '');
+        const empty = compactIndexEmptyNode || list.querySelector('.empty-message') || textElement('p', 'empty-message', '');
+        compactIndexEmptyNode = empty;
         setText(empty, page.emptyText);
         nodes.push(empty);
       }
@@ -1530,13 +1648,19 @@
 
     function renderPlanTabCounts(counts) {
       if (!planTabNav) return;
-      for (const link of planTabNav.querySelectorAll('a')) {
-        const tab = link.getAttribute('data-tab');
-        if (!planTabs.includes(tab)) continue;
-        const href = '/?tab=' + tab + (compactIndexQuery.has('limit') ? '&limit=' + compactIndexLimit : '');
-        if (link.getAttribute('href') !== href) link.setAttribute('href', href);
-        const count = Array.from(link.querySelectorAll('span')).find(span => span.getAttribute('data-count') === tab);
-        setText(count, counts[tab]);
+      if (!planTabCountRefs) {
+        planTabCountRefs = [];
+        for (const link of planTabNav.querySelectorAll('a')) {
+          const tab = link.getAttribute('data-tab');
+          if (!planTabs.includes(tab)) continue;
+          const href = '/?tab=' + tab + (compactIndexQuery.has('limit') ? '&limit=' + compactIndexLimit : '');
+          const count = Array.from(link.querySelectorAll('span')).find(span => span.getAttribute('data-count') === tab);
+          planTabCountRefs.push({link, tab, href, count});
+        }
+      }
+      for (const entry of planTabCountRefs) {
+        if (entry.link.getAttribute('href') !== entry.href) entry.link.setAttribute('href', entry.href);
+        setText(entry.count, counts[entry.tab]);
       }
     }
 
@@ -1950,32 +2074,78 @@
       return value[{attempt: 'attempt_id', reservation: 'use_id', hold: 'hold_id', invalidation: 'invalidation_id'}[item.kind]];
     }
 
-    function serviceDetailsByIdentity(container) {
-      const records = new Map();
-      for (const details of container.querySelectorAll('details')) {
-        records.set(details.dataset.recordIdentity, details);
+    function deepEqual(a, b) {
+      if (a === b) return true;
+      if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+      const aArr = Array.isArray(a);
+      if (aArr !== Array.isArray(b)) return false;
+      if (aArr) {
+        const len = a.length;
+        if (len !== b.length) return false;
+        for (let i = 0; i < len; i++) {
+          if (!deepEqual(a[i], b[i])) return false;
+        }
+        return true;
       }
-      return records;
+      const keysA = Object.keys(a);
+      const keysB = Object.keys(b);
+      if (keysA.length !== keysB.length) return false;
+      for (let i = 0; i < keysA.length; i++) {
+        const key = keysA[i];
+        const valA = a[key];
+        const valB = b[key];
+        if (valA === valB) {
+          if (valA === undefined && !Object.prototype.hasOwnProperty.call(b, key)) return false;
+        } else if (valB === undefined && !Object.prototype.hasOwnProperty.call(b, key)) {
+          return false;
+        } else if (!deepEqual(valA, valB)) {
+          return false;
+        }
+      }
+      return true;
     }
 
-    function serviceRecordDetails(records, identity, className, summary, content) {
-      const key = JSON.stringify(identity);
-      // Reuse only this durable record's node; its current open state belongs to the user.
-      let details = records.get(key);
-      if (!details) {
-        details = textElement('details', className, '');
-        details.dataset.recordIdentity = key;
-        details.appendChild(textElement('summary', '', summary));
-        details.appendChild(textElement('pre', '', content));
-        records.set(key, details);
-      } else {
-        setText(details.querySelector('summary'), summary);
-        setText(details.querySelector('pre'), content);
+    function encodeKeyPart(value) {
+      const text = value === null || value === undefined ? '' : String(value);
+      return `${text.length}:${text}`;
+    }
+
+    function coordinationRecordKey(identityPrefix, item) {
+      const value = item.value;
+      if (item.kind === 'review') {
+        return identityPrefix + '|review|' + encodeKeyPart(value.plan_id) + '|' + encodeKeyPart(value.step_id) + '|' +
+          encodeKeyPart(value.attempt_id) + '|' + encodeKeyPart(value.definition_version) + '|' +
+          encodeKeyPart(value.recorded_sequence);
       }
-      return details;
+      const id = item.kind === 'attempt' ? value.attempt_id
+        : item.kind === 'reservation' ? value.use_id
+        : item.kind === 'hold' ? value.hold_id
+        : value.invalidation_id;
+      return identityPrefix + '|' + item.kind + '|' + encodeKeyPart(id);
+    }
+
+    function eventRecordKey(identityPrefix, sequence) {
+      return identityPrefix + '|event|' + sequence;
+    }
+
+    function eventSummaryText(event) {
+      return `#${event.sequence} ${event.kind} · ${event.published_at} · actor ${event.actor}` +
+        (event.origin_worker === null ? '' : ` · origin ${event.origin_worker}`) +
+        (event.relay === null ? '' : ` · relay ${event.relay}`);
     }
 
     function syncServiceChildren(container, nodes) {
+      const existing = container.childNodes;
+      if (existing.length === nodes.length) {
+        let same = true;
+        for (let i = 0; i < nodes.length; i++) {
+          if (existing[i] !== nodes[i]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return;
+      }
       const desired = [...new Set(nodes)];
       const retained = new Set(desired);
       for (const child of Array.from(container.childNodes)) {
@@ -1991,6 +2161,17 @@
       }
     }
 
+    let renderedResultVersions = null;
+    let renderedResultVersionsText = '{}';
+    let renderedCoordIdentity = null;
+    let renderedCoordRecords = new Map();
+    let renderedCoordEmptyNode = null;
+    let renderedEventsIdentity = null;
+    let renderedEventsCount = 0;
+    let renderedEventFirstSeq = 0;
+    let renderedEventsLastSeq = 0;
+    let renderedEventRecords = new Map();
+
     function renderServiceState(view, items, events, sequence) {
       document.getElementById('service-section').hidden = false;
       document.getElementById('plan-index-link').hidden = false;
@@ -2001,22 +2182,56 @@
       published.dataset.eventSequence = String(sequence);
       setText(published, `Last published state: Rev #${view.metadata.revision} · ${view.published_at}`);
       const coord = view.coordination;
+      if (renderedResultVersions === null || !deepEqual(coord.result_versions, renderedResultVersions)) {
+        renderedResultVersions = coord.result_versions;
+        renderedResultVersionsText = JSON.stringify(coord.result_versions);
+      }
       setText(document.getElementById('coordination-summary'),
         `Store sequence ${coord.store_sequence} · owner ${coord.ownership_actor} (version ${coord.ownership_version}). ` +
         Object.entries(coord.total_counts).map(([kind, count]) => `${kind}: ${count}`).join(' · ') +
-        ` · Accepted result versions: ${JSON.stringify(coord.result_versions)}`);
-      const identity = [view.metadata.epoch, view.plan_id, view.metadata.generation];
+        ` · Accepted result versions: ${renderedResultVersionsText}`);
+      const identityPrefix = encodeKeyPart(view.metadata.epoch) + '|' + encodeKeyPart(view.plan_id) + '|' +
+        encodeKeyPart(view.metadata.generation);
       const list = document.getElementById('coordination-list');
-      const coordinationDetails = serviceDetailsByIdentity(list);
-      const coordinationNodes = [];
-      for (const item of items) {
-        const details = serviceRecordDetails(coordinationDetails, [...identity, item.kind, coordinationIdentity(item)],
-          'coordination-item coordination-item--' + item.kind, coordinationLabel(item), JSON.stringify(item.value, null, 2));
-        coordinationNodes.push(details);
+      if (renderedCoordIdentity !== identityPrefix) {
+        renderedCoordIdentity = identityPrefix;
+        renderedCoordRecords.clear();
       }
+      const nextCoordRecords = new Map();
+      const coordinationNodes = [];
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const key = coordinationRecordKey(identityPrefix, item);
+        const summary = coordinationLabel(item);
+        let rec = renderedCoordRecords.get(key);
+        if (!rec) {
+          const details = textElement('details', 'coordination-item coordination-item--' + item.kind, '');
+          details.dataset.recordIdentity = key;
+          const summaryEl = textElement('summary', '', summary);
+          const preEl = textElement('pre', '', JSON.stringify(item.value, null, 2));
+          details.appendChild(summaryEl);
+          details.appendChild(preEl);
+          rec = {details, summaryEl, preEl, summary, value: item.value};
+        } else {
+          if (rec.summary !== summary) {
+            rec.summary = summary;
+            setText(rec.summaryEl, summary);
+          }
+          if (!deepEqual(item.value, rec.value)) {
+            rec.value = item.value;
+            setText(rec.preEl, JSON.stringify(item.value, null, 2));
+          }
+        }
+        nextCoordRecords.set(key, rec);
+        coordinationNodes.push(rec.details);
+      }
+      renderedCoordRecords = nextCoordRecords;
       if (!items.length) {
-        coordinationNodes.push(list.querySelector('.empty-message') ||
-          textElement('p', 'empty-message', 'No coordination records.'));
+        if (!renderedCoordEmptyNode) {
+          renderedCoordEmptyNode = list.querySelector('.empty-message') ||
+            textElement('p', 'empty-message', 'No coordination records.');
+        }
+        coordinationNodes.push(renderedCoordEmptyNode);
       }
       syncServiceChildren(list, coordinationNodes);
       const recovery = [coord.store_hold ? 'Store hold active.' : 'No store hold.'];
@@ -2031,39 +2246,101 @@
       setText(document.getElementById('events-summary'),
         `${events.length} committed events · last plan event sequence ${sequence}. All pages consumed for this published state.`);
       const eventList = document.getElementById('service-events');
-      const eventDetails = serviceDetailsByIdentity(eventList);
-      const eventRows = new Map();
-      for (const row of eventList.children) {
-        const details = row.querySelector('details');
-        if (details) eventRows.set(details.dataset.recordIdentity, row);
-      }
-      const eventNodes = [];
-      for (const event of events) {
-        const details = serviceRecordDetails(eventDetails, [...identity, event.sequence], '',
-          `#${event.sequence} ${event.kind} · ${event.published_at} · actor ${event.actor}` +
-          (event.origin_worker === null ? '' : ` · origin ${event.origin_worker}`) +
-          (event.relay === null ? '' : ` · relay ${event.relay}`),
-          JSON.stringify(event.payload, null, 2));
-        let li = eventRows.get(details.dataset.recordIdentity);
-        if (!li) {
-          li = textElement('li', 'event-item', '');
+      const canAppend = renderedEventsIdentity === identityPrefix &&
+        events.length >= renderedEventsCount &&
+        eventList.childNodes.length === renderedEventsCount &&
+        (renderedEventsCount === 0 || (
+          events[0].sequence === renderedEventFirstSeq &&
+          events[renderedEventsCount - 1].sequence === renderedEventsLastSeq
+        ));
+      if (canAppend) {
+        for (let i = renderedEventsCount; i < events.length; i++) {
+          const event = events[i];
+          const key = eventRecordKey(identityPrefix, event.sequence);
+          const summary = eventSummaryText(event);
+          const details = textElement('details', '', '');
+          details.dataset.recordIdentity = key;
+          const summaryEl = textElement('summary', '', summary);
+          const preEl = textElement('pre', '', JSON.stringify(event.payload, null, 2));
+          details.appendChild(summaryEl);
+          details.appendChild(preEl);
+          const li = textElement('li', 'event-item', '');
           li.appendChild(details);
-          eventRows.set(details.dataset.recordIdentity, li);
+          renderedEventRecords.set(key, {li, details, summaryEl, preEl, summary, payload: event.payload});
+          eventList.appendChild(li);
         }
-        eventNodes.push(li);
+        renderedEventsCount = events.length;
+        renderedEventFirstSeq = events.length ? events[0].sequence : 0;
+        renderedEventsLastSeq = events.length ? events[events.length - 1].sequence : 0;
+        return;
       }
+      if (renderedEventsIdentity !== identityPrefix) {
+        renderedEventsIdentity = identityPrefix;
+        renderedEventRecords.clear();
+      }
+      const nextEventRecords = new Map();
+      const eventNodes = [];
+      for (let i = 0; i < events.length; i++) {
+        const event = events[i];
+        const key = eventRecordKey(identityPrefix, event.sequence);
+        const summary = eventSummaryText(event);
+        let rec = renderedEventRecords.get(key);
+        if (!rec) {
+          const details = textElement('details', '', '');
+          details.dataset.recordIdentity = key;
+          const summaryEl = textElement('summary', '', summary);
+          const preEl = textElement('pre', '', JSON.stringify(event.payload, null, 2));
+          details.appendChild(summaryEl);
+          details.appendChild(preEl);
+          const li = textElement('li', 'event-item', '');
+          li.appendChild(details);
+          rec = {li, details, summaryEl, preEl, summary, payload: event.payload};
+        } else {
+          if (rec.summary !== summary) {
+            rec.summary = summary;
+            setText(rec.summaryEl, summary);
+          }
+          if (!deepEqual(event.payload, rec.payload)) {
+            rec.payload = event.payload;
+            setText(rec.preEl, JSON.stringify(event.payload, null, 2));
+          }
+        }
+        nextEventRecords.set(key, rec);
+        eventNodes.push(rec.li);
+      }
+      renderedEventRecords = nextEventRecords;
       syncServiceChildren(eventList, eventNodes);
+      renderedEventsCount = events.length;
+      renderedEventFirstSeq = events.length ? events[0].sequence : 0;
+      renderedEventsLastSeq = events.length ? events[events.length - 1].sequence : 0;
     }
 
-    async function fetchPublic(url) {
-      const response = await fetch(url, {cache: 'no-store', credentials: 'same-origin'});
+    function responseHeader(response, name) {
+      if (!response || !response.headers) return null;
+      if (typeof response.headers.get === 'function') return response.headers.get(name);
+      const lower = name.toLowerCase();
+      for (const [k, v] of Object.entries(response.headers)) {
+        if (k.toLowerCase() === lower) return v;
+      }
+      return null;
+    }
+
+    async function fetchPublicDetailed(url, etag = null) {
+      const options = {cache: 'no-store', credentials: 'same-origin'};
+      if (etag) options.headers = {'If-None-Match': etag};
+      const response = await fetch(url, options);
+      const nextEtag = responseHeader(response, 'etag');
+      const fence = responseHeader(response, 'x-plan-fence');
+      if (response.status === 304) {
+        return {notModified: true, etag: nextEtag || etag, fence, value: null};
+      }
       const value = await response.json();
       if (!response.ok) {
         const error = new Error('Public read unavailable');
         error.code = value && value.error && value.error.code;
         throw error;
       }
-      return value;
+      return {notModified: false, etag: nextEtag, fence, value};
     }
 
     function cursorConflict() {
@@ -2106,7 +2383,7 @@
         ' These observations require an owner decision and do not establish that host work failed or stopped.');
     }
 
-    function validateServiceWarnings(value, view, items) {
+    function validateServiceWarnings(value, view, items, viewFence = null, warningFence = null) {
       const object = item => item !== null && typeof item === 'object' && !Array.isArray(item);
       const keys = (item, expected) => object(item) && Object.keys(item).length === expected.length &&
         expected.every(key => Object.prototype.hasOwnProperty.call(item, key));
@@ -2120,8 +2397,11 @@
           !Array.isArray(value.overdue) || !Array.isArray(value.unassessable_activity)) throw new Error('Invalid recovery advisory');
       const observed = awareMicros(value.observed_at);
       if (observed === null) throw new Error('Invalid recovery observation time');
+      const fencedByHeader = Boolean(viewFence && warningFence);
       if (metadataKeys.some(key => value.metadata[key] !== view.metadata[key]) ||
-          value.store_sequence !== view.coordination.store_sequence) throw cursorConflict();
+          (fencedByHeader
+            ? (warningFence !== viewFence || value.store_sequence < view.coordination.store_sequence)
+            : value.store_sequence !== view.coordination.store_sequence)) throw cursorConflict();
       const attempts = new Map(), expected = {overdue: new Set(), unassessable_activity: new Set()};
       for (const item of items.filter(item => item.kind === 'attempt')) {
         const current = item.value;
@@ -2157,38 +2437,87 @@
       return value;
     }
 
-    async function readServiceWarnings(view, items) {
+    async function readServiceWarnings(view, items, viewFence = null) {
       if (!bodyData.recoveryWarningsUrl) return null;
       try {
-        return validateServiceWarnings(await fetchPublic(bodyData.recoveryWarningsUrl), view, items);
+        const res = await fetchPublicDetailed(bodyData.recoveryWarningsUrl);
+        return validateServiceWarnings(res.value, view, items, viewFence, res.fence);
       } catch (error) {
         if (error.code === 'conflict') throw error;
         return null;
       }
     }
 
+    function hasNonStaleLiveAttempts(view, items) {
+      const counts = view && view.coordination && view.coordination.total_counts;
+      if (counts && typeof counts.recorded_nonstale_live_attempts === 'number') {
+        return counts.recorded_nonstale_live_attempts > 0;
+      }
+      return items.some(item => item.kind === 'attempt' &&
+        ['assigned', 'active', 'submitted'].includes(item.value.state));
+    }
+
     let polling = false;
-    let serviceNeedsFullRead = true;
     let serviceEvents = [];
     let serviceSequence = 0;
     let serviceIdentity = null;
     let serviceWarningPublication = null;
+    let serviceView = null;
+    let serviceItems = [];
+    let servicePlanEtag = null;
+    let servicePlanFence = null;
+    let serviceWarningsLast = null;
+    let serviceIndexEtag = null;
+    let consecutiveFailures = 0;
+    let ticksUntilNextPoll = 0;
+    const MAX_BACKOFF_TICKS = 8;
+    const HIDDEN_POLL_TICKS = 10;
 
     async function readServicePublication() {
-      const view = await fetchPublic(bodyData.planUrl);
+      const first = await fetchPublicDetailed(bodyData.planUrl, servicePlanEtag);
+      if (first.notModified) {
+        if (serviceView === null) {
+          servicePlanEtag = null;
+          throw new Error('Unexpected 304 without cached plan');
+        }
+        if (first.fence && servicePlanFence && first.fence !== servicePlanFence) throw cursorConflict();
+        const nextEtag = first.etag || servicePlanEtag;
+        const nextFence = first.fence || servicePlanFence;
+        let warningsRefreshed = false;
+        let warnings = serviceWarningsLast;
+        if (bodyData.recoveryWarningsUrl && (
+            hasNonStaleLiveAttempts(serviceView, serviceItems) ||
+            serviceWarningsLast === null ||
+            (serviceWarningsLast.overdue && serviceWarningsLast.overdue.length > 0) ||
+            (serviceWarningsLast.unassessable_activity && serviceWarningsLast.unassessable_activity.length > 0))) {
+          warnings = await readServiceWarnings(serviceView, serviceItems, nextFence);
+          warningsRefreshed = true;
+        }
+        return {unchanged: true, etag: nextEtag, fence: nextFence, warnings, warningsRefreshed};
+      }
+      const view = first.value;
+      const viewEtag = first.etag;
+      const viewFence = first.fence;
       serviceSnapshot(view);
       if (view.plan_id !== bodyData.planId) throw new Error('Unexpected public plan identity');
       const identity = JSON.stringify([view.metadata.epoch, view.plan_id, view.metadata.generation]);
-      const warningPublication = JSON.stringify([view.metadata, view.coordination.store_sequence]);
+      const warningPublication = viewFence
+        ? JSON.stringify([view.metadata, viewFence])
+        : JSON.stringify([view.metadata, view.coordination.store_sequence]);
       if (warningPublication !== serviceWarningPublication) renderServiceWarnings(null);
-      const full = serviceNeedsFullRead || identity !== serviceIdentity || view.coordination.store_sequence < serviceSequence;
+      const full = serviceIdentity === null || identity !== serviceIdentity ||
+        view.coordination.store_sequence < serviceSequence;
       const items = [], cursors = new Set();
       let cursor = null;
       do {
         const url = bodyData.coordinationUrl + '?' + (cursor === null ? '' : 'after=' + encodeURIComponent(cursor) + '&') + 'limit=100';
-        const page = await fetchPublic(url);
+        const pageRes = await fetchPublicDetailed(url);
+        const page = pageRes.value;
+        const fencedByHeader = Boolean(viewFence && pageRes.fence);
         if (page.plan_id !== view.plan_id || page.revision !== view.metadata.revision ||
-            page.store_sequence !== view.coordination.store_sequence) throw cursorConflict();
+            (fencedByHeader ? pageRes.fence !== viewFence : page.store_sequence !== view.coordination.store_sequence)) {
+          throw cursorConflict();
+        }
         if (!Array.isArray(page.items) || page.items.length > 100 ||
             !page.items.every(item => item && ['attempt', 'reservation', 'hold', 'review', 'invalidation'].includes(item.kind) && item.value)) {
           throw new Error('Invalid coordination page');
@@ -2205,7 +2534,9 @@
       let sequence = full ? 0 : serviceSequence;
       let page;
       do {
-        page = await fetchPublic(bodyData.eventsUrl + '?after=' + sequence + '&limit=100');
+        const pageRes = await fetchPublicDetailed(bodyData.eventsUrl + '?after=' + sequence + '&limit=100');
+        if (viewFence && pageRes.fence && pageRes.fence !== viewFence) throw cursorConflict();
+        page = pageRes.value;
         if (!Array.isArray(page.events) || page.events.length > 100) throw new Error('Invalid event page');
         for (const event of page.events) {
           if (!event || !Number.isSafeInteger(event.sequence) || event.sequence <= sequence || event.plan_id !== view.plan_id) {
@@ -2217,16 +2548,32 @@
         }
       } while (page.events.length === 100);
 
-      const warnings = await readServiceWarnings(view, items);
+      const warnings = await readServiceWarnings(view, items, viewFence);
 
-      // A final public read fences the independently read pages. A write during
-      // the drain causes a restart rather than a mixed view or fabricated freshness.
-      const confirmed = await fetchPublic(bodyData.planUrl);
+      // A final public read fences the independently read pages. When an ETag is available,
+      // If-None-Match confirms an unchanged plan with 304 instead of redownloading the payload.
+      const confirmedRes = await fetchPublicDetailed(bodyData.planUrl, viewEtag);
+      let confirmed;
+      let confirmedEtag = viewEtag;
+      let confirmedFence = viewFence;
+      if (confirmedRes.notModified) {
+        if (viewFence && confirmedRes.fence && confirmedRes.fence !== viewFence) throw cursorConflict();
+        confirmed = view;
+        confirmedEtag = confirmedRes.etag || viewEtag;
+        confirmedFence = confirmedRes.fence || viewFence;
+      } else {
+        confirmed = confirmedRes.value;
+        confirmedEtag = confirmedRes.etag;
+        confirmedFence = confirmedRes.fence;
+        const fencedByHeader = Boolean(viewFence && confirmedRes.fence);
+        if (confirmed.plan_id !== view.plan_id || confirmed.metadata.epoch !== view.metadata.epoch ||
+            confirmed.metadata.generation !== view.metadata.generation || confirmed.metadata.revision !== view.metadata.revision ||
+            confirmed.metadata.ownership_version !== view.metadata.ownership_version ||
+            (fencedByHeader
+              ? confirmedRes.fence !== viewFence
+              : confirmed.coordination.store_sequence !== view.coordination.store_sequence)) throw cursorConflict();
+      }
       const plan = serviceSnapshot(confirmed);
-      if (confirmed.plan_id !== view.plan_id || confirmed.metadata.epoch !== view.metadata.epoch ||
-          confirmed.metadata.generation !== view.metadata.generation || confirmed.metadata.revision !== view.metadata.revision ||
-          confirmed.metadata.ownership_version !== view.metadata.ownership_version ||
-          confirmed.coordination.store_sequence !== view.coordination.store_sequence) throw cursorConflict();
       const outline = confirmed.draft.roadmap ?? [];
       if (!Array.isArray(outline) || !outline.every(stage => stage &&
           typeof stage.stage_id === 'string' && typeof stage.title === 'string' && typeof stage.condition === 'string' &&
@@ -2235,7 +2582,22 @@
       }
       const readyIds = confirmed.ready_step_ids;
       const readySteps = Array.isArray(readyIds) && readyIds.every(id => typeof id === 'string') ? new Set(readyIds) : null;
-      return {view: confirmed, plan, outline, readySteps, items, events, sequence, identity, warnings, warningPublication};
+      return {
+        unchanged: false, view: confirmed, plan, outline, readySteps, items, events, sequence,
+        identity, warnings, warningPublication, etag: confirmedEtag, fence: confirmedFence
+      };
+    }
+
+    function scheduleNextServicePoll(failed) {
+      const hidden = Boolean(typeof document !== 'undefined' && document.hidden);
+      if (failed) {
+        consecutiveFailures++;
+        const backoff = Math.min(MAX_BACKOFF_TICKS, 1 << Math.min(consecutiveFailures - 1, 10));
+        ticksUntilNextPoll = Math.max(backoff, hidden ? HIDDEN_POLL_TICKS : 1) - 1;
+      } else {
+        consecutiveFailures = 0;
+        ticksUntilNextPoll = (hidden ? HIDDEN_POLL_TICKS : 1) - 1;
+      }
     }
 
     async function pollService() {
@@ -2244,11 +2606,13 @@
       try {
         if (compactIndexUrl !== null) {
           try {
-            renderCompactIndex(await readCompactIndex());
+            const page = await readCompactIndex();
+            if (page !== null) renderCompactIndex(page);
             availabilityWarning = false;
             consistencyWarning = false;
             setTransportStatus('connected');
             setCompactIndexNotice(null);
+            scheduleNextServicePoll(false);
           } catch (error) {
             const conflict = error && error.code === 'plan_index_conflict';
             availabilityWarning = !conflict;
@@ -2263,6 +2627,7 @@
             setCompactIndexNotice(conflict
               ? 'The plan list changed since this page was opened. Restart from the first page to continue.'
               : 'Plan list unavailable. Retaining last confirmed page.', conflict);
+            scheduleNextServicePoll(!conflict);
           }
           return;
         }
@@ -2270,34 +2635,59 @@
           try {
             if (bodyData.planId) {
               const state = await readServicePublication();
-              renderAcceptedPlan(state.plan, JSON.stringify(state.plan), state.identity, state.readySteps);
-              renderRoadmap(state.plan, state.outline, state.readySteps, state.identity, state.events);
-              renderServiceState(state.view, state.items, state.events, state.sequence);
-              renderServiceWarnings(state.warnings);
-              serviceWarningPublication = state.warningPublication;
-              serviceEvents = state.events;
-              serviceSequence = state.sequence;
-              serviceIdentity = state.identity;
+              if (state.unchanged) {
+                servicePlanEtag = state.etag;
+                servicePlanFence = state.fence;
+                if (state.warningsRefreshed) {
+                  renderServiceWarnings(state.warnings);
+                  serviceWarningsLast = state.warnings;
+                }
+              } else {
+                renderAcceptedPlan(state.plan, JSON.stringify(state.plan), state.identity, state.readySteps);
+                renderRoadmap(state.plan, state.outline, state.readySteps, state.identity, state.events);
+                renderServiceState(state.view, state.items, state.events, state.sequence);
+                renderServiceWarnings(state.warnings);
+                serviceWarningPublication = state.warningPublication;
+                serviceView = state.view;
+                serviceItems = state.items;
+                servicePlanEtag = state.etag;
+                servicePlanFence = state.fence;
+                serviceWarningsLast = state.warnings;
+                serviceEvents = state.events;
+                serviceSequence = state.sequence;
+                serviceIdentity = state.identity;
+              }
             } else {
-              const value = await fetchPublic(bodyData.plansUrl);
-              if (!value || !Array.isArray(value.plans)) throw new Error('Invalid public plan index');
-              value.plans.forEach(serviceSnapshot);
-              renderServiceIndex(value.plans);
+              const res = await fetchPublicDetailed(bodyData.plansUrl, serviceIndexEtag);
+              if (!res.notModified) {
+                const value = res.value;
+                if (!value || !Array.isArray(value.plans)) throw new Error('Invalid public plan index');
+                value.plans.forEach(serviceSnapshot);
+                renderServiceIndex(value.plans);
+                serviceIndexEtag = res.etag;
+              } else if (res.etag) {
+                serviceIndexEtag = res.etag;
+              }
             }
-            serviceNeedsFullRead = false;
             availabilityWarning = false;
             consistencyWarning = false;
             setTransportStatus('connected');
+            scheduleNextServicePoll(false);
             break;
           } catch (error) {
             renderServiceWarnings(null);
-            serviceNeedsFullRead = true;
+            serviceWarningsLast = null;
             const conflict = error?.code === 'conflict';
+            if (conflict) {
+              servicePlanEtag = null;
+              servicePlanFence = null;
+            }
             if (conflict && attempt === 0) continue;
             // A busy store can change during both reads without losing the connection.
             consistencyWarning = conflict && Boolean(bodyData.planId);
             availabilityWarning = !consistencyWarning;
             setTransportStatus(consistencyWarning ? 'connected' : 'offline');
+            scheduleNextServicePoll(!consistencyWarning);
             break;
           }
         }
@@ -2306,10 +2696,34 @@
       }
     }
 
+    function onServiceTick() {
+      if (polling) return;
+      if (ticksUntilNextPoll > 0) {
+        ticksUntilNextPoll--;
+        return;
+      }
+      pollService();
+    }
+
     function initService() {
       setTransportStatus('connecting');
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => {
+          if (!document.hidden) {
+            ticksUntilNextPoll = 0;
+            pollService();
+          }
+        });
+      }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('online', () => {
+          consecutiveFailures = 0;
+          ticksUntilNextPoll = 0;
+          pollService();
+        });
+      }
       pollService();
-      setInterval(pollService, 1000);
+      setInterval(onServiceTick, 1000);
     }
 
     function initEvents() {

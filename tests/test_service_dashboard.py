@@ -966,6 +966,171 @@ class TestService(unittest.TestCase):
         self.assertNotIn(b"x" * 1000, html)
         self.assertEqual(root_navigation(html.decode())["plans"], [plan_id])
 
+    def test_plan_and_index_etag_conditional_304_preserves_no_store_and_busts_on_mutations(self):
+        path = "/api/plans/" + self.plan_id
+        status, headers, body = self.request(path, query=b"readiness=1")
+        self.assertEqual(status, 200)
+        hdrs = dict(headers)
+        self.assertEqual(hdrs["cache-control"], "no-store")
+        etag = hdrs["etag"]
+        fence = hdrs["x-plan-fence"]
+        self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+        self.assertTrue(fence)
+
+        # Matching strong, weak, and multi-tag If-None-Match return 304 with no-store and empty body.
+        for inm in (etag, "W/" + etag, f'"other-tag", {etag}'):
+            with self.subTest(if_none_match=inm):
+                st, h304, b304 = self.request(path, query=b"readiness=1",
+                                              extra=(("if-none-match", inm.encode()),))
+                self.assertEqual((st, b304), (304, b""))
+                hmap = dict(h304)
+                self.assertEqual(hmap["cache-control"], "no-store")
+                self.assertEqual(hmap["etag"], etag)
+                self.assertEqual(hmap["x-plan-fence"], fence)
+                self.assertIn("content-security-policy", hmap)
+
+        # Bare /api/plans/{id} has a distinct ETag from ?readiness=1.
+        st_bare, h_bare, _ = self.request(path, extra=(("if-none-match", etag.encode()),))
+        self.assertEqual(st_bare, 200)
+        bare_etag = dict(h_bare)["etag"]
+        self.assertNotEqual(bare_etag, etag)
+        self.assertEqual(self.request(path, extra=(("if-none-match", bare_etag.encode()),))[0], 304)
+
+        # Invalid query and missing plan still fail with 400/404 even when If-None-Match is supplied.
+        self.assertEqual(self.request(path, query=b"readiness=2",
+                                      extra=(("if-none-match", etag.encode()),))[0], 400)
+        self.assertEqual(self.request("/api/plans/missing",
+                                      extra=(("if-none-match", b"*"),))[0], 404)
+
+        # Direct SQL mutations (step state, attempt insert, same-revision objective edit, store hold) bust ETag.
+        def check_bust(label, mutate):
+            nonlocal etag, fence
+            mutate()
+            st, h_new, b_new = self.request(path, query=b"readiness=1",
+                                            extra=(("if-none-match", etag.encode()),))
+            self.assertEqual(st, 200, f"ETag did not bust on {label}")
+            hmap = dict(h_new)
+            self.assertNotEqual(hmap["etag"], etag, f"ETag unchanged on {label}")
+            self.assertNotEqual(hmap["x-plan-fence"], fence, f"Fence unchanged on {label}")
+            etag, fence = hmap["etag"], hmap["x-plan-fence"]
+            return json.loads(b_new)
+
+        check_bust("set_step_state", lambda: set_step_state(self.f.store, self.plan_id, "a", "in-progress"))
+        check_bust("insert_attempt", lambda: insert_attempt(self.f.store, self.plan_id, "att-direct", "a", "active"))
+
+        def same_rev_objective(db):
+            row = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (self.plan_id,)).fetchone()
+            payload = json.loads(row[0])
+            payload["draft"]["objective"] = "Updated objective without revision bump"
+            db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (json.dumps(payload), self.plan_id))
+
+        updated = check_bust("same-revision objective", lambda: self.f.store.write(same_rev_objective))
+        self.assertEqual(updated["draft"]["objective"], "Updated objective without revision bump")
+        check_bust("insert_store_hold", lambda: insert_store_hold(self.f.store, self.f.store.installation_epoch()))
+
+        # /api/plan-index (bare and tabbed) and /api/plans also emit ETag + no-store and return 304.
+        for endpoint, query in (("/api/plan-index", b""), ("/api/plan-index", b"tab=open&limit=10"), ("/api/plans", b"")):
+            st, h1, _ = self.request(endpoint, query=query)
+            self.assertEqual(st, 200)
+            hm1 = dict(h1)
+            self.assertEqual(hm1["cache-control"], "no-store")
+            idx_etag = hm1["etag"]
+            st304, h304, b304 = self.request(endpoint, query=query, extra=(("if-none-match", idx_etag.encode()),))
+            self.assertEqual((st304, b304), (304, b""))
+            self.assertEqual(dict(h304)["cache-control"], "no-store")
+            self.assertEqual(dict(h304)["etag"], idx_etag)
+
+        # Malformed plan-index cursor still returns 400 even with If-None-Match.
+        self.assertEqual(self.request("/api/plan-index", query=b"after=not-a-cursor",
+                                      extra=(("if-none-match", idx_etag.encode()),))[0], 400)
+
+        # New plan creation busts /api/plan-index ETag.
+        st_idx, h_idx, _ = self.request("/api/plan-index", query=b"tab=open&limit=1")
+        tab_etag = dict(h_idx)["etag"]
+        self.f.create(creation_id="etag-index-second")
+        st_after, h_after, _ = self.request("/api/plan-index", query=b"tab=open&limit=1",
+                                            extra=(("if-none-match", tab_etag.encode()),))
+        self.assertEqual(st_after, 200)
+        self.assertNotEqual(dict(h_after)["etag"], tab_etag)
+
+    def test_cross_plan_writes_do_not_invalidate_dashboard_etag_fence_or_coordination_cursor(self):
+        from tests.test_service_plans import foreign_orphan_release, insert_orphan_use
+
+        self.warning_app()
+        insert_attempt(self.f.store, self.plan_id, "att-a", "a", "active")
+        insert_attempt(self.f.store, self.plan_id, "att-b", "b", "active")
+        plan_b = self.f.create(creation_id="unrelated-writer-plan")
+        active_b = self.f.start(plan_b, self.f.assign(plan_b))
+
+        plan_path = "/api/plans/" + self.plan_id
+        coord_path = plan_path + "/coordination"
+        events_path = plan_path + "/events"
+        warn_path = plan_path + "/recovery-warnings"
+
+        st1, h1, b1 = self.request(plan_path, query=b"readiness=1")
+        self.assertEqual(st1, 200)
+        etag_a = dict(h1)["etag"]
+        fence_a = dict(h1)["x-plan-fence"]
+        seq_before = json.loads(b1)["coordination"]["store_sequence"]
+
+        st_c1, h_c1, b_c1 = self.request(coord_path, query=b"limit=1")
+        self.assertEqual(st_c1, 200)
+        self.assertEqual(dict(h_c1)["x-plan-fence"], fence_a)
+        cursor_a = json.loads(b_c1)["next_cursor"]
+        self.assertTrue(cursor_a)
+
+        st_ev, h_ev, _ = self.request(events_path)
+        self.assertEqual((st_ev, dict(h_ev)["x-plan-fence"]), (200, fence_a))
+        st_w, h_w, _ = self.request(warn_path)
+        self.assertEqual((st_w, dict(h_w)["x-plan-fence"]), (200, fence_a))
+
+        # Write repeatedly to unrelated Plan B and create a third Plan C.
+        hb = self.f.command("report_activity", {
+            "origin_worker": "worker-a", "relay": None, "observed_activity": "unrelated plan heartbeat",
+        }, receipt=plan_b, attempt=active_b)
+        self.f.service.execute(dataclasses.replace(hb, expected_revision=None, ownership_version=None))
+        self.f.create(creation_id="unrelated-plan-c")
+
+        # Plan A ETag still returns 304, X-Plan-Fence is unchanged, and dashboard coordination cursor stays valid!
+        st304, h304, b304 = self.request(plan_path, query=b"readiness=1",
+                                         extra=(("if-none-match", etag_a.encode()),))
+        self.assertEqual((st304, b304), (304, b""))
+        self.assertEqual(dict(h304)["x-plan-fence"], fence_a)
+
+        st_c2, h_c2, b_c2 = self.request(coord_path, query=urlencode({"after": cursor_a, "limit": 1}).encode())
+        self.assertEqual(st_c2, 200)
+        self.assertEqual(dict(h_c2)["x-plan-fence"], fence_a)
+        self.assertEqual(json.loads(b_c2)["items"][0]["value"]["attempt_id"], "att-b")
+        self.assertGreater(json.loads(b_c2)["store_sequence"], seq_before)
+
+        # Recovery warnings still report global store_sequence > seq_before while keeping Plan A's X-Plan-Fence.
+        st_w2, h_w2, b_w2 = self.request(warn_path)
+        self.assertEqual(st_w2, 200)
+        self.assertEqual(dict(h_w2)["x-plan-fence"], fence_a)
+        self.assertGreater(json.loads(b_w2)["store_sequence"], seq_before)
+
+        # A mutation to Plan A itself busts ETag, rotates X-Plan-Fence, and conflicts the dashboard cursor.
+        self.f.service.execute(self.f.command("revise_plan", {
+            "draft": self.f.service.read_plan(self.plan_id).draft,
+            "reason": "plan A revision", "authorization_change": None, "retire_steps": (),
+        }, receipt=self.p))
+        st_after, h_after, _ = self.request(plan_path, query=b"readiness=1",
+                                            extra=(("if-none-match", etag_a.encode()),))
+        self.assertEqual(st_after, 200)
+        self.assertNotEqual(dict(h_after)["etag"], etag_a)
+        self.assertNotEqual(dict(h_after)["x-plan-fence"], fence_a)
+        self.assertEqual(self.request(coord_path, query=urlencode({"after": cursor_a, "limit": 1}).encode())[0], 409)
+
+        # Global orphan use / store hold changes STILL invalidate Plan A's dashboard cursor and ETag.
+        insert_orphan_use(self.f.store)
+        st_o1, h_o1, b_o1 = self.request(coord_path, query=b"limit=1")
+        self.assertEqual(st_o1, 200)
+        orphan_cursor = json.loads(b_o1)["next_cursor"]
+        orphan_fence = dict(h_o1)["x-plan-fence"]
+        foreign_orphan_release(self.f.store)
+        self.assertEqual(self.request(coord_path, query=urlencode({"after": orphan_cursor, "limit": 1}).encode())[0], 409)
+        self.assertNotEqual(dict(self.request(plan_path, query=b"readiness=1")[1])["x-plan-fence"], orphan_fence)
+
 
 if __name__ == "__main__":
     unittest.main()

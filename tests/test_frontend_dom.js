@@ -251,7 +251,7 @@ function serviceHarness(responder, {index = false, warnings = null, date = Date,
       calls.push(url); active++; maximumActive = Math.max(maximumActive, active);
       try {
         return await (warnings !== null && url === body.dataset.recoveryWarningsUrl
-          ? warnings(url, calls.length) : responder(url, calls.length));
+          ? warnings(url, calls.length, options) : responder(url, calls.length, options));
       } finally {active--;}
     },
     localStorage: {getItem: () => assert.fail('No persisted progress'), setItem: () => assert.fail('No persisted progress')},
@@ -266,7 +266,12 @@ function serviceHarness(responder, {index = false, warnings = null, date = Date,
   return {el, elements, body, calls, errors, context, settle, maximumActive: () => maximumActive,
     tick: async () => {for (const fn of intervals) await fn(); await settle();}};
 }
-const response = (value, status = 200) => ({ok: status >= 200 && status < 300, status, json: async () => JSON.parse(JSON.stringify(value))});
+const response = (value, status = 200, headers = null) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  headers: headers ? {get: name => headers[name.toLowerCase()] ?? null} : undefined,
+  json: async () => value === null ? null : JSON.parse(JSON.stringify(value))
+});
 
 function roadmapFixture(view, readiness = true) {
   const planUrl = '/api/plans/service-plan' + (readiness ? '?readiness=1' : '');
@@ -532,7 +537,7 @@ async function testService() {
   pendingResolve(); await pendingTick;
   assert.equal(h.maximumActive(), 1);
 
-  // A disconnect retains the last complete view; recovery restarts event history from zero.
+  // A disconnect retains the last complete view and cached immutable events; recovery resumes incrementally.
   failNext = true;
   await h.tick();
   assert.equal(h.el('conn-label').textContent, 'Offline');
@@ -540,7 +545,8 @@ async function testService() {
   assert.equal(h.el('service-events').children.length, 206);
   const reconnectStart = h.calls.length;
   await h.tick();
-  assert.ok(h.calls.slice(reconnectStart).includes('/api/plans/service-plan/events?after=0&limit=100'));
+  assert.ok(h.calls.slice(reconnectStart).includes('/api/plans/service-plan/events?after=206&limit=100'));
+  assert.ok(!h.calls.slice(reconnectStart).includes('/api/plans/service-plan/events?after=0&limit=100'));
   assert.equal(h.el('reconnect-banner').hidden, true);
   assert.equal(h.el('service-events').children.length, 206);
 
@@ -570,7 +576,8 @@ async function testService() {
   writeDuringRead = false;
   const quietStart = h.calls.length;
   await h.tick();
-  assert.ok(h.calls.slice(quietStart).includes('/api/plans/service-plan/events?after=0&limit=100'));
+  assert.ok(h.calls.slice(quietStart).includes('/api/plans/service-plan/events?after=206&limit=100'));
+  assert.ok(!h.calls.slice(quietStart).includes('/api/plans/service-plan/events?after=0&limit=100'));
   assert.equal(h.el('published-state').dataset.storeSequence, '208');
   assert.equal(h.el('conn-label').textContent, 'Connected');
   assert.equal(h.el('reconnect-banner').hidden, true);
@@ -1972,6 +1979,431 @@ async function testManagedPlanIndexBoundaries() {
   assert.ok(h.calls.every(url => url === '/api/plan-index?tab=archived&limit=2&before=old'));
 }
 
+async function testEtag304IdleAndPureTimeWarnings() {
+  const planUrl = '/api/plans/service-plan?readiness=1';
+  const view = serviceView();
+  view.coordination.store_hold = false;
+  view.coordination.has_unresolved_uses = false;
+  view.coordination.has_plan_holds = false;
+  view.coordination.total_counts = {
+    attempts: 1, reservations: 0, holds: 0, reviews: 0, invalidations: 0, orphan_uses: 0,
+    recorded_nonstale_live_attempts: 1
+  };
+  let etag = '"plan-etag-v1"';
+  let fence = 'plan-fence-v1';
+  let items = [attempt('att-live', 'a', 'active')];
+  let events = [event(1), event(2)];
+  let observed = publishedAt;
+  let overdue = [];
+  const warningPayload = () => ({
+    metadata: JSON.parse(JSON.stringify(view.metadata)),
+    store_sequence: view.coordination.store_sequence,
+    observed_at: observed,
+    threshold_seconds: 6,
+    overdue,
+    unassessable_activity: []
+  });
+
+  const h = serviceHarness((url, _, options) => {
+    const inm = options.headers && options.headers['If-None-Match'];
+    if (url === planUrl) {
+      if (inm === etag) return response(null, 304, {etag, 'x-plan-fence': fence});
+      return response(view, 200, {etag, 'x-plan-fence': fence});
+    }
+    if (url.startsWith('/api/plans/service-plan/coordination')) {
+      return response({
+        plan_id: view.plan_id, revision: view.metadata.revision, store_sequence: view.coordination.store_sequence,
+        total_counts: view.coordination.total_counts, items, next_cursor: null
+      }, 200, {'x-plan-fence': fence});
+    }
+    if (url.startsWith('/api/plans/service-plan/events')) {
+      const after = Number(new URLSearchParams(url.split('?')[1]).get('after'));
+      return response({events: events.filter(ev => ev.sequence > after)}, 200, {'x-plan-fence': fence});
+    }
+    assert.fail('Unexpected endpoint ' + url);
+  }, {
+    warnings: () => response(warningPayload(), 200, {'x-plan-fence': fence}),
+    setup: ({body}) => { body.dataset.planUrl = planUrl; }
+  });
+
+  await h.settle();
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('service-events').children.length, 2);
+  assert.equal(h.el('recovery-warnings').dataset.status, 'current');
+  assert.match(h.el('recovery-warnings').textContent, /No overdue recorded inactivity/);
+
+  // Idle poll with active attempts: 304 skips /coordination, /events, and 2nd plan read,
+  // while STILL refreshing /recovery-warnings as wall-clock time crosses threshold!
+  observed = '2026-10-06T12:00:06+00:00';
+  overdue = [{attempt_id: 'att-live', version: 1, state: 'active', last_activity: publishedAt}];
+  const idleStart = h.calls.length;
+  await h.tick();
+  const idleCalls = h.calls.slice(idleStart);
+  assert.deepEqual(idleCalls, [planUrl, '/api/plans/service-plan/recovery-warnings']);
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('recovery-warnings').dataset.observedAt, observed);
+  assert.match(h.el('recovery-warnings').textContent, /1 overdue/);
+
+  // Transition plan to 0 non-stale live attempts (new ETag -> 200), then idle poll sends ONLY 1 single 304!
+  etag = '"plan-etag-v2"';
+  fence = 'plan-fence-v2';
+  items = [attempt('att-live', 'a', 'accepted')];
+  view.coordination.total_counts.recorded_nonstale_live_attempts = 0;
+  view.coordination.has_live_attempts = false;
+  view.coordination.store_sequence = 206;
+  events.push(event(206));
+  overdue = [];
+  await h.tick();
+  assert.equal(h.el('service-events').children.length, 3);
+  assert.match(h.el('recovery-warnings').textContent, /No overdue recorded inactivity/);
+
+  const quietStart = h.calls.length;
+  await h.tick();
+  assert.deepEqual(h.calls.slice(quietStart), [planUrl], 'Quiet plan with 0 live attempts needs only a single 304');
+  assert.deepEqual(h.errors, []);
+
+  // Compact /api/plan-index 304 Not Modified skips re-render and keeps DOM identity untouched.
+  const plansUrl = '/api/plan-index?tab=open&limit=2';
+  const indexPage = {
+    plans: [{
+      plan_id: 'idx-1', objective: 'Indexed plan', status: 'planning', revision: 1,
+      published_at: publishedAt, dashboard_url: 'http://127.0.0.1:8790/plans/idx-1',
+      generation: 'g-1', ownership_version: 1, paused: false
+    }],
+    tab: 'open', counts: {open: 1, completed: 0, archived: 0},
+    next_cursor: null, previous_cursor: null, epoch: 'epoch-1',
+    collection_fence: {count: 1, max_rowid: 1}, store_sequence: 10
+  };
+  let idxEtag = '"idx-etag-1"';
+  let idx304Count = 0;
+  const hi = serviceHarness((url, _, options) => {
+    assert.equal(url, plansUrl);
+    if (options.headers && options.headers['If-None-Match'] === idxEtag) {
+      idx304Count++;
+      return response(null, 304, {etag: idxEtag});
+    }
+    return response(indexPage, 200, {etag: idxEtag});
+  }, {
+    plansUrl,
+    setup: ({el, body}) => {
+      body.dataset.planTab = 'open';
+      const header = new Element('header');
+      header.appendChild(el('reconnect-banner'));
+      body.appendChild(header);
+      body.appendChild(el('plan-list'));
+    }
+  });
+  await hi.settle();
+  const cardBefore = snapshotTree(hi.el('plan-list').children[0]);
+  await hi.tick();
+  assert.equal(idx304Count, 1);
+  assert.equal(hi.el('conn-label').textContent, 'Connected');
+  assertSameTree(hi.el('plan-list').children[0], cardBefore, '304 compact index card retained');
+  assert.deepEqual(hi.errors, []);
+  console.log('ETag 304 idle polling and pure-time recovery warnings regressions passed');
+}
+
+async function testCrossPlanFenceNoLivelock() {
+  const planUrl = '/api/plans/service-plan?readiness=1';
+  const view = serviceView();
+  let etag = '"plan-a-v1"';
+  let fence = 'fence-plan-a-v1';
+  let globalSeq = 205;
+  let bumpPlanAFenceOnPage2 = false;
+  const h = serviceHarness((url, _, options) => {
+    // Simulate continuous unrelated Plan B writes advancing global store_sequence on every single HTTP request!
+    globalSeq++;
+    const inm = options.headers && options.headers['If-None-Match'];
+    if (url === planUrl) {
+      if (inm === etag) return response(null, 304, {etag, 'x-plan-fence': fence});
+      const snap = JSON.parse(JSON.stringify(view));
+      snap.coordination.store_sequence = globalSeq;
+      return response(snap, 200, {etag, 'x-plan-fence': fence});
+    }
+    if (url.startsWith('/api/plans/service-plan/coordination')) {
+      const after = new URLSearchParams(url.split('?')[1]).get('after');
+      if (after === 'p2' && bumpPlanAFenceOnPage2) {
+        bumpPlanAFenceOnPage2 = false;
+        etag = '"plan-a-v2"';
+        fence = 'fence-plan-a-v2';
+        return response({error: {code: 'conflict', message: 'Plan A changed'}}, 409);
+      }
+      return response({
+        plan_id: view.plan_id, revision: view.metadata.revision, store_sequence: globalSeq,
+        total_counts: view.coordination.total_counts,
+        items: after ? secondItems : firstItems,
+        next_cursor: after ? null : 'p2'
+      }, 200, {'x-plan-fence': fence});
+    }
+    if (url.startsWith('/api/plans/service-plan/events')) {
+      const after = Number(new URLSearchParams(url.split('?')[1]).get('after'));
+      const evs = after === 0 ? [event(1), event(2)] : [];
+      return response({events: evs}, 200, {'x-plan-fence': fence});
+    }
+    assert.fail('Unexpected endpoint ' + url);
+  }, {
+    warnings: () => {
+      globalSeq++;
+      return response({
+        metadata: JSON.parse(JSON.stringify(view.metadata)),
+        store_sequence: globalSeq,
+        observed_at: publishedAt,
+        threshold_seconds: 6,
+        overdue: [],
+        unassessable_activity: []
+      }, 200, {'x-plan-fence': fence});
+    },
+    setup: ({body}) => { body.dataset.planUrl = planUrl; }
+  });
+
+  await h.settle();
+  // Even though global store_sequence advanced on EVERY request during initial drain, X-Plan-Fence stayed
+  // constant so Plan A loaded cleanly on the first try with zero conflicts and zero livelock!
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('reconnect-banner').hidden, true);
+  assert.equal(h.el('coordination-list').children.length, 7);
+  assert.equal(h.el('service-events').children.length, 2);
+  assert.equal(h.el('recovery-warnings').dataset.status, 'current');
+  assert.equal(h.calls.filter(u => u === planUrl).length, 2, 'Initial load + single 304 fence, no retries');
+
+  // Subsequent idle ticks with rising globalSeq get 304 + warnings cleanly with zero restarts.
+  const tickStart = h.calls.length;
+  await h.tick();
+  assert.deepEqual(h.calls.slice(tickStart), [planUrl, '/api/plans/service-plan/recovery-warnings']);
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('reconnect-banner').hidden, true);
+
+  // When Plan A ITSELF changes mid-drain (409 / fence change), client retries and recovers cleanly.
+  etag = '"plan-a-v1b"';
+  fence = 'fence-plan-a-v1b';
+  bumpPlanAFenceOnPage2 = true;
+  await h.tick();
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('reconnect-banner').hidden, true);
+  assert.deepEqual(h.errors, []);
+  console.log('Cross-plan X-Plan-Fence non-livelock regressions passed');
+}
+
+async function testDroppedConnectionBackoffAndVisibility() {
+  const planUrl = '/api/plans/service-plan?readiness=1';
+  const view = serviceView();
+  view.coordination.total_counts.recorded_nonstale_live_attempts = 0;
+  view.coordination.has_live_attempts = false;
+  let etag = '"drop-etag-1"';
+  let fence = 'drop-fence-1';
+  let offline = false;
+  let eventCount = 205;
+  const docListeners = new Map();
+  const winListeners = new Map();
+
+  const h = serviceHarness((url, _, options) => {
+    if (offline) throw new Error('network down');
+    const inm = options.headers && options.headers['If-None-Match'];
+    if (url === planUrl) {
+      if (inm === etag) return response(null, 304, {etag, 'x-plan-fence': fence});
+      return response(view, 200, {etag, 'x-plan-fence': fence});
+    }
+    if (url.startsWith('/api/plans/service-plan/coordination')) {
+      return response({
+        plan_id: view.plan_id, revision: view.metadata.revision, store_sequence: view.coordination.store_sequence,
+        total_counts: view.coordination.total_counts, items: [], next_cursor: null
+      }, 200, {'x-plan-fence': fence});
+    }
+    if (url.startsWith('/api/plans/service-plan/events')) {
+      const after = Number(new URLSearchParams(url.split('?')[1]).get('after'));
+      return response({
+        events: Array.from({length: Math.min(100, Math.max(0, eventCount - after))}, (_, i) => event(after + i + 1))
+      }, 200, {'x-plan-fence': fence});
+    }
+    assert.fail('Unexpected endpoint ' + url);
+  }, {
+    setup: ({body, context}) => {
+      body.dataset.planUrl = planUrl;
+      context.document.hidden = false;
+      context.document.addEventListener = (name, fn) => docListeners.set(name, fn);
+      context.window = {addEventListener: (name, fn) => winListeners.set(name, fn)};
+    }
+  });
+
+  await h.settle();
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('service-events').children.length, 205);
+  const firstEventNode = h.el('service-events').firstChild;
+
+  // Exponential backoff during outage: fail #1 -> wait 1s, fail #2 -> wait 2s (skip 1 tick), fail #3 -> wait 4s (skip 3 ticks).
+  offline = true;
+  let before = h.calls.length;
+  await h.tick(); // fail #1 (backoff=1 -> next tick runs)
+  assert.equal(h.calls.length - before, 1);
+  assert.equal(h.el('conn-label').textContent, 'Offline');
+  assert.equal(h.el('service-events').children.length, 205);
+
+  before = h.calls.length;
+  await h.tick(); // fail #2 (backoff=2 -> skips next tick)
+  assert.equal(h.calls.length - before, 1);
+
+  before = h.calls.length;
+  await h.tick(); // skipped by 2s backoff
+  assert.equal(h.calls.length - before, 0, 'Tick after 2nd failure must be skipped by backoff');
+
+  before = h.calls.length;
+  await h.tick(); // fail #3 (backoff=4 -> skips next 3 ticks)
+  assert.equal(h.calls.length - before, 1);
+
+  before = h.calls.length;
+  await h.tick(); // skipped (1/3)
+  await h.tick(); // skipped (2/3)
+  assert.equal(h.calls.length - before, 0, 'Ticks during 4s backoff must be skipped');
+
+  // Restoring connectivity + firing window "online" recovers immediately via 304 without after=0 redownload!
+  offline = false;
+  const recStart = h.calls.length;
+  winListeners.get('online')();
+  await h.settle();
+  assert.deepEqual(h.calls.slice(recStart), [planUrl], 'Online recovery with 0 DB changes uses 304');
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('reconnect-banner').hidden, true);
+  assert.strictEqual(h.el('service-events').firstChild, firstEventNode);
+
+  // Outage where +1 event was committed while offline: recovers incrementally from after=205, never after=0!
+  offline = true;
+  await h.tick(); // fail #1
+  offline = false;
+  etag = '"drop-etag-2"';
+  fence = 'drop-fence-2';
+  eventCount = 206;
+  view.coordination.store_sequence = 206;
+  const incStart = h.calls.length;
+  await h.tick();
+  const incCalls = h.calls.slice(incStart);
+  assert.ok(incCalls.includes('/api/plans/service-plan/events?after=205&limit=100'));
+  assert.ok(!incCalls.includes('/api/plans/service-plan/events?after=0&limit=100'));
+  assert.equal(h.el('service-events').children.length, 206);
+  assert.strictEqual(h.el('service-events').firstChild, firstEventNode);
+
+  // document.hidden slows polling to every 10s; visibilitychange -> visible polls immediately.
+  h.context.document.hidden = true;
+  await h.tick(); // runs once while hidden, schedules 9 skipped ticks
+  const hiddenStart = h.calls.length;
+  for (let i = 0; i < 9; i++) await h.tick();
+  assert.equal(h.calls.length - hiddenStart, 0, 'Hidden tab skips 9 consecutive 1s ticks');
+  await h.tick(); // 10th tick polls
+  assert.equal(h.calls.length - hiddenStart, 1, 'Hidden tab polls on 10th tick');
+
+  const visStart = h.calls.length;
+  h.context.document.hidden = false;
+  docListeners.get('visibilitychange')();
+  await h.settle();
+  assert.equal(h.calls.length - visStart, 1, 'Becoming visible triggers immediate poll');
+  assert.deepEqual(h.errors, []);
+  console.log('Dropped connection retention, exponential backoff, online and visibility throttling regressions passed');
+}
+
+async function testIncrementalRenderAndKeyedIndex() {
+  let stringifyCalls = 0;
+  let queryCalls = 0;
+  const origStringify = JSON.stringify;
+  const state = {
+    view: serviceView(),
+    items: JSON.parse(origStringify([...firstItems, ...secondItems])),
+    eventCount: 25
+  };
+  state.view.coordination.next_cursor = null;
+  const h = serviceHarness(url => {
+    if (url === '/api/plans/service-plan') return response(state.view);
+    if (url.startsWith('/api/plans/service-plan/coordination')) {
+      return response({
+        plan_id: state.view.plan_id, revision: state.view.metadata.revision,
+        store_sequence: state.view.coordination.store_sequence, total_counts: state.view.coordination.total_counts,
+        items: state.items, next_cursor: null
+      });
+    }
+    if (url.startsWith('/api/plans/service-plan/events')) {
+      const after = Number(new URLSearchParams(url.split('?')[1]).get('after'));
+      return response({
+        events: Array.from({length: Math.min(100, Math.max(0, state.eventCount - after))}, (_, i) => event(after + i + 1))
+      });
+    }
+    assert.fail('Unexpected endpoint ' + url);
+  }, {
+    setup: ({context}) => {
+      context.JSON = {
+        parse: JSON.parse,
+        stringify: (...args) => {
+          stringifyCalls++;
+          return origStringify(...args);
+        }
+      };
+    }
+  });
+  await h.settle();
+
+  const coordList = h.el('coordination-list');
+  const eventList = h.el('service-events');
+  const openAttempt = coordinationDetails(h, 'attempt', v => v.attempt_id === 'att-a');
+  const openEvent = eventDetails(h, 1);
+  openAttempt.open = true;
+  openEvent.open = true;
+
+  // Instrument querySelector/querySelectorAll on the rendered containers.
+  const origQsaCoord = coordList.querySelectorAll.bind(coordList);
+  const origQsaEvents = eventList.querySelectorAll.bind(eventList);
+  coordList.querySelectorAll = sel => { queryCalls++; return origQsaCoord(sel); };
+  eventList.querySelectorAll = sel => { queryCalls++; return origQsaEvents(sel); };
+
+  // Idle 200 poll: 0 container querySelectorAll calls, preserved open state, O(1) stringify (no per-item/event churn).
+  queryCalls = 0;
+  stringifyCalls = 0;
+  await h.tick();
+  assert.equal(queryCalls, 0, 'Idle renderServiceState must not scan details with querySelectorAll');
+  assert.ok(stringifyCalls <= 10, `Expected O(1) metadata/plan stringify calls on idle (not 25+7 per-record calls), got ${stringifyCalls}`);
+  assert.equal(openAttempt.open, true);
+  assert.equal(openEvent.open, true);
+
+  // +1 event: formats ONLY the 1 new event, preserves existing 25 event nodes and open states.
+  const prevCalls = stringifyCalls;
+  state.eventCount = 26;
+  state.view.coordination.store_sequence = 206;
+  queryCalls = 0;
+  stringifyCalls = 0;
+  await h.tick();
+  assert.equal(queryCalls, 0);
+  assert.equal(stringifyCalls, prevCalls + 1, 'Adding 1 event should add exactly 1 JSON.stringify call');
+  assert.equal(eventList.children.length, 26);
+  assert.equal(openAttempt.open, true);
+  assert.equal(openEvent.open, true);
+
+  // Epoch change resets caches and closes all expansions.
+  state.view.metadata.epoch = 'epoch-reset';
+  await h.tick();
+  assert.ok(origQsaCoord('details').every(d => !d.open), 'Epoch reset closes coordination details');
+  assert.ok(origQsaEvents('details').every(d => !d.open), 'Epoch reset closes event details');
+
+  // Legacy renderServiceIndex reuses keyed card nodes across polls and preserves .is-expanded.
+  const p1 = serviceView(), p2 = serviceView();
+  p2.plan_id = p2.metadata.plan_id = p2.legacy_snapshot.taskId = 'second-plan';
+  let plansData = [p1, p2];
+  const hi = serviceHarness(() => response({plans: plansData}), {index: true});
+  await hi.settle();
+  const [card1, card2] = hi.el('plan-list').children;
+  card1.classList.add('is-expanded');
+  await hi.tick();
+  assert.strictEqual(hi.el('plan-list').children[0], card1, 'Keyed service index preserves card 1 identity');
+  assert.strictEqual(hi.el('plan-list').children[1], card2, 'Keyed service index preserves card 2 identity');
+  assert.equal(card1.classList.contains('is-expanded'), true);
+  p2.draft.workflow = {stage: 'verify'};
+  p2.metadata.revision = p2.legacy_snapshot.revision = 2;
+  plansData = [p2];
+  await hi.tick();
+  assert.equal(hi.el('plan-list').children.length, 1);
+  assert.strictEqual(hi.el('plan-list').children[0], card2);
+  assert.match(card2.textContent, /Rev #2/);
+  assert.match(card2.textContent, /Workflow: stage: verify/);
+  assert.deepEqual(h.errors, []);
+  assert.deepEqual(hi.errors, []);
+  console.log('Incremental renderServiceState and keyed renderServiceIndex regressions passed');
+}
+
 (async () => {
   if (process.argv[2] === '--case' && process.argv[3] === 'roadmap') {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
@@ -2034,4 +2466,8 @@ async function testManagedPlanIndexBoundaries() {
   await testCompactIndexLimit('/api/plan-index?limit=100', 100);
   await testManagedPlanIndex();
   await testManagedPlanIndexBoundaries();
+  await testEtag304IdleAndPureTimeWarnings();
+  await testCrossPlanFenceNoLivelock();
+  await testDroppedConnectionBackoffAndVisibility();
+  await testIncrementalRenderAndKeyedIndex();
 })().catch(error => {console.error(error); process.exitCode = 1;});
