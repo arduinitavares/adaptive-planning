@@ -1972,6 +1972,474 @@ async function testManagedPlanIndexBoundaries() {
   assert.ok(h.calls.every(url => url === '/api/plan-index?tab=archived&limit=2&before=old'));
 }
 
+function testEvaluatePlanUpdateFastPath() {
+  let parseCount = 0;
+  const OrigJSON = JSON;
+  const sandbox = {
+    module: {exports: {}},
+    JSON: {
+      parse(...args) { parseCount++; return OrigJSON.parse(...args); },
+      stringify: OrigJSON.stringify.bind(OrigJSON)
+    }
+  };
+  sandbox.exports = sandbox.module.exports;
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../assets/dashboard/app.js'), 'utf8'), sandbox);
+  const {evaluatePlanUpdate} = sandbox.module.exports;
+
+  const v2Plan = {
+    schemaVersion: 2, generation: 'gen-fast', revision: 1, taskId: 'task-fast',
+    objective: 'Fast path check', status: 'running', executionMode: 'complete-task',
+    nextStepId: 's1', changeSummary: 'Initial', updatedAt: '2026-10-03T10:00:00Z',
+    scope: {mode: 'complete-task', sinceRevision: 1, baseline: [], claimed: null},
+    steps: [{id: 's1', title: 'S1', status: 'in-progress', dependsOn: [], check: 'C', evidence: []}],
+    history: [{revision: 1, timestamp: '2026-10-03T10:00:00Z', summary: 'Initial'}]
+  };
+  const rawV2 = OrigJSON.stringify(v2Plan);
+  const rInit = evaluatePlanUpdate(rawV2, null);
+  assert.equal(rInit.accept, true);
+  assert.equal(rInit.reason, 'initial');
+  assert.equal(parseCount, 1);
+
+  const state = {currentPlan: rInit.plan, lastRawText: rawV2, consistencyWarning: false, availabilityWarning: true};
+  for (let i = 0; i < 5; i++) {
+    const rReplay = evaluatePlanUpdate(rawV2, state);
+    assert.equal(rReplay.accept, false);
+    assert.equal(rReplay.plan, rInit.plan);
+    assert.equal(rReplay.rawText, rawV2);
+    assert.equal(rReplay.clearAvailability, true);
+    assert.equal(rReplay.keepConsistency, true);
+    assert.equal(rReplay.reason, 'identical');
+    assert.deepEqual(Object.keys(rReplay).sort(),
+      ['accept', 'clearAvailability', 'keepConsistency', 'plan', 'rawText', 'reason']);
+  }
+  assert.equal(parseCount, 1, 'Identical SSE replays must short-circuit without calling JSON.parse');
+
+  // Conflicting bytes must not evict the accepted payload from the fast-path cache.
+  const conflicting = OrigJSON.stringify({...v2Plan, objective: 'Conflicting bytes'});
+  const rConflict = evaluatePlanUpdate(conflicting, state);
+  assert.equal(rConflict.accept, false);
+  assert.equal(rConflict.consistencyWarning, true);
+  assert.equal(rConflict.reason, 'equal_key_changed_bytes');
+  const parsesAfterConflict = parseCount;
+  const rReplayAfterConflict = evaluatePlanUpdate(rawV2, state);
+  assert.equal(rReplayAfterConflict.reason, 'identical');
+  assert.equal(parseCount, parsesAfterConflict, 'Cached accepted payload survives conflicting events');
+
+  // Synthetic state mismatch (currentPlan.revision !== cached raw revision) must NOT falsely hit identical.
+  const rSyntheticRollback = evaluatePlanUpdate(rawV2, {currentPlan: {...v2Plan, revision: 2}, lastRawText: rawV2});
+  assert.equal(rSyntheticRollback.accept, false);
+  assert.equal(rSyntheticRollback.consistencyWarning, true);
+  assert.equal(rSyntheticRollback.reason, 'rollback');
+
+  // Identical v1 replay also takes the O(1) fast path without JSON.parse.
+  const v1Plan = {
+    schemaVersion: 1, revision: 1, taskId: 'task-v1', objective: 'V1 fast path',
+    status: 'planning', executionMode: 'first-step', nextStepId: 'a',
+    changeSummary: 'Init', updatedAt: '2026-10-03T10:00:00Z',
+    steps: [{id: 'a', title: 'A', status: 'pending', dependsOn: [], check: 'C', evidence: []}],
+    history: [{revision: 1, timestamp: '2026-10-03T10:00:00Z', summary: 'Init'}]
+  };
+  const rawV1 = OrigJSON.stringify(v1Plan);
+  const rV1Init = evaluatePlanUpdate(rawV1, null);
+  assert.equal(rV1Init.accept, true);
+  const parsesBeforeV1Replay = parseCount;
+  const rV1Replay = evaluatePlanUpdate(rawV1, {currentPlan: rV1Init.plan, lastRawText: rawV1});
+  assert.equal(rV1Replay.reason, 'identical');
+  assert.equal(rV1Replay.plan, rV1Init.plan);
+  assert.equal(parseCount, parsesBeforeV1Replay, 'Identical v1 replays must not re-parse');
+
+  console.log('evaluatePlanUpdate O(1) identical replay fast-path regressions passed');
+}
+
+function createPerfLegacyHarness({enableResizeObserver = false, enableRaf = false} = {}) {
+  const elements = new Map();
+  const el = id => { if (!elements.has(id)) elements.set(id, new Element(id === 'graph-svg' ? 'svg' : 'div')); return elements.get(id); };
+  const counts = {htmlCreates: 0, svgCreates: 0, svgPathCreates: 0};
+  let source = null;
+  class MockEventSource {
+    constructor(url) { assert.equal(url, '/events'); this.readyState = 1; this.listeners = {}; source = this; }
+    addEventListener(name, fn) { this.listeners[name] = fn; }
+    send(name, data) { this.listeners[name]({data}); }
+  }
+  const observers = [];
+  class MockResizeObserver {
+    constructor(cb) { this.cb = cb; this.targets = []; observers.push(this); }
+    observe(target) { this.targets.push(target); }
+    trigger(width) {
+      for (const target of this.targets) {
+        if (width !== undefined) target.clientWidth = width;
+        this.cb([{target, contentRect: {width: target.clientWidth, height: 600}}]);
+      }
+    }
+  }
+  let rafQueue = [];
+  let rafSeq = 0;
+  const requestAnimationFrame = fn => { const id = ++rafSeq; rafQueue.push({id, fn}); return id; };
+  const cancelAnimationFrame = id => { rafQueue = rafQueue.filter(item => item.id !== id); };
+  const flushRaf = () => {
+    const batch = rafQueue;
+    rafQueue = [];
+    for (const item of batch) item.fn(0);
+    return batch.length;
+  };
+  let now = Date.parse('2026-10-03T10:00:00Z');
+  class Clock extends Date { constructor(...args) { super(...(args.length ? args : [now])); } static now() { return now; } }
+  const intervals = [], timeouts = [], errors = [];
+  const context = {
+    document: {
+      body: {dataset: {mode: 'legacy'}}, readyState: 'complete', getElementById: el,
+      createElement: tag => { counts.htmlCreates++; return new Element(tag); },
+      createElementNS: (_, tag) => {
+        counts.svgCreates++;
+        if (tag === 'path') counts.svgPathCreates++;
+        return new Element(tag);
+      }
+    },
+    EventSource: MockEventSource,
+    Date: Clock,
+    console: {error: (...args) => errors.push(args)},
+    setInterval: (fn, delay) => { assert.equal(delay, 1000); intervals.push(fn); return intervals.length; },
+    setTimeout: fn => { timeouts.push(fn); return timeouts.length; },
+    clearTimeout: () => {}
+  };
+  if (enableResizeObserver) context.ResizeObserver = MockResizeObserver;
+  if (enableRaf) {
+    context.requestAnimationFrame = requestAnimationFrame;
+    context.cancelAnimationFrame = cancelAnimationFrame;
+  }
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../assets/dashboard/app.js'), 'utf8'), context);
+  source.onopen();
+  const send = plan => source.send('plan', typeof plan === 'string' ? plan : JSON.stringify(plan));
+  const resetCounts = () => { counts.htmlCreates = counts.svgCreates = counts.svgPathCreates = 0; };
+  return {el, counts, resetCounts, send, source, observers, flushRaf, intervals, timeouts, errors, setNow: v => { now = v; }};
+}
+
+function testIncrementalDagSvgAndNodes() {
+  const h = createPerfLegacyHarness();
+  const mkStep = (id, status, dependsOn = []) => ({
+    id, title: 'Step ' + id, status, dependsOn, check: 'Check ' + id, evidence: []
+  });
+  const basePlan = {
+    schemaVersion: 2, generation: 'g-dag', revision: 1, taskId: 'dag-task',
+    objective: 'DAG reuse test', status: 'running', executionMode: 'complete-task',
+    nextStepId: 'A', changeSummary: 'Initial', updatedAt: '2026-10-03T10:00:00Z',
+    scope: {mode: 'complete-task', sinceRevision: 1, baseline: [], claimed: null},
+    steps: [
+      mkStep('A', 'in-progress', []),
+      mkStep('B', 'pending', ['A']),
+      mkStep('C', 'pending', ['B']),
+      mkStep('D', 'pending', ['A'])
+    ],
+    history: [{revision: 1, timestamp: '2026-10-03T10:00:00Z', summary: 'Initial'}]
+  };
+  h.send(basePlan);
+  const initialEdges = h.el('graph-svg').querySelectorAll('.edge-path');
+  assert.equal(initialEdges.length, 3);
+  const initialNodes = new Map(h.el('graph-nodes').children.map(n => [n.querySelector('.node-id').textContent, n]));
+  assert.equal(initialNodes.size, 4);
+
+  // Status-only update: A -> complete, B -> in-progress (0 edge SVG creates!)
+  h.resetCounts();
+  const rev2 = {
+    ...basePlan, revision: 2, nextStepId: 'B', changeSummary: 'Advance to B',
+    updatedAt: '2026-10-03T10:00:10Z',
+    steps: [
+      mkStep('A', 'complete', []),
+      mkStep('B', 'in-progress', ['A']),
+      mkStep('C', 'pending', ['B']),
+      mkStep('D', 'pending', ['A'])
+    ],
+    history: [...basePlan.history, {revision: 2, timestamp: '2026-10-03T10:00:10Z', summary: 'Advance to B'}]
+  };
+  h.send(rev2);
+  const afterStatusEdges = h.el('graph-svg').querySelectorAll('.edge-path');
+  assert.equal(afterStatusEdges.length, 3);
+  for (let i = 0; i < 3; i++) {
+    assert.equal(afterStatusEdges[i], initialEdges[i], 'Status-only update must reuse SVG edge ' + i);
+  }
+  assert.equal(h.el('graph-svg').querySelectorAll('.edge-path--active').length, 1);
+  assert.equal(h.el('graph-svg').querySelectorAll('.edge-path--complete').length, 1);
+  assert.equal(afterStatusEdges[0].getAttribute('marker-end'), 'url(#arrow-active)'); // A -> B
+  assert.equal(afterStatusEdges[1].getAttribute('marker-end'), 'url(#arrow-default)'); // B -> C
+  assert.equal(afterStatusEdges[2].getAttribute('marker-end'), 'url(#arrow-complete)'); // A -> D
+
+  assert.ok(initialNodes.get('A').classList.contains('step-node--changed'));
+  assert.ok(initialNodes.get('B').classList.contains('step-node--changed'));
+  assert.ok(!initialNodes.get('C').classList.contains('step-node--changed'));
+  assert.ok(!initialNodes.get('D').classList.contains('step-node--changed'));
+  assert.ok(initialNodes.get('B').classList.contains('step-node--next'));
+  assert.equal(initialNodes.get('B').querySelector('.node-next-badge').hidden, false);
+  assert.equal(initialNodes.get('A').querySelector('.node-next-badge').hidden, true);
+
+  // Topology change: remove B->C, retire D, add E depending on C
+  const edgeAB = initialEdges[0];
+  const edgeBC = initialEdges[1];
+  const edgeAD = initialEdges[2];
+  const rev3 = {
+    ...rev2, revision: 3, changeSummary: 'Replan topology', updatedAt: '2026-10-03T10:00:20Z',
+    steps: [
+      mkStep('A', 'complete', []),
+      mkStep('B', 'in-progress', ['A']),
+      mkStep('C', 'pending', []),
+      {...mkStep('D', 'retired', ['A']), retiredReason: 'Replaced by E'},
+      mkStep('E', 'pending', ['C'])
+    ],
+    history: [...rev2.history, {revision: 3, timestamp: '2026-10-03T10:00:20Z', summary: 'Replan topology'}]
+  };
+  h.send(rev3);
+  const afterTopoEdges = h.el('graph-svg').querySelectorAll('.edge-path');
+  assert.equal(afterTopoEdges.length, 2);
+  assert.ok(afterTopoEdges.includes(edgeAB), 'Surviving edge A->B is reused across topology change');
+  assert.equal(edgeBC.parent, null, 'Removed edge B->C must be detached');
+  assert.equal(edgeAD.parent, null, 'Edge to retired step D must be detached');
+  assert.equal(h.el('graph-nodes').children.length, 4);
+  assert.equal(h.el('retired-count').textContent, '1');
+  assert.deepEqual(h.errors, []);
+  console.log('Keyed SVG edge pool, status-only reuse, and topology update regressions passed');
+}
+
+function testIncrementalHistoryAndDetails() {
+  const h = createPerfLegacyHarness();
+  const baseMs = Date.parse('2026-10-03T10:00:00Z');
+  const mkHist = (start, end) => Array.from({length: end - start + 1}, (_, i) => ({
+    revision: start + i,
+    timestamp: new Date(baseMs + (start + i) * 1000).toISOString(),
+    summary: `Rev entry ${start + i}`
+  }));
+  const plan = {
+    schemaVersion: 2, generation: 'g-hd', revision: 100, taskId: 'hd-task',
+    objective: 'History and details incremental check', status: 'running', executionMode: 'complete-task',
+    nextStepId: 'C', changeSummary: 'Rev 100', updatedAt: new Date(baseMs + 100000).toISOString(),
+    scope: {mode: 'complete-task', sinceRevision: 1, baseline: [], claimed: null},
+    steps: [
+      {id: 'A', title: 'Step A', status: 'pending', dependsOn: [], check: 'Check A', evidence: []},
+      {id: 'B', title: 'Step B', status: 'pending', dependsOn: [], check: 'Check B', evidence: []},
+      {id: 'C', title: 'Step C', status: 'in-progress', dependsOn: ['A', 'B'], check: 'Check C', evidence: ['ev-0', 'ev-1']},
+      {id: 'D', title: 'Step D', status: 'complete', dependsOn: [], check: 'Check D', evidence: []}
+    ],
+    history: mkHist(1, 100)
+  };
+  h.send(plan);
+
+  const histNodesBefore = [...h.el('history-list').children];
+  assert.equal(histNodesBefore.length, 100);
+  assert.equal(histNodesBefore[0].querySelector('.history-rev').textContent, 'Rev #100');
+  assert.equal(histNodesBefore[99].querySelector('.history-rev').textContent, 'Rev #1');
+  const depBtnsBefore = h.el('details-container').querySelectorAll('.dep-tag');
+  assert.equal(depBtnsBefore.length, 2);
+  const evItemsBefore = h.el('details-container').querySelectorAll('.evidence-item');
+  assert.equal(evItemsBefore.length, 2);
+
+  // Slide history > 100 AND update/append evidence on selected step C (prerequisites unchanged)
+  h.resetCounts();
+  const rev101 = {
+    ...plan, revision: 101, updatedAt: new Date(baseMs + 101000).toISOString(),
+    steps: [
+      plan.steps[0], plan.steps[1],
+      {...plan.steps[2], evidence: ['ev-0', 'ev-1-edited', 'ev-2']},
+      plan.steps[3]
+    ],
+    history: mkHist(2, 101)
+  };
+  h.send(rev101);
+  assert.equal(h.counts.svgCreates, 0, 'Evidence-only update must not recreate prerequisite SVG badges');
+  const histAfter101 = h.el('history-list').children;
+  assert.equal(histAfter101.length, 100);
+  assert.match(histAfter101[0].textContent, /Rev #101/);
+  assert.equal(histNodesBefore[99].parent, null, 'Evicted oldest history item must be detached');
+  for (let i = 0; i < 99; i++) {
+    assert.equal(histAfter101[i + 1], histNodesBefore[i], 'Sliding history must reuse existing DOM item ' + i);
+  }
+  const depBtnsAfterEv = h.el('details-container').querySelectorAll('.dep-tag');
+  assert.equal(depBtnsAfterEv[0], depBtnsBefore[0], 'Prerequisite button A must not be recreated on evidence update');
+  assert.equal(depBtnsAfterEv[1], depBtnsBefore[1], 'Prerequisite button B must not be recreated on evidence update');
+  const evItemsAfter = h.el('details-container').querySelectorAll('.evidence-item');
+  assert.equal(evItemsAfter.length, 3);
+  assert.equal(evItemsAfter[0], evItemsBefore[0], 'Unchanged evidence item 0 reused');
+  assert.equal(evItemsAfter[1], evItemsBefore[1], 'Edited evidence item 1 patched in place');
+  assert.match(evItemsAfter[1].textContent, /ev-1-edited/);
+  assert.match(evItemsAfter[2].textContent, /ev-2/);
+
+  // Relative timestamp interval updates incrementally prepended history items
+  h.setNow(baseMs + 120000);
+  h.intervals[0]();
+  assert.equal(histAfter101[0].querySelector('.history-time').textContent, '19s ago');
+
+  // Prerequisite status change refreshes badge in place without recreating dep-tag buttons
+  const rev102 = {
+    ...rev101, revision: 102, updatedAt: new Date(baseMs + 102000).toISOString(),
+    steps: [
+      {...rev101.steps[0], status: 'complete'},
+      rev101.steps[1],
+      rev101.steps[2],
+      rev101.steps[3]
+    ],
+    history: mkHist(3, 102)
+  };
+  h.send(rev102);
+  const depBtnsAfterStatus = h.el('details-container').querySelectorAll('.dep-tag');
+  assert.equal(depBtnsAfterStatus[0], depBtnsBefore[0], 'Prerequisite button A reused on status flip');
+  assert.equal(depBtnsAfterStatus[1], depBtnsBefore[1], 'Prerequisite button B reused on status flip');
+  assert.equal(depBtnsAfterStatus[0].getAttribute('aria-label'), 'Jump to prerequisite step A (Complete)');
+  assert.equal(depBtnsAfterStatus[1].getAttribute('aria-label'), 'Jump to prerequisite step B (Pending)');
+
+  // Prerequisite dependency list change refreshes buttons cleanly, and non-monotonic history resets cleanly
+  const rev103 = {
+    ...rev102, revision: 103, updatedAt: new Date(baseMs + 103000).toISOString(),
+    steps: [
+      rev102.steps[0], rev102.steps[1],
+      {...rev102.steps[2], dependsOn: ['A', 'D'], evidence: []},
+      rev102.steps[3]
+    ],
+    history: [
+      {revision: 90, timestamp: new Date(baseMs + 90000).toISOString(), summary: 'Reset base'},
+      {revision: 103, timestamp: new Date(baseMs + 103000).toISOString(), summary: 'Reset latest'}
+    ]
+  };
+  h.send(rev103);
+  const depIds = h.el('details-container').querySelectorAll('.dep-tag-id').map(n => n.textContent);
+  assert.deepEqual(depIds, ['A', 'D']);
+  assert.match(h.el('details-container').textContent, /Awaiting step verification/);
+  assert.equal(h.el('history-list').children.length, 2);
+  assert.match(h.el('history-list').children[0].textContent, /Rev #103.*Reset latest/);
+  assert.match(h.el('history-list').children[1].textContent, /Rev #90.*Reset base/);
+  assert.deepEqual(h.errors, []);
+  console.log('Incremental renderHistory and O(N) renderDetails regressions passed');
+}
+
+async function testKeyedRoadmapNodeIdentityAndFocus() {
+  const initial = serviceView();
+  initial.status = initial.legacy_snapshot.status = 'running';
+  const s1 = roadmapStep('s1', 'Stage one', 'in-progress');
+  const s2 = roadmapStep('s2', 'Stage two', 'pending', ['s1']);
+  const outline = [{stage_id: 's3', title: 'Provisional stage three', dependencies: ['s2'], condition: 'Stage two done'}];
+  roadmapScope(initial, [s1, s2], outline, 's1');
+  initial.ready_step_ids = [];
+  const {h, state} = roadmapFixture(initial);
+  await h.settle();
+
+  const list = h.el('roadmap-list');
+  const [row1, row2, row3] = list.children;
+  const btn1 = row1.querySelector('button');
+  const btn2 = row2.querySelector('button');
+  btn1.focus();
+  assert.equal(h.context.document.activeElement, btn1);
+
+  // Flip readiness on stage 2: every row & button must stay the exact same DOM node and focus must stay intact
+  state.view.ready_step_ids = ['s2'];
+  state.view.coordination.store_sequence = 2;
+  await h.tick();
+  assert.equal(list.children[0], row1, 'Row 1 DOM node preserved across readiness flip');
+  assert.equal(list.children[1], row2, 'Row 2 DOM node preserved across readiness flip');
+  assert.equal(list.children[2], row3, 'Provisional row 3 DOM node preserved across readiness flip');
+  assert.equal(list.children[0].querySelector('button'), btn1);
+  assert.equal(list.children[1].querySelector('button'), btn2);
+  assert.equal(row2.querySelector('.badge').textContent, 'Ready');
+  assert.ok(row2.classList.contains('roadmap-stage--ready'));
+  assert.equal(h.context.document.activeElement, btn1, 'Focus stays on exact same button node');
+
+  // Complete stage 1: same <li> moves cleanly to roadmap-completed-list while remaining rows stay attached
+  state.view.metadata.revision = state.view.legacy_snapshot.revision = state.view.coordination.store_sequence = 3;
+  roadmapScope(state.view, [{...s1, status: 'complete'}, {...s2, status: 'in-progress'}], outline, 's2');
+  state.view.ready_step_ids = [];
+  await h.tick();
+  assert.equal(h.el('roadmap-completed-list').children[0], row1, 'Completed stage reuses exact <li> node');
+  assert.equal(list.children[0], row2, 'Remaining active stage reuses exact <li> node');
+  assert.equal(list.children[1], row3, 'Provisional stage reuses exact <li> node');
+
+  // Promote provisional stage s3 to concrete step: reuses <li> and upgrades title to interactive button
+  state.view.metadata.revision = state.view.legacy_snapshot.revision = state.view.coordination.store_sequence = 4;
+  roadmapScope(state.view, [
+    {...s1, status: 'complete'}, {...s2, status: 'in-progress'},
+    roadmapStep('s3', 'Concrete stage three', 'pending', ['s2'])
+  ], [], 's2');
+  await h.tick();
+  assert.equal(list.children[1], row3, 'Promoted stage reuses exact <li> node');
+  assert.equal(row3.querySelector('button').textContent, 'Concrete stage three');
+  assert.equal(row3.querySelector('.badge').textContent, 'Waiting');
+  assert.equal(row3.querySelectorAll('dd').length, 1, 'Condition row removed on promotion to concrete step');
+  assert.deepEqual(h.errors, []);
+  console.log('Keyed renderRoadmap DOM identity, focus preservation, and promotion regressions passed');
+}
+
+function testResizeObserverAndRafCoalescing() {
+  // 1. ResizeObserver unchanged width skips work completely; changing width reuses SVG edges
+  const hRo = createPerfLegacyHarness({enableResizeObserver: true, enableRaf: false});
+  const plan = {
+    schemaVersion: 2, generation: 'g-ro', revision: 1, taskId: 'ro-task',
+    objective: 'Resize test', status: 'running', executionMode: 'complete-task',
+    nextStepId: 'A', changeSummary: 'Init', updatedAt: '2026-10-03T10:00:00Z',
+    scope: {mode: 'complete-task', sinceRevision: 1, baseline: [], claimed: null},
+    steps: [
+      {id: 'A', title: 'A', status: 'in-progress', dependsOn: [], check: 'C', evidence: []},
+      {id: 'B', title: 'B', status: 'pending', dependsOn: ['A'], check: 'C', evidence: []},
+      {id: 'C', title: 'C', status: 'pending', dependsOn: ['B'], check: 'C', evidence: []}
+    ],
+    history: [{revision: 1, timestamp: '2026-10-03T10:00:00Z', summary: 'Init'}]
+  };
+  hRo.send(plan);
+  const edges = hRo.el('graph-svg').querySelectorAll('.edge-path');
+  assert.equal(edges.length, 2);
+  const initialD = edges.map(e => e.getAttribute('d'));
+  const initialViewBox = hRo.el('graph-svg').getAttribute('viewBox');
+
+  let dWrites = 0;
+  for (const edge of edges) {
+    const origSetAttr = edge.setAttribute.bind(edge);
+    edge.setAttribute = (k, v) => { if (k === 'd') dWrites++; return origSetAttr(k, v); };
+  }
+  hRo.resetCounts();
+  for (let i = 0; i < 10; i++) hRo.observers[0].trigger(800);
+  hRo.observers[0].trigger(0); // collapsed container (e.g. closed <details>) must not reflow/redraw
+  assert.equal(hRo.counts.svgCreates, 0, 'Same-width or collapsed ResizeObserver must not create SVG nodes');
+  assert.equal(dWrites, 0, 'Same-width or collapsed ResizeObserver must skip edge recomputation');
+
+  // Change width enough to flip horizontal (800 -> 400 vertical): 0 SVG creates, updated d & viewBox
+  hRo.observers[0].trigger(400);
+  assert.equal(hRo.counts.svgCreates, 0, 'Changing-width ResizeObserver must reuse SVG edges');
+  assert.equal(dWrites, 2, 'Changing-width ResizeObserver updates d on reused edges');
+  assert.notEqual(hRo.el('graph-svg').getAttribute('viewBox'), initialViewBox);
+  assert.notDeepEqual(edges.map(e => e.getAttribute('d')), initialD);
+
+  // 2. Legacy SSE rAF coalescing updates state/consistency synchronously while coalescing DOM paint
+  const hRaf = createPerfLegacyHarness({enableResizeObserver: true, enableRaf: true});
+  hRaf.send(plan);
+  assert.equal(hRaf.el('graph-nodes').children.length, 0, 'Initial rAF render waits for animation frame');
+  assert.equal(hRaf.flushRaf(), 1);
+  assert.equal(hRaf.el('graph-nodes').children.length, 3);
+  assert.equal(hRaf.el('rev-val').textContent, 'Rev #1 (g-ro)');
+
+  // Burst revisions 2..5, replay 5, then send rollback rev 3 BEFORE flushing rAF
+  for (let r = 2; r <= 5; r++) {
+    hRaf.send({...plan, revision: r, changeSummary: 'Rev ' + r});
+  }
+  const rev5Raw = JSON.stringify({...plan, revision: 5, changeSummary: 'Rev 5'});
+  hRaf.send(rev5Raw); // identical replay
+  hRaf.send({...plan, revision: 3, changeSummary: 'Rollback 3'}); // rollback must reject synchronously
+  assert.equal(hRaf.el('reconnect-banner').hidden, false, 'Rollback warning fires synchronously during rAF burst');
+  assert.match(hRaf.el('reconnect-text').textContent, /consistency conflict/);
+  assert.equal(hRaf.el('rev-val').textContent, 'Rev #1 (g-ro)', 'DOM still awaits animation frame');
+
+  assert.equal(hRaf.flushRaf(), 1, 'All burst updates coalesce into a single rAF callback');
+  assert.equal(hRaf.el('rev-val').textContent, 'Rev #5 (g-ro)', 'Flushed frame renders latest accepted revision');
+  assert.equal(hRaf.el('reconnect-banner').hidden, false, 'Consistency conflict banner survives flush');
+
+  // Generation replacement + follow-up rev inside one rAF burst still triggers identity reset
+  const gen2Rev1 = {...plan, generation: 'g-ro-2', revision: 1, nextStepId: 'B', steps: [
+    {id: 'A', title: 'A2', status: 'pending', dependsOn: [], check: 'C', evidence: []},
+    {id: 'B', title: 'B2', status: 'pending', dependsOn: ['A'], check: 'C', evidence: []}
+  ]};
+  hRaf.send(gen2Rev1);
+  hRaf.send({...gen2Rev1, revision: 2});
+  assert.equal(hRaf.flushRaf(), 1);
+  assert.equal(hRaf.el('rev-val').textContent, 'Rev #2 (g-ro-2)');
+  assert.equal(hRaf.el('graph-nodes').children.length, 2);
+  assert.equal(hRaf.el('details-container').querySelector('.task-id-code').textContent, 'B');
+  assert.deepEqual(hRo.errors, []);
+  assert.deepEqual(hRaf.errors, []);
+  console.log('ResizeObserver unchanged-width skip and legacy rAF burst coalescing regressions passed');
+}
+
 (async () => {
   if (process.argv[2] === '--case' && process.argv[3] === 'roadmap') {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
@@ -2034,4 +2502,9 @@ async function testManagedPlanIndexBoundaries() {
   await testCompactIndexLimit('/api/plan-index?limit=100', 100);
   await testManagedPlanIndex();
   await testManagedPlanIndexBoundaries();
+  testEvaluatePlanUpdateFastPath();
+  testIncrementalDagSvgAndNodes();
+  testIncrementalHistoryAndDetails();
+  await testKeyedRoadmapNodeIdentityAndFocus();
+  testResizeObserverAndRafCoalescing();
 })().catch(error => {console.error(error); process.exitCode = 1;});
