@@ -985,7 +985,6 @@ body {
   fill: none;
   stroke: #94a3b8;
   stroke-width: 1.5;
-  transition: stroke var(--transition-speed) ease, stroke-width var(--transition-speed) ease;
 }
 
 .edge-path--complete {

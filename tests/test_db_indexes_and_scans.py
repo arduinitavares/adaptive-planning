@@ -53,6 +53,7 @@ class TestCoreSqliteIndexes(unittest.TestCase):
         "idx_steps_plan_bad_payload",
         "idx_attempts_live_plan",
         "idx_attempts_meas_order",
+        "idx_attempts_meas_cover",
         "idx_resource_uses_nonreleased_plan",
         "idx_checkpoints_plan_seq",
         "idx_checkpoints_plan_outcome_disp",
@@ -110,6 +111,10 @@ class TestCoreSqliteIndexes(unittest.TestCase):
                      f"SELECT DISTINCT plan_id FROM steps WHERE plan_id IN (?) AND {schema.STEPS_BAD_PAYLOAD_EXPR} = 1", (pid,)),
                     ("attempts_live", "idx_attempts_live_plan",
                      f"SELECT 1 FROM attempts WHERE plan_id = ? AND state IN ({plans._LIVE_SQL})", (pid,)),
+                    ("attempts_meas_cover", "idx_attempts_meas_cover",
+                     "SELECT rowid,plan_id,attempt_id,step_id,assignee,state,definition_version,"
+                     f"started_at,stopped_at,{schema.ATTEMPTS_RESULT_VERSION_EXPR} "
+                     "FROM attempts WHERE plan_id IN (?) AND typeof(attempt_id) <> 'null'", (pid,)),
                     ("uses_nonreleased", "idx_resource_uses_nonreleased_plan",
                      "SELECT COUNT(*) FROM resource_uses WHERE plan_id = ? AND status != 'released'", (pid,)),
                     ("checkpoints_plan_seq", "idx_checkpoints_plan_seq",

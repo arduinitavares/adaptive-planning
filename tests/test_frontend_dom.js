@@ -33,10 +33,30 @@ class Element {
   }
   get textContent() { return this.childNodes.map(child => child.textContent).join(''); }
   appendChild(child) {
+    if (child && child.nodeType === 11) {
+      const items = child.childNodes.slice();
+      for (const item of items) {
+        child.removeChild(item);
+        item.parent = this;
+        this.childNodes.push(item);
+      }
+      return child;
+    }
     if (child.parent) child.parent.removeChild(child);
     child.parent = this; this.childNodes.push(child); return child;
   }
   insertBefore(child, reference) {
+    if (child && child.nodeType === 11) {
+      const items = child.childNodes.slice();
+      const index = this.childNodes.indexOf(reference);
+      if (index < 0) throw new Error('Reference child is not attached');
+      for (let i = 0; i < items.length; i++) {
+        child.removeChild(items[i]);
+        items[i].parent = this;
+        this.childNodes.splice(index + i, 0, items[i]);
+      }
+      return child;
+    }
     if (child.parent) child.parent.removeChild(child);
     const index = this.childNodes.indexOf(reference);
     if (index < 0) throw new Error('Reference child is not attached');
@@ -4749,6 +4769,249 @@ function testCavemanLinearParityAndPerformance() {
   console.log('cavemanUltra linear-time parity and anti-ReDoS regressions passed');
 }
 
+class MockDocumentFragment {
+  constructor() { this.nodeType = 11; this.childNodes = []; this.parent = null; }
+  appendChild(child) {
+    if (child.parent) child.parent.removeChild(child);
+    child.parent = this; this.childNodes.push(child); return child;
+  }
+  removeChild(child) {
+    const index = this.childNodes.indexOf(child);
+    if (index < 0) throw new Error('Child is not attached');
+    this.childNodes.splice(index, 1); child.parent = null; return child;
+  }
+}
+
+function testVerticalDagFixedWidthResizeSkipAndFragmentMount() {
+  // Instrument computeDagLayout calls in a VM copy without touching production code.
+  const appSource = fs.readFileSync(path.join(__dirname, '../assets/dashboard/app.js'), 'utf8');
+  const instrumentedSource = appSource.replace(
+    'function computeDagLayout(steps, availableWidth) {',
+    'function computeDagLayout(steps, availableWidth) { if (typeof globalThis.__onComputeDagLayout === "function") globalThis.__onComputeDagLayout(availableWidth);'
+  );
+  assert.notEqual(instrumentedSource, appSource, 'Expected computeDagLayout function in app.js');
+
+  function createInstrumentedHarness(initialWidth = 800) {
+    const elements = new Map();
+    const el = id => {
+      if (!elements.has(id)) elements.set(id, new Element(id === 'graph-svg' ? 'svg' : 'div'));
+      return elements.get(id);
+    };
+    el('graph-container').clientWidth = initialWidth;
+    const counts = {
+      computeDagLayout: 0,
+      fragCreates: 0,
+      svgAppends: 0,
+      nodeAppends: 0,
+      svgCreates: 0,
+      htmlCreates: 0
+    };
+    const svg = el('graph-svg');
+    const nodesContainer = el('graph-nodes');
+    const origSvgAppend = svg.appendChild.bind(svg);
+    svg.appendChild = child => { counts.svgAppends++; return origSvgAppend(child); };
+    const origNodesAppend = nodesContainer.appendChild.bind(nodesContainer);
+    nodesContainer.appendChild = child => { counts.nodeAppends++; return origNodesAppend(child); };
+
+    let source = null;
+    class MockEventSource {
+      constructor(url) { assert.equal(url, '/events'); this.readyState = 1; this.listeners = {}; source = this; }
+      addEventListener(name, fn) { this.listeners[name] = fn; }
+      send(name, data) { this.listeners[name]({data}); }
+    }
+    const observers = [];
+    class MockResizeObserver {
+      constructor(cb) { this.cb = cb; this.targets = []; observers.push(this); }
+      observe(target) { this.targets.push(target); }
+      trigger(width) {
+        for (const target of this.targets) {
+          target.clientWidth = width;
+          this.cb([{target, contentRect: {width, height: 600}}]);
+        }
+      }
+    }
+    const errors = [];
+    const context = {
+      __onComputeDagLayout: () => { counts.computeDagLayout++; },
+      document: {
+        body: {dataset: {mode: 'legacy'}},
+        readyState: 'complete',
+        getElementById: el,
+        createDocumentFragment: () => { counts.fragCreates++; return new MockDocumentFragment(); },
+        createElement: tag => { counts.htmlCreates++; return new Element(tag); },
+        createElementNS: (_, tag) => { counts.svgCreates++; return new Element(tag); }
+      },
+      EventSource: MockEventSource,
+      ResizeObserver: MockResizeObserver,
+      console: {error: (...args) => errors.push(args)},
+      setInterval: () => 1,
+      setTimeout: () => 0,
+      clearTimeout: () => {}
+    };
+    vm.runInNewContext(instrumentedSource, context);
+    source.onopen();
+    const send = plan => source.send('plan', JSON.stringify(plan));
+    return {el, counts, observers, errors, send};
+  }
+
+  // 1. Vertical map with bypass edges (12 layers x 2 siblings + skip edges -> always vertical at desktop widths).
+  // Verify DocumentFragment single-batch mount, exact intrinsic width, bypass gutter clearance,
+  // dataset.fixedWidth === "true", O(1) resize skip (0 computeDagLayout, 0 setAttribute('d')),
+  // and recomputation when shrinking below intrinsic width or crossing compact 400px breakpoint.
+  const hVert = createInstrumentedHarness(1440);
+  const vertSteps = [];
+  for (let l = 0; l < 12; l++) {
+    for (let s = 0; s < 2; s++) {
+      const id = `L${l}S${s}`;
+      const deps = [];
+      if (l > 0) deps.push(`L${l - 1}S${s}`);
+      if (l >= 2 && s === 0 && l <= 9) deps.push(`L${l - 2}S0`); // creates bypass tracks
+      vertSteps.push({id, title: `Layer ${l} Sib ${s}`, status: l === 0 ? 'complete' : 'pending', dependsOn: deps, check: 'C', evidence: []});
+    }
+  }
+  hVert.send({
+    schemaVersion: 2, generation: 'g-vert', revision: 1, taskId: 'vert-task',
+    objective: 'Vertical fixed width test', status: 'running', executionMode: 'complete-task',
+    nextStepId: 'L1S0', changeSummary: 'Init', updatedAt: '2026-10-03T10:00:00Z',
+    scope: {mode: 'complete-task', sinceRevision: 1, baseline: [], claimed: null},
+    steps: vertSteps,
+    history: [{revision: 1, timestamp: '2026-10-03T10:00:00Z', summary: 'Init'}]
+  });
+
+  const edges = hVert.el('graph-svg').querySelectorAll('.edge-path');
+  const nodes = hVert.el('graph-nodes').children;
+  assert.equal(nodes.length, 24);
+  assert.equal(edges.length, 30, 'All SVG edges remain mounted in DOM');
+  assert.ok(edges.every(edge => /^url\(#arrow-/.test(edge.getAttribute('marker-end'))), 'All marker-end arrows intact');
+  assert.equal(hVert.counts.computeDagLayout, 1, 'Initial render computes layout once');
+  assert.equal(hVert.counts.fragCreates, 2, 'Initial render mounts SVG edges and step nodes via DocumentFragment');
+  assert.equal(hVert.counts.svgAppends, 1, 'All initial SVG edges mount in a single live appendChild(fragment)');
+  assert.equal(hVert.counts.nodeAppends, 1, 'All initial step nodes mount in a single live appendChild(fragment)');
+  assert.equal(hVert.el('graph-viewport').dataset.fixedWidth, 'true', 'Vertical max-width map enables CSS fixed-width centering');
+
+  // Intrinsic width = maxSiblings * (240 + 16) - 16 + padding * 2 + extra = 496 + 48 + 0 = 544px (since gutter <= 24).
+  const fixedW = Number.parseFloat(hVert.el('graph-viewport').style.width);
+  assert.ok(fixedW > 500 && fixedW < 1440, `Expected fixed intrinsic width < 1440, got ${fixedW}`);
+  // Verify bypass tracks stay inside viewport (>= 1px) and clear leftmost card margin.
+  const bypasses = edges.map(e => e.getAttribute('d')).filter(d => !d.includes(' C '));
+  assert.ok(bypasses.length >= 6, 'Vertical map contains bypass edges');
+  const minNodeX = Math.min(...nodes.map(n => Number(/translate\(([\d.]+)px/.exec(n.style.transform)[1])));
+  for (const d of bypasses) {
+    const track = Number(/H\s+(-?[\d.]+)/.exec(d)[1]);
+    assert.ok(track >= 1, `Bypass track ${track} must stay inside viewport`);
+    assert.ok(track <= minNodeX - 4, `Bypass track ${track} must preserve gutter clearance before card x=${minNodeX}`);
+  }
+
+  // Spy on every edge setAttribute('d', ...) and node transform writes across desktop & scrollbar resizes.
+  let dWrites = 0;
+  for (const edge of edges) {
+    const orig = edge.setAttribute.bind(edge);
+    edge.setAttribute = (k, v) => { if (k === 'd') dWrites++; return orig(k, v); };
+  }
+  const initialViewBox = hVert.el('graph-svg').getAttribute('viewBox');
+  const initialEdgeDs = edges.map(e => e.getAttribute('d'));
+  const initialTransforms = nodes.map(n => n.style.transform);
+
+  // Simulate Service Mode scrollbar appearance (1440 -> 1425) + 10x desktop resize (1440 <-> 1240 -> 600).
+  hVert.counts.computeDagLayout = 0;
+  for (const w of [1425, 1400, 1320, 1240, 1300, 1440, 1240, 1100, 900, 700, 600, fixedW]) {
+    hVert.observers[0].trigger(w);
+  }
+  assert.equal(hVert.counts.computeDagLayout, 0, 'Resizes inside vertical fixed-width interval must skip computeDagLayout in O(1)');
+  assert.equal(dWrites, 0, 'Resizes inside vertical fixed-width interval must write 0 edge d attributes');
+  assert.equal(hVert.el('graph-svg').getAttribute('viewBox'), initialViewBox);
+  assert.deepEqual(edges.map(e => e.getAttribute('d')), initialEdgeDs);
+  assert.deepEqual(nodes.map(n => n.style.transform), initialTransforms);
+
+  // Shrinking below fixedW (fluid vertical width) MUST recompute layout and unset fixedWidth.
+  hVert.observers[0].trigger(460);
+  assert.equal(hVert.counts.computeDagLayout, 1, 'Shrinking below intrinsic vertical width must recompute');
+  assert.equal(hVert.el('graph-viewport').dataset.fixedWidth, 'false');
+  assert.equal(hVert.el('graph-viewport').style.width, '460px');
+  assert.ok(dWrites > 0, 'Fluid shrink must update edge paths');
+
+  // Crossing compact 400px breakpoint (padding 24 -> 10) MUST recompute; staying min-clamped inside < 400 skips in O(1).
+  hVert.counts.computeDagLayout = 0;
+  dWrites = 0;
+  hVert.observers[0].trigger(260); // min-clamped at nodeWidth=124, padding=10
+  assert.equal(hVert.counts.computeDagLayout, 1, 'Crossing 400px compact breakpoint must recompute');
+  const compactViewBox = hVert.el('graph-svg').getAttribute('viewBox');
+  hVert.counts.computeDagLayout = 0;
+  dWrites = 0;
+  hVert.observers[0].trigger(240);
+  hVert.observers[0].trigger(200);
+  assert.equal(hVert.counts.computeDagLayout, 0, 'Min-clamped vertical resizes inside same padding regime skip in O(1)');
+  assert.equal(dWrites, 0);
+  assert.equal(hVert.el('graph-svg').getAttribute('viewBox'), compactViewBox);
+
+  // 2. Wide-sibling vertical map (4 layers x 10 siblings) crossing horizontal <-> vertical breakpoint.
+  // horizThreshold(24) = 4*200 + 3*36 + 48 = 956; horizMaxWidth(24) = 4*248 + 3*36 + 48 = 1148.
+  // For 400 <= w < 956: vertical, min-clamped (10*140 - 16 + 48 = 1432 > 956).
+  const hBreak = createInstrumentedHarness(900);
+  const breakSteps = [];
+  for (let l = 0; l < 4; l++) {
+    for (let s = 0; s < 10; s++) {
+      breakSteps.push({
+        id: `B${l}_${s}`, title: `B${l}_${s}`, status: 'pending',
+        dependsOn: l === 0 ? [] : [`B${l - 1}_${s}`], check: 'C', evidence: []
+      });
+    }
+  }
+  hBreak.send({
+    schemaVersion: 2, generation: 'g-break', revision: 1, taskId: 'break-task',
+    objective: 'Breakpoint test', status: 'running', executionMode: 'complete-task',
+    nextStepId: 'B0_0', changeSummary: 'Init', updatedAt: '2026-10-03T10:00:00Z',
+    scope: {mode: 'complete-task', sinceRevision: 1, baseline: [], claimed: null},
+    steps: breakSteps,
+    history: [{revision: 1, timestamp: '2026-10-03T10:00:00Z', summary: 'Init'}]
+  });
+  const breakEdges = hBreak.el('graph-svg').querySelectorAll('.edge-path');
+  let breakDWrites = 0;
+  for (const edge of breakEdges) {
+    const orig = edge.setAttribute.bind(edge);
+    edge.setAttribute = (k, v) => { if (k === 'd') breakDWrites++; return orig(k, v); };
+  }
+  assert.equal(hBreak.counts.computeDagLayout, 1);
+  // Shrink inside [400, 956): 900 -> 800 -> 700 -> 500 -> 955 must skip computeDagLayout in O(1)!
+  hBreak.counts.computeDagLayout = 0;
+  for (const w of [800, 700, 500, 955]) hBreak.observers[0].trigger(w);
+  assert.equal(hBreak.counts.computeDagLayout, 0, 'Min-clamped vertical shrink resizes (900->700) skip computeDagLayout in O(1)');
+  assert.equal(breakDWrites, 0);
+
+  // Crossing exact horizontal threshold 956 MUST recompute and flip to horizontal!
+  hBreak.observers[0].trigger(956);
+  assert.equal(hBreak.counts.computeDagLayout, 1, 'Crossing vertical->horizontal threshold (956px) must recompute');
+  assert.equal(breakDWrites, breakEdges.length, 'Orientation flip must update every edge');
+  assert.equal(hBreak.el('graph-viewport').dataset.fixedWidth, 'false', 'Fluid horizontal width below 1148 is not fixedWidth');
+
+  // Crossing horizontal max-width threshold 1148 -> fixedWidth="true", then 1240/1440 skip in O(1)!
+  hBreak.counts.computeDagLayout = 0;
+  breakDWrites = 0;
+  hBreak.observers[0].trigger(1240);
+  assert.equal(hBreak.counts.computeDagLayout, 1);
+  assert.equal(hBreak.el('graph-viewport').dataset.fixedWidth, 'true');
+  hBreak.counts.computeDagLayout = 0;
+  breakDWrites = 0;
+  for (const w of [1440, 1300, 1240, 1148]) hBreak.observers[0].trigger(w);
+  assert.equal(hBreak.counts.computeDagLayout, 0, 'Horizontal fixed-width resizes skip computeDagLayout in O(1)');
+  assert.equal(breakDWrites, 0);
+
+  // Shrinking back across horizontal->vertical breakpoint (1148 -> 900) MUST recompute!
+  hBreak.observers[0].trigger(900);
+  assert.equal(hBreak.counts.computeDagLayout, 1, 'Crossing horizontal->vertical threshold must recompute');
+  assert.equal(breakDWrites, breakEdges.length);
+
+  // 3. CSS verification: no .edge-path transition rule (avoids Blink UpdateLayoutTree recalcs on SVG paths).
+  const cssText = fs.readFileSync(path.join(__dirname, '../assets/dashboard/style.css'), 'utf8');
+  const edgePathRule = /\.edge-path\s*\{[^}]*\}/.exec(cssText);
+  assert.ok(edgePathRule, 'Expected .edge-path rule in style.css');
+  assert.doesNotMatch(edgePathRule[0], /\btransition\s*:/, '.edge-path must not define CSS transitions');
+
+  assert.deepEqual(hVert.errors, []);
+  assert.deepEqual(hBreak.errors, []);
+  console.log('Vertical DAG CSS centering, O(1) invariant resize skip, breakpoint transitions, and DocumentFragment mount regressions passed');
+}
+
 (async () => {
   if (process.argv[2] === '--case' && process.argv[3] === 'roadmap') {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
@@ -4834,4 +5097,5 @@ function testCavemanLinearParityAndPerformance() {
   await testBundleFallbackAndUpgradedPaginationLimits();
   await testEventDrain413HalvingAndBundle413Fallback();
   testCavemanLinearParityAndPerformance();
+  testVerticalDagFixedWidthResizeSkipAndFragmentMount();
 })().catch(error => {console.error(error); process.exitCode = 1;});
