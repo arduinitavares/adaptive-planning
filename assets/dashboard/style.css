@@ -958,10 +958,17 @@ body {
 
 .graph-viewport {
   position: relative;
-  min-width: 100%;
+  margin-inline: auto;
   min-height: 100%;
   padding: 0;
   box-sizing: border-box;
+}
+
+@media screen {
+  /* Let the compositor move the fixed-size graph as the margins change. */
+  .graph-viewport[data-fixed-width="true"] {
+    transform: translateZ(0);
+  }
 }
 
 .graph-svg {

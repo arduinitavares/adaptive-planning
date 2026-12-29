@@ -3851,6 +3851,22 @@ function testResizeObserverAndRafCoalescing() {
   assert.notEqual(hRo.el('graph-svg').getAttribute('viewBox'), initialViewBox);
   assert.notDeepEqual(edges.map(e => e.getAttribute('d')), initialD);
 
+  // A wide layout reaches a fixed size. Further resizes should only center
+  // it, then recompute routes once the cards need to shrink again.
+  hRo.observers[0].trigger(1000);
+  const wideViewBox = hRo.el('graph-svg').getAttribute('viewBox');
+  const wideEdges = edges.map(e => e.getAttribute('d'));
+  dWrites = 0;
+  hRo.observers[0].trigger(1440);
+  hRo.observers[0].trigger(900);
+  assert.equal(dWrites, 0, 'Centering a fixed-width layout preserves every edge');
+  assert.equal(hRo.el('graph-svg').getAttribute('viewBox'), wideViewBox);
+  assert.deepEqual(edges.map(e => e.getAttribute('d')), wideEdges);
+  hRo.observers[0].trigger(800);
+  assert.equal(dWrites, 2, 'Cards shrink again below the width cap');
+  assert.deepEqual(edges.map(e => e.getAttribute('d')), initialD);
+  assert.equal(hRo.el('graph-svg').getAttribute('viewBox'), initialViewBox);
+
   // 2. Legacy SSE rAF coalescing updates state/consistency synchronously while coalescing DOM paint
   const hRaf = createPerfLegacyHarness({enableResizeObserver: true, enableRaf: true});
   hRaf.send(plan);

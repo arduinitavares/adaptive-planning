@@ -722,6 +722,8 @@
       return count;
     }
 
+    const MAX_HORIZONTAL_NODE_WIDTH = 248;
+
     function computeDagLayout(steps, availableWidth) {
       const stepsById = new Map();
       for (let i = 0; i < steps.length; i++) {
@@ -797,16 +799,21 @@
         if (layers[i].length > maxSiblings) maxSiblings = layers[i].length;
       }
       const nodeWidth = horizontal
-        ? Math.min(248, (available - padding * 2 - gap * (Math.max(1, layers.length) - 1)) / Math.max(1, layers.length))
+        ? Math.min(MAX_HORIZONTAL_NODE_WIDTH, (available - padding * 2 - gap * (Math.max(1, layers.length) - 1)) / Math.max(1, layers.length))
         : Math.max(124, Math.min(240, (available - padding * 2 - extra - 16 * (maxSiblings - 1)) / maxSiblings));
       const nodeHeight = 128;
       const positions = new Map();
-      const totalWidth = horizontal ? available : Math.max(available, maxSiblings * (nodeWidth + 16) - 16 + padding * 2 + extra);
+      // Once cards reach their maximum width, CSS can center the whole graph
+      // without changing the coordinates of every node and dependency.
+      const rowWidth = layers.length * nodeWidth + (layers.length - 1) * gap;
+      const totalWidth = horizontal
+        ? Math.min(available, rowWidth + padding * 2)
+        : Math.max(available, maxSiblings * (nodeWidth + 16) - 16 + padding * 2 + extra);
       const totalHeight = horizontal
         ? maxSiblings * (nodeHeight + 24) - 24 + padding * 2 + extra
         : layers.length * (nodeHeight + gap) - gap + padding * 2;
 
-      const left = (totalWidth - layers.length * nodeWidth - (layers.length - 1) * gap) / 2;
+      const left = (totalWidth - rowWidth) / 2;
       let margin = horizontal ? totalHeight : totalWidth;
       for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
         const layerSteps = layers[layerIdx];
@@ -1330,6 +1337,7 @@
         };
 
         if (geometryChanged) {
+          graphViewport.dataset.fixedWidth = String(computed.horizontal && computed.nodeWidth === MAX_HORIZONTAL_NODE_WIDTH);
           graphViewport.style.width = `${computed.totalWidth}px`;
           graphViewport.style.height = `${computed.totalHeight}px`;
           graphSvg.setAttribute('width', String(computed.totalWidth));
