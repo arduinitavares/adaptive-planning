@@ -1081,7 +1081,98 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._snapshot_gz_cache: tuple[bytes, bytes, str] | None = None
         self._asset_lock = threading.Lock()
         self._asset_cache: dict[tuple[str, str], _CachedAsset] = {}
+        self._serve_lock = threading.Lock()
+        self._serving = False
+        self._shutdown_requested = False
+        self._using_base_serve = False
+        self._is_shut_down = threading.Event()
+        self._is_shut_down.set()
         super().__init__(server_address, RequestHandlerClass)
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        """Handle requests until shutdown, waking immediately via stop_event.wakeup_sock."""
+        stop_ev = getattr(self, "stop_event", None)
+        with self._serve_lock:
+            if self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                self._shutdown_requested = False
+                self._is_shut_down.set()
+                return
+            wakeup_sock = getattr(stop_ev, "wakeup_sock", None) if stop_ev is not None else None
+            selector: selectors.BaseSelector | None = None
+            if wakeup_sock is not None:
+                try:
+                    sel = selectors.DefaultSelector()
+                    try:
+                        sel.register(self, selectors.EVENT_READ, data="server")
+                        sel.register(wakeup_sock, selectors.EVENT_READ, data="wakeup")
+                    except BaseException:
+                        sel.close()
+                        raise
+                    selector = sel
+                except (OSError, ValueError):
+                    selector = None
+            self._serving = True
+            self._using_base_serve = selector is None
+            self._is_shut_down.clear()
+
+        if selector is None:
+            try:
+                super().serve_forever(poll_interval=poll_interval)
+            finally:
+                with self._serve_lock:
+                    self._serving = False
+                    self._using_base_serve = False
+                    self._shutdown_requested = False
+                    self._is_shut_down.set()
+            return
+
+        try:
+            with selector:
+                while not self._shutdown_requested and not (stop_ev is not None and stop_ev.is_set()):
+                    try:
+                        ready = selector.select(poll_interval)
+                    except (OSError, ValueError):
+                        if self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                            break
+                        raise
+                    if self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                        break
+                    if ready:
+                        for key, _ in ready:
+                            if key.data == "server":
+                                if self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                                    break
+                                self._handle_request_noblock()
+                            elif key.data == "wakeup":
+                                if self._shutdown_requested or (stop_ev is not None and stop_ev.is_set()):
+                                    break
+                                # Only drain spurious bytes when not stopping; SSE handlers
+                                # share wakeup_sock and rely on it remaining readable on stop.
+                                try:
+                                    wakeup_sock.recv(1024)
+                                except OSError:
+                                    pass
+                    self.service_actions()
+        finally:
+            with self._serve_lock:
+                self._serving = False
+                self._using_base_serve = False
+                self._shutdown_requested = False
+                self._is_shut_down.set()
+
+    def shutdown(self) -> None:
+        """Stop serve_forever immediately without waiting for poll_interval."""
+        stop_ev = getattr(self, "stop_event", None)
+        with self._serve_lock:
+            self._shutdown_requested = True
+            wait_for_loop = self._serving
+            call_base_shutdown = self._serving and self._using_base_serve
+        if stop_ev is not None:
+            stop_ev.set()
+        if call_base_shutdown:
+            super().shutdown()
+        if wait_for_loop:
+            self._is_shut_down.wait()
 
     def server_bind(self) -> None:
         if sys.platform == "win32":
