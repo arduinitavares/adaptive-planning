@@ -2544,6 +2544,188 @@ function testResizeObserverAndRafCoalescing() {
   console.log('ResizeObserver unchanged-width skip and legacy rAF burst coalescing regressions passed');
 }
 
+function testCavemanLinearParityAndPerformance() {
+  const {performance} = require('node:perf_hooks');
+  const sandbox = {module: {exports: {}}, exports: {}, console};
+  sandbox.exports = sandbox.module.exports;
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../assets/dashboard/app.js'), 'utf8'), sandbox);
+  const {cavemanUltra} = sandbox.module.exports;
+  assert.equal(typeof cavemanUltra, 'function');
+
+  const REF_STOP = new Set([
+    'the', 'a', 'an', 'into', 'with', 'for', 'from', 'by', 'to', 'and', 'of', 'in',
+    'on', 'at', 'is', 'are', 'be', 'been', 'this', 'that', 'its', 'their', 'current',
+    'future', 'optional', 'authorized', 'remaining', 'work', 'system', 'initial'
+  ]);
+  function referenceCavemanUltra(text, maxWords = 7) {
+    if (!text || typeof text !== 'string') return '';
+    let s = text.replace(/\s*\([^)]*\)/g, '').trim().replace(/\.+$/, '');
+    s = s
+      .replace(/\bwithout\s+(\w+)ing\b/gi, 'no-$1')
+      .replace(/\bwithout\b/gi, 'no')
+      .replace(/\barchitecture\b/gi, 'arch')
+      .replace(/\bconfiguration\b/gi, 'config')
+      .replace(/\bcomputer vision\b/gi, 'CV')
+      .replace(/\bcalibration\b/gi, 'calib')
+      .replace(/\bcontinuation\b/gi, 'cont')
+      .replace(/\bpersistence\b/gi, 'persist')
+      .replace(/\bacceptance\b/gi, 'accept')
+      .replace(/\bsynchronization\b/gi, 'sync')
+      .replace(/\binspection\b/gi, 'inspect')
+      .replace(/\bcontainer-specific\b/gi, 'container')
+      .replace(/\bzero-downtime\b/gi, '0-downtime');
+    const rawWords = s.split(/\s+/).map(w => w.replace(/^[,;:]+|[,;:]+$/g, '')).filter(Boolean);
+    const kept = [];
+    const seen = new Set();
+    for (const w of rawWords) {
+      const lw = w.toLowerCase();
+      if (REF_STOP.has(lw)) continue;
+      if (seen.has(lw) && lw.length > 3) continue;
+      seen.add(lw);
+      kept.push(w);
+    }
+    const list = kept.length ? kept : rawWords;
+    const out = list.slice(0, maxWords).join(' ');
+    return list.length > maxWords ? out + '…' : out;
+  }
+
+  assert.equal(cavemanUltra(''), '');
+  assert.equal(cavemanUltra(null), '');
+  assert.equal(cavemanUltra(undefined), '');
+  assert.equal(cavemanUltra(42), '');
+
+  const jsSpaces = [
+    '\t', '\n', '\v', '\f', '\r', ' ', '\u00a0', '\u1680',
+    '\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006', '\u2007', '\u2008', '\u2009', '\u200a',
+    '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff'
+  ];
+  const edgeCases = [
+    '   ',
+    jsSpaces.join(''),
+    'the a an into with for from by to and of in on at',
+    'Implement zero-downtime architecture (with calibration) without breaking persistence.',
+    'a   (b) c',
+    'a   (b',
+    'a (b (c) d)',
+    'a (b (c) (d) e)',
+    '((a))',
+    'a  (x)  (y)',
+    'a  (x)  (y',
+    '   (x)',
+    '()',
+    ') (a) )',
+    'a\t\n\r\f\v (x)',
+    'a\u00a0\ufeff\u3000 (x) b',
+    'a\u00a0(unclosed',
+    'a.... (b)',
+    'a. (b)   ',
+    'foo...',
+    'foo...\nbar',
+    'a...b...c',
+    'without   running',
+    'WITHOUT\tTesting',
+    'without\n\r\f\v\u00a0\ufeffbreaking',
+    'without ing',
+    'without without running',
+    'without without withouting',
+    'without withouting',
+    'without architectureing',
+    'without a_b_ing',
+    'without a-b-ing',
+    'without running-fast',
+    'without caféing',
+    'caféwithout running',
+    'without',
+    'without!',
+    'WITHOUT.',
+    'xwithout running',
+    'Architecture, Configuration; Computer Vision: Calibration & Continuation!',
+    'computer  vision vs computer\tvision vs computer vision',
+    'Persistence acceptance synchronization inspection container-specific zero-downtime',
+    ',,, ;;; ::: ,foo; :bar, a,,b',
+    'repeat repeat dup dup foo foo bar bar baz baz',
+    'one two three four five six seven eight nine ten'
+  ];
+  for (const sp of jsSpaces) {
+    edgeCases.push(`alpha${sp}(remove me) beta`);
+    edgeCases.push(`alpha${sp}(unclosed`);
+    edgeCases.push(`without${sp}running`);
+  }
+  for (const sample of edgeCases) {
+    for (const mw of [1, 3, 5, 6, 7, 8, 12]) {
+      assert.equal(cavemanUltra(sample, mw), referenceCavemanUltra(sample, mw),
+        `Edge parity mismatch for ${JSON.stringify(sample)} (maxWords=${mw})`);
+    }
+  }
+
+  let seed = 20261229;
+  const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const pick = arr => arr[Math.floor(rand() * arr.length)];
+  const fuzzTokens = [
+    ' ', '  ', '\t', '\n', '\r', '\f', '\v', '\u00a0', '\u1680', '\u2000', '\u2028', '\u2029', '\u202f', '\u3000', '\ufeff',
+    '(', ')', '()', '(a)', ' (b (c) d)', ' (unclosed', '((', '))',
+    'without', 'WITHOUT', 'Without', 'running', 'RUNNING', 'ing', 'a_ing', '1ing',
+    'withouting', 'architectureing', 'caféing',
+    'architecture', 'configuration', 'computer vision', 'computer  vision',
+    'calibration', 'continuation', 'persistence', 'acceptance',
+    'synchronization', 'inspection', 'container-specific', 'zero-downtime',
+    '.', '...', ',', ';', ':', ',,', ';;', '::',
+    'the', 'a', 'work', 'system', 'foo', 'bar', 'baz', 'qux', '-', '!'
+  ];
+  for (let i = 0; i < 3000; i++) {
+    const count = Math.floor(rand() * 23);
+    let sample = '';
+    for (let j = 0; j < count; j++) sample += pick(fuzzTokens);
+    const mw = pick([1, 3, 5, 6, 7, 10]);
+    const got = cavemanUltra(sample, mw);
+    const exp = referenceCavemanUltra(sample, mw);
+    assert.equal(got, exp, `Fuzz parity mismatch at ${i}: ${JSON.stringify(sample)} (maxWords=${mw})`);
+  }
+
+  // Linear-time regression checks on 10k adversarial payloads (uncached via unique maxWords)
+  const adversarial = [
+    ['spaces', 'a' + ' '.repeat(9996) + 'b'],
+    ['unclosed_parens', '('.repeat(9998)],
+    ['mixed_spaces_unclosed_parens', ' '.repeat(4999) + '('.repeat(4999)],
+    ['dots', 'a' + '.'.repeat(9996) + 'b'],
+    ['punct', 'a' + ','.repeat(9996) + 'b'],
+    ['without_spaces', 'without' + ' '.repeat(9990) + 'x'],
+    ['without_words', 'without ' + 'a'.repeat(9990)],
+    ['without_ing_prefix', 'without ' + 'ing'.repeat(3330) + 'x'],
+    ['repeated_without', 'without '.repeat(1249)],
+    ['adjacent_parens', ' (x)'.repeat(2499)]
+  ];
+  let nonce = 100;
+  for (const [name, payload] of adversarial) {
+    const t0 = performance.now();
+    const out = cavemanUltra(payload, nonce++);
+    const elapsedMs = performance.now() - t0;
+    assert.equal(typeof out, 'string');
+    assert.ok(elapsedMs < 10, `cavemanUltra(${name}) took ${elapsedMs.toFixed(2)} ms (limit 10 ms)`);
+  }
+
+  // End-to-end DOM rendering check with adversarial 9,998-char objective & step title
+  const h = createPerfLegacyHarness();
+  const advObjective = 'Deploy' + ' '.repeat(9984) + 'service.';
+  const advTitle = 'Verify' + '('.repeat(9986) + 'ok';
+  const t0 = performance.now();
+  h.send({
+    schemaVersion: 2, generation: 'gen-caveman', revision: 1, taskId: 'task-caveman',
+    objective: advObjective, status: 'running', executionMode: 'complete-task',
+    nextStepId: 'S1', changeSummary: 'Initial', updatedAt: '2026-10-03T10:00:00Z',
+    scope: {mode: 'complete-task', sinceRevision: 1, baseline: [], claimed: null},
+    steps: [{id: 'S1', title: advTitle, status: 'in-progress', dependsOn: [], check: 'Check', evidence: []}],
+    history: [{revision: 1, timestamp: '2026-10-03T10:00:00Z', summary: 'Initial'}]
+  });
+  const domMs = performance.now() - t0;
+  assert.ok(domMs < 50, `DOM render with 10k adversarial objective/title took ${domMs.toFixed(2)} ms`);
+  assert.equal(h.el('goal-heading').getAttribute('data-caveman'), 'Deploy service');
+  assert.equal(h.el('graph-nodes').children[0].querySelector('.node-title').getAttribute('data-caveman'), advTitle);
+  assert.deepEqual(h.errors, []);
+
+  console.log('cavemanUltra linear-time parity and anti-ReDoS regressions passed');
+}
+
 (async () => {
   if (process.argv[2] === '--case' && process.argv[3] === 'roadmap') {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
@@ -2611,4 +2793,5 @@ function testResizeObserverAndRafCoalescing() {
   testIncrementalHistoryAndDetails();
   await testKeyedRoadmapNodeIdentityAndFocus();
   testResizeObserverAndRafCoalescing();
+  testCavemanLinearParityAndPerformance();
 })().catch(error => {console.error(error); process.exitCode = 1;});
