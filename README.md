@@ -244,8 +244,11 @@ uv run --frozen --python 3.13 python -B -m unittest tests.test_measurements
 Before sharing a check, compare the commit, uncommitted changes, untracked
 inputs, command and environment across worktrees. Reuse a result only if
 the exact candidate and all relevant inputs match. Run the check locally
-if you cannot confirm a match or an independent run is required. Keep logs
-private and record the failing test name so another agent can reproduce it.
+if you cannot confirm a match or an independent run is required.
+
+Keep raw logs private. In the checkpoint, name the failing test and
+assertion when available. Summarize what you expected and what happened
+without exposing sensitive data.
 
 For full local verification with the locked dependencies and Node.js 22, run
 the following checks. The Python summary lists the ten slowest tests.
