@@ -1,21 +1,22 @@
 from __future__ import annotations
 
+import fcntl
+import functools
+import hashlib
+import json
 import os
 import random
 import shutil
 import sqlite3
 import stat
 import threading
-import uuid
 import time
+import uuid
 import weakref
-import fcntl
-import hashlib
-import json
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Callable, TypeVar
+from typing import Any, Callable, TypeVar
 
 from adaptive_planning.schema import SCHEMA_VERSION, ensure_indexes, initialize_schema
 from adaptive_planning.types import Clock, DomainError, Epoch
@@ -106,15 +107,47 @@ def maintenance_ownership(directory: Path):
 
 
 def _file_digest(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open('rb') as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, 'sha256').hexdigest()
 
 
-def _inspect_clone(clone: Path, versions, authority_kind, host_id) -> dict:
-    with closing(sqlite3.connect(clone)) as db:
+@functools.cache
+def _reference_table_info(schema_version: int) -> tuple[tuple[str, tuple[tuple[Any, ...], ...]], ...]:
+    if schema_version != SCHEMA_VERSION:
+        return ()
+    with closing(sqlite3.connect(':memory:')) as reference:
+        initialize_schema(reference)
+        tables: list[tuple[str, tuple[tuple[Any, ...], ...]]] = []
+        for (table,) in reference.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ):
+            quoted = '"' + table.replace('"', '""') + '"'
+            columns = tuple(reference.execute(f'PRAGMA table_info({quoted})').fetchall())
+            tables.append((table, columns))
+        return tuple(tables)
+
+
+def _immutable_target_path(path: Path) -> Path:
+    raw = os.fspath(path)
+    parent, name = os.path.split(raw)
+    if not name or name in (".", ".."):
+        raise DomainError("invalid", "Installation image is not a nonempty regular file")
+    resolved = Path(os.path.realpath(parent or ".")) / name
+    if resolved.is_symlink() or not resolved.is_file():
+        raise DomainError("invalid", "Installation image is not a nonempty regular file")
+    return resolved
+
+
+def _inspect_clone(clone: Path, versions, authority_kind, host_id, *, immutable: bool = False) -> dict:
+    if immutable:
+        target: Path | str = _immutable_target_path(clone).as_uri() + "?immutable=1"
+        conn = sqlite3.connect(target, uri=True)
+    else:
+        conn = sqlite3.connect(clone)
+    with closing(conn) as db:
+        db.execute("PRAGMA cache_size = -65536")
+        db.execute("PRAGMA mmap_size = 268435456")
+        db.execute("PRAGMA temp_store = MEMORY")
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise DomainError("invalid", "Installation integrity check failed")
         if db.execute("PRAGMA foreign_key_check").fetchall():
@@ -137,12 +170,10 @@ def _inspect_clone(clone: Path, versions, authority_kind, host_id) -> dict:
         if version == SCHEMA_VERSION:
             # A supported marker cannot authorize rebuilding missing authority
             # tables during ordinary startup.
-            with closing(sqlite3.connect(':memory:')) as reference:
-                initialize_schema(reference)
-                for (table,) in reference.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
-                    quoted = '"' + table.replace('"', '""') + '"'
-                    if db.execute(f'PRAGMA table_info({quoted})').fetchall() != reference.execute(f'PRAGMA table_info({quoted})').fetchall():
-                        raise DomainError('invalid', 'Installation authority layout is incomplete or unsupported')
+            for table, expected_columns in _reference_table_info(version):
+                quoted = '"' + table.replace('"', '""') + '"'
+                if tuple(db.execute(f'PRAGMA table_info({quoted})').fetchall()) != expected_columns:
+                    raise DomainError('invalid', 'Installation authority layout is incomplete or unsupported')
         sequence = db.execute("SELECT coalesce(max(sequence),0) FROM events").fetchone()[0]
         return dict(epoch=epoch, schema_version=version, host_id=host,
                     authority_kind=kind, store_hold=bool(hold), restore_cutoff=cutoff,
@@ -151,7 +182,8 @@ def _inspect_clone(clone: Path, versions, authority_kind, host_id) -> dict:
 
 @contextmanager
 def admitted_image(path: Path, *, versions: tuple[int, ...] = (SCHEMA_VERSION,),
-                   authority_kind: str = "authority", host_id: str | None = None):
+                   authority_kind: str = "authority", host_id: str | None = None,
+                   compute_digest: bool = True):
     """Retain the same recovered, admitted private snapshot for materialization.
 
     The caller must quiesce the original file set. SHM is bound as original
@@ -181,8 +213,12 @@ def admitted_image(path: Path, *, versions: tuple[int, ...] = (SCHEMA_VERSION,),
                     os.chmod(target, 0o600)
                 else:
                     target = source
-                files.append(dict(suffix=suffix, bytes=target.stat().st_size, sha256=_file_digest(target)))
-            if len(files) == 1:
+                if compute_digest:
+                    files.append(dict(suffix=suffix, bytes=target.stat().st_size, sha256=_file_digest(target)))
+            if not compute_digest:
+                source_digest = None
+                binding = None
+            elif len(files) == 1:
                 source_digest = files[0]['sha256']
                 binding = dict(encoding='raw-main-sha256', files=files)
             else:
@@ -197,8 +233,23 @@ def admitted_image(path: Path, *, versions: tuple[int, ...] = (SCHEMA_VERSION,),
 
 def inspect_image(path: Path, *, versions: tuple[int, ...] = (SCHEMA_VERSION,),
                   authority_kind: str = "authority", host_id: str | None = None) -> dict:
-    """Inspect a disposable quiesced clone; never open SQLite on the source."""
-    with admitted_image(path, versions=versions, authority_kind=authority_kind, host_id=host_id) as (_, metadata, _, _):
+    """Inspect a quiesced image directly when sidecar-free, or via a disposable clone."""
+    path = Path(path)
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+            raise DomainError("invalid", "Installation image is not a nonempty regular file")
+        has_sidecar = False
+        for suffix in ('-journal', '-shm', '-wal'):
+            sidecar = Path(str(path) + suffix)
+            if sidecar.is_symlink() or sidecar.exists():
+                has_sidecar = True
+                break
+        if not has_sidecar:
+            return _inspect_clone(path, versions, authority_kind, host_id, immutable=True)
+    except (OSError, sqlite3.DatabaseError) as error:
+        raise DomainError("invalid", "Installation image cannot be admitted") from error
+    with admitted_image(path, versions=versions, authority_kind=authority_kind,
+                        host_id=host_id, compute_digest=False) as (_, metadata, _, _):
         return metadata
 
 
@@ -288,10 +339,36 @@ class Store:
                         time.sleep(min(0.01, max(0, bootstrap_deadline - time.monotonic())))
                         continue
                     if not gate.exists():
+                        self._directory_identity = (os.fstat(descriptor).st_dev, os.fstat(descriptor).st_ino)
+                        self._check_identity()
                         self._admit_source()
-                        fd = os.open(gate, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
-                                     getattr(os, "O_NOFOLLOW", 0), 0o600)
-                        os.close(fd)
+                        try:
+                            gate_fd = os.open(
+                                gate,
+                                os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                                getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                                0o600,
+                            )
+                        except FileExistsError:
+                            if gate.is_symlink() or not gate.exists():
+                                raise DomainError("invalid", "Installation coordination is unavailable") from None
+                            os.close(descriptor)
+                            self._lease_fd = None
+                            continue
+                        except OSError as error:
+                            raise DomainError("invalid", "Installation coordination is unavailable") from error
+                        try:
+                            _flock(gate_fd, fcntl.LOCK_EX)
+                            self._check_identity()
+                            self._ensure_storage_environment()
+                            self._init_installation()
+                            # A flock conversion can drop the directory lock briefly.
+                            # Keep the gate exclusive until the shared lease is held.
+                            _flock(descriptor, fcntl.LOCK_SH)
+                            self._check_identity()
+                        finally:
+                            os.close(gate_fd)
+                        break
                     os.close(descriptor)
                     self._lease_fd = None
                     continue
@@ -446,52 +523,90 @@ class Store:
         except OSError as e:
             raise DomainError("invalid", f"Failed to set directory mode 0700 on {self.path.parent}: {e}") from e
 
-        for p in (
-            self.path,
-            self.path.with_name(self.path.name + "-wal"),
-            self.path.with_name(self.path.name + "-shm"),
+        for p, transient in (
+            (self.path, False),
+            (self.path.with_name(self.path.name + "-wal"), True),
+            (self.path.with_name(self.path.name + "-shm"), True),
+            (self.path.with_name(self.path.name + "-journal"), True),
         ):
-            if p.exists():
-                try:
-                    os.chmod(p, 0o600)
-                    if stat.S_IMODE(os.stat(p).st_mode) != 0o600:
-                        raise DomainError("invalid", f"File {p} mode is not 0600")
-                except OSError as e:
-                    raise DomainError("invalid", f"Failed to set file mode 0600 on {p}: {e}") from e
-
-    def _connect(self) -> sqlite3.Connection:
-        conn: sqlite3.Connection | None = None
-        with _UMASK_LOCK:
-            old_umask = os.umask(0o077)
             try:
-                target = self.path.as_uri() + "?mode=rw" if self._require_existing else str(self.path)
-                conn = sqlite3.connect(target, uri=self._require_existing, timeout=2.0,
-                                       isolation_level=None, factory=_OperationConnection)
-                if self._require_existing and conn.execute("SELECT 1 FROM installation WHERE id=1").fetchone() is None:
-                    raise DomainError("not_initialized", "An existing authority singleton is required")
-                conn.execute("PRAGMA foreign_keys = ON")
-                conn.execute("PRAGMA busy_timeout = 2000")
+                info = os.lstat(p)
+            except FileNotFoundError as e:
+                if transient:
+                    continue
+                raise DomainError("invalid", f"Failed to inspect file {p}: {e}") from e
+            except OSError as e:
+                raise DomainError("invalid", f"Failed to inspect file {p}: {e}") from e
+            if stat.S_ISLNK(info.st_mode):
+                raise DomainError("invalid", f"Installation file {p} cannot be a symlink")
+            if not stat.S_ISREG(info.st_mode):
+                raise DomainError("invalid", f"Installation file {p} is not a regular file")
+            try:
+                os.chmod(p, 0o600)
+                after = os.lstat(p)
+                if stat.S_ISLNK(after.st_mode):
+                    raise DomainError("invalid", f"Installation file {p} cannot be a symlink")
+                if stat.S_IMODE(after.st_mode) != 0o600:
+                    raise DomainError("invalid", f"File {p} mode is not 0600")
+            except FileNotFoundError as e:
+                if not transient:
+                    raise DomainError("invalid", f"Failed to set file mode 0600 on {p}: {e}") from e
+            except OSError as e:
+                raise DomainError("invalid", f"Failed to set file mode 0600 on {p}: {e}") from e
+
+    def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = None
+        umask_acquired = False
+        old_umask: int | None = None
+        try:
+            if not read_only:
+                _UMASK_LOCK.acquire()
+                umask_acquired = True
+                old_umask = os.umask(0o077)
+            target = self.path.as_uri() + "?mode=rw" if self._require_existing else str(self.path)
+            conn = sqlite3.connect(target, uri=self._require_existing, timeout=2.0,
+                                   isolation_level=None, factory=_OperationConnection)
+            if self._require_existing and conn.execute("SELECT 1 FROM installation WHERE id=1").fetchone() is None:
+                raise DomainError("not_initialized", "An existing authority singleton is required")
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 2000")
+            if read_only:
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA cache_size = -65536")
+                conn.execute("PRAGMA temp_store = MEMORY")
+            else:
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.execute("PRAGMA synchronous = FULL")
-                return conn
-            except sqlite3.OperationalError as e:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                if "locked" in str(e).lower() or "busy" in str(e).lower():
-                    raise DomainError("busy", f"Database is busy during connection setup: {e}") from e
-                raise
-            except Exception:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                raise
-            finally:
+            return conn
+        except sqlite3.OperationalError as e:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if "locked" in str(e).lower() or "busy" in str(e).lower():
+                raise DomainError("busy", f"Database is busy during connection setup: {e}") from e
+            raise
+        except BaseException:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            raise
+        finally:
+            if old_umask is not None:
                 os.umask(old_umask)
+            if umask_acquired:
+                _UMASK_LOCK.release()
+
+    def _open_read_connection(self) -> sqlite3.Connection:
+        try:
+            return self._connect(read_only=True)
+        except TypeError as exc:
+            if "read_only" not in str(exc) and "keyword argument" not in str(exc):
+                raise
+            return self._connect()
 
     def _init_installation(self) -> None:
         conn = self._connect()
@@ -618,7 +733,7 @@ class Store:
         conn: sqlite3.Connection | None = None
         committed = False
         try:
-            # Enforce file permissions before mutation
+            # Enforce file permissions before opening or mutating the store
             self._enforce_file_permissions()
             conn = self._connect()
             try:
@@ -682,7 +797,7 @@ class Store:
         """Execute a read operation in a single consistent SQLite snapshot."""
         conn: sqlite3.Connection | None = None
         try:
-            conn = self._connect()
+            conn = self._open_read_connection()
             try:
                 conn.execute("BEGIN DEFERRED")
             except sqlite3.OperationalError as e:
