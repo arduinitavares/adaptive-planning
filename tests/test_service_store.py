@@ -1318,11 +1318,11 @@ class TestService(unittest.TestCase):
             self.assertEqual(current_umask, initial_umask)
 
     def test_connection_closure_across_all_paths(self) -> None:
-        """I5: Verify deterministic connection closure on PRAGMA failure, success, callback error, and busy."""
-        with TemporaryDirectory() as directory, ExitStack() as stores:
+        """I5: Verify pooled lifecycle closure: immediate close on setup/SQLite/busy errors and full close on Store.close()."""
+        with TemporaryDirectory() as directory:
             path = Path(directory) / "planning.sqlite"
             clock = FakeClock(datetime(2026, 10, 6, tzinfo=timezone.utc))
-            store = stores.enter_context(Store(path, clock))
+            store = Store(path, clock)
 
             real_connect = sqlite3.connect
 
@@ -1347,90 +1347,97 @@ class TestService(unittest.TestCase):
                 def __getattr__(self, name: str):
                     return getattr(self._conn, name)
 
-            # 1. Setup failure on PRAGMA: connection is closed
-            proxy1: TrackingConnection | None = None
+            try:
+                # 1. Setup failure on PRAGMA: connection is closed immediately and never pooled
+                proxy1: TrackingConnection | None = None
 
-            def pragma_fail_connect(*args: object, **kwargs: object) -> TrackingConnection:
-                nonlocal proxy1
-                proxy1 = TrackingConnection(real_connect(*args, **kwargs), fail_pragma=True)
-                return proxy1
+                def pragma_fail_connect(*args: object, **kwargs: object) -> TrackingConnection:
+                    nonlocal proxy1
+                    proxy1 = TrackingConnection(real_connect(*args, **kwargs), fail_pragma=True)
+                    return proxy1
 
-            with patch("sqlite3.connect", side_effect=pragma_fail_connect):
-                with self.assertRaises(DomainError) as ctx:
-                    store.read(lambda db: db.execute("SELECT 1").fetchone())
-                self.assertEqual(ctx.exception.code, "busy")
-                self.assertIsNotNone(proxy1)
-                self.assertEqual(proxy1.close_count, 1)
+                with patch("sqlite3.connect", side_effect=pragma_fail_connect):
+                    with self.assertRaises(DomainError) as ctx:
+                        store.read(lambda db: db.execute("SELECT 1").fetchone())
+                    self.assertEqual(ctx.exception.code, "busy")
+                    self.assertIsNotNone(proxy1)
+                    self.assertEqual(proxy1.close_count, 1)
+                    self.assertEqual(len(store._all_conns), 0)
 
-            # 2. Successful read: connection is closed
-            proxy2: TrackingConnection | None = None
+                # 2. Successful reads reuse a single pooled read connection (staying open until Store.close)
+                read_proxies: list[TrackingConnection] = []
 
-            def success_read_connect(*args: object, **kwargs: object) -> TrackingConnection:
-                nonlocal proxy2
-                proxy2 = TrackingConnection(real_connect(*args, **kwargs))
-                return proxy2
+                def track_read_connect(*args: object, **kwargs: object) -> TrackingConnection:
+                    proxy = TrackingConnection(real_connect(*args, **kwargs))
+                    read_proxies.append(proxy)
+                    return proxy
 
-            with patch("sqlite3.connect", side_effect=success_read_connect):
-                res = store.read(lambda db: db.execute("SELECT 1").fetchone()[0])
-                self.assertEqual(res, 1)
-                self.assertIsNotNone(proxy2)
-                self.assertEqual(proxy2.close_count, 1)
+                with patch("sqlite3.connect", side_effect=track_read_connect):
+                    self.assertEqual(store.read(lambda db: db.execute("SELECT 1").fetchone()[0]), 1)
+                    self.assertEqual(store.read(lambda db: db.execute("SELECT 2").fetchone()[0]), 2)
+                    self.assertEqual(len(read_proxies), 1)
+                    self.assertEqual(read_proxies[0].close_count, 0)
+                    self.assertFalse(read_proxies[0].in_transaction)
 
-            # 3. Successful write: connection is closed
-            proxy3: TrackingConnection | None = None
-
-            def success_write_connect(*args: object, **kwargs: object) -> TrackingConnection:
-                nonlocal proxy3
-                proxy3 = TrackingConnection(real_connect(*args, **kwargs))
-                return proxy3
-
-            with patch("sqlite3.connect", side_effect=success_write_connect):
-                store.write(lambda db: db.execute("SELECT 1").fetchone())
-                self.assertIsNotNone(proxy3)
-                self.assertEqual(proxy3.close_count, 1)
-
-            # 4. Callback failure in read: connection is closed
-            proxy4: TrackingConnection | None = None
-
-            def cb_fail_read_connect(*args: object, **kwargs: object) -> TrackingConnection:
-                nonlocal proxy4
-                proxy4 = TrackingConnection(real_connect(*args, **kwargs))
-                return proxy4
-
-            with patch("sqlite3.connect", side_effect=cb_fail_read_connect):
+                # 3. Non-SQLite callback failure in read rolls back cleanly without leaking connections
                 with self.assertRaises(RuntimeError):
                     store.read(lambda db: (_ for _ in ()).throw(RuntimeError("cb error")))
-                self.assertIsNotNone(proxy4)
-                self.assertEqual(proxy4.close_count, 1)
+                self.assertEqual(len(store._all_conns), 1)
+                self.assertFalse(read_proxies[0].in_transaction)
 
-            # 5. Callback failure in write: connection is closed
-            proxy5: TrackingConnection | None = None
+                # 4. SQLite error in read immediately closes and discards the pooled read connection
+                with self.assertRaises(sqlite3.OperationalError):
+                    store.read(lambda db: db.execute("SELECT * FROM nonexistent_table_for_test"))
+                self.assertEqual(read_proxies[0].close_count, 1)
+                self.assertEqual(len(store._all_conns), 0)
 
-            def cb_fail_write_connect(*args: object, **kwargs: object) -> TrackingConnection:
-                nonlocal proxy5
-                proxy5 = TrackingConnection(real_connect(*args, **kwargs))
-                return proxy5
+                # 5. Busy during write immediately closes and discards the write connection
+                busy_proxy: TrackingConnection | None = None
 
-            with patch("sqlite3.connect", side_effect=cb_fail_write_connect):
-                with self.assertRaises(RuntimeError):
-                    store.write(lambda db: (_ for _ in ()).throw(RuntimeError("cb error")))
-                self.assertIsNotNone(proxy5)
-                self.assertEqual(proxy5.close_count, 1)
+                def busy_write_connect(*args: object, **kwargs: object) -> TrackingConnection:
+                    nonlocal busy_proxy
+                    busy_proxy = TrackingConnection(real_connect(*args, **kwargs), fail_busy=True)
+                    return busy_proxy
 
-            # 6. Busy during write: connection is closed
-            proxy6: TrackingConnection | None = None
+                with patch("sqlite3.connect", side_effect=busy_write_connect):
+                    with self.assertRaises(DomainError) as ctx:
+                        store.write(lambda db: db.execute("SELECT 1").fetchone())
+                    self.assertEqual(ctx.exception.code, "busy")
+                    self.assertIsNotNone(busy_proxy)
+                    self.assertEqual(busy_proxy.close_count, 1)
+                    self.assertEqual(len(store._all_conns), 0)
 
-            def busy_write_connect(*args: object, **kwargs: object) -> TrackingConnection:
-                nonlocal proxy6
-                proxy6 = TrackingConnection(real_connect(*args, **kwargs), fail_busy=True)
-                return proxy6
+                # 6. Successful writes reuse a pooled write connection; non-SQLite callback failure rolls back cleanly
+                pooled_proxies: list[TrackingConnection] = []
 
-            with patch("sqlite3.connect", side_effect=busy_write_connect):
-                with self.assertRaises(DomainError) as ctx:
+                def track_pooled_connect(*args: object, **kwargs: object) -> TrackingConnection:
+                    proxy = TrackingConnection(real_connect(*args, **kwargs))
+                    pooled_proxies.append(proxy)
+                    return proxy
+
+                with patch("sqlite3.connect", side_effect=track_pooled_connect):
                     store.write(lambda db: db.execute("SELECT 1").fetchone())
-                self.assertEqual(ctx.exception.code, "busy")
-                self.assertIsNotNone(proxy6)
-                self.assertEqual(proxy6.close_count, 1)
+                    store.write(lambda db: db.execute("SELECT 2").fetchone())
+                    with self.assertRaises(RuntimeError):
+                        store.write(lambda db: (_ for _ in ()).throw(RuntimeError("cb error")))
+                    store.read(lambda db: db.execute("SELECT 3").fetchone())
+                    # 1 pooled write connection + 1 pooled read connection
+                    self.assertEqual(len(pooled_proxies), 2)
+                    self.assertEqual([p.close_count for p in pooled_proxies], [0, 0])
+                    self.assertEqual(len(store._all_conns), 2)
+                    self.assertFalse(any(p.in_transaction for p in pooled_proxies))
+
+                # 7. SQLite error in write immediately closes and discards the write connection
+                with self.assertRaises(sqlite3.OperationalError):
+                    store.write(lambda db: db.execute("INSERT INTO nonexistent_table_for_test VALUES (1)"))
+                self.assertEqual(pooled_proxies[0].close_count, 1)
+                self.assertEqual(len(store._all_conns), 1)
+            finally:
+                store.close()
+
+            # 8. Store.close() deterministically closes every remaining pooled connection
+            self.assertEqual(len(store._all_conns), 0)
+            self.assertTrue(all(p.close_count == 1 for p in pooled_proxies))
 
     def test_alias_host_scoping_enforced(self) -> None:
         """Ruling 13: Aliases must reference resources on the same host."""

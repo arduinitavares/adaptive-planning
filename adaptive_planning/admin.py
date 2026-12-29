@@ -183,19 +183,60 @@ def _clone_image(authority: Path):
         yield clone
 
 
+@contextmanager
+def _open_quiesced_readonly(authority: Path):
+    """Open a quiesced image read-only via immutable URI when sidecar-free, else clone."""
+    from adaptive_planning.store import _validate_source_files
+    authority = Path(authority)
+    has_sidecar = _validate_source_files(authority)
+    if not has_sidecar:
+        target = (authority.parent.resolve() / authority.name).as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(target, uri=True, isolation_level=None)) as db:
+            yield db
+        return
+    with _clone_image(authority) as clone, closing(sqlite3.connect(clone)) as db:
+        yield db
+
+
 def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _logical_identity(path: Path) -> str:
     """Bind a quiesced main/WAL image across SQLite journal normalization."""
-    with _clone_image(path) as clone,closing(sqlite3.connect(clone)) as db:
-        schema=db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
-        data=[]
-        for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
-            quoted='"'+name.replace('"','""')+'"'
-            data.append([name,db.execute(f'SELECT rowid,* FROM {quoted} ORDER BY rowid').fetchall()])
-        return hashlib.sha256(json.dumps([schema,data],sort_keys=True).encode()).hexdigest()
+    encode = json.JSONEncoder(sort_keys=True).encode
+    digest = hashlib.sha256()
+    with _open_quiesced_readonly(path) as db:
+        schema = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+        digest.update(b"[")
+        digest.update(encode(schema).encode("utf-8"))
+        digest.update(b", [")
+        tables = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        first_table = True
+        for name in tables:
+            if first_table:
+                first_table = False
+            else:
+                digest.update(b", ")
+            digest.update(b"[")
+            digest.update(encode(name).encode("utf-8"))
+            digest.update(b", [")
+            quoted = '"' + name.replace('"', '""') + '"'
+            cursor = db.execute(f"SELECT rowid,* FROM {quoted} ORDER BY rowid")
+            first_row = True
+            while batch := cursor.fetchmany(256):
+                if first_row:
+                    first_row = False
+                else:
+                    digest.update(b", ")
+                digest.update(encode(batch)[1:-1].encode("utf-8"))
+            digest.update(b"]]")
+        digest.update(b"]]")
+    return digest.hexdigest()
 
 
 def _manifest_write(directory: Path, manifest: dict) -> None:
@@ -233,14 +274,19 @@ def _complete_manifest(directory: Path, manifest: dict) -> None:
         raise
 
 
-def _replace_authority(authority: Path, stage: Path, preserved: Path, metadata: dict, kind: str) -> dict:
+def _replace_authority(authority: Path, stage: Path, preserved: Path, metadata: dict, kind: str, *,
+                       stage_metadata: dict | None = None, preserved_metadata: dict | None = None,
+                       stage_sha256: str | None = None, preserved_sha256: str | None = None) -> dict:
     from adaptive_planning.store import inspect_image
     manifest=dict(format=1,operation_id=uuid.uuid4().hex,kind=kind,host_id=metadata['host_id'],
                   target=str(authority),stage=str(stage),preserved=str(preserved),phase='prepared',
                   original_metadata=metadata,original_identity=_logical_identity(authority),
                   original_file_identity=[authority.stat().st_dev,authority.stat().st_ino],
-                  preserved_sha256=_digest(preserved),stage_sha256=_digest(stage),
-                  stage_metadata=inspect_image(stage),preserved_metadata=inspect_image(preserved,versions=(1,2),authority_kind='backup'))
+                  preserved_sha256=_digest(preserved) if preserved_sha256 is None else preserved_sha256,
+                  stage_sha256=_digest(stage) if stage_sha256 is None else stage_sha256,
+                  stage_metadata=inspect_image(stage) if stage_metadata is None else stage_metadata,
+                  preserved_metadata=(inspect_image(preserved,versions=(1,2),authority_kind='backup')
+                                      if preserved_metadata is None else preserved_metadata))
     _fsync_file(stage)
     _manifest_write(authority.parent,manifest)
     _normalize_target(authority)
@@ -317,7 +363,7 @@ def recover_maintenance(config: Config, *, operation_id: str, decision: str) -> 
             raise DomainError('invalid','Maintenance operation or image proof is invalid') from error
 
 
-def _copy(source, stage: Path, *, retain_cutoff: bool = False) -> dict:
+def _copy(source, stage: Path, *, retain_cutoff: bool = False, verify: bool = True) -> dict | None:
     from adaptive_planning.store import inspect_image
     deadline = time.monotonic() + BACKUP_SECONDS
     def progress(status, remaining, total):
@@ -331,17 +377,18 @@ def _copy(source, stage: Path, *, retain_cutoff: bool = False) -> dict:
         target.execute("UPDATE installation SET authority_kind='backup',restore_cutoff=?", (cutoff,))
         target.commit()
         target.execute("PRAGMA journal_mode=DELETE")
+    if not verify:
+        return None
     return inspect_image(stage, versions=(1, 2), authority_kind="backup")
 
 
 def _cold_backup(authority: Path, destination: Path) -> dict:
-    """Copy a quiesced image through SQLite recovery in a disposable clone."""
+    """Copy a quiesced image read-only (or via disposable clone if sidecars exist)."""
     destination = _destination(authority, destination)
     stage = _stage(destination.parent, ".planning-backup-")
     try:
-        with _clone_image(authority) as clone:
-            with closing(sqlite3.connect(clone)) as db:
-                metadata = _copy(db, stage)
+        with _open_quiesced_readonly(authority) as db:
+            metadata = _copy(db, stage)
         _publish(stage, destination)
         return metadata
     finally:
@@ -356,17 +403,37 @@ def _migrate_stage(stage: Path, metadata: dict) -> None:
         db.execute("BEGIN IMMEDIATE")
         try:
             parents = db.execute("SELECT rowid,* FROM absent_host_work ORDER BY rowid").fetchall()
-            uses = db.execute("SELECT rowid,* FROM resource_uses ORDER BY rowid").fetchall()
-            for parent in parents:
-                _, work_id, host, resource, scope, actor, status, created = parent
-                members = [row for row in uses if row[5] == work_id]
-                if not resource or host != metadata['host_id'] or not isinstance(actor,str) or not actor.strip() or not members:
-                    raise DomainError("invalid", "Legacy orphan declaration cannot prove its cohort")
-                original = resources.resolve_resource_id(db, resource)
-                for row in members:
-                    info = db.execute("SELECT host_id,kind FROM resources WHERE resource_id=?",(row[2],)).fetchone()
-                    if (info != (host, scope) or row[6] != scope or resources.resolve_resource_id(db,row[2]) != original):
-                        raise DomainError("invalid", "Legacy orphan members contradict their declaration")
+            members_by_work: dict[str, list[tuple]] = {}
+            for row in db.execute(
+                "SELECT rowid,* FROM resource_uses WHERE absent_work_id IS NOT NULL ORDER BY rowid"
+            ):
+                members_by_work.setdefault(row[5], []).append(row)
+            if parents:
+                install_host = db.execute("SELECT host_id FROM installation WHERE id=1").fetchone()[0]
+                resource_map = {
+                    rid: (r_host, r_kind, r_status)
+                    for rid, r_host, r_kind, r_status in db.execute(
+                        "SELECT resource_id, host_id, kind, status FROM resources"
+                    )
+                }
+                redirect_map = dict(db.execute("SELECT retired_id, survivor_id FROM resource_redirects"))
+                roots: dict[str, str] = {}
+
+                def lookup_resource(rid: str):
+                    row = resource_map.get(rid)
+                    return None if row is None else (row[0], row[1], row[2], redirect_map.get(rid))
+
+                for parent in parents:
+                    _, work_id, host, resource, scope, actor, status, created = parent
+                    members = members_by_work.get(work_id, ())
+                    if not resource or host != metadata['host_id'] or not isinstance(actor,str) or not actor.strip() or not members:
+                        raise DomainError("invalid", "Legacy orphan declaration cannot prove its cohort")
+                    original = resources._resolve_identity(resource, install_host, lookup_resource, roots)
+                    for row in members:
+                        info = resource_map.get(row[2])
+                        if (info is None or info[:2] != (host, scope) or row[6] != scope or
+                                resources._resolve_identity(row[2], install_host, lookup_resource, roots) != original):
+                            raise DomainError("invalid", "Legacy orphan members contradict their declaration")
             for table in ("absent_host_work", "resource_uses"):
                 statement = next(s for s in SCHEMA_STATEMENTS if s.startswith(f"CREATE TABLE IF NOT EXISTS {table} ("))
                 db.execute(statement.replace(f"EXISTS {table} (", f"EXISTS _migration_{table} (", 1))
@@ -377,18 +444,24 @@ def _migrate_stage(stage: Path, metadata: dict) -> None:
             db.execute("ALTER TABLE _migration_absent_host_work RENAME TO absent_host_work")
             db.execute("ALTER TABLE _migration_resource_uses RENAME TO resource_uses")
             initialize_schema(db)
-            for parent in parents:
-                _, work_id, host, resource, scope, actor, status, created = parent
-                members = [row for row in uses if row[5] == work_id]
-                producer = "migration:" + work_id
-                anchor = members[0][1] if members else None
-                for row in members:
-                    db.execute("INSERT OR IGNORE INTO absent_host_work_members VALUES(?,?,?)", (work_id, row[2], row[6]))
-                declaration = dict(format=1, producer="migration", original_parent=list(parent[1:]),
-                                   members=[dict(use_id=row[1], resource_id=row[2], scope=row[6], created_at=row[8]) for row in members])
-                db.execute("UPDATE absent_host_work SET anchor_use_id=?,producer_id=? WHERE absent_work_id=?", (anchor, producer, work_id))
-                db.execute("INSERT INTO host_work_declarations VALUES(?,?,?,?,?,?,?)",
-                           (producer, work_id, "migration", actor, "unknown", json.dumps(declaration, sort_keys=True), created))
+            if parents:
+                member_rows = []
+                parent_updates = []
+                declaration_rows = []
+                for parent in parents:
+                    _, work_id, host, resource, scope, actor, status, created = parent
+                    members = members_by_work.get(work_id, ())
+                    producer = "migration:" + work_id
+                    anchor = members[0][1] if members else None
+                    for row in members:
+                        member_rows.append((work_id, row[2], row[6]))
+                    declaration = dict(format=1, producer="migration", original_parent=list(parent[1:]),
+                                       members=[dict(use_id=row[1], resource_id=row[2], scope=row[6], created_at=row[8]) for row in members])
+                    parent_updates.append((anchor, producer, work_id))
+                    declaration_rows.append((producer, work_id, "migration", actor, "unknown", json.dumps(declaration, sort_keys=True), created))
+                db.executemany("INSERT OR IGNORE INTO absent_host_work_members VALUES(?,?,?)", member_rows)
+                db.executemany("UPDATE absent_host_work SET anchor_use_id=?,producer_id=? WHERE absent_work_id=?", parent_updates)
+                db.executemany("INSERT INTO host_work_declarations VALUES(?,?,?,?,?,?,?)", declaration_rows)
             db.execute("UPDATE installation SET schema_version=2,authority_kind='authority',restore_cutoff=?", (metadata["restore_cutoff"],))
             db.execute("INSERT INTO events(kind,actor,published_at,payload) VALUES('schema_migrated','local-administrator',?,?)",
                        (datetime.now(timezone.utc).isoformat(), json.dumps(dict(from_schema=1,to_schema=2), sort_keys=True)))
@@ -415,13 +488,14 @@ def migrate_installation(config: Config, backup_directory: Path) -> None:
         backup_directory = Path(backup_directory)
         backup_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         backup = backup_directory / f"pre-migration-{uuid.uuid4().hex}.sqlite"
-        _cold_backup(authority, backup)
+        preserved_metadata = _cold_backup(authority, backup)
         stage = _stage(authority.parent, ".planning-migration-")
         try:
             shutil.copyfile(backup, stage)
             _migrate_stage(stage, metadata)
-            inspect_image(stage)
-            _replace_authority(authority,stage,backup,metadata,'migration')
+            stage_metadata = inspect_image(stage)
+            _replace_authority(authority, stage, backup, metadata, 'migration',
+                               stage_metadata=stage_metadata, preserved_metadata=preserved_metadata)
         finally:
             if not (authority.parent/MANIFEST_FILENAME).exists():
                 stage.unlink(missing_ok=True)
@@ -539,18 +613,19 @@ def restore_database(config: Config, source: Path, *, preserve_current: Path) ->
                     if previous is not None and len(previous[1]['lineage_restore_ids'])>=128:
                         raise DomainError('invalid','Restore ancestry exceeds 128 ancestors')
             preserve_current=_destination(authority,preserve_current)
-            _cold_backup(authority,preserve_current)
+            preserved_metadata=_cold_backup(authority,preserve_current)
             stage=_stage(authority.parent,'.planning-restore-')
             try:
                 # Admission and bounded backup use the same private recovered
                 # snapshot; never recopy the raw main file after admission.
                 with closing(sqlite3.connect(clone)) as db:
-                    _copy(db,stage,retain_cutoff=True)
+                    _copy(db,stage,retain_cutoff=True,verify=False)
                 if source_metadata['schema_version']==1:
                     _migrate_stage(stage,source_metadata)
                 restore_id=_restore_stage(stage,source_metadata,source_digest,source_binding)
-                inspect_image(stage)
-                _replace_authority(authority,stage,preserve_current,metadata,'restore')
+                stage_metadata=inspect_image(stage)
+                _replace_authority(authority,stage,preserve_current,metadata,'restore',
+                                   stage_metadata=stage_metadata,preserved_metadata=preserved_metadata)
                 return dict(restore_id=restore_id,restore_cutoff=source_metadata['restore_cutoff'])
             finally:
                 if not (authority.parent/MANIFEST_FILENAME).exists():
@@ -679,52 +754,115 @@ def _public_event_payload(db,event,raw):
     return _public_fields(value,schema)
 
 
+def _write_json_array(handle, items, encode) -> None:
+    handle.write("[")
+    first = True
+    for item in items:
+        if first:
+            first = False
+        else:
+            handle.write(", ")
+        handle.write(encode(item))
+    handle.write("]")
+
+
 def export_database(store, destination: Path) -> None:
     """Export only public projections, excluding grants and private origins."""
     from adaptive_planning import plans
     destination = _destination(store.path, destination)
-    def snapshot(db):
-        installation = dict(zip(("epoch", "schema_version", "host_id", "store_hold", "restore_cutoff"),
-                                db.execute("SELECT epoch,schema_version,host_id,store_hold,restore_cutoff FROM installation").fetchone()))
-        events=[]
-        for row in db.execute("SELECT sequence,plan_id,plan_revision,kind,actor,origin_worker,relay,published_at,payload FROM events ORDER BY sequence"):
-            event=dict(zip(('sequence','plan_id','plan_revision','kind','actor','origin_worker','relay','published_at'),row[:-1]))
-            public=_public_event_payload(db,event,row[-1])
-            if public is not _PUBLIC_OMIT:event['payload']=public
-            events.append(event)
-        public_plans=plans.to_jsonable(plans.list_plans(db, True))
+    encode = json.JSONEncoder(sort_keys=True).encode
+    stage: Path | None = None
+
+    def iter_aliases(db):
+        cursor = db.execute("SELECT alias_id,host_id,canonical_path,resource_id,created_at FROM aliases ORDER BY alias_id")
+        while batch := cursor.fetchmany(256):
+            for row in batch:
+                yield dict(zip(("alias_id", "host_id", "canonical_path", "resource_id", "created_at"), row))
+
+    def iter_events(db):
+        cursor = db.execute(
+            "SELECT sequence,plan_id,plan_revision,kind,actor,origin_worker,relay,published_at,payload "
+            "FROM events ORDER BY sequence"
+        )
+        while batch := cursor.fetchmany(256):
+            for row in batch:
+                event = dict(zip(
+                    ("sequence", "plan_id", "plan_revision", "kind", "actor", "origin_worker", "relay", "published_at"),
+                    row[:-1],
+                ))
+                public = _public_event_payload(db, event, row[-1])
+                if public is not _PUBLIC_OMIT:
+                    event["payload"] = public
+                yield event
+
+    def iter_plans(db):
         # The ordinary renderer's legacy history accepts arbitrary summary values.
         # Export instead reconstructs its explicit public history fields, admitting
         # text only from the two known summary producers.
-        for view in public_plans:
-            history=[]
-            for revision,published,kind,raw in db.execute('SELECT plan_revision,published_at,kind,payload FROM events WHERE plan_id=? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100',(view['plan_id'],view['metadata']['revision'])).fetchall()[::-1]:
-                entry=dict(revision=revision,timestamp=published,summary=kind)
-                if kind in ('create_plan','revise_plan'):
-                    data=json.loads(raw)
-                    if isinstance(data,dict):
-                        if isinstance(data.get('summary'),str):
-                            entry['summary']=data['summary']
-                        if isinstance(data.get('authorization_note'),str):
-                            entry['authorizationNote']=data['authorization_note']
+        plan_ids = [row[0] for row in db.execute("SELECT plan_id FROM plans ORDER BY created_at, rowid")]
+        for plan_id in plan_ids:
+            view = plans.to_jsonable(plans.project_plan(db, plan_id))
+            history = []
+            for revision, published, kind, raw in db.execute(
+                "SELECT plan_revision,published_at,kind,payload FROM events "
+                "WHERE plan_id=? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
+                (view["plan_id"], view["metadata"]["revision"]),
+            ).fetchall()[::-1]:
+                entry = dict(revision=revision, timestamp=published, summary=kind)
+                if kind in ("create_plan", "revise_plan"):
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        if isinstance(data.get("summary"), str):
+                            entry["summary"] = data["summary"]
+                        if isinstance(data.get("authorization_note"), str):
+                            entry["authorizationNote"] = data["authorization_note"]
                 history.append(entry)
-            view['legacy_snapshot']['history']=history
-            view['legacy_snapshot']['changeSummary']=history[-1]['summary'] if history else ''
-        return dict(format_version=1, installation=installation,
-                    plans=public_plans, events=events,
-                    aliases=[dict(zip(('alias_id','host_id','canonical_path','resource_id','created_at'),row)) for row in db.execute('SELECT alias_id,host_id,canonical_path,resource_id,created_at FROM aliases ORDER BY alias_id')],
-                    redirects=[dict(zip(('retired_id','survivor_id','created_at'),row)) for row in db.execute('SELECT retired_id,survivor_id,created_at FROM resource_redirects ORDER BY retired_id')],
-                    registry=[dict(zip(("resource_id", "host_id", "kind", "repository_id", "canonical_path"), row))
-                              for row in db.execute("SELECT resource_id,host_id,kind,repository_id,canonical_path FROM resources")])
-    with plans.service_context("http://127.0.0.1:8790", store.clock):
-        data = store.read(snapshot)
-    stage = _stage(destination.parent, ".planning-export-")
+            view["legacy_snapshot"]["history"] = history
+            view["legacy_snapshot"]["changeSummary"] = history[-1]["summary"] if history else ""
+            yield view
+
+    def iter_redirects(db):
+        cursor = db.execute("SELECT retired_id,survivor_id,created_at FROM resource_redirects ORDER BY retired_id")
+        while batch := cursor.fetchmany(256):
+            for row in batch:
+                yield dict(zip(("retired_id", "survivor_id", "created_at"), row))
+
+    def iter_registry(db):
+        cursor = db.execute("SELECT resource_id,host_id,kind,repository_id,canonical_path FROM resources")
+        while batch := cursor.fetchmany(256):
+            for row in batch:
+                yield dict(zip(("resource_id", "host_id", "kind", "repository_id", "canonical_path"), row))
+
+    def stream_snapshot(db):
+        nonlocal stage
+        installation = dict(zip(
+            ("epoch", "schema_version", "host_id", "store_hold", "restore_cutoff"),
+            db.execute("SELECT epoch,schema_version,host_id,store_hold,restore_cutoff FROM installation").fetchone(),
+        ))
+        stage = _stage(destination.parent, ".planning-export-")
+        with stage.open("w", encoding="utf-8", buffering=1024 * 1024) as handle:
+            handle.write('{"aliases": ')
+            _write_json_array(handle, iter_aliases(db), encode)
+            handle.write(', "events": ')
+            _write_json_array(handle, iter_events(db), encode)
+            handle.write(', "format_version": 1, "installation": ')
+            handle.write(encode(installation))
+            handle.write(', "plans": ')
+            _write_json_array(handle, iter_plans(db), encode)
+            handle.write(', "redirects": ')
+            _write_json_array(handle, iter_redirects(db), encode)
+            handle.write(', "registry": ')
+            _write_json_array(handle, iter_registry(db), encode)
+            handle.write("}")
+
     try:
-        with stage.open("w") as handle:
-            json.dump(data, handle, sort_keys=True)
+        with plans.service_context("http://127.0.0.1:8790", store.clock):
+            store.read(stream_snapshot)
+        assert stage is not None
         _publish(stage, destination)
     finally:
-        stage.unlink(missing_ok=True)
+        if stage is not None:
+            stage.unlink(missing_ok=True)
 
 
 def _declare_inventory_work(db,work,restore_id,epoch,ts):
