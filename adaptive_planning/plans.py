@@ -648,56 +648,32 @@ def _load_item(connection: sqlite3.Connection, plan_id: PlanId, kind: str, rid: 
     return _build_invalidation_item(rid, raw, resolutions)
 
 
-def _batch_fetch_page_rows(
-    connection: sqlite3.Connection, page_rows: list[tuple[int, int, int, str]],
-) -> tuple[dict[int, tuple[Any, ...]], dict[int, tuple[str, str]], dict[int, tuple[Any, ...]], dict[int, str]]:
-    """Fetch raw rows for a bounded coordination page in at most four SQL queries."""
-    attempt_rids = [rid for _, _, rid, kind in page_rows if kind == "attempt"]
-    hold_rids = [rid for _, _, rid, kind in page_rows if kind == "hold"]
-    review_rids = [rid for _, _, rid, kind in page_rows if kind == "review"]
-    inv_rids = [rid for _, _, rid, kind in page_rows if kind == "invalidation"]
-
-    attempts_by_rid: dict[int, tuple[Any, ...]] = {}
-    if attempt_rids:
-        placeholders = ",".join("?" for _ in attempt_rids)
-        for row in connection.execute(
+def _open_kind_cursor(connection: sqlite3.Connection, kind: str, rids: list[int]) -> sqlite3.Cursor:
+    """Open one rowid/sequence-ordered cursor for a strictly ascending homogeneous coordination run."""
+    placeholders = ",".join("?" for _ in rids)
+    if kind == "attempt":
+        return connection.execute(
             f"SELECT rowid, attempt_id, step_id, assignee, state, version, definition_version, started_at, payload "
-            f"FROM attempts WHERE rowid IN ({placeholders})",
-            attempt_rids,
-        ):
-            attempts_by_rid[row[0]] = row[1:]
-
-    holds_by_rid: dict[int, tuple[str, str]] = {}
-    if hold_rids:
-        placeholders = ",".join("?" for _ in hold_rids)
-        for row in connection.execute(
-            f"SELECT rowid, hold_id, reason FROM holds WHERE rowid IN ({placeholders})",
-            hold_rids,
-        ):
-            holds_by_rid[row[0]] = (row[1], row[2])
-
-    reviews_by_rid: dict[int, tuple[Any, ...]] = {}
-    if review_rids:
-        placeholders = ",".join("?" for _ in review_rids)
-        for row in connection.execute(
+            f"FROM attempts WHERE rowid IN ({placeholders}) ORDER BY rowid",
+            rids,
+        )
+    if kind == "hold":
+        return connection.execute(
+            f"SELECT rowid, hold_id, reason FROM holds WHERE rowid IN ({placeholders}) ORDER BY rowid",
+            rids,
+        )
+    if kind == "review":
+        return connection.execute(
             f"SELECT r.rowid, r.step_id, r.attempt_id, r.reviewer, r.verdict, r.findings, r.evidence, r.artifact, "
             f"r.verification_use_id, a.definition_version FROM reviews r "
             f"LEFT JOIN attempts a ON a.plan_id = r.plan_id AND a.attempt_id = r.attempt_id "
-            f"WHERE r.rowid IN ({placeholders})",
-            review_rids,
-        ):
-            reviews_by_rid[row[0]] = row[1:]
-
-    invs_by_rid: dict[int, str] = {}
-    if inv_rids:
-        placeholders = ",".join("?" for _ in inv_rids)
-        for row in connection.execute(
-            f"SELECT sequence, payload FROM events WHERE sequence IN ({placeholders})",
-            inv_rids,
-        ):
-            invs_by_rid[row[0]] = row[1]
-
-    return attempts_by_rid, holds_by_rid, reviews_by_rid, invs_by_rid
+            f"WHERE r.rowid IN ({placeholders}) ORDER BY r.rowid",
+            rids,
+        )
+    return connection.execute(
+        f"SELECT sequence, payload FROM events WHERE sequence IN ({placeholders}) ORDER BY sequence",
+        rids,
+    )
 
 
 def encode_cursor(epoch: str, plan_id: str, revision: int, sequence: int, key: tuple[int, int, int]) -> str:
@@ -752,66 +728,62 @@ def _coordination_page_with_size(
     last = key
     fits = True
     total_rows = len(rows)
-    # Hydrate in adaptive bounded homogeneous-kind chunks so large rows never spike memory far beyond MAX_PAGE_BYTES.
+    def _iter_run(run: list[tuple[int, int, int, str]]) -> Iterator[tuple[int, int, int, str, CoordinationItem]]:
+        row_kind = run[0][3]
+        if row_kind == "reservation":
+            for prio, kind_rank, rid, kind in run:
+                yield prio, kind_rank, rid, kind, CoordinationItem("reservation", reservations[rid])
+            return
+        with contextlib.closing(_open_kind_cursor(connection, row_kind, [r[2] for r in run])) as cursor:
+            for prio, kind_rank, rid, kind in run:
+                row = cursor.fetchone()
+                if row is None or row[0] != rid:
+                    raise DomainError("invalid", f"Coordination row {kind}:{rid} could not be streamed in order")
+                if kind == "attempt":
+                    item = CoordinationItem("attempt", _attempt_view(row[1:]))
+                elif kind == "hold":
+                    item = CoordinationItem("hold", _hold_view(row[1], row[2], step_ids))
+                elif kind == "review":
+                    item = _build_review_item(plan.plan_id, rid, row[1:])
+                else:
+                    item = _build_invalidation_item(rid, row[1], resolutions)
+                del row
+                yield prio, kind_rank, rid, kind, item
+
+    # Stream each contiguous strictly-ascending kind run via one ordered cursor so at most one raw row
+    # is buffered in Python at a time and breaking on MAX_PAGE_BYTES closes the cursor immediately.
     offset = 0
-    chunk_size = 1
-    prev_kind: str | None = None
     while offset < len(page_rows) and fits:
         row_kind = page_rows[offset][3]
-        if row_kind != prev_kind:
-            chunk_size = 1
-            prev_kind = row_kind
-        end = min(len(page_rows), offset + chunk_size)
-        while end > offset + 1 and page_rows[end - 1][3] != row_kind:
-            end -= 1
-        chunk = page_rows[offset:end]
-        attempts_by_rid, holds_by_rid, reviews_by_rid, invs_by_rid = _batch_fetch_page_rows(connection, chunk)
-        chunk_bytes = 0
-        chunk_count = 0
-        for sub_index, (prio, kind_rank, rid, kind) in enumerate(chunk):
-            index = offset + sub_index
-            if kind == "reservation":
-                item = CoordinationItem("reservation", reservations[rid])
-            elif kind == "attempt":
-                item = CoordinationItem("attempt", _attempt_view(attempts_by_rid.pop(rid)))
-            elif kind == "hold":
-                hold_id, reason = holds_by_rid.pop(rid)
-                item = CoordinationItem("hold", _hold_view(hold_id, reason, step_ids))
-            elif kind == "review":
-                item = _build_review_item(plan.plan_id, rid, reviews_by_rid.pop(rid))
-            else:
-                item = _build_invalidation_item(rid, invs_by_rid.pop(rid), resolutions)
-            array = kind if per_kind_arrays else None
-            if per_kind_arrays and kind == "invalidation":
-                delta = 0  # the plan view carries no invalidation array
-            else:
-                delta = len(canonical_bytes(item.value if per_kind_arrays else item)) + (1 if array in filled else 0)
-            position = (prio, kind_rank, rid)
-            more_follow = index < total_rows - 1
-            if more_follow:
-                if used + delta + max_cursor_growth > MAX_PAGE_BYTES:
-                    if used + delta + (len(cursor_for(position)) - 2) > MAX_PAGE_BYTES:
-                        fits = False
-                        break
-            elif used + delta > MAX_PAGE_BYTES:
-                fits = False
-                break
-            items.append(item)
-            filled.add(array)
-            used += delta
-            last = position
-            chunk_bytes += delta
-            chunk_count += 1
-        del attempts_by_rid, holds_by_rid, reviews_by_rid, invs_by_rid
-        offset += len(chunk)
-        if fits and offset < len(page_rows):
-            remaining = max(0, MAX_PAGE_BYTES - used)
-            if chunk_bytes == 0:
-                chunk_size = min(32, chunk_size * 4)
-            else:
-                avg = max(1, chunk_bytes // max(1, chunk_count))
-                budget_rows = max(1, min(remaining, max(1, MAX_PAGE_BYTES // 8)) // avg)
-                chunk_size = max(1, min(32, chunk_size * 4, budget_rows))
+        end = offset + 1
+        while (end < len(page_rows)
+               and page_rows[end][3] == row_kind
+               and page_rows[end][2] > page_rows[end - 1][2]):
+            end += 1
+        run = page_rows[offset:end]
+        with contextlib.closing(_iter_run(run)) as streamed:
+            for sub_index, (prio, kind_rank, rid, kind, item) in enumerate(streamed):
+                index = offset + sub_index
+                array = kind if per_kind_arrays else None
+                if per_kind_arrays and kind == "invalidation":
+                    delta = 0  # the plan view carries no invalidation array
+                else:
+                    delta = len(canonical_bytes(item.value if per_kind_arrays else item)) + (1 if array in filled else 0)
+                position = (prio, kind_rank, rid)
+                more_follow = index < total_rows - 1
+                if more_follow:
+                    if used + delta + max_cursor_growth > MAX_PAGE_BYTES:
+                        if used + delta + (len(cursor_for(position)) - 2) > MAX_PAGE_BYTES:
+                            fits = False
+                            break
+                elif used + delta > MAX_PAGE_BYTES:
+                    fits = False
+                    break
+                items.append(item)
+                filled.add(array)
+                used += delta
+                last = position
+        offset = end
     if fits and total_rows <= limit:
         return items, None, used
     cursor = cursor_for(last)

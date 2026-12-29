@@ -809,7 +809,7 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
                 cursor = page.next_cursor
             self.assertEqual(stepped, list(full.items))
 
-    def test_read_coordination_adaptive_chunking_bounds_peak_memory_on_large_reviews(self):
+    def test_read_coordination_ordered_streaming_bounds_peak_memory_on_large_reviews(self):
         with make_service() as f:
             p = f.create(steps=(step("a", review_required=True),))
             pid = p.current_metadata.plan_id
@@ -818,7 +818,7 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
             cp = checkpoint()
             f.submit(p, active, cp)
 
-            # Seed 80 large (~384 KiB) reviews plus small attempts ahead of them (tests kind-boundary reset too).
+            # Seed 80 large (~384 KiB) reviews plus small attempts ahead of them (including prio=0->1 attempt transition).
             big_finding = "f" * (384 * 1024)
             findings_json = json.dumps([big_finding])
             ev_json = json.dumps(plans.to_jsonable(cp.evidence))
@@ -853,8 +853,87 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
             self.assertIsNotNone(page.next_cursor)
             self.assertLess(len(page.items), 40)
             self.assertLessEqual(len(plans.canonical_bytes(page)), plans.MAX_PAGE_BYTES)
-            # Adaptive chunking keeps peak Python memory close to the 10 MiB page instead of 48+ MiB.
-            self.assertLess(peak, 20 * 1024 * 1024)
+            # Ordered single-row streaming keeps peak Python memory close to the 10 MiB page instead of 48+ MiB.
+            self.assertLess(peak, 16 * 1024 * 1024)
+
+    def test_read_coordination_mixed_size_within_kind_reviews_bounds_memory_and_preserves_cursor_parity(self):
+        cases = (
+            ("ascii_944kb", "a" * (944 * 1024), False),
+            ("unicode_393kb_utf8", "\u2603" * (131 * 1024), False),
+            ("unicode_393kb_escaped", "\U0001f600" * (98 * 1024), True),
+        )
+        for label, large_text, ensure_ascii in cases:
+            with self.subTest(label=label), make_service() as f:
+                p = f.create(steps=(step("a", review_required=True),))
+                pid = p.current_metadata.plan_id
+                a = f.assign(p, "a")
+                active = f.start(p, a)
+                cp = checkpoint()
+                f.submit(p, active, cp)
+
+                small_findings = json.dumps(["small"])
+                large_findings = json.dumps([large_text], ensure_ascii=ensure_ascii)
+                ev_json = json.dumps(plans.to_jsonable(cp.evidence))
+                art_json = json.dumps(plans.to_jsonable(cp.artifact))
+                att_id = active.committed["attempt_id"]
+                now = f.clock().isoformat()
+
+                def seed_mixed(db: sqlite3.Connection):
+                    rows = [
+                        (f"small-rev-{idx:02d}", pid, att_id, "a", "reviewer-1", small_findings, ev_json, art_json, now)
+                        for idx in range(21)
+                    ] + [
+                        (f"large-rev-{idx:02d}", pid, att_id, "a", "reviewer-1", large_findings, ev_json, art_json, now)
+                        for idx in range(32)
+                    ]
+                    db.executemany(
+                        "INSERT INTO reviews(review_id,plan_id,attempt_id,step_id,reviewer,verdict,"
+                        "findings,evidence,artifact,created_at) VALUES(?,?,?,?,?,'passed',?,?,?,?)",
+                        rows,
+                    )
+
+                f.store.write(seed_mixed)
+
+                # Measure peak traced memory on a single bounded page spanning all 21 small + 32 large reviews.
+                sql_log: list[str] = []
+
+                def read_once(db: sqlite3.Connection):
+                    db.set_trace_callback(sql_log.append)
+                    try:
+                        return plans.read_coordination_page(db, pid, None, 100)
+                    finally:
+                        db.set_trace_callback(None)
+
+                gc.collect()
+                tracemalloc.start()
+                try:
+                    page1 = f.service._run_read(read_once)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+
+                self.assertIsNotNone(page1.next_cursor)
+                self.assertLessEqual(len(plans.canonical_bytes(page1)), plans.MAX_PAGE_BYTES)
+                # 1 submitted attempt + 21 small reviews + subset of large reviews fit under 10 MiB.
+                self.assertGreater(len(page1.items), 22)
+                self.assertLess(len(page1.items), 54)
+                # Peak traced allocation must stay close to main (~11-15 MiB), never materializing all 32 large rows.
+                self.assertLess(peak, 18 * 1024 * 1024, f"{label} peak={peak / 1048576:.2f} MiB")
+                # Only ONE review query should be issued for the contiguous ascending review run.
+                review_queries = [q for q in sql_log if "FROM reviews r" in q]
+                self.assertEqual(len(review_queries), 1, f"Expected 1 streamed review query, got {len(review_queries)}")
+
+                # Verify exact cursor parity: page1 + page2 matches stepping limit=1 across the same prefix.
+                page2 = f.service.read_coordination(pid, after=page1.next_cursor, limit=2)
+                self.assertEqual(len(page2.items), 2)
+                combined = list(page1.items) + list(page2.items)
+                stepped = []
+                cursor = None
+                while len(stepped) < len(combined):
+                    step_page = f.service.read_coordination(pid, after=cursor, limit=1)
+                    stepped.extend(step_page.items)
+                    cursor = step_page.next_cursor
+                self.assertEqual(stepped, combined)
 
 
 if __name__ == "__main__":
