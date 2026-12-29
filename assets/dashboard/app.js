@@ -436,7 +436,12 @@
     let lastRawText = null;
     let selectedStepId = null;
     let nodeElementsMap = new Map(); // stepId -> { nodeEl, idEl, nextBadge, badgeEl, titleEl, ... }
-    let edgeElementsMap = new Map(); // edgeKey -> { el, fromId, toId, d, state }
+    let edgeElementsMap = new Map(); // individual mode: edgeKey -> { el, fromId, toId, d, state }
+    let edgeRenderMode = 'individual'; // 'individual' | 'compound'
+    let compoundEdgesList = []; // compound mode: Array<{ fromId, toId, srcIdx, dstIdx, state }>
+    let compoundStepAnchors = null; // { horizontal, count, sx, sy, tx, ty }
+    const compoundBucketPaths = new Map(); // bucket -> { strokeEl, arrowEl, strokeD, arrowD }
+    let lastCompoundHighlightedStepId = null;
     let incidentEdgesMap = new Map(); // stepId -> Array<edgeEntry>
     let lastStepStatuses = new Map(); // stepId -> status
     let cachedLayout = null; // { stepIds, stepDeps, availableWidth, positions, totalWidth, totalHeight, horizontal }
@@ -452,6 +457,16 @@
     let transportStatus = 'connecting'; // 'connected' | 'connecting' | 'offline'
     let availabilityWarning = false;
     let consistencyWarning = false;
+    const DAG_COMPOUND_EDGE_THRESHOLD = 250;
+    const COMPOUND_EDGE_BUCKETS = ['default', 'complete', 'active', 'highlighted'];
+    const COMPOUND_BUCKET_SCALE = {
+      default: 0.9,
+      complete: 1.2,
+      active: 1.2,
+      highlighted: 1.5
+    };
+    const COORDINATION_WINDOW_THRESHOLD = 250;
+    const COORDINATION_WINDOW_SIZE = 100;
     const SERVICE_EVENTS_WINDOW_THRESHOLD = 250;
     const SERVICE_EVENTS_WINDOW_SIZE = 100;
     let renderedPublicationIdentity = null;
@@ -806,6 +821,65 @@
         : `M ${x1} ${y1} C ${x1} ${y1 + bend}, ${x2} ${y2 - bend}, ${x2} ${y2}`;
     }
 
+    function roundSvgCoord(n) {
+      return Math.round(n * 10) / 10;
+    }
+
+    function computeArrowheadPathSegment(x2, y2, ux, uy, scale) {
+      // Matches <marker viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6">
+      // with <path d="M 0 1 L 10 5 L 0 9 z"> (markerUnits="strokeWidth").
+      const tipX = roundSvgCoord(x2 + ux * scale);
+      const tipY = roundSvgCoord(y2 + uy * scale);
+      const bx = x2 - 9 * scale * ux;
+      const by = y2 - 9 * scale * uy;
+      const px = 4 * scale * uy;
+      const py = 4 * scale * ux;
+      const b1X = roundSvgCoord(bx + px);
+      const b1Y = roundSvgCoord(by - py);
+      const b2X = roundSvgCoord(bx - px);
+      const b2Y = roundSvgCoord(by + py);
+      return `M${b1X} ${b1Y}L${tipX} ${tipY}L${b2X} ${b2Y}Z`;
+    }
+
+    function computeCompoundStepAnchors(steps, positions, horizontal) {
+      const count = steps.length;
+      const sx = new Float64Array(count);
+      const sy = new Float64Array(count);
+      const tx = new Float64Array(count);
+      const ty = new Float64Array(count);
+      for (let i = 0; i < count; i++) {
+        const pos = positions.get(steps[i].id);
+        if (!pos) continue;
+        if (horizontal) {
+          const midY = roundSvgCoord(pos.y + pos.height * 0.5);
+          sx[i] = roundSvgCoord(pos.x + pos.width);
+          sy[i] = midY;
+          tx[i] = roundSvgCoord(pos.x);
+          ty[i] = midY;
+        } else {
+          const midX = roundSvgCoord(pos.x + pos.width * 0.5);
+          sx[i] = midX;
+          sy[i] = roundSvgCoord(pos.y + pos.height);
+          tx[i] = midX;
+          ty[i] = roundSvgCoord(pos.y);
+        }
+      }
+      return { horizontal, count, sx, sy, tx, ty };
+    }
+
+    function formatCompoundStrokeSegment(anchors, srcIdx, dstIdx) {
+      const x1 = anchors.sx[srcIdx];
+      const y1 = anchors.sy[srcIdx];
+      const x2 = anchors.tx[dstIdx];
+      const y2 = anchors.ty[dstIdx];
+      if (anchors.horizontal) {
+        const bend = Math.max(18, (x2 - x1) * 0.5);
+        return `M${x1} ${y1}C${roundSvgCoord(x1 + bend)} ${y1} ${roundSvgCoord(x2 - bend)} ${y2} ${x2} ${y2}`;
+      }
+      const bend = Math.max(18, (y2 - y1) * 0.5);
+      return `M${x1} ${y1}C${x1} ${roundSvgCoord(y1 + bend)} ${x2} ${roundSvgCoord(y2 - bend)} ${x2} ${y2}`;
+    }
+
     function computeEdgeState(sourceStatus, targetStatus) {
       if (targetStatus === 'in-progress') return 'active';
       if (sourceStatus === 'complete') return 'complete';
@@ -829,16 +903,186 @@
       entry.state = nextState;
     }
 
+    function clearIndividualEdges() {
+      for (const entry of edgeElementsMap.values()) {
+        entry.el.remove();
+      }
+      edgeElementsMap.clear();
+    }
+
+    function clearCompoundEdges() {
+      for (const rec of compoundBucketPaths.values()) {
+        rec.strokeEl.remove();
+        rec.arrowEl.remove();
+      }
+      compoundBucketPaths.clear();
+      compoundEdgesList = [];
+      compoundStepAnchors = null;
+      lastCompoundHighlightedStepId = null;
+      if (graphSvg && graphSvg.classList) {
+        graphSvg.classList.remove('graph-svg--has-selection');
+      }
+    }
+
+    function syncCompoundBucket(bucket, strokeD, arrowD) {
+      if (!strokeD) {
+        const existing = compoundBucketPaths.get(bucket);
+        if (existing) {
+          existing.strokeEl.remove();
+          existing.arrowEl.remove();
+          compoundBucketPaths.delete(bucket);
+        }
+        return;
+      }
+      let rec = compoundBucketPaths.get(bucket);
+      if (!rec) {
+        const strokeEl = document.createElementNS(SVG_NS, 'path');
+        strokeEl.classList.add('edge-path', 'edge-path--compound');
+        if (bucket !== 'default') strokeEl.classList.add('edge-path--' + bucket);
+        const arrowEl = document.createElementNS(SVG_NS, 'path');
+        arrowEl.classList.add('edge-arrow-compound', 'edge-arrow-compound--' + bucket);
+        let refEl = null;
+        const idx = COMPOUND_EDGE_BUCKETS.indexOf(bucket);
+        for (let i = idx + 1; i < COMPOUND_EDGE_BUCKETS.length; i++) {
+          const nextRec = compoundBucketPaths.get(COMPOUND_EDGE_BUCKETS[i]);
+          if (nextRec) {
+            refEl = nextRec.strokeEl;
+            break;
+          }
+        }
+        if (refEl) {
+          graphSvg.insertBefore(strokeEl, refEl);
+          graphSvg.insertBefore(arrowEl, refEl);
+        } else {
+          graphSvg.appendChild(strokeEl);
+          graphSvg.appendChild(arrowEl);
+        }
+        rec = { strokeEl, arrowEl, strokeD: '', arrowD: '' };
+        compoundBucketPaths.set(bucket, rec);
+      }
+      if (rec.strokeD !== strokeD) {
+        rec.strokeEl.setAttribute('d', strokeD);
+        rec.strokeD = strokeD;
+      }
+      if (rec.arrowD !== arrowD) {
+        rec.arrowEl.setAttribute('d', arrowD);
+        rec.arrowD = arrowD;
+      }
+    }
+
+    const COMPOUND_BUCKET_BIT = { default: 1, complete: 2, active: 4 };
+
+    function flushCompoundBaseBuckets(bucketsToFlush) {
+      const anchors = compoundStepAnchors;
+      if (!anchors) return;
+      const strokeParts = { default: null, complete: null, active: null };
+      const arrowParts = { default: null, complete: null, active: null };
+      for (let i = 0; i < bucketsToFlush.length; i++) {
+        const b = bucketsToFlush[i];
+        strokeParts[b] = [];
+        arrowParts[b] = [];
+      }
+      const ux = anchors.horizontal ? 1 : 0;
+      const uy = anchors.horizontal ? 0 : 1;
+      const seenArrowBits = new Uint8Array(anchors.count);
+      const sx = anchors.sx;
+      const sy = anchors.sy;
+      const tx = anchors.tx;
+      const ty = anchors.ty;
+      const horizontal = anchors.horizontal;
+
+      for (let i = 0; i < compoundEdgesList.length; i++) {
+        const edge = compoundEdgesList[i];
+        const state = edge.state;
+        const sp = strokeParts[state];
+        if (!sp) continue;
+        const s = edge.srcIdx;
+        const t = edge.dstIdx;
+        const x1 = sx[s];
+        const y1 = sy[s];
+        const x2 = tx[t];
+        const y2 = ty[t];
+        if (horizontal) {
+          const bend = Math.max(18, (x2 - x1) * 0.5);
+          sp.push(`M${x1} ${y1}C${roundSvgCoord(x1 + bend)} ${y1} ${roundSvgCoord(x2 - bend)} ${y2} ${x2} ${y2}`);
+        } else {
+          const bend = Math.max(18, (y2 - y1) * 0.5);
+          sp.push(`M${x1} ${y1}C${x1} ${roundSvgCoord(y1 + bend)} ${x2} ${roundSvgCoord(y2 - bend)} ${x2} ${y2}`);
+        }
+        const bit = COMPOUND_BUCKET_BIT[state];
+        if ((seenArrowBits[t] & bit) === 0) {
+          seenArrowBits[t] |= bit;
+          arrowParts[state].push(
+            computeArrowheadPathSegment(x2, y2, ux, uy, COMPOUND_BUCKET_SCALE[state])
+          );
+        }
+      }
+      for (let i = 0; i < bucketsToFlush.length; i++) {
+        const b = bucketsToFlush[i];
+        syncCompoundBucket(b, strokeParts[b].join(' '), arrowParts[b].join(' '));
+      }
+    }
+
+    function updateCompoundHighlightedEdges(force) {
+      if (edgeRenderMode !== 'compound') return;
+      if (!force && lastCompoundHighlightedStepId === selectedStepId) return;
+      lastCompoundHighlightedStepId = selectedStepId;
+      const anchors = compoundStepAnchors;
+      const incident = selectedStepId ? incidentEdgesMap.get(selectedStepId) : null;
+      if (!anchors || !incident || incident.length === 0) {
+        syncCompoundBucket('highlighted', '', '');
+        if (graphSvg && graphSvg.classList) {
+          graphSvg.classList.remove('graph-svg--has-selection');
+        }
+        return;
+      }
+      const scale = COMPOUND_BUCKET_SCALE.highlighted;
+      const ux = anchors.horizontal ? 1 : 0;
+      const uy = anchors.horizontal ? 0 : 1;
+      const seenTargets = new Uint8Array(anchors.count);
+      const strokeParts = new Array(incident.length);
+      const arrowParts = [];
+      for (let i = 0; i < incident.length; i++) {
+        const edge = incident[i];
+        strokeParts[i] = formatCompoundStrokeSegment(anchors, edge.srcIdx, edge.dstIdx);
+        const t = edge.dstIdx;
+        if (seenTargets[t] === 0) {
+          seenTargets[t] = 1;
+          arrowParts.push(computeArrowheadPathSegment(anchors.tx[t], anchors.ty[t], ux, uy, scale));
+        }
+      }
+      syncCompoundBucket('highlighted', strokeParts.join(' '), arrowParts.join(' '));
+      if (graphSvg && graphSvg.classList) {
+        graphSvg.classList.add('graph-svg--has-selection');
+      }
+    }
+
+    function exceedsCompoundEdgeThreshold(steps, positions) {
+      let count = 0;
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        if (!positions.has(step.id)) continue;
+        const deps = step.dependsOn;
+        if (!deps || deps.length === 0) continue;
+        for (let j = 0; j < deps.length; j++) {
+          if (positions.has(deps[j])) {
+            count++;
+            if (count > DAG_COMPOUND_EDGE_THRESHOLD) return true;
+          }
+        }
+      }
+      return false;
+    }
+
     function clearGraphNodesAndEdges() {
       for (const rec of nodeElementsMap.values()) {
         if (rec.changeTimer && typeof clearTimeout === 'function') clearTimeout(rec.changeTimer);
         rec.nodeEl.remove();
       }
       nodeElementsMap.clear();
-      for (const entry of edgeElementsMap.values()) {
-        entry.el.remove();
-      }
-      edgeElementsMap.clear();
+      clearIndividualEdges();
+      clearCompoundEdges();
+      edgeRenderMode = 'individual';
       incidentEdgesMap.clear();
       lastStepStatuses.clear();
       cachedLayout = null;
@@ -854,6 +1098,32 @@
             changedStepIds.push(step.id);
             lastStepStatuses.set(step.id, step.status);
           }
+        }
+        if (edgeRenderMode === 'compound') {
+          if (changedStepIds.length > 0) {
+            const dirtyBuckets = new Set();
+            for (let i = 0; i < changedStepIds.length; i++) {
+              const incident = incidentEdgesMap.get(changedStepIds[i]);
+              if (!incident) continue;
+              for (let j = 0; j < incident.length; j++) {
+                const entry = incident[j];
+                const nextState = computeEdgeState(
+                  lastStepStatuses.get(entry.fromId),
+                  lastStepStatuses.get(entry.toId)
+                );
+                if (entry.state !== nextState) {
+                  dirtyBuckets.add(entry.state);
+                  dirtyBuckets.add(nextState);
+                  entry.state = nextState;
+                }
+              }
+            }
+            if (dirtyBuckets.size > 0) {
+              flushCompoundBaseBuckets(Array.from(dirtyBuckets));
+            }
+          }
+          updateCompoundHighlightedEdges(false);
+          return;
         }
         for (let i = 0; i < changedStepIds.length; i++) {
           const incident = incidentEdgesMap.get(changedStepIds[i]);
@@ -874,6 +1144,18 @@
         for (let i = 0; i < steps.length; i++) {
           lastStepStatuses.set(steps[i].id, steps[i].status);
         }
+        if (edgeRenderMode === 'compound') {
+          compoundStepAnchors = computeCompoundStepAnchors(steps, positions, horizontal);
+          const stepStatusByIdx = new Array(steps.length);
+          for (let i = 0; i < steps.length; i++) stepStatusByIdx[i] = steps[i].status;
+          for (let i = 0; i < compoundEdgesList.length; i++) {
+            const entry = compoundEdgesList[i];
+            entry.state = computeEdgeState(stepStatusByIdx[entry.srcIdx], stepStatusByIdx[entry.dstIdx]);
+          }
+          flushCompoundBaseBuckets(['default', 'complete', 'active']);
+          updateCompoundHighlightedEdges(true);
+          return;
+        }
         for (const entry of edgeElementsMap.values()) {
           const sourcePos = positions.get(entry.fromId);
           const targetPos = positions.get(entry.toId);
@@ -891,12 +1173,67 @@
         return;
       }
 
-      // Topology changed: reconcile keyed edge pool & rebuild incident-edge index
+      // Topology changed: decide individual vs compound mode and cleanly transition if crossed
+      const nextMode = exceedsCompoundEdgeThreshold(steps, positions) ? 'compound' : 'individual';
+      if (nextMode !== edgeRenderMode) {
+        if (nextMode === 'compound') clearIndividualEdges();
+        else clearCompoundEdges();
+        edgeRenderMode = nextMode;
+      }
+
       lastStepStatuses.clear();
       for (let i = 0; i < steps.length; i++) {
         lastStepStatuses.set(steps[i].id, steps[i].status);
       }
       incidentEdgesMap.clear();
+
+      if (edgeRenderMode === 'compound') {
+        const stepIdxById = new Map();
+        for (let i = 0; i < steps.length; i++) {
+          if (positions.has(steps[i].id)) stepIdxById.set(steps[i].id, i);
+        }
+        compoundStepAnchors = computeCompoundStepAnchors(steps, positions, horizontal);
+        const nextEdges = [];
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i];
+          if (!stepIdxById.has(step.id)) continue;
+          const deps = step.dependsOn;
+          if (!deps || deps.length === 0) continue;
+          for (let j = 0; j < deps.length; j++) {
+            const depId = deps[j];
+            const srcIdx = stepIdxById.get(depId);
+            if (srcIdx === undefined) continue;
+            const nextState = computeEdgeState(steps[srcIdx].status, step.status);
+            const entry = {
+              fromId: depId,
+              toId: step.id,
+              srcIdx,
+              dstIdx: i,
+              state: nextState
+            };
+            nextEdges.push(entry);
+            let fromList = incidentEdgesMap.get(depId);
+            if (!fromList) {
+              fromList = [];
+              incidentEdgesMap.set(depId, fromList);
+            }
+            fromList.push(entry);
+            if (step.id !== depId) {
+              let toList = incidentEdgesMap.get(step.id);
+              if (!toList) {
+                toList = [];
+                incidentEdgesMap.set(step.id, toList);
+              }
+              toList.push(entry);
+            }
+          }
+        }
+        compoundEdgesList = nextEdges;
+        flushCompoundBaseBuckets(['default', 'complete', 'active']);
+        updateCompoundHighlightedEdges(true);
+        return;
+      }
+
       const seenEdgeKeys = new Set();
 
       for (let i = 0; i < steps.length; i++) {
@@ -1299,6 +1636,10 @@
             el.classList.remove('retired-item--selected');
           }
         });
+      }
+
+      if (edgeRenderMode === 'compound') {
+        updateCompoundHighlightedEdges(false);
       }
 
       renderDetails();
@@ -3361,6 +3702,189 @@
     let renderedCoordIdentity = null;
     let renderedCoordRecords = new Map();
     let renderedCoordEmptyNode = null;
+    let coordWindowLimit = COORDINATION_WINDOW_SIZE;
+    let coordLoadMoreBtn = null;
+    let coordLastRender = null;
+
+    function syncCoordPreContent(rec) {
+      if (rec.prePopulated && (rec.value === rec.preValue || deepEqual(rec.value, rec.preValue))) {
+        return;
+      }
+      setText(rec.preEl, JSON.stringify(rec.value, null, 2));
+      rec.prePopulated = true;
+      rec.preValue = rec.value;
+    }
+
+    function ensureCoordLoadMoreButton() {
+      if (!coordLoadMoreBtn) {
+        const btn = textElement('button', 'coordination-load-more', '');
+        btn.type = 'button';
+        btn.setAttribute('aria-controls', 'coordination-list');
+        btn.addEventListener('click', () => {
+          if (!coordLastRender) return;
+          const { items, identityPrefix } = coordLastRender;
+          let remainingToReveal = COORDINATION_WINDOW_SIZE;
+          let nextLimit = coordWindowLimit;
+          while (nextLimit < items.length && remainingToReveal > 0) {
+            const key = coordinationRecordKey(identityPrefix, items[nextLimit]);
+            const existing = renderedCoordRecords.get(key);
+            if (!existing || !existing.details.open) {
+              remainingToReveal--;
+            }
+            nextLimit++;
+          }
+          coordWindowLimit = nextLimit;
+          renderCoordinationList(items, identityPrefix);
+        });
+        coordLoadMoreBtn = btn;
+      }
+      return coordLoadMoreBtn;
+    }
+
+    function renderCoordinationList(items, identityPrefix) {
+      const list = document.getElementById('coordination-list');
+      const activeEl = document.activeElement;
+      const focusInsideCoordList = Boolean(
+        activeEl && typeof list.contains === 'function' && list.contains(activeEl)
+      );
+      const focusedLoadMore = Boolean(
+        focusInsideCoordList && coordLoadMoreBtn && activeEl === coordLoadMoreBtn
+      );
+      let focusedItemIndex = -1;
+      if (focusInsideCoordList && !focusedLoadMore && typeof activeEl.closest === 'function') {
+        const focusedDetails = activeEl.closest('.coordination-item');
+        if (focusedDetails) {
+          const prevChildren = list.children;
+          for (let i = 0; i < prevChildren.length; i++) {
+            if (prevChildren[i] === focusedDetails) {
+              focusedItemIndex = i;
+              break;
+            }
+          }
+        }
+      }
+
+      if (renderedCoordIdentity !== identityPrefix) {
+        renderedCoordIdentity = identityPrefix;
+        renderedCoordRecords.clear();
+        coordWindowLimit = COORDINATION_WINDOW_SIZE;
+      }
+
+      coordLastRender = { items, identityPrefix };
+      const totalCount = items.length;
+      const windowed = totalCount > COORDINATION_WINDOW_THRESHOLD;
+      const limit = windowed ? coordWindowLimit : totalCount;
+
+      let remainingOpen = 0;
+      if (windowed && renderedCoordRecords.size > 0) {
+        for (const rec of renderedCoordRecords.values()) {
+          if (rec.details.open) remainingOpen++;
+        }
+      }
+
+      const nextCoordRecords = new Map();
+      const visibleRecords = [];
+      const coordinationNodes = [];
+      const seenKeys = new Set();
+      let skippedDuplicates = 0;
+      let firstNewlyRevealedSummary = null;
+
+      for (let i = 0; i < totalCount; i++) {
+        if (windowed && i >= limit && remainingOpen === 0) break;
+        const item = items[i];
+        const key = coordinationRecordKey(identityPrefix, item);
+        if (seenKeys.has(key)) {
+          skippedDuplicates++;
+          continue;
+        }
+        seenKeys.add(key);
+
+        const existing = renderedCoordRecords.get(key);
+        const isExistingOpen = Boolean(existing && existing.details.open);
+        if (windowed && isExistingOpen && remainingOpen > 0) remainingOpen--;
+        if (windowed && i >= limit && !isExistingOpen) continue;
+
+        const summary = coordinationLabel(item);
+        let rec = existing;
+        if (!rec) {
+          const details = textElement('details', 'coordination-item coordination-item--' + item.kind, '');
+          details.dataset.recordIdentity = key;
+          const summaryEl = textElement('summary', '', summary);
+          const preEl = textElement('pre', '', windowed ? '' : JSON.stringify(item.value, null, 2));
+          details.appendChild(summaryEl);
+          details.appendChild(preEl);
+          rec = {
+            details,
+            summaryEl,
+            preEl,
+            summary,
+            value: item.value,
+            prePopulated: !windowed,
+            preValue: windowed ? undefined : item.value
+          };
+          details.addEventListener('toggle', () => {
+            if (details.open) syncCoordPreContent(rec);
+          });
+          if (!firstNewlyRevealedSummary) firstNewlyRevealedSummary = summaryEl;
+        } else {
+          if (rec.summary !== summary) {
+            rec.summary = summary;
+            setText(rec.summaryEl, summary);
+          }
+          const valueChangedRef = rec.value !== item.value;
+          rec.value = item.value;
+          if (!windowed || rec.details.open) {
+            syncCoordPreContent(rec);
+          } else if (valueChangedRef && rec.prePopulated) {
+            rec.prePopulated = false;
+            rec.preValue = undefined;
+          }
+        }
+        nextCoordRecords.set(key, rec);
+        visibleRecords.push(rec);
+        coordinationNodes.push(rec.details);
+      }
+
+      renderedCoordRecords = nextCoordRecords;
+      const hiddenCount = windowed
+        ? Math.max(0, totalCount - skippedDuplicates - visibleRecords.length)
+        : 0;
+
+      if (hiddenCount > 0) {
+        const btn = ensureCoordLoadMoreButton();
+        setText(btn, `Show more coordination items (${hiddenCount} remaining)`);
+        coordinationNodes.push(btn);
+      }
+
+      if (totalCount === 0) {
+        if (!renderedCoordEmptyNode) {
+          renderedCoordEmptyNode = list.querySelector('.empty-message') ||
+            textElement('p', 'empty-message', 'No coordination records.');
+        }
+        coordinationNodes.push(renderedCoordEmptyNode);
+      }
+
+      syncChildrenOrder(list, coordinationNodes);
+
+      const focusLost = focusInsideCoordList &&
+        (!document.activeElement || !list.contains(document.activeElement));
+      if (focusLost) {
+        let fallbackFocus = null;
+        if (focusedLoadMore && firstNewlyRevealedSummary) {
+          fallbackFocus = firstNewlyRevealedSummary;
+        } else if (hiddenCount > 0 && coordLoadMoreBtn && list.contains(coordLoadMoreBtn)) {
+          fallbackFocus = coordLoadMoreBtn;
+        } else if (visibleRecords.length > 0) {
+          const targetIdx = focusedItemIndex >= 0
+            ? Math.min(focusedItemIndex, visibleRecords.length - 1)
+            : 0;
+          fallbackFocus = visibleRecords[targetIdx].summaryEl;
+        }
+        if (fallbackFocus && typeof fallbackFocus.focus === 'function') {
+          fallbackFocus.focus({ preventScroll: true });
+        }
+      }
+    }
 
     function renderCoordinationSummary(coord) {
       document.getElementById('published-state').dataset.storeSequence = String(coord.store_sequence);
@@ -3386,48 +3910,7 @@
       renderCoordinationSummary(coord);
       const identityPrefix = encodeKeyPart(view.metadata.epoch) + '|' + encodeKeyPart(view.plan_id) + '|' +
         encodeKeyPart(view.metadata.generation);
-      const list = document.getElementById('coordination-list');
-      if (renderedCoordIdentity !== identityPrefix) {
-        renderedCoordIdentity = identityPrefix;
-        renderedCoordRecords.clear();
-      }
-      const nextCoordRecords = new Map();
-      const coordinationNodes = [];
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        const key = coordinationRecordKey(identityPrefix, item);
-        const summary = coordinationLabel(item);
-        let rec = renderedCoordRecords.get(key);
-        if (!rec) {
-          const details = textElement('details', 'coordination-item coordination-item--' + item.kind, '');
-          details.dataset.recordIdentity = key;
-          const summaryEl = textElement('summary', '', summary);
-          const preEl = textElement('pre', '', JSON.stringify(item.value, null, 2));
-          details.appendChild(summaryEl);
-          details.appendChild(preEl);
-          rec = {details, summaryEl, preEl, summary, value: item.value};
-        } else {
-          if (rec.summary !== summary) {
-            rec.summary = summary;
-            setText(rec.summaryEl, summary);
-          }
-          if (!deepEqual(item.value, rec.value)) {
-            rec.value = item.value;
-            setText(rec.preEl, JSON.stringify(item.value, null, 2));
-          }
-        }
-        nextCoordRecords.set(key, rec);
-        coordinationNodes.push(rec.details);
-      }
-      renderedCoordRecords = nextCoordRecords;
-      if (!items.length) {
-        if (!renderedCoordEmptyNode) {
-          renderedCoordEmptyNode = list.querySelector('.empty-message') ||
-            textElement('p', 'empty-message', 'No coordination records.');
-        }
-        coordinationNodes.push(renderedCoordEmptyNode);
-      }
-      syncServiceChildren(list, coordinationNodes);
+      renderCoordinationList(items, identityPrefix);
       const recovery = [coord.store_hold ? 'Store hold active.' : 'No store hold.'];
       if (coord.restore_cutoff) recovery.push(`Restored backup cutoff: ${coord.restore_cutoff}.`);
       if (items.some(item => item.kind === 'attempt' && (item.value.state === 'stale' ||

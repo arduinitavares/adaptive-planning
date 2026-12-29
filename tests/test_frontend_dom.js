@@ -3973,6 +3973,553 @@ function testCavemanLinearParityAndPerformance() {
   console.log('cavemanUltra linear-time parity and anti-ReDoS regressions passed');
 }
 
+function testDenseDagCompoundSvgBatching() {
+  // Helper: build a 2-layer bipartite DAG (layer0: L0_0..L0_{a-1}, layer1: L1_0..L1_{b-1}) with exact edgeCount edges.
+  // Because it has 2 layers, clientWidth=800 renders horizontal=true and clientWidth=400 renders horizontal=false!
+  function buildBipartiteDag(revision, edgeCount, {
+    generation = 'g-compound',
+    completeCount = 5,
+    activeCount = 2,
+    retiredSteps = [],
+    nextStepId = 'L1_0'
+  } = {}) {
+    const leftCount = 20;
+    const rightCount = 20;
+    assert.ok(edgeCount <= leftCount * rightCount);
+    const steps = [];
+    for (let i = 0; i < leftCount; i++) {
+      steps.push({
+        id: `L0_${i}`,
+        title: `Source ${i}`,
+        status: i < completeCount ? 'complete' : 'pending',
+        dependsOn: [],
+        check: `Check L0_${i}`,
+        evidence: []
+      });
+    }
+    let added = 0;
+    for (let j = 0; j < rightCount; j++) {
+      const deps = [];
+      for (let i = 0; i < leftCount && added < edgeCount; i++) {
+        deps.push(`L0_${i}`);
+        added++;
+      }
+      steps.push({
+        id: `L1_${j}`,
+        title: `Target ${j}`,
+        status: j < activeCount ? 'in-progress' : 'pending',
+        dependsOn: deps,
+        check: `Check L1_${j}`,
+        evidence: []
+      });
+    }
+    for (const r of retiredSteps) steps.push(r);
+    return {
+      schemaVersion: 2,
+      generation,
+      revision,
+      taskId: 'compound-dag-task',
+      objective: 'Compound DAG test',
+      status: 'running',
+      executionMode: 'complete-task',
+      nextStepId,
+      changeSummary: `Rev ${revision}`,
+      updatedAt: `2026-10-03T10:00:${String(revision).padStart(2, '0')}Z`,
+      scope: {mode: 'complete-task', sinceRevision: 1, baseline: [], claimed: null},
+      steps,
+      history: [{revision, timestamp: `2026-10-03T10:00:${String(revision).padStart(2, '0')}Z`, summary: `Rev ${revision}`}]
+    };
+  }
+
+  const countSubpaths = d => (d ? d.split('M').length - 1 : 0);
+
+  // 1. Threshold switching in both directions: 250 -> 300 -> 200 -> 300 with zero leaked SVG nodes
+  const h = createPerfLegacyHarness({enableResizeObserver: true, enableRaf: false});
+  const svg = h.el('graph-svg');
+
+  // Exactly 250 edges: remains in individual mode (100% untouched behavior)
+  h.send(buildBipartiteDag(1, 250, {completeCount: 5, activeCount: 2}));
+  const individualPaths250 = svg.querySelectorAll('.edge-path');
+  assert.equal(individualPaths250.length, 250, '250 edges must stay in individual per-edge mode');
+  assert.equal(svg.querySelectorAll('.edge-path--compound').length, 0);
+  assert.equal(svg.querySelectorAll('.edge-arrow-compound').length, 0);
+  assert.equal(svg.classList.contains('graph-svg--has-selection'), false);
+  assert.ok(individualPaths250.every(p => /^url\(#arrow-(?:default|complete|active)\)$/.test(p.getAttribute('marker-end'))));
+
+  // Cross threshold upward: 250 -> 300 edges (15 right nodes x 20 left deps = 300 edges)
+  // L1_0, L1_1 are in-progress -> 40 active edges (2 target nodes)
+  // L1_2..L1_14 (13 targets): 5 complete sources each = 65 complete edges, 15 pending sources each = 195 default edges
+  // Default selection picks first in-progress step L1_0 (20 incident edges)
+  const plan300 = buildBipartiteDag(2, 300, {
+    completeCount: 5,
+    activeCount: 2,
+    retiredSteps: [{
+      id: 'R_RETIRED', title: 'Retired step', status: 'retired',
+      dependsOn: ['L0_0'], check: 'Check R', evidence: [], retiredReason: 'Obsolete'
+    }]
+  });
+  h.send(plan300);
+
+  // All 250 previous individual edge nodes must be detached (zero leaks)
+  assert.ok(individualPaths250.every(p => p.parent === null), 'Switching individual -> compound must detach all individual edge nodes');
+  const svgPaths300 = svg.children.filter(c => c.tagName === 'path');
+  assert.equal(svgPaths300.length, 8, 'Compound mode with all 4 non-empty buckets uses exactly 8 SVG <path> nodes');
+  assert.ok(svgPaths300.every(p => p.getAttribute('marker-end') === undefined), 'Compound paths must not use marker-end');
+  assert.equal(svg.classList.contains('graph-svg--has-selection'), true);
+
+  // Verify exact paint order: default -> complete -> active -> highlighted (stroke then arrow per bucket)
+  const expectedClasses = [
+    ['edge-path', 'edge-path--compound'],
+    ['edge-arrow-compound', 'edge-arrow-compound--default'],
+    ['edge-path', 'edge-path--compound', 'edge-path--complete'],
+    ['edge-arrow-compound', 'edge-arrow-compound--complete'],
+    ['edge-path', 'edge-path--compound', 'edge-path--active'],
+    ['edge-arrow-compound', 'edge-arrow-compound--active'],
+    ['edge-path', 'edge-path--compound', 'edge-path--highlighted'],
+    ['edge-arrow-compound', 'edge-arrow-compound--highlighted']
+  ];
+  expectedClasses.forEach((clsList, idx) => {
+    for (const cls of clsList) {
+      assert.ok(svgPaths300[idx].classList.contains(cls), `Child ${idx} must have class ${cls}`);
+    }
+  });
+  assert.ok(!svgPaths300[0].classList.contains('edge-path--complete'));
+  assert.ok(!svgPaths300[0].classList.contains('edge-path--active'));
+  assert.ok(!svgPaths300[0].classList.contains('edge-path--highlighted'));
+
+  // Verify exact bucket separation and cubic-bezier / arrowhead geometry (horizontal layout at width=800)
+  const defaultStroke = svgPaths300[0];
+  const defaultArrow = svgPaths300[1];
+  const completeStroke = svgPaths300[2];
+  const completeArrow = svgPaths300[3];
+  const activeStroke = svgPaths300[4];
+  const activeArrow = svgPaths300[5];
+  const hlStroke = svgPaths300[6];
+  const hlArrow = svgPaths300[7];
+
+  assert.equal(countSubpaths(defaultStroke.getAttribute('d')), 195, 'Default compound bucket has 195 edges');
+  assert.equal(countSubpaths(completeStroke.getAttribute('d')), 65, 'Complete compound bucket has 65 edges');
+  assert.equal(countSubpaths(activeStroke.getAttribute('d')), 40, 'Active compound bucket has 40 edges');
+  assert.equal(countSubpaths(hlStroke.getAttribute('d')), 20, 'Highlighted overlay has 20 edges incident to L1_0');
+  assert.equal(countSubpaths(defaultArrow.getAttribute('d')), 13, 'Default arrowhead path deduplicates to 13 target nodes');
+  assert.equal(countSubpaths(completeArrow.getAttribute('d')), 13, 'Complete arrowhead path deduplicates to 13 target nodes');
+  assert.equal(countSubpaths(activeArrow.getAttribute('d')), 2, 'Active arrowhead path deduplicates to 2 active targets');
+  assert.equal(countSubpaths(hlArrow.getAttribute('d')), 1, 'Highlighted arrowhead path has 1 target anchor for L1_0');
+
+  // Verify exact horizontal arrowhead tangent geometry (ux=1, uy=0 -> tipX = x2 + scale, tipY = y2, symmetric base y)
+  const parseFirstArrow = d => {
+    const m = /^M(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)L(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)L(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)Z/.exec(d);
+    assert.ok(m, 'Arrowhead must be a closed triangle subpath: ' + d);
+    return {b1x: Number(m[1]), b1y: Number(m[2]), tipX: Number(m[3]), tipY: Number(m[4]), b2x: Number(m[5]), b2y: Number(m[6])};
+  };
+  const horizArrow = parseFirstArrow(activeArrow.getAttribute('d'));
+  assert.equal(horizArrow.b1x, horizArrow.b2x, 'Horizontal arrowhead base corners share X');
+  assert.ok(horizArrow.tipX > horizArrow.b1x, 'Horizontal arrowhead points +X');
+  assert.ok(Math.abs((horizArrow.b1y + horizArrow.b2y) / 2 - horizArrow.tipY) < 0.2, 'Horizontal arrowhead is symmetric around tipY');
+  assert.ok(Math.abs((horizArrow.tipX - horizArrow.b1x) - 12) < 0.2, 'Active arrowhead length = 10 * 1.2 = 12px');
+
+  // 2. Step-selection edge highlighting in compound mode (clicking another step updates ONLY highlighted overlay)
+  let baseWrites = 0;
+  for (const baseEl of [defaultStroke, defaultArrow, completeStroke, completeArrow, activeStroke, activeArrow]) {
+    const orig = baseEl.setAttribute.bind(baseEl);
+    baseEl.setAttribute = (k, v) => { baseWrites++; return orig(k, v); };
+  }
+  const nodeL0_0 = h.el('graph-nodes').children.find(n => n.querySelector('.node-id').textContent === 'L0_0');
+  const nodeL1_19 = h.el('graph-nodes').children.find(n => n.querySelector('.node-id').textContent === 'L1_19');
+  h.resetCounts();
+  nodeL0_0.listeners.click();
+  assert.equal(baseWrites, 0, 'Clicking a step must not rewrite base compound buckets');
+  assert.equal(svg.querySelector('.edge-path--highlighted'), hlStroke, 'Clicking another step reuses highlighted stroke <path>');
+  assert.equal(svg.querySelector('.edge-arrow-compound--highlighted'), hlArrow, 'Clicking another step reuses highlighted arrow <path>');
+  assert.equal(svg.children.filter(c => c.tagName === 'path').length, 8);
+  assert.equal(countSubpaths(hlStroke.getAttribute('d')), 15, 'L0_0 has 15 outgoing edges highlighted');
+  assert.equal(countSubpaths(hlArrow.getAttribute('d')), 15, 'L0_0 highlights 15 distinct target arrowheads');
+  assert.equal(svg.classList.contains('graph-svg--has-selection'), true);
+
+  // Clicking an isolated node (L1_19 has 0 edges) or retired step cleanly removes highlighted overlay & selection class
+  nodeL1_19.listeners.click();
+  assert.equal(hlStroke.parent, null, 'Selecting step with 0 incident edges detaches highlighted stroke path');
+  assert.equal(hlArrow.parent, null, 'Selecting step with 0 incident edges detaches highlighted arrow path');
+  assert.equal(svg.classList.contains('graph-svg--has-selection'), false);
+  assert.equal(svg.children.filter(c => c.tagName === 'path').length, 6);
+
+  // Clicking back to L0_0 reattaches highlighted overlay at the top of paint order
+  nodeL0_0.listeners.click();
+  assert.equal(svg.classList.contains('graph-svg--has-selection'), true);
+  assert.equal(svg.children.filter(c => c.tagName === 'path').length, 8);
+  assert.ok(svg.children[svg.children.length - 2].classList.contains('edge-path--highlighted'));
+  assert.ok(svg.children[svg.children.length - 1].classList.contains('edge-arrow-compound--highlighted'));
+
+  // Clicking retired step removes highlighted overlay cleanly
+  h.el('retired-list').children[0].listeners.click();
+  assert.equal(svg.classList.contains('graph-svg--has-selection'), false);
+  assert.equal(svg.children.filter(c => c.tagName === 'path').length, 6);
+  nodeL0_0.listeners.click(); // restore selection for resize & status tests
+
+  // 3. Status-only update in compound mode: remove all active edges -> active bucket detaches cleanly, then returns before highlighted
+  const plan300NoActive = buildBipartiteDag(3, 300, {
+    completeCount: 5, activeCount: 0, retiredSteps: plan300.steps.slice(-1)
+  });
+  h.send(plan300NoActive);
+  assert.equal(activeStroke.parent, null, 'Empty active compound stroke bucket must detach');
+  assert.equal(activeArrow.parent, null, 'Empty active compound arrow bucket must detach');
+  assert.equal(svg.children.filter(c => c.tagName === 'path').length, 6);
+  assert.equal(countSubpaths(completeStroke.getAttribute('d')), 75, 'Complete bucket grows to 75 when active steps become pending');
+  assert.equal(countSubpaths(defaultStroke.getAttribute('d')), 225, 'Default bucket grows to 225');
+
+  const plan300ActiveAgain = buildBipartiteDag(4, 300, {
+    completeCount: 5, activeCount: 1, retiredSteps: plan300.steps.slice(-1)
+  });
+  h.send(plan300ActiveAgain);
+  const pathsAfterReactivate = svg.children.filter(c => c.tagName === 'path');
+  assert.equal(pathsAfterReactivate.length, 8);
+  assert.ok(pathsAfterReactivate[4].classList.contains('edge-path--active'), 'Re-created active bucket inserts before highlighted');
+  assert.ok(pathsAfterReactivate[6].classList.contains('edge-path--highlighted'), 'Highlighted remains last in paint order');
+
+  // 4. Resize in compound mode (horizontal 800px -> vertical 400px): 0 SVG path creates, vertical arrowhead tangent (ux=0, uy=1)
+  h.resetCounts();
+  h.observers[0].trigger(400);
+  assert.equal(h.counts.svgPathCreates, 0, 'Resize in compound mode must reuse all compound <path> nodes');
+  const vertArrow = parseFirstArrow(svg.querySelector('.edge-arrow-compound--active').getAttribute('d'));
+  assert.equal(vertArrow.b1y, vertArrow.b2y, 'Vertical arrowhead base corners share Y');
+  assert.ok(vertArrow.tipY > vertArrow.b1y, 'Vertical arrowhead points +Y');
+  assert.ok(Math.abs((vertArrow.b1x + vertArrow.b2x) / 2 - vertArrow.tipX) < 0.2, 'Vertical arrowhead is symmetric around tipX');
+  assert.ok(Math.abs((vertArrow.tipY - vertArrow.b1y) - 12) < 0.2, 'Vertical active arrowhead length = 12px');
+
+  // 5. Cross threshold back down: 300 -> 200 edges -> all compound paths detached, 200 individual edges rendered
+  const compoundBeforeDown = svg.children.filter(c => c.tagName === 'path');
+  assert.equal(compoundBeforeDown.length, 8);
+  h.send(buildBipartiteDag(5, 200, {completeCount: 5, activeCount: 2}));
+  assert.ok(compoundBeforeDown.every(p => p.parent === null), 'Switching compound -> individual must detach every compound path');
+  assert.equal(svg.classList.contains('graph-svg--has-selection'), false);
+  assert.equal(svg.querySelectorAll('.edge-path--compound').length, 0);
+  assert.equal(svg.querySelectorAll('.edge-arrow-compound').length, 0);
+  const individualPaths200 = svg.children.filter(c => c.tagName === 'path');
+  assert.equal(individualPaths200.length, 200, 'Downward crossing restores exact 200 individual edge paths');
+  assert.ok(individualPaths200.every(p => /^url\(#arrow-(?:default|complete|active)\)$/.test(p.getAttribute('marker-end'))));
+
+  // 6. Cross upward again (200 -> 300), then plan generation reset to small DAG (10 edges): zero leaked SVG nodes
+  h.send(buildBipartiteDag(6, 300, {completeCount: 5, activeCount: 2}));
+  const compoundBeforeReset = svg.children.filter(c => c.tagName === 'path');
+  assert.equal(compoundBeforeReset.length, 8);
+  h.send(buildBipartiteDag(1, 10, {generation: 'g-compound-reset', completeCount: 2, activeCount: 1}));
+  assert.ok(compoundBeforeReset.every(p => p.parent === null), 'Generation reset must detach all compound paths');
+  assert.equal(svg.classList.contains('graph-svg--has-selection'), false);
+  assert.equal(svg.children.filter(c => c.tagName === 'path').length, 10);
+
+  // 7. Retired-step boundary check: 260 raw deps (13 targets x 20 sources) where 13 point to retired L0_0 -> 247 active edges -> stays individual!
+  const boundaryRetired = buildBipartiteDag(2, 260, {generation: 'g-compound-reset', completeCount: 0, activeCount: 0});
+  boundaryRetired.steps[0].status = 'retired';
+  boundaryRetired.steps[0].retiredReason = 'Retired source';
+  h.send(boundaryRetired);
+  assert.equal(svg.querySelectorAll('.edge-path--compound').length, 0, 'Retired edges excluded from 250-edge compound threshold');
+  assert.equal(svg.children.filter(c => c.tagName === 'path').length, 247);
+
+  assert.deepEqual(h.errors, []);
+  console.log('Dense DAG compound SVG batching, threshold switching, bucket separation, and highlighting regressions passed');
+}
+
+async function testCoordinationWindowingAndLazyPre() {
+  const mkItems = (count, versionMap = {}) => Array.from({length: count}, (_, i) => {
+    const rec = attempt(`att-${i}`, `step-${i % 5}`, i === 0 ? 'active' : 'released');
+    rec.value.version = versionMap[i] ?? 1;
+    rec.value.notes = `payload-${i}`;
+    return rec;
+  });
+
+  function coordFixture(initialCount, {spyStringify = false} = {}) {
+    const state = {
+      view: serviceView(),
+      items: mkItems(initialCount),
+      stringifyCalls: 0
+    };
+    state.view.coordination.store_sequence = 1;
+    state.view.coordination.next_cursor = null;
+    state.view.coordination.total_counts = {
+      attempts: initialCount, reservations: 0, holds: 0, reviews: 0, invalidations: 0, orphan_uses: 0
+    };
+    let droppedFocus = null;
+    let lastFocusOptions = null;
+
+    const h = serviceHarness(url => {
+      if (url === '/api/plans/service-plan') return response(state.view);
+      if (url.startsWith('/api/plans/service-plan/coordination')) {
+        const query = new URLSearchParams(url.split('?')[1]);
+        const start = query.get('after') ? Number(query.get('after')) : 0;
+        const limit = Number(query.get('limit') || '100');
+        const slice = state.items.slice(start, start + limit);
+        const next = start + slice.length < state.items.length ? String(start + slice.length) : null;
+        return response({
+          plan_id: state.view.plan_id,
+          revision: state.view.metadata.revision,
+          store_sequence: state.view.coordination.store_sequence,
+          total_counts: state.view.coordination.total_counts,
+          items: slice,
+          next_cursor: next
+        });
+      }
+      if (url.startsWith('/api/plans/service-plan/events')) return response({events: []});
+      assert.fail('Unexpected endpoint ' + url);
+    }, {setup: ({el, body, context}) => {
+      const doc = context.document;
+      body.ownerDocument = doc;
+      const list = el('coordination-list');
+      const remove = list.removeChild.bind(list);
+      list.removeChild = child => {
+        if (doc.activeElement && child.contains(doc.activeElement)) {
+          droppedFocus = doc.activeElement;
+          doc.activeElement = body;
+        }
+        return remove(child);
+      };
+      const origCreate = doc.createElement.bind(doc);
+      doc.createElement = tag => {
+        const node = origCreate(tag);
+        const origFocus = node.focus.bind(node);
+        node.focus = opts => { lastFocusOptions = opts; return origFocus(); };
+        return node;
+      };
+      if (spyStringify) {
+        const OrigJSON = JSON;
+        context.JSON = {
+          parse: OrigJSON.parse.bind(OrigJSON),
+          stringify(...args) {
+            if (args[1] === null && args[2] === 2) state.stringifyCalls++;
+            return OrigJSON.stringify(...args);
+          }
+        };
+      }
+      body.appendChild(list);
+      body.appendChild(el('details-title'));
+    }});
+    return {
+      h, state,
+      droppedFocus: () => droppedFocus,
+      resetDroppedFocus: () => { droppedFocus = null; },
+      lastFocusOptions: () => lastFocusOptions
+    };
+  }
+
+  // 1. Boundary test: 250 items (unwindowed, eager <pre>, no button) -> 251 items (windowed to 100 + open preserved + button)
+  {
+    const {h, state, droppedFocus, resetDroppedFocus, lastFocusOptions} = coordFixture(250);
+    await h.settle();
+    const list = h.el('coordination-list');
+    assert.equal(list.children.length, 250, '250 items render unwindowed with no Show more button');
+    assert.equal(list.querySelector('button'), null);
+    assert.ok(list.children.every(d => d.querySelector('pre').textContent.length > 0), 'All <= 250 items populate <pre> eagerly');
+    assert.equal(JSON.parse(list.children[0].querySelector('pre').textContent).attempt_id, 'att-0');
+    assert.equal(JSON.parse(list.children[249].querySelector('pre').textContent).attempt_id, 'att-249');
+
+    // Open item #200 and focus closed item #150 before crossing 250 -> 251
+    const item200 = list.children[200];
+    const item150 = list.children[150];
+    const item0 = list.children[0];
+    item200.open = true;
+    const summary150 = item150.querySelector('summary');
+    summary150.focus();
+    assert.equal(h.context.document.activeElement, summary150);
+
+    state.items = mkItems(251);
+    state.view.coordination.store_sequence = 2;
+    state.view.coordination.total_counts.attempts = 251;
+    await h.tick();
+
+    assert.equal(list.children.length, 102, '251 items with 1 open out-of-window item -> 100 + 1 open + 1 button');
+    assert.equal(list.children[0], item0, 'In-window item #0 reuses exact <details> node');
+    assert.equal(list.children[100], item200, 'Open item #200 preserved in public order beyond index 99');
+    assert.equal(item200.open, true);
+    assert.equal(item150.parent, null, 'Evicted closed item #150 detached cleanly');
+    const btn = list.children[101];
+    assert.equal(btn.tagName, 'button');
+    assert.equal(btn.type, 'button');
+    assert.equal(btn.className, 'coordination-load-more');
+    assert.equal(btn.getAttribute('aria-controls'), 'coordination-list');
+    assert.equal(btn.textContent, 'Show more coordination items (150 remaining)');
+    assert.equal(droppedFocus(), summary150, 'Detaching focused closed item #150 triggered native focus drop');
+    assert.equal(h.context.document.activeElement, btn, 'Focus transfers to Show more button when focused row detaches');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
+
+    // Closing item #200 and polling detaches it cleanly -> strictly bounded 100 + 1 button (151 remaining)
+    item200.open = false;
+    resetDroppedFocus();
+    state.view.coordination.store_sequence = 3;
+    await h.tick();
+    assert.equal(item200.parent, null, 'Closing out-of-window item #200 detaches it on next poll');
+    assert.equal(list.children.length, 101);
+    assert.equal(btn.textContent, 'Show more coordination items (151 remaining)');
+    assert.equal(h.context.document.activeElement, btn, 'Focus stays on Show more button when unchanged');
+    assert.equal(droppedFocus(), null);
+    assert.deepEqual(h.errors, []);
+  }
+
+  // 2. Lazy <pre> population on toggle, live refresh while closed & open, zero eager stringify, bounded polls (500 items)
+  {
+    const {h, state} = coordFixture(500, {spyStringify: true});
+    await h.settle();
+    const list = h.el('coordination-list');
+    assert.equal(list.children.length, 101, '500 items window to 100 + 1 button');
+    assert.equal(list.querySelectorAll('details').length, 100);
+    assert.equal(state.stringifyCalls, 0, 'Closed windowed coordination items must not call JSON.stringify on initial render');
+    assert.ok(list.querySelectorAll('details').every(d => d.querySelector('pre').textContent === ''),
+      'All closed windowed <pre> nodes start empty');
+    assert.equal(list.children[100].textContent, 'Show more coordination items (400 remaining)');
+
+    // Open item #0 -> toggle populates exact pretty JSON on demand
+    const d0 = list.children[0];
+    const d3 = list.children[3];
+    const d50 = list.children[50];
+    d0.open = true;
+    d0.listeners.toggle();
+    assert.equal(state.stringifyCalls, 1, 'Opening 1 item stringifies exactly once');
+    assert.equal(d0.querySelector('pre').textContent, JSON.stringify(state.items[0].value, null, 2));
+    assert.equal(d3.querySelector('pre').textContent, '', 'Other closed items remain empty');
+
+    // Close item #0, open item #3
+    d0.open = false;
+    d0.listeners.toggle();
+    d3.open = true;
+    d3.listeners.toggle();
+    assert.equal(state.stringifyCalls, 2);
+
+    // Poll update mutates closed item #0 (v2), open item #3 (v5), closed item #50 (v9), plus adds 5 new items (505 total)
+    state.items = mkItems(505, {0: 2, 3: 5, 50: 9});
+    state.view.coordination.store_sequence = 2;
+    state.view.coordination.total_counts.attempts = 505;
+    await h.tick();
+    assert.equal(list.children.length, 101, 'DOM stays strictly bounded at 101 across growing polls');
+    assert.equal(list.children[100].textContent, 'Show more coordination items (405 remaining)');
+    assert.equal(state.stringifyCalls, 3, 'Poll only stringifies the 1 open changed item (#3), never closed items');
+    assert.equal(JSON.parse(d3.querySelector('pre').textContent).version, 5, 'Already-open item #3 updates live on poll');
+    assert.equal(d50.querySelector('pre').textContent, '', 'Closed item #50 stays empty until opened');
+
+    // Unchanged poll for open item #3 must preserve <pre> text node identity and skip JSON.stringify
+    const d3PreTextNode = d3.querySelector('pre').firstChild;
+    state.view.coordination.store_sequence = 3;
+    await h.tick();
+    assert.equal(state.stringifyCalls, 3, 'Unchanged open item skips JSON.stringify');
+    assert.equal(d3.querySelector('pre').firstChild, d3PreTextNode, 'Unchanged open <pre> preserves exact text node');
+
+    // Reopen closed item #0 -> renders fresh v2 JSON! Open item #50 -> renders fresh v9 JSON!
+    d0.open = true;
+    d0.listeners.toggle();
+    assert.equal(JSON.parse(d0.querySelector('pre').textContent).version, 2, 'Reopened closed item #0 renders fresh v2');
+    d50.open = true;
+    d50.listeners.toggle();
+    assert.equal(JSON.parse(d50.querySelector('pre').textContent).version, 9, 'Newly opened closed item #50 renders fresh v9');
+    assert.deepEqual(h.errors, []);
+  }
+
+  // 3. "Show more" expansion, open-item skip counting, button removal, focus handoff, identity reset & downward transition
+  {
+    const {h, state, droppedFocus, resetDroppedFocus, lastFocusOptions} = coordFixture(260);
+    await h.settle();
+    const list = h.el('coordination-list');
+    const btn = list.querySelector('button');
+    assert.equal(btn.textContent, 'Show more coordination items (160 remaining)');
+
+    // Focus button and expand once -> 200 items + button (60 remaining), focus stays on button
+    btn.focus();
+    btn.listeners.click();
+    assert.equal(list.children.length, 201);
+    assert.equal(btn.textContent, 'Show more coordination items (60 remaining)');
+    assert.equal(h.context.document.activeElement, btn, 'Focus stays on Show more button when more remain');
+    assert.equal(droppedFocus(), null);
+    assert.equal(list.children[150].querySelector('pre').textContent, '', 'Newly revealed closed rows stay lazy');
+
+    // Second click exhausts remaining 60 -> all 260 shown, button removed, focus shifts to first newly revealed summary (#200)
+    btn.listeners.click();
+    assert.equal(list.children.length, 260);
+    assert.equal(list.querySelector('button'), null, 'Button removed once all items are visible');
+    assert.equal(droppedFocus(), btn);
+    assert.equal(h.context.document.activeElement, list.children[200].querySelector('summary'),
+      'Removing focused Show more button shifts focus to first newly revealed <summary>');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
+
+    // Plan identity change (epoch) resets expanded window back to default 100 and clears open state
+    const openItem5 = list.children[5];
+    openItem5.open = true;
+    resetDroppedFocus();
+    state.view.metadata.epoch = 'epoch-coord-reset-1';
+    state.items = mkItems(400);
+    state.view.coordination.store_sequence = 10;
+    await h.tick();
+    assert.equal(list.children.length, 101, 'Epoch reset restores default 100 window + button');
+    assert.equal(list.children[100].textContent, 'Show more coordination items (300 remaining)');
+    assert.notEqual(list.children[5], openItem5, 'Epoch reset creates fresh coordination nodes');
+    assert.equal(list.children[5].open, false);
+
+    // Expand once, then change plan generation -> resets back to default 100
+    list.children[100].listeners.click();
+    assert.equal(list.children.length, 201);
+    state.view.metadata.generation = state.view.legacy_snapshot.generation = 'gen-coord-reset-2';
+    state.view.coordination.store_sequence = 11;
+    await h.tick();
+    assert.equal(list.children.length, 101, 'Generation reset restores default 100 window + button');
+    assert.equal(list.children[100].textContent, 'Show more coordination items (300 remaining)');
+
+    // Focus item #50 then reset identity to 5 items (no button survives) -> focus shifts to nearest surviving <summary> (#4)
+    const summary50 = list.children[50].querySelector('summary');
+    summary50.focus();
+    resetDroppedFocus();
+    state.view.metadata.epoch = 'epoch-coord-small';
+    state.items = mkItems(5);
+    state.view.coordination.store_sequence = 12;
+    await h.tick();
+    assert.equal(list.children.length, 5);
+    assert.equal(list.querySelector('button'), null);
+    assert.equal(droppedFocus(), summary50);
+    assert.equal(h.context.document.activeElement, list.children[4].querySelector('summary'),
+      'Without Show more button, focus falls back to nearest surviving <summary>');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
+
+    // External focus must never be stolen when coordination rows evict
+    const outside = h.el('details-title');
+    outside.focus();
+    state.items = mkItems(300);
+    state.view.coordination.store_sequence = 13;
+    await h.tick();
+    assert.equal(h.context.document.activeElement, outside, 'External focus must not be stolen during coordination windowing');
+
+    // Windowed (300) -> unwindowed (150) on same plan identity: lazy closed items eagerly populate <pre>, button removed
+    assert.equal(list.children.length, 101);
+    assert.equal(list.children[50].querySelector('pre').textContent, '');
+    state.items = mkItems(150);
+    state.view.coordination.store_sequence = 14;
+    await h.tick();
+    assert.equal(list.children.length, 150);
+    assert.equal(list.querySelector('button'), null);
+    assert.ok(list.children.every(d => d.querySelector('pre').textContent.length > 0),
+      'Transitioning windowed -> unwindowed eagerly populates all <pre> nodes');
+    assert.deepEqual(h.errors, []);
+  }
+
+  // 4. Out-of-window open item skipped cleanly when counting +100 batch reveal
+  {
+    const {h, state} = coordFixture(250);
+    await h.settle();
+    const list = h.el('coordination-list');
+    const item105 = list.children[105];
+    item105.open = true;
+    state.items = mkItems(350);
+    state.view.coordination.store_sequence = 2;
+    await h.tick();
+    // 0..99 + open #105 + button (249 remaining) = 102 children
+    assert.equal(list.children.length, 102);
+    const btn = list.children[101];
+    assert.equal(btn.textContent, 'Show more coordination items (249 remaining)');
+    btn.listeners.click();
+    // Reveals 100 NEW hidden items (skipping already-open #105) -> 201 items + button (149 remaining)
+    assert.equal(list.children.length, 202);
+    assert.equal(list.children[105], item105);
+    assert.equal(item105.open, true);
+    assert.equal(btn.textContent, 'Show more coordination items (149 remaining)');
+    assert.deepEqual(h.errors, []);
+  }
+
+  console.log('Coordination list windowing, lazy <pre> refresh, focus handoff, and identity reset regressions passed');
+}
+
 (async () => {
   if (process.argv[2] === '--case' && process.argv[3] === 'roadmap') {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
@@ -4048,4 +4595,6 @@ function testCavemanLinearParityAndPerformance() {
   await testServiceEventsWindowingAndReuse();
   testResizeObserverAndRafCoalescing();
   testCavemanLinearParityAndPerformance();
+  testDenseDagCompoundSvgBatching();
+  await testCoordinationWindowingAndLazyPre();
 })().catch(error => {console.error(error); process.exitCode = 1;});

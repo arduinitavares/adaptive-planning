@@ -923,6 +923,40 @@ body {
   stroke-dasharray: 4 2;
 }
 
+.edge-path--compound {
+  transition: none;
+}
+
+.edge-path--highlighted {
+  stroke: var(--color-selection);
+  stroke-width: 2.5;
+}
+
+.edge-arrow-compound {
+  stroke: none;
+}
+
+.edge-arrow-compound--default {
+  fill: #8c827a;
+}
+
+.edge-arrow-compound--complete {
+  fill: #166534;
+}
+
+.edge-arrow-compound--active {
+  fill: #92400e;
+}
+
+.edge-arrow-compound--highlighted {
+  fill: var(--color-selection);
+}
+
+.graph-svg--has-selection .edge-path--compound:not(.edge-path--highlighted),
+.graph-svg--has-selection .edge-arrow-compound:not(.edge-arrow-compound--highlighted) {
+  opacity: 0.28;
+}
+
 .graph-nodes {
   position: absolute;
   top: 0;
@@ -954,9 +988,9 @@ body {
   flex-direction: column;
   gap: 6px;
   overflow: hidden;
-  contain: layout style paint;
-  transition: transform var(--transition-speed) ease,
-              border-color var(--transition-speed) ease,
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px auto 128px;
+  transition: border-color var(--transition-speed) ease,
               box-shadow var(--transition-speed) ease;
   user-select: none;
 }
@@ -1867,6 +1901,31 @@ body {
   background: var(--color-blocked-bg);
 }
 
+.coordination-load-more {
+  grid-column: 1 / -1;
+  width: 100%;
+  padding: 8px 12px;
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.coordination-load-more:hover {
+  background: var(--bg-surface-elevated);
+  border-color: var(--color-selection);
+  color: var(--color-selection);
+}
+
+.coordination-load-more:focus-visible {
+  outline: 2px solid var(--color-selection);
+  outline-offset: -2px;
+}
+
 .service-events {
   list-style: none;
   display: flex;
@@ -1916,6 +1975,7 @@ body {
 }
 
 @supports not (content-visibility: auto) {
+  .step-node,
   .event-item,
   .coordination-item,
   .history-item,
@@ -1981,6 +2041,7 @@ body {
 }
 
 @media print {
+  .step-node,
   .event-item,
   .coordination-item,
   .history-item,
