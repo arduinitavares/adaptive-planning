@@ -6,44 +6,59 @@ module does not classify plans, infer telemetry, or modify the report.
 from __future__ import annotations
 
 from datetime import datetime
+from functools import lru_cache
+import heapq
 from html import escape
 import json
 import math
 import re
 from statistics import median
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, quote_plus, urlencode
 
 
 COHORTS = {"operational": "Operational", "fixture": "Fixtures", "unknown": "Unclassified", "all": "All plans"}
 TRACE_LIMIT = 20
 _INLINE_RAW_LIMIT = 64 * 1024
+_INF = math.inf
+_SAFE_BAR_TONES = frozenset(("teal", "green", "blue", "amber", "red", "muted"))
+_SAFE_STATUSES = frozenset(("draft", "planning", "running", "executing", "blocked", "stopped", "complete", "archived", "unknown"))
+_UNKNOWN_VERSION_VALUES = (
+    "<dt>Workflow</dt><dd>Unknown</dd>"
+    "<dt>Skill</dt><dd>Unknown</dd>"
+    "<dt>Model</dt><dd>Unknown</dd>"
+    "<dt>Provider</dt><dd>Unknown</dd>"
+    "<dt>Effort</dt><dd>Unknown</dd>"
+)
 
-_CAVEMAN_STOP = {
+_CAVEMAN_STOP = frozenset({
     "the", "a", "an", "into", "with", "for", "from", "by", "to", "and", "of", "in",
     "on", "at", "is", "are", "be", "been", "this", "that", "its", "their", "current",
     "future", "optional", "authorized", "remaining", "work", "system", "initial",
-}
+})
 _CAVEMAN_WITHOUT = re.compile(r"\bwithout\b", re.IGNORECASE)
 _CAVEMAN_WS = re.compile(r"\s+")
 _CAVEMAN_WORD = re.compile(r"\w+")
 _CAVEMAN_ING_END = re.compile(r"ing\Z", re.IGNORECASE)
-_CAVEMAN_SUBS = tuple(
-    (re.compile(pat, re.IGNORECASE), rep)
-    for pat, rep in (
-        (r"\bwithout\b", "no"),
-        (r"\barchitecture\b", "arch"),
-        (r"\bconfiguration\b", "config"),
-        (r"\bcomputer vision\b", "CV"),
-        (r"\bcalibration\b", "calib"),
-        (r"\bcontinuation\b", "cont"),
-        (r"\bpersistence\b", "persist"),
-        (r"\bacceptance\b", "accept"),
-        (r"\bsynchronization\b", "sync"),
-        (r"\binspection\b", "inspect"),
-        (r"\bcontainer-specific\b", "container"),
-        (r"\bzero-downtime\b", "0-downtime"),
-    )
+_CAVEMAN_SUB_PAIRS = (
+    (r"without", "no"),
+    (r"architecture", "arch"),
+    (r"configuration", "config"),
+    (r"computer vision", "CV"),
+    (r"calibration", "calib"),
+    (r"continuation", "cont"),
+    (r"persistence", "persist"),
+    (r"acceptance", "accept"),
+    (r"synchronization", "sync"),
+    (r"inspection", "inspect"),
+    (r"container-specific", "container"),
+    (r"zero-downtime", "0-downtime"),
 )
+_CAVEMAN_COMBINED_RE = re.compile(
+    r"\b(?:" + "|".join(f"({pat})" for pat, _ in _CAVEMAN_SUB_PAIRS) + r")\b",
+    re.IGNORECASE,
+)
+_CAVEMAN_COMBINED_REPS = ("", *(rep for _, rep in _CAVEMAN_SUB_PAIRS))
+_CAVEMAN_CACHE_MAX_LEN = 1024
 
 
 def _strip_caveman_parens(text: str) -> str:
@@ -107,30 +122,55 @@ def _replace_without_ing(text: str) -> str:
             search_pos = ws_match.end()
 
 
-def _caveman_ultra(text: str, max_words: int = 7) -> str:
-    cleaned = _strip_caveman_parens(str(text).strip()).rstrip(".")
+def _caveman_sub_match(match: re.Match[str]) -> str:
+    return _CAVEMAN_COMBINED_REPS[match.lastindex]  # type: ignore[index]
+
+
+def _caveman_tokens_uncached(text: str) -> tuple[str, ...]:
+    cleaned = _strip_caveman_parens(text.strip()).rstrip(".")
     cleaned = _replace_without_ing(cleaned)
-    for pat, rep in _CAVEMAN_SUBS:
-        cleaned = pat.sub(rep, cleaned)
+    cleaned = _CAVEMAN_COMBINED_RE.sub(_caveman_sub_match, cleaned)
     words = [w.strip(",;:") for w in cleaned.split()]
     kept: list[str] = []
     seen: set[str] = set()
+    stop = _CAVEMAN_STOP
     for word in words:
+        if not word:
+            continue
         lw = word.lower()
-        if not word or lw in _CAVEMAN_STOP:
+        if lw in stop:
             continue
-        if lw in seen and len(lw) > 3:
-            continue
-        seen.add(lw)
+        if len(lw) > 3:
+            if lw in seen:
+                continue
+            seen.add(lw)
         kept.append(word)
-    if not kept:
-        kept = words
+    return tuple(kept if kept else words)
+
+
+@lru_cache(maxsize=2048)
+def _caveman_tokens_cached(text: str) -> tuple[str, ...]:
+    return _caveman_tokens_uncached(text)
+
+
+@lru_cache(maxsize=2048)
+def _caveman_ultra_cached(text: str, max_words: int) -> str:
+    kept = _caveman_tokens_cached(text)
+    result = " ".join(kept[:max_words])
+    return result + "…" if len(kept) > max_words else result
+
+
+def _caveman_ultra(text: str, max_words: int = 7) -> str:
+    s = text if type(text) is str else str(text)
+    if type(max_words) is int and len(s) <= _CAVEMAN_CACHE_MAX_LEN:
+        return _caveman_ultra_cached(s, max_words)
+    kept = _caveman_tokens_uncached(s)
     result = " ".join(kept[:max_words])
     return result + "…" if len(kept) > max_words else result
 
 
 def _e(value) -> str:
-    return escape(str(value), quote=True)
+    return escape(value if type(value) is str else str(value), quote=True)
 
 
 def _get(value, *path):
@@ -163,8 +203,14 @@ def _svg_bar(ratio: float | None, tone: str = "teal", width: int = 200, height: 
     r = 0.0 if ratio is None or not math.isfinite(ratio) else max(0.0, min(1.0, float(ratio)))
     fill_w = max(4.0, round(width * r, 1)) if r > 0 else 0.0
     rx = height // 2
-    fill_rect = (f'<rect class="bar-fill bar-fill--{_e(tone)}" x="0" y="0" '
-                 f'width="{fill_w:.1f}" height="{height}" rx="{rx}"></rect>' if fill_w > 0 else "")
+    if fill_w > 0:
+        safe_tone = tone if tone in _SAFE_BAR_TONES else _e(tone)
+        fill_rect = (
+            f'<rect class="bar-fill bar-fill--{safe_tone}" x="0" y="0" '
+            f'width="{fill_w:.1f}" height="{height}" rx="{rx}"></rect>'
+        )
+    else:
+        fill_rect = ""
     return (f'<svg class="chart-bar" viewBox="0 0 {width} {height}" preserveAspectRatio="none" aria-hidden="true">'
             f'<rect class="bar-track" x="0" y="0" width="{width}" height="{height}" rx="{rx}"></rect>'
             f'{fill_rect}</svg>')
@@ -219,6 +265,424 @@ def _spans(plans, name):
             if type(value) in (float, int) and math.isfinite(value) and value >= 0]
 
 
+def _fast_median(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n >> 1
+    if n & 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+class _CohortAggregate:
+    __slots__ = (
+        "count",
+        "accepted_steps", "total_steps", "accepted_with_linked_review",
+        "unresolved_review_bindings", "attempts", "event_count",
+        "revisions", "active_holds", "invalidations",
+        "cp_passed", "cp_failed", "cp_blocked",
+        "reass_material", "reass_unchanged",
+        "outcomes_verified",
+        "cov_canonical", "cov_token", "cov_person", "cov_version",
+        "with_wall", "with_est",
+        "def_caught", "def_escaped",
+        "rework_worker", "rework_human", "rework_reviewer",
+        "res_worker", "res_input", "res_output", "res_tool_calls",
+        "closed_spans", "acceptance_spans",
+        "money_buckets",
+        "plan_medians", "max_plan_median",
+    )
+
+
+def _format_quantity(vals: list, complete: bool, plan_count: int):
+    known_count = len(vals)
+    label = (
+        "Client-attested complete" if complete else
+        f"Lower bound · receipts in {known_count} of {plan_count} plans" if known_count else "No receipts"
+    )
+    return (sum(vals) if known_count else None), label
+
+
+def _format_defect(vals: list, complete: bool, plan_count: int):
+    known_count = len(vals)
+    note = (
+        "Client-attested complete" if complete else
+        f"Lower bound · {known_count} of {plan_count} plans with defect evidence" if known_count else "No defect receipts"
+    )
+    return (sum(vals) if known_count else None), note
+
+
+def _aggregate_cohort(plans) -> _CohortAggregate:
+    """Single-pass cohort aggregation preserving exact _sum/_quantity/_defects/_spans/_money semantics."""
+    agg = _CohortAggregate()
+    count = len(plans)
+    agg.count = count
+    has_plans = count > 0
+
+    acc_vals: list = []
+    tot_vals: list = []
+    rev_vals: list = []
+    unres_vals: list = []
+    att_vals: list = []
+    ev_vals: list = []
+    revis_vals: list = []
+    hold_vals: list = []
+    inv_vals: list = []
+    cp_p_vals: list = []
+    cp_f_vals: list = []
+    cp_b_vals: list = []
+    rm_vals: list = []
+    ru_vals: list = []
+    ver_vals: list = []
+
+    acc_ok = tot_ok = rev_ok = unres_ok = att_ok = ev_ok = has_plans
+    revis_ok = hold_ok = inv_ok = has_plans
+    cp_p_ok = cp_f_ok = cp_b_ok = rm_ok = ru_ok = ver_ok = has_plans
+
+    cov_canonical = cov_token = cov_person = cov_version = 0
+    with_wall = with_est = 0
+
+    reg_complete = has_plans
+    caught_vals: list = []
+    escaped_vals: list = []
+
+    rw_w_vals: list = []
+    rw_h_vals: list = []
+    rw_r_vals: list = []
+    rw_w_comp = rw_h_comp = rw_r_comp = has_plans
+
+    rs_w_vals: list = []
+    rs_i_vals: list = []
+    rs_o_vals: list = []
+    rs_t_vals: list = []
+    rs_w_comp = rs_i_comp = rs_o_comp = rs_t_comp = has_plans
+
+    closed_spans: list = []
+    acceptance_spans: list = []
+    money_buckets: dict = {}
+    plan_medians: list[float | None] = []
+    max_plan_median = 0.0
+    closed_append = closed_spans.append
+    acc_append = acceptance_spans.append
+    med_append = plan_medians.append
+    inf = _INF
+
+    for plan in plans:
+        lc = plan.get("lifecycle")
+        if isinstance(lc, dict):
+            if lc.get("source") == "canonical_records":
+                cov_canonical += 1
+
+            v = lc.get("accepted_steps")
+            if v is None:
+                acc_ok = False
+            elif acc_ok:
+                acc_vals.append(v)
+
+            v = lc.get("total_steps")
+            if v is None:
+                tot_ok = False
+            elif tot_ok:
+                tot_vals.append(v)
+
+            v = lc.get("accepted_with_linked_review")
+            if v is None:
+                rev_ok = False
+            elif rev_ok:
+                rev_vals.append(v)
+
+            v = lc.get("unresolved_review_bindings")
+            if v is None:
+                unres_ok = False
+            elif unres_ok:
+                unres_vals.append(v)
+
+            v = lc.get("attempts")
+            if v is None:
+                att_ok = False
+            elif att_ok:
+                att_vals.append(v)
+
+            v = lc.get("event_count")
+            if v is None:
+                ev_ok = False
+            elif ev_ok:
+                ev_vals.append(v)
+
+            v = lc.get("revisions")
+            if v is None:
+                revis_ok = False
+            elif revis_ok:
+                revis_vals.append(v)
+
+            v = lc.get("active_holds")
+            if v is None:
+                hold_ok = False
+            elif hold_ok:
+                hold_vals.append(v)
+
+            v = lc.get("invalidations")
+            if v is None:
+                inv_ok = False
+            elif inv_ok:
+                inv_vals.append(v)
+
+            cps = lc.get("checkpoints")
+            if isinstance(cps, dict):
+                v = cps.get("passed")
+                if v is None:
+                    cp_p_ok = False
+                elif cp_p_ok:
+                    cp_p_vals.append(v)
+
+                v = cps.get("failed")
+                if v is None:
+                    cp_f_ok = False
+                elif cp_f_ok:
+                    cp_f_vals.append(v)
+
+                v = cps.get("blocked")
+                if v is None:
+                    cp_b_ok = False
+                elif cp_b_ok:
+                    cp_b_vals.append(v)
+            else:
+                cp_p_ok = cp_f_ok = cp_b_ok = False
+
+            reass = lc.get("reassessments")
+            if isinstance(reass, dict):
+                v = reass.get("material")
+                if v is None:
+                    rm_ok = False
+                elif rm_ok:
+                    rm_vals.append(v)
+
+                v = reass.get("unchanged")
+                if v is None:
+                    ru_ok = False
+                elif ru_ok:
+                    ru_vals.append(v)
+            else:
+                rm_ok = ru_ok = False
+
+            raw_closed = lc.get("closed_attempt_elapsed_seconds")
+            if raw_closed:
+                med_val = _fast_median(raw_closed)
+                med_append(med_val)
+                if med_val > max_plan_median:
+                    max_plan_median = med_val
+                for val in raw_closed:
+                    tv = type(val)
+                    if tv is float:
+                        if 0.0 <= val < inf:
+                            closed_append(val)
+                    elif tv is int and val >= 0:
+                        closed_append(val)
+            else:
+                med_append(None)
+
+            raw_acc = lc.get("acceptance_elapsed_seconds")
+            if raw_acc:
+                for val in raw_acc:
+                    tv = type(val)
+                    if tv is float:
+                        if 0.0 <= val < inf:
+                            acc_append(val)
+                    elif tv is int and val >= 0:
+                        acc_append(val)
+        else:
+            acc_ok = tot_ok = rev_ok = unres_ok = att_ok = ev_ok = False
+            revis_ok = hold_ok = inv_ok = False
+            cp_p_ok = cp_f_ok = cp_b_ok = rm_ok = ru_ok = False
+            med_append(None)
+
+        outcomes = plan.get("outcomes")
+        if isinstance(outcomes, dict):
+            v = outcomes.get("verified")
+            if v is None:
+                ver_ok = False
+            elif ver_ok:
+                ver_vals.append(v)
+        else:
+            ver_ok = False
+
+        reg = plan.get("regressions")
+        if isinstance(reg, dict):
+            v = reg.get("caught")
+            if v is not None:
+                caught_vals.append(v)
+            v = reg.get("escaped")
+            if v is not None:
+                escaped_vals.append(v)
+            if reg.get("coverage") != "client_attested_complete":
+                reg_complete = False
+        else:
+            reg_complete = False
+
+        res = plan.get("resources")
+        if isinstance(res, dict):
+            entry = res.get("worker_seconds")
+            if isinstance(entry, dict):
+                ws_ks = entry.get("known_sum")
+                if ws_ks is not None:
+                    rs_w_vals.append(ws_ks)
+                if entry.get("coverage") != "client_attested_complete":
+                    rs_w_comp = False
+            else:
+                ws_ks = None
+                rs_w_comp = False
+
+            entry = res.get("input_tokens")
+            if isinstance(entry, dict):
+                it_ks = entry.get("known_sum")
+                if it_ks is not None:
+                    rs_i_vals.append(it_ks)
+                if entry.get("coverage") != "client_attested_complete":
+                    rs_i_comp = False
+            else:
+                it_ks = None
+                rs_i_comp = False
+
+            entry = res.get("output_tokens")
+            if isinstance(entry, dict):
+                ot_ks = entry.get("known_sum")
+                if ot_ks is not None:
+                    rs_o_vals.append(ot_ks)
+                if entry.get("coverage") != "client_attested_complete":
+                    rs_o_comp = False
+            else:
+                ot_ks = None
+                rs_o_comp = False
+
+            entry = res.get("tool_calls")
+            if isinstance(entry, dict):
+                tc_ks = entry.get("known_sum")
+                if tc_ks is not None:
+                    rs_t_vals.append(tc_ks)
+                if entry.get("coverage") != "client_attested_complete":
+                    rs_t_comp = False
+            else:
+                rs_t_comp = False
+
+            if it_ks is not None or ot_ks is not None:
+                cov_token += 1
+
+            has_person = ws_ks is not None
+            if not has_person:
+                hs = res.get("human_seconds")
+                if isinstance(hs, dict) and hs.get("known_sum") is not None:
+                    has_person = True
+                else:
+                    rvs = res.get("reviewer_seconds")
+                    if isinstance(rvs, dict) and rvs.get("known_sum") is not None:
+                        has_person = True
+            if has_person:
+                cov_person += 1
+        else:
+            rs_w_comp = rs_i_comp = rs_o_comp = rs_t_comp = False
+
+        rw = plan.get("rework")
+        if isinstance(rw, dict):
+            entry = rw.get("worker_seconds")
+            if isinstance(entry, dict):
+                ks = entry.get("known_sum")
+                if ks is not None:
+                    rw_w_vals.append(ks)
+                if entry.get("coverage") != "client_attested_complete":
+                    rw_w_comp = False
+            else:
+                rw_w_comp = False
+
+            entry = rw.get("human_seconds")
+            if isinstance(entry, dict):
+                ks = entry.get("known_sum")
+                if ks is not None:
+                    rw_h_vals.append(ks)
+                if entry.get("coverage") != "client_attested_complete":
+                    rw_h_comp = False
+            else:
+                rw_h_comp = False
+
+            entry = rw.get("reviewer_seconds")
+            if isinstance(entry, dict):
+                ks = entry.get("known_sum")
+                if ks is not None:
+                    rw_r_vals.append(ks)
+                if entry.get("coverage") != "client_attested_complete":
+                    rw_r_comp = False
+            else:
+                rw_r_comp = False
+        else:
+            rw_w_comp = rw_h_comp = rw_r_comp = False
+
+        versions = plan.get("versions")
+        if isinstance(versions, (list, tuple)):
+            for row in versions:
+                if isinstance(row, dict) and (
+                    row.get("workflow_version") or row.get("skill_version") or row.get("model_id")
+                ):
+                    cov_version += 1
+                    break
+
+        time_d = plan.get("time")
+        if isinstance(time_d, dict):
+            wall = time_d.get("measured_wall_seconds")
+            if isinstance(wall, dict) and any(val is not None for val in wall.values()):
+                with_wall += 1
+
+        if plan.get("estimated_resources"):
+            with_est += 1
+
+        money = plan.get("money")
+        if isinstance(money, dict):
+            for key, value in money.items():
+                if isinstance(value, dict):
+                    ks = value.get("known_sum")
+                    if ks is not None:
+                        money_buckets[key] = money_buckets.get(key, 0) + ks
+
+    agg.accepted_steps = sum(acc_vals) if acc_ok else None
+    agg.total_steps = sum(tot_vals) if tot_ok else None
+    agg.accepted_with_linked_review = sum(rev_vals) if rev_ok else None
+    agg.unresolved_review_bindings = sum(unres_vals) if unres_ok else None
+    agg.attempts = sum(att_vals) if att_ok else None
+    agg.event_count = sum(ev_vals) if ev_ok else None
+    agg.revisions = sum(revis_vals) if revis_ok else None
+    agg.active_holds = sum(hold_vals) if hold_ok else None
+    agg.invalidations = sum(inv_vals) if inv_ok else None
+    agg.cp_passed = sum(cp_p_vals) if cp_p_ok else None
+    agg.cp_failed = sum(cp_f_vals) if cp_f_ok else None
+    agg.cp_blocked = sum(cp_b_vals) if cp_b_ok else None
+    agg.reass_material = sum(rm_vals) if rm_ok else None
+    agg.reass_unchanged = sum(ru_vals) if ru_ok else None
+    agg.outcomes_verified = sum(ver_vals) if ver_ok else None
+
+    agg.cov_canonical = cov_canonical
+    agg.cov_token = cov_token
+    agg.cov_person = cov_person
+    agg.cov_version = cov_version
+    agg.with_wall = with_wall
+    agg.with_est = with_est
+
+    agg.def_caught = _format_defect(caught_vals, reg_complete, count)
+    agg.def_escaped = _format_defect(escaped_vals, reg_complete, count)
+
+    agg.rework_worker = _format_quantity(rw_w_vals, rw_w_comp, count)
+    agg.rework_human = _format_quantity(rw_h_vals, rw_h_comp, count)
+    agg.rework_reviewer = _format_quantity(rw_r_vals, rw_r_comp, count)
+    agg.res_worker = _format_quantity(rs_w_vals, rs_w_comp, count)
+    agg.res_input = _format_quantity(rs_i_vals, rs_i_comp, count)
+    agg.res_output = _format_quantity(rs_o_vals, rs_o_comp, count)
+    agg.res_tool_calls = _format_quantity(rs_t_vals, rs_t_comp, count)
+
+    agg.closed_spans = closed_spans
+    agg.acceptance_spans = acceptance_spans
+    agg.money_buckets = money_buckets
+    agg.plan_medians = plan_medians
+    agg.max_plan_median = max_plan_median if max_plan_median > 0.0 else 1.0
+    return agg
+
+
 def _metric(label, value, note="", tone=""):
     is_unknown = str(value).startswith("Unknown")
     classes = " ".join(part for part in ("metric", tone, "unknown" if is_unknown else "") if part)
@@ -254,15 +718,14 @@ def _target(path, query):
     return path + ("?" + urlencode(query) if query else "")
 
 
-def _coverage(plans):
-    count = len(plans)
-    canonical = sum(_get(plan, "lifecycle", "source") == "canonical_records" for plan in plans)
-    token = sum(any(_get(plan, "resources", key, "known_sum") is not None
-                    for key in ("input_tokens", "output_tokens")) for plan in plans)
-    person = sum(any(_get(plan, "resources", key, "known_sum") is not None
-                     for key in ("worker_seconds", "human_seconds", "reviewer_seconds")) for plan in plans)
-    version = sum(any(any(row.get(key) for key in ("workflow_version", "skill_version", "model_id"))
-                      for row in plan.get("versions", [])) for plan in plans)
+def _coverage(plans, agg: _CohortAggregate | None = None):
+    if agg is None:
+        agg = _aggregate_cohort(plans)
+    count = agg.count
+    canonical = agg.cov_canonical
+    token = agg.cov_token
+    person = agg.cov_person
+    version = agg.cov_version
     rows = (("Canonical lifecycle", canonical, "Automatic from persisted records"),
             ("Token receipts", token, f"{token} of {count} plans with token receipts"),
             ("Person time", person, "Measured receipts only"),
@@ -290,10 +753,12 @@ def _coverage(plans):
             '</details></aside>')
 
 
-def _overview(plans, cohort):
-    accepted = _sum(plans, "lifecycle", "accepted_steps")
-    total = _sum(plans, "lifecycle", "total_steps")
-    reviewed = _sum(plans, "lifecycle", "accepted_with_linked_review")
+def _overview(plans, cohort, agg: _CohortAggregate | None = None):
+    if agg is None:
+        agg = _aggregate_cohort(plans)
+    accepted = agg.accepted_steps
+    total = agg.total_steps
+    reviewed = agg.accepted_with_linked_review
     progress = ""
     if not plans:
         name = "operational" if cohort == "operational" else COHORTS[cohort].lower()
@@ -318,7 +783,7 @@ def _overview(plans, cohort):
                  if reviewed is not None and accepted is not None else "Review unknown")
     rem_short = (f"{_number(total - accepted)} remaining"
                  if accepted is not None and total is not None else "—")
-    unresolved = _sum(plans, "lifecycle", "unresolved_review_bindings")
+    unresolved = agg.unresolved_review_bindings
     unresolved_note = (f'<p>{_number(unresolved)} accepted results have unresolved review bindings.</p>'
                        if unresolved else "")
     donut = _svg_donut(accepted, total, reviewed)
@@ -339,15 +804,11 @@ def _overview(plans, cohort):
             f'<p class="overview-description">{_e(caption)}</p>'
             f'<div class="review-evidence"><strong>{_e(review_text)}</strong>'
             '<p>Exact accepted result and recorded review binding. Cross-family independence is unknown unless separately attested.</p>'
-            + unresolved_note + '</div></details></div>' + _coverage(plans) + '</section>')
+            + unresolved_note + '</div></details></div>' + _coverage(plans, agg) + '</section>')
 
 
-def _money(plans):
-    buckets = {}
-    for plan in plans:
-        for key, value in (plan.get("money") or {}).items():
-            if value.get("known_sum") is not None:
-                buckets[key] = buckets.get(key, 0) + value["known_sum"]
+def _money(plans, agg: _CohortAggregate | None = None):
+    buckets = agg.money_buckets if agg is not None else _aggregate_cohort(plans).money_buckets
     if not buckets:
         return '<p class="no-billing">No billing receipts. Cost is unknown.</p>'
     rows = []
@@ -359,18 +820,19 @@ def _money(plans):
     return '<ul class="billing">' + "".join(rows) + '</ul>'
 
 
-def _volume(plans):
-    passed = _sum(plans, "lifecycle", "checkpoints", "passed")
-    failed = _sum(plans, "lifecycle", "checkpoints", "failed")
-    blocked = _sum(plans, "lifecycle", "checkpoints", "blocked")
-    checkpoint_values = [passed, failed, blocked]
-    checkpoints = sum(checkpoint_values) if all(value is not None for value in checkpoint_values) else None
-    material = _sum(plans, "lifecycle", "reassessments", "material")
-    unchanged = _sum(plans, "lifecycle", "reassessments", "unchanged")
-    attempts = _sum(plans, "lifecycle", "attempts")
-    events = _sum(plans, "lifecycle", "event_count")
-    revisions = _sum(plans, "lifecycle", "revisions")
-    holds = _sum(plans, "lifecycle", "active_holds")
+def _volume(plans, agg: _CohortAggregate | None = None):
+    if agg is None:
+        agg = _aggregate_cohort(plans)
+    passed = agg.cp_passed
+    failed = agg.cp_failed
+    blocked = agg.cp_blocked
+    checkpoints = sum((passed, failed, blocked)) if (passed is not None and failed is not None and blocked is not None) else None
+    material = agg.reass_material
+    unchanged = agg.reass_unchanged
+    attempts = agg.attempts
+    events = agg.event_count
+    revisions = agg.revisions
+    holds = agg.active_holds
     entries = ((attempts, "attempts", "teal"), (checkpoints, "checkpoints", "green"),
                (events, "events", "blue"), (revisions, "revisions", "amber"),
                (holds, "active holds", "red"))
@@ -392,27 +854,29 @@ def _volume(plans):
             f'<ul>{"".join(items)}</ul></section>')
 
 
-def _kpis(plans):
-    accepted = _sum(plans, "lifecycle", "accepted_steps")
-    total = _sum(plans, "lifecycle", "total_steps")
-    reviewed = _sum(plans, "lifecycle", "accepted_with_linked_review")
+def _kpis(plans, agg: _CohortAggregate | None = None):
+    if agg is None:
+        agg = _aggregate_cohort(plans)
+    accepted = agg.accepted_steps
+    total = agg.total_steps
+    reviewed = agg.accepted_with_linked_review
     acc_ratio = (float(accepted) / float(total)) if (accepted is not None and total) else 0.0
     outcomes = (_metric("Accepted steps", f"{_number(accepted)} / {_number(total)}", "Canonical plan state", "positive")
                 + _metric("With a linked review", f"{_number(reviewed)} / {_number(accepted)}", "Denominator: accepted steps")
-                + _metric("Client verification attestations", _number(_sum(plans, "outcomes", "verified")),
+                + _metric("Client verification attestations", _number(agg.outcomes_verified),
                           "Separate receipt evidence"))
     groups = [_group("Outcomes", "What reached acceptance?", outcomes,
                      "A distinct recorded reviewer does not establish model-family independence or production correctness.",
                      acc_ratio, "teal")]
-    caught, caught_note = _defects(plans, "caught")
-    escaped, escaped_note = _defects(plans, "escaped")
-    inv = _sum(plans, "lifecycle", "invalidations")
+    caught, caught_note = agg.def_caught
+    escaped, escaped_note = agg.def_escaped
+    inv = agg.invalidations
     regressions = (_metric("Result invalidations", _number(inv), "Canonical withdrawn results")
                    + _metric("Caught defects", _number(caught), caught_note)
                    + _metric("Escaped defects", _number(escaped), escaped_note))
-    failed = _sum(plans, "lifecycle", "checkpoints", "failed")
-    blocked = _sum(plans, "lifecycle", "checkpoints", "blocked")
-    passed = _sum(plans, "lifecycle", "checkpoints", "passed")
+    failed = agg.cp_failed
+    blocked = agg.cp_blocked
+    passed = agg.cp_passed
     chk_total = (passed or 0) + (failed or 0) + (blocked or 0)
     pass_ratio = (float(passed or 0) / float(chk_total)) if chk_total else 0.0
     groups.append(_group("Regressions", "What evidence identifies a defect?", regressions,
@@ -420,21 +884,23 @@ def _kpis(plans):
                          pass_ratio, "green"))
     rework = []
     has_rework = False
-    for key, label in (("worker_seconds", "Worker person time"), ("human_seconds", "Human person time"),
-                       ("reviewer_seconds", "Reviewer person time")):
-        value, coverage = _quantity(plans, "rework", key)
+    for (value, coverage), label in (
+        (agg.rework_worker, "Worker person time"),
+        (agg.rework_human, "Human person time"),
+        (agg.rework_reviewer, "Reviewer person time"),
+    ):
         has_rework |= value is not None
         rework.append(_metric(label, _duration(value), coverage))
     groups.append(_group("Corrective rework", "Effort linked to a recorded defect", "".join(rework),
                          "Only explicitly attributed corrective effort is included. Person time differs from calendar time."
                          if has_rework else "No measured rework effort. Missing receipts do not establish zero rework.",
                          1.0 if has_rework else 0.0, "muted"))
-    closed = _spans(plans, "closed_attempt_elapsed_seconds")
-    acceptance = _spans(plans, "acceptance_elapsed_seconds")
-    attempts = _sum(plans, "lifecycle", "attempts")
+    closed = agg.closed_spans
+    acceptance = agg.acceptance_spans
+    attempts = agg.attempts
     unclosed = max(0, attempts - len(closed)) if attempts is not None else None
     closed_ratio = (len(closed) / float(attempts)) if (attempts and attempts > 0) else 0.0
-    worker, worker_coverage = _quantity(plans, "resources", "worker_seconds")
+    worker, worker_coverage = agg.res_worker
     time = (_metric("Median closed attempt", _duration(median(closed) if closed else None), f"{len(closed)} closed attempt spans")
             + _metric("Median creation to acceptance", _duration(median(acceptance) if acceptance else None),
                       f"{len(acceptance)} acceptance spans")
@@ -444,14 +910,17 @@ def _kpis(plans):
                          closed_ratio, "blue"))
     resource = []
     has_res = False
-    for key, label in (("input_tokens", "Input tokens"), ("output_tokens", "Output tokens"), ("tool_calls", "Client tool calls")):
-        value, coverage = _quantity(plans, "resources", key)
+    for (value, coverage), label in (
+        (agg.res_input, "Input tokens"),
+        (agg.res_output, "Output tokens"),
+        (agg.res_tool_calls, "Client tool calls"),
+    ):
         has_res |= value is not None
         resource.append(_metric(label, _number(value), coverage))
     groups.append(_group("Resources", "Observed usage and billing", "".join(resource),
                          "Partial sums are lower bounds. Cached input and reasoning tokens are subsets. Estimates and shared billing stay separate.",
                          1.0 if has_res else 0.0, "muted"))
-    groups.append(_money(plans))
+    groups.append(_money(plans, agg))
     return ('<section id="kpis" class="section" aria-labelledby="kpis-title"><div class="section-heading">'
             '<h2 id="kpis-title">The five KPI groups</h2>'
             '<details class="caveman-details"><summary>Rich description</summary>'
@@ -459,23 +928,41 @@ def _kpis(plans):
             '<div class="kpi-list">' + "".join(groups) + '</div></section>')
 
 
-def _comparison(plans):
+def _comparison(plans, agg: _CohortAggregate | None = None):
+    if agg is None:
+        agg = _aggregate_cohort(plans)
     rows = []
-    medians = []
-    for plan in plans:
-        spans = (_get(plan, "lifecycle", "closed_attempt_elapsed_seconds") or [])
-        medians.append(median(spans) if spans else None)
-    max_med = max((m for m in medians if m is not None and m > 0), default=1.0)
+    medians = agg.plan_medians
+    max_med = agg.max_plan_median
+    cohorts_get = COHORTS.get
+    safe_statuses = _SAFE_STATUSES
+    rows_append = rows.append
 
     for plan, med_val in zip(plans, medians):
-        lifecycle = plan.get("lifecycle") or {}
-        spans = lifecycle.get("closed_attempt_elapsed_seconds") or []
-        accepted, total = lifecycle.get("accepted_steps"), lifecycle.get("total_steps")
+        lc = plan.get("lifecycle")
+        lifecycle = lc if isinstance(lc, dict) else {}
+        spans = lifecycle.get("closed_attempt_elapsed_seconds") or ()
+        accepted = lifecycle.get("accepted_steps")
+        total = lifecycle.get("total_steps")
         reviewed = lifecycle.get("accepted_with_linked_review")
-        input_tokens, coverage = _quantity([plan], "resources", "input_tokens")
-        href = "/plans/" + quote(plan["plan_id"], safe="")
+        res = plan.get("resources")
+        tok_entry = res.get("input_tokens") if isinstance(res, dict) else None
+        if isinstance(tok_entry, dict):
+            input_tokens = tok_entry.get("known_sum")
+            tok_complete = tok_entry.get("coverage") == "client_attested_complete"
+        else:
+            input_tokens = None
+            tok_complete = False
+        coverage = (
+            "Client-attested complete" if tok_complete else
+            "Lower bound · receipts in 1 of 1 plans" if input_tokens is not None else "No receipts"
+        )
+        pid = plan["plan_id"]
+        href = "/plans/" + quote(pid, safe="")
         status = plan.get("status", "unknown")
-        raw_title = plan.get("title") or plan["plan_id"]
+        safe_status = status if status in safe_statuses else _e(status)
+        cohort_label = cohorts_get(plan.get("case_kind"), "Unclassified")
+        raw_title = plan.get("title") or pid
         caveman_title = _caveman_ultra(raw_title, 7)
         tok_str = _number(input_tokens)
         tok_cls = ' class="cell-unknown"' if tok_str == "Unknown" else ""
@@ -484,14 +971,14 @@ def _comparison(plans):
         acc_ratio = (float(accepted) / float(total)) if (accepted is not None and total) else 0.0
         rev_ratio = (float(reviewed) / float(accepted)) if (reviewed is not None and accepted) else 0.0
         dur_ratio = (float(med_val) / float(max_med)) if (med_val is not None and max_med) else 0.0
-        rows.append(
+        rows_append(
             f'<tr><th scope="row">'
             f'<details class="plan-row-details"><summary>'
-            f'<small class="plan-status-tag" data-status="{_e(status)}">{_e(status)} · {_e(COHORTS.get(plan.get("case_kind"), "Unclassified"))}</small>'
+            f'<small class="plan-status-tag" data-status="{safe_status}">{safe_status} · {cohort_label}</small>'
             f'<span class="caveman-plan-title">{_e(caveman_title)}</span>'
             f'</summary><div class="plan-rich-box">'
             f'<p>{_e(raw_title)}</p>'
-            f'<a class="open-plan-link" href="{_e(href)}">Open plan DAG →</a>'
+            f'<a class="open-plan-link" href="{href}">Open plan DAG →</a>'
             f'</div></details></th>'
             f'<td data-label="Accepted"><div class="cell-bar-wrap"><strong>{_number(accepted)} / {_number(total)}</strong><small>steps</small>'
             + _svg_bar(acc_ratio, "teal", 120, 6) + '</div></td>'
@@ -499,7 +986,7 @@ def _comparison(plans):
             + _svg_bar(rev_ratio, "blue", 100, 6) + '</div></td>'
             f'<td data-label="Median attempt"{med_cls}><div class="cell-bar-wrap"><strong>{med_str}</strong><small>{len(spans)} closed spans</small>'
             + (_svg_bar(dur_ratio, "amber", 120, 6) if spans else "") + '</div></td>'
-            f'<td data-label="Input tokens"{tok_cls}>{tok_str}<small>{_e(coverage)}</small></td></tr>'
+            f'<td data-label="Input tokens"{tok_cls}>{tok_str}<small>{coverage}</small></td></tr>'
         )
     content = ('<div class="table-card"><table class="plan-table"><caption class="sr-only">Plan comparison for the selected cohort</caption>'
                '<thead><tr><th scope="col">Plan (click row for rich description)</th><th scope="col">Accepted</th><th scope="col">Linked reviews</th>'
@@ -512,10 +999,40 @@ def _comparison(plans):
             + content + '</section>')
 
 
+def _trace_heap_sort_key(item):
+    return (item[0], item[1])
+
+
 def _trace(plans):
-    events = [(event, plan) for plan in plans for event in (_get(plan, "lifecycle", "trace") or [])]
-    events.sort(key=lambda pair: pair[0].get("sequence", 0), reverse=True)
-    events = events[:TRACE_LIMIT]
+    # Top-TRACE_LIMIT selection via bounded min-heap (equivalent to heapq.nlargest(TRACE_LIMIT, ...)
+    # with exact stable descending-sequence tie-break order: earlier input index wins ties).
+    heap: list[tuple] = []
+    heap_len = 0
+    idx = 0
+    limit = TRACE_LIMIT
+    heappush = heapq.heappush
+    heapreplace = heapq.heapreplace
+    min_seq = None
+    for plan in plans:
+        lifecycle = plan.get("lifecycle")
+        if not isinstance(lifecycle, dict):
+            continue
+        trace = lifecycle.get("trace")
+        if not trace:
+            continue
+        for event in trace:
+            seq = event.get("sequence", 0)
+            if heap_len < limit:
+                heappush(heap, (seq, -idx, event, plan))
+                heap_len += 1
+                if heap_len == limit:
+                    min_seq = heap[0][0]
+            elif seq > min_seq:
+                heapreplace(heap, (seq, -idx, event, plan))
+                min_seq = heap[0][0]
+            idx += 1
+    heap.sort(key=_trace_heap_sort_key, reverse=True)
+    events = [(item[2], item[3]) for item in heap]
     rows = []
     for event, plan in events:
         outcome = event.get("outcome") or event.get("disposition")
@@ -544,27 +1061,63 @@ def _trace(plans):
             '<p class="footnote">Actual persisted activity. Event volume does not show improvement.</p></details></section>')
 
 
-def _versions(plans, data):
+def _prefix_path(base_path: str, path: str) -> str:
+    prefix = base_path.rstrip("/") if base_path else ""
+    if prefix and prefix.startswith("/") and not prefix.startswith("//"):
+        return quote(prefix, safe="/") + path
+    return path
+
+
+def _versions(plans, data, query=None, *, inline_raw: bool = True, base_path: str = ""):
+    query = query or {}
+    base_api_query = {key: value for key, value in query.items() if key in ("after", "limit")}
+    api_path = _prefix_path(base_path, "/api/measurements")
+    base_api_suffix = ("&" + urlencode(base_api_query)) if base_api_query else ""
     rows = []
     missing = 0
     for plan in plans:
-        versions = plan.get("versions") or []
+        raw_versions = plan.get("versions")
+        versions = raw_versions if isinstance(raw_versions, (list, tuple)) else ()
         latest = {}
         for row in versions:
+            if not isinstance(row, dict):
+                continue
             for key in ("workflow_version", "skill_version", "model_id", "provider", "effort"):
-                if row.get(key):
-                    latest[key] = row[key]
+                val = row.get(key)
+                if val:
+                    latest[key] = val
         if not latest:
             missing += 1
-        values = "".join(f'<dt>{label}</dt><dd>{_e(latest.get(key, "Unknown"))}</dd>'
-                         for key, label in (("workflow_version", "Workflow"), ("skill_version", "Skill"),
-                                            ("model_id", "Model"), ("provider", "Provider"), ("effort", "Effort")))
+            values = _UNKNOWN_VERSION_VALUES
+        else:
+            wf = latest.get("workflow_version")
+            sk = latest.get("skill_version")
+            md = latest.get("model_id")
+            pv = latest.get("provider")
+            ef = latest.get("effort")
+            values = (
+                f'<dt>Workflow</dt><dd>{_e(wf) if wf is not None else "Unknown"}</dd>'
+                f'<dt>Skill</dt><dd>{_e(sk) if sk is not None else "Unknown"}</dd>'
+                f'<dt>Model</dt><dd>{_e(md) if md is not None else "Unknown"}</dd>'
+                f'<dt>Provider</dt><dd>{_e(pv) if pv is not None else "Unknown"}</dd>'
+                f'<dt>Effort</dt><dd>{_e(ef) if ef is not None else "Unknown"}</dd>'
+            )
         raw_title = plan.get("title") or plan["plan_id"]
         caveman_title = _caveman_ultra(raw_title, 6)
+        if inline_raw:
+            contexts_body = _raw(versions)
+        else:
+            plan_href = f'{api_path}?plan_id={quote_plus(str(plan["plan_id"]))}{base_api_suffix}'
+            count = len(versions)
+            noun = "context receipt" if count == 1 else "context receipts"
+            contexts_body = (
+                f'<p>{_number(count)} {noun} omitted inline to keep this page responsive. '
+                f'<a href="{_e(plan_href)}">Open plan JSON</a>.</p>'
+            )
         rows.append(f'<details class="version-plan"><summary><span class="caveman-version-title">{_e(caveman_title)}</span></summary>'
                     f'<p class="version-full-title">{_e(raw_title)}</p>'
                     f'<dl class="version-values">{values}</dl><details><summary>All reported contexts</summary>'
-                    + _raw(versions) + '</details></details>')
+                    + contexts_body + '</details></details>')
     version = data.get("service_version") or {}
     return ('<section id="versions" class="version-section" aria-labelledby="versions-title">'
             '<div class="column-card-header"><h2 id="versions-title">Version evidence</h2>'
@@ -577,24 +1130,59 @@ def _versions(plans, data):
             + _raw(version) + '</details></section>')
 
 
-def _details(data, query, cohort, plans, raw_bytes: int | None = None):
+def _details(
+    data,
+    query,
+    cohort,
+    plans,
+    *,
+    compact_bytes: int | None = None,
+    inline_raw: bool | None = None,
+    base_path: str = "",
+    agg: _CohortAggregate | None = None,
+):
     api_query = {key: value for key, value in query.items() if key in ("plan_id", "after", "limit")}
+    measurements_path = _prefix_path(base_path, "/measurements")
+    api_path = _prefix_path(base_path, "/api/measurements")
     next_link = ""
     if data.get("next_after") is not None:
         next_query = {**api_query, "after": str(data["next_after"]), "cohort": cohort}
-        next_link = f'<a href="{_e(_target("/measurements", next_query))}">Next receipt page</a>'
+        next_link = f'<a href="{_e(_target(measurements_path, next_query))}">Next receipt page</a>'
     calls = data.get("mcp_calls") or {}
-    intervals = [{"plan_id": plan["plan_id"], "measured_wall_seconds": _get(plan, "time", "measured_wall_seconds"),
-                  "person_time": {key: _get(plan, "resources", key) for key in ("worker_seconds", "human_seconds", "reviewer_seconds")},
-                  "estimated_resources": plan.get("estimated_resources")} for plan in plans]
-    api_href = _target("/api/measurements", api_query)
-    if type(raw_bytes) is int and raw_bytes >= 0:
-        compact_bytes = raw_bytes
-    else:
+    observations = data.get("observations") or []
+    api_href = _target(api_path, api_query)
+    if compact_bytes is None:
         compact_bytes = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    if compact_bytes <= _INLINE_RAW_LIMIT:
+    if inline_raw is None:
+        inline_raw = compact_bytes <= _INLINE_RAW_LIMIT
+    if inline_raw:
+        intervals = [{"plan_id": plan["plan_id"], "measured_wall_seconds": _get(plan, "time", "measured_wall_seconds"),
+                      "person_time": {key: _get(plan, "resources", key) for key in ("worker_seconds", "human_seconds", "reviewer_seconds")},
+                      "estimated_resources": plan.get("estimated_resources")} for plan in plans]
+        intervals_body = _raw(intervals)
+        observations_body = _raw(observations)
+        calls_body = _raw(calls)
         raw_section = _raw(data)
     else:
+        if agg is None:
+            agg = _aggregate_cohort(plans)
+        intervals_body = (
+            f'<p>Per-plan interval details ({_number(len(plans))} plans: '
+            f'{_number(agg.with_wall)} with measured wall intervals, '
+            f'{_number(agg.cov_person)} with person time, '
+            f'{_number(agg.with_est)} with estimates) are omitted inline to keep this page responsive. '
+            f'<a href="{_e(api_href)}">Open full JSON report</a>.</p>'
+        )
+        observations_body = (
+            f'<p>{_number(len(observations))} receipt entries on this page are omitted inline '
+            f'to keep this page responsive. <a href="{_e(api_href)}">Open full JSON report</a>.</p>'
+        )
+        recent_calls = calls.get("recent") or []
+        calls_body = (
+            f'<p>{_number(calls.get("count"))} total calls ({_number(len(recent_calls))} recent entries) '
+            f'are omitted inline to keep this page responsive. '
+            f'<a href="{_e(api_href)}">Open full JSON report</a>.</p>'
+        )
         summary = {
             "measurement_schema": data.get("measurement_schema"),
             "epoch": data.get("epoch"),
@@ -613,12 +1201,12 @@ def _details(data, query, cohort, plans, raw_bytes: int | None = None):
             '<div class="section-heading"><h2 id="evidence-title">Source details</h2>'
             f'<a class="text-link" href="{_e(api_href)}">Open full JSON report</a></div>'
             '<details><summary>Measured intervals, person time and estimates</summary>'
-            '<p>Reported interval categories can overlap. Person time is distinct from calendar time.</p>' + _raw(intervals) + '</details>'
-            f'<details><summary>Receipt trace · {len(data.get("observations", []))} on this page</summary>'
+            '<p>Reported interval categories can overlap. Person time is distinct from calendar time.</p>' + intervals_body + '</details>'
+            f'<details><summary>Receipt trace · {len(observations)} on this page</summary>'
             '<p>Receipt pagination does not change the all-history KPI totals.</p>'
-            + _raw(data.get("observations", [])) + next_link + '</details>'
+            + observations_body + next_link + '</details>'
             f'<details><summary>Global server MCP calls · {_number(calls.get("count"))}</summary>'
-            '<p>Global across this server. Calls are not attributed to the selected cohort or plan.</p>' + _raw(calls) + '</details>'
+            '<p>Global across this server. Calls are not attributed to the selected cohort or plan.</p>' + calls_body + '</details>'
             '<details><summary>Collection health and interpretation</summary>'
             + _raw({"collection_health": data.get("collection_health"), "limitations": data.get("limitations")}) + '</details>'
             '<details><summary>Raw report · all cohorts in the report scope</summary>' + raw_section + '</details></section>')
@@ -647,40 +1235,61 @@ def render_measurement_limit(selected: bool, tabs: tuple[str, ...]) -> str:
             f'<nav class="cohorts" aria-label="Plan views">{links}</nav></main></body></html>')
 
 
-def render_measurements(data: dict, cohort: str = "operational", query: dict[str, str] | None = None,
-                        raw_bytes: int | None = None) -> str:
+def render_measurements(
+    data: dict,
+    cohort: str = "operational",
+    query: dict[str, str] | None = None,
+    *,
+    json_bytes: int | None = None,
+    base_path: str = "",
+) -> str:
     """Render an existing report. Only an explicit case_kind selects a cohort."""
     if cohort not in COHORTS:
         raise ValueError("Unknown cohort")
     query = query or {}
+    compact_bytes = (
+        json_bytes
+        if json_bytes is not None
+        else len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    )
+    inline_raw = compact_bytes <= _INLINE_RAW_LIMIT
+    measurements_path = _prefix_path(base_path, "/measurements")
+    api_path = _prefix_path(base_path, "/api/measurements")
     all_plans = data.get("plans", [])
-    plans = [plan for plan in all_plans if cohort == "all" or plan.get("case_kind", "unknown") == cohort]
-    counts = {kind: sum(plan.get("case_kind", "unknown") == kind for plan in all_plans)
-              for kind in COHORTS if kind != "all"}
+    counts = {"operational": 0, "fixture": 0, "unknown": 0}
+    select_all = cohort == "all"
+    plans = []
+    for plan in all_plans:
+        kind = plan.get("case_kind", "unknown")
+        if kind in counts:
+            counts[kind] += 1
+        if select_all or kind == cohort:
+            plans.append(plan)
     counts["all"] = len(all_plans)
+    agg = _aggregate_cohort(plans)
     cohort_links = []
     for key, label in COHORTS.items():
         values = {name: value for name, value in query.items() if name in ("plan_id", "limit")}
-        href = _target("/measurements", {**values, "cohort": key})
+        href = _target(measurements_path, {**values, "cohort": key})
         current = ' aria-current="page"' if cohort == key else ""
         cohort_links.append(f'<a href="{_e(href)}" data-cohort="{key}" data-count="{counts[key]}"{current}>'
                             f'{label}<span class="cohort-count">{counts[key]}</span></a>')
     api_query = {key: value for key, value in query.items() if key in ("plan_id", "after", "limit")}
     scope = 'Selected plan' if query.get("plan_id") else 'All plans'
-    scope_link = '<a href="/measurements">Clear plan selection</a>' if query.get("plan_id") else ""
+    scope_link = f'<a href="{_e(measurements_path)}">Clear plan selection</a>' if query.get("plan_id") else ""
     return (_PAGE_START +
             '<div class="top-command-bar">'
             '<div class="page-heading"><div><h1>Planning measurements</h1>'
             '<details class="caveman-details"><summary>Rich description</summary>'
             '<p>A clear view of progress, effort and the evidence behind them.</p></details></div>'
-            f'<a class="export-link" href="{_e(_target("/api/measurements", api_query))}">JSON report</a></div>'
+            f'<a class="export-link" href="{_e(_target(api_path, api_query))}">JSON report</a></div>'
             '<div class="scope-bar"><p><strong>All recorded history</strong><span>No date filter applied</span></p>'
             f'<p>{scope} · {len(all_plans)} in report {scope_link}</p>'
             f'<p>Canonical snapshot <strong>#{_e(data.get("canonical_store_sequence", "unknown"))}</strong></p></div>'
             '<nav class="cohorts" aria-label="Measurement cohorts">' + "".join(cohort_links) + '</nav>'
             '</div>'
-            + _overview(plans, cohort) + _volume(plans) + _comparison(plans) + _kpis(plans)
-            + '<div class="evidence-columns">' + _trace(plans) + _versions(plans, data) + '</div>'
-            + _details(data, query, cohort, plans, raw_bytes=raw_bytes)
+            + _overview(plans, cohort, agg) + _volume(plans, agg) + _comparison(plans, agg) + _kpis(plans, agg)
+            + '<div class="evidence-columns">' + _trace(plans) + _versions(plans, data, query, inline_raw=inline_raw, base_path=base_path) + '</div>'
+            + _details(data, query, cohort, plans, compact_bytes=compact_bytes, inline_raw=inline_raw, base_path=base_path, agg=agg)
             + '<footer>Read-only measurements · Missing means unknown · Partial sums are lower bounds</footer>'
             '</main></body></html>')

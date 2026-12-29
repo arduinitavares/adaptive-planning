@@ -671,9 +671,9 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
                 etag = make_wm_etag(wm)
                 if wildcard or _concrete_etag_matches(tags, etag):
                     return _not_modified(etag)
-                html_bytes = render_measurements(data, cohort, values, raw_bytes=len(encoded)).encode("utf-8")
+                html_bytes = render_measurements(data, cohort, values, json_bytes=len(encoded), base_path=base_path).encode("utf-8")
             else:
-                html_bytes = render_measurements(data, cohort, values, raw_bytes=len(encoded)).encode("utf-8")
+                html_bytes = render_measurements(data, cohort, values, json_bytes=len(encoded), base_path=base_path).encode("utf-8")
                 etag = make_body_etag(html_bytes)
                 if wildcard or _concrete_etag_matches(tags, etag):
                     return _not_modified(etag)

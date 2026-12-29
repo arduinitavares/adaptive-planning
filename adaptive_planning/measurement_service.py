@@ -10,7 +10,6 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-import weakref
 
 from adaptive_planning import measurements
 from adaptive_planning.ownership import hash_token, _require_attempt_capability
@@ -18,8 +17,6 @@ from adaptive_planning.types import DomainError
 
 _LEDGER_INIT_LOCK = threading.Lock()
 _DROPS_LOCK = threading.Lock()
-_STORE_GEN_LOCK = threading.Lock()
-_STORE_GEN_COUNTERS: weakref.WeakKeyDictionary[object, list[int]] = weakref.WeakKeyDictionary()
 _WATERMARK_CAPTURE = threading.local()
 # Require the canonical DB's mtime/ctime to be strictly older than coarse OS
 # filesystem ticks before emitting a watermark ETag, ensuring any external
@@ -80,31 +77,6 @@ def _cacheable_db_lstat(db_path: Path | None) -> tuple[int, int, int, int, int] 
         return db_stat
     except OSError:
         return None
-
-
-def _store_write_generation(store) -> tuple[int | None, int] | None:
-    """Read Store.write_generation (if present) and a zero-cycle post-commit counter."""
-    if store is None:
-        return None
-    explicit_gen = getattr(store, "write_generation", None)
-    add_listener = getattr(store, "add_listener", None)
-    if add_listener is None:
-        return (explicit_gen, -1) if explicit_gen is not None else None
-    with _STORE_GEN_LOCK:
-        try:
-            counter = _STORE_GEN_COUNTERS.get(store)
-        except TypeError:
-            return (explicit_gen, -1) if explicit_gen is not None else None
-        if counter is None:
-            counter = [0]
-
-            def _on_commit(_seq: int, _c=counter) -> None:
-                with _STORE_GEN_LOCK:
-                    _c[0] += 1
-
-            add_listener(_on_commit)
-            _STORE_GEN_COUNTERS[store] = counter
-        return (explicit_gen, counter[0])
 
 
 def _service_version_key(service) -> tuple | None:
@@ -236,7 +208,7 @@ def measurement_watermark(service, plan_id=None, after=0, limit=100) -> tuple | 
         return None
     raw_path = getattr(store, "path", None)
     db_path = Path(raw_path) if isinstance(raw_path, (Path, str)) else None
-    write_gen_before = _store_write_generation(store)
+    write_gen_before = getattr(store, "write_generation", None)
     lstat_before = _cacheable_db_lstat(db_path) if write_gen_before is not None else None
     drops_before = getattr(service, "_measurement_drops", 0)
 
@@ -261,7 +233,7 @@ def measurement_watermark(service, plan_id=None, after=0, limit=100) -> tuple | 
 
     if write_gen_before is None or lstat_before is None or ledger_wm is None:
         return None
-    write_gen_after = _store_write_generation(store)
+    write_gen_after = getattr(store, "write_generation", None)
     lstat_after = _cacheable_db_lstat(db_path)
     drops_after = getattr(service, "_measurement_drops", 0)
     version_key = _service_version_key(service)
@@ -287,7 +259,7 @@ def read(service, plan_id=None, after=0, limit=100):
     authority_store = getattr(service, "_store", None) if wm_box is not None else None
     raw_path = getattr(authority_store, "path", None) if authority_store is not None else None
     db_path = Path(raw_path) if isinstance(raw_path, (Path, str)) else None
-    write_gen_before = _store_write_generation(authority_store) if wm_box is not None else None
+    write_gen_before = getattr(authority_store, "write_generation", None) if wm_box is not None else None
     lstat_before = _cacheable_db_lstat(db_path) if (wm_box is not None and write_gen_before is not None) else None
     drops_before = getattr(service, "_measurement_drops", 0) if wm_box is not None else 0
 
@@ -338,32 +310,11 @@ def read(service, plan_id=None, after=0, limit=100):
             rv_created[(pid, rv)] = created
             rv_meta[(pid, sid, rv)] = (kind, ident, summ, dig)
 
-        from adaptive_planning.measurement_lifecycle import _LIVE_STATES, _span, derive_batch
+        from adaptive_planning.measurement_lifecycle import _load_attempt_summary, derive_batch
 
-        latest_attempt: dict[tuple[str, str], tuple[str, str | None]] = {}
-        attempt_count: dict[str, int] = defaultdict(int)
-        closed_by_plan: dict[str, list[float]] = defaultdict(list)
-        live_steps: set[tuple[str, str]] = set()
-        accepted_attempt_raw: dict[tuple[str, str], list[tuple[str, str, str, str]]] = defaultdict(list)
-
-        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in db.execute(
-            f"SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
-            f"FROM attempts WHERE plan_id IN ({in_plans}) ORDER BY plan_id, rowid",
-            plan_ids,
-        ):
-            data = json.loads(raw)
-            rv = data.get("result_version") if isinstance(data, dict) else None
-            latest_attempt[(pid, sid)] = (aid, rv)
-            attempt_count[pid] += 1
-            rv_key = (pid, rv) if isinstance(rv, str) and rv else None
-            end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
-            seconds = _span(start, end_ts)
-            if seconds is not None:
-                closed_by_plan[pid].append(seconds)
-            if state in _LIVE_STATES:
-                live_steps.add((pid, sid))
-            elif state == "accepted":
-                accepted_attempt_raw[(pid, sid)].append((aid, assignee, def_ver, raw))
+        latest_attempt, attempt_count, closed_by_plan, live_steps, accepted_attempt_raw = _load_attempt_summary(
+            db, plan_ids, rv_created, complete_step_raw,
+        )
 
         cases = []
         for pid, title, status, created_at in rows:
@@ -421,7 +372,7 @@ def read(service, plan_id=None, after=0, limit=100):
             },
         )
         if wm_box is not None and ledger_wm_out:
-            write_gen_after = _store_write_generation(authority_store)
+            write_gen_after = getattr(authority_store, "write_generation", None)
             lstat_after = _cacheable_db_lstat(db_path)
             version_key = _service_version_key(service)
             if (write_gen_after == write_gen_before and lstat_after == lstat_before

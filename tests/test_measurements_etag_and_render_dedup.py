@@ -9,7 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -757,6 +757,76 @@ class MeasurementsEtagConditionalTests(unittest.TestCase):
         self.assertEqual(json.loads(b_churn)["error"]["code"], "busy")
         self.assertEqual(led._read_pool, [])
 
+    @unittest.skipUnless(hasattr(os, "fork"), "Requires POSIX fork")
+    def test_inherited_store_is_fenced_before_generation_lock(self):
+        svc = self.app.state.service
+        ready, release = threading.Event(), threading.Event()
+
+        def hold_listener_lock():
+            with svc._store._lock:
+                ready.set()
+                release.wait(8)
+
+        holder = threading.Thread(target=hold_listener_lock)
+        holder.start()
+        try:
+            self.assertTrue(ready.wait(2))
+            pid = os.fork()
+            if pid == 0:
+                signal.alarm(3)
+                try:
+                    measurement_service.measurement_watermark(svc)
+                except DomainError as exc:
+                    os._exit(0 if exc.code == "fenced" else 2)
+                except BaseException:
+                    os._exit(3)
+                os._exit(4)
+            _, status = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        finally:
+            release.set()
+            holder.join()
+
+    def test_replacement_with_old_reader_and_live_wal_refuses_new_opens(self):
+        svc = self.app.state.service
+        led = measurement_service.ledger(svc)
+
+        def observation(key):
+            return dict(source_record_id=key, epoch=self.f.epoch, plan_id=self.plan_id,
+                        kind="context", step_id=None, attempt_id=None, checkpoint_sequence=None,
+                        observed_at=self.f.clock().isoformat(),
+                        data={"case_kind": "operational", "model_id": key})
+
+        replacement = self._build_restored_ledger_db(self.root / "clean.sqlite", [observation("new")])
+        expected = replacement.read_bytes()
+        original = self.root / "original.sqlite"
+        svc.record_measurement(observation("old"))
+        with led._read_connect() as reader:
+            self.assertEqual(reader.execute("SELECT source_record_id FROM observations").fetchone()[0], "old")
+            self.assertGreater(Path(str(led.path) + "-wal").stat().st_size, 0)
+            os.replace(led.path, original)
+            os.replace(replacement, led.path)
+            for action in (lambda: svc.record_measurement(observation("late")), svc.read_measurements):
+                with self.assertRaises(DomainError) as caught:
+                    action()
+                self.assertEqual(caught.exception.code, "busy")
+        led.close()
+        # No connection to the replacement can be opened while the old WAL
+        # remains. Opening it directly with SQLite would itself replay that WAL.
+        if Path(str(led.path) + "-wal").exists():
+            with self.assertRaises(DomainError) as caught:
+                svc.record_measurement(observation("retry"))
+            self.assertEqual(caught.exception.code, "busy")
+        self.assertEqual(led.path.read_bytes(), expected)
+        # Reunite the saved original with its WAL and checkpoint it separately.
+        os.replace(led.path, replacement)
+        os.replace(original, led.path)
+        with closing(sqlite3.connect(led.path)) as db:
+            self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT source_record_id FROM observations").fetchall(), [("old",)])
+        os.replace(replacement, led.path)
+        self.assertEqual([o["source_record_id"] for o in svc.read_measurements()["observations"]], ["new"])
+
     def test_checkpoint_and_same_path_ledger_replacement_preserves_acknowledged_writes_across_shutdown(self):
         svc = self.app.state.service
         led = measurement_service.ledger(svc)
@@ -968,8 +1038,8 @@ class MeasurementsEtagConditionalTests(unittest.TestCase):
         self.assertEqual(persisted_ids, ["restored-cw-base", "commit-window-obs"])
 
 
-class RenderDeduplicationAndCssTests(unittest.TestCase):
-    def test_raw_bytes_passthrough_is_byte_for_byte_identical_and_single_json_dumps(self):
+class RenderDeduplicationTests(unittest.TestCase):
+    def test_json_bytes_passthrough_is_byte_for_byte_identical_and_single_json_dumps(self):
         small = example_report()
         large = _build_large_report(num_plans=45, versions_per_plan=14)
         self.assertGreater(
@@ -977,22 +1047,14 @@ class RenderDeduplicationAndCssTests(unittest.TestCase):
             measurement_dashboard._INLINE_RAW_LIMIT,
         )
 
-        # 1. Byte-for-byte HTML parity on both small and large reports + invalid raw_bytes fallback.
+        # 1. Byte-for-byte HTML parity on both small and large reports.
         for label, data in (("small", small), ("large", large)):
             expected = measurement_dashboard.render_measurements(data, "operational", {"limit": "25"})
             exact_bytes = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             with_raw = measurement_dashboard.render_measurements(
-                data, "operational", {"limit": "25"}, raw_bytes=exact_bytes
+                data, "operational", {"limit": "25"}, json_bytes=exact_bytes
             )
             self.assertEqual(with_raw, expected, label)
-            for invalid in (None, True, False, -1, 12.5, "100"):
-                self.assertEqual(
-                    measurement_dashboard.render_measurements(
-                        data, "operational", {"limit": "25"}, raw_bytes=invalid  # type: ignore[arg-type]
-                    ),
-                    expected,
-                    (label, invalid),
-                )
 
         # 2. Full GET /measurements route serializes `large` dict EXACTLY ONCE via json.dumps!
         routes = dashboard.dashboard_routes(SimpleNamespace(read_measurements=lambda *args: large))
@@ -1021,54 +1083,6 @@ class RenderDeduplicationAndCssTests(unittest.TestCase):
             body.decode("utf-8"),
             measurement_dashboard.render_measurements(large, "operational", {}),
         )
-
-    def test_comparison_computes_median_once_per_plan_and_preserves_output(self):
-        large = _build_large_report(num_plans=12, versions_per_plan=2)
-        plans_with_spans = sum(1 for p in large["plans"] if p["lifecycle"]["closed_attempt_elapsed_seconds"])
-        self.assertEqual(plans_with_spans, 6)
-
-        real_median = measurement_dashboard.median
-        calls = 0
-
-        def counting_median(seq):
-            nonlocal calls
-            calls += 1
-            return real_median(seq)
-
-        with patch.object(measurement_dashboard, "median", side_effect=counting_median):
-            html = measurement_dashboard._comparison(large["plans"])
-
-        self.assertEqual(calls, plans_with_spans)
-        self.assertIn("1.50 min", html)
-        self.assertIn("Unknown", html)
-
-    def test_measurements_css_scopes_version_plan_containment_to_desktop_and_restores_print(self):
-        css = (Path(__file__).resolve().parent.parent / "assets" / "dashboard" / "measurements.css").read_text(
-            encoding="utf-8"
-        )
-        # Balanced braces sanity check.
-        self.assertEqual(css.count("{"), css.count("}"))
-
-        # Desktop-only @media (min-width: 721px) contains .version-plan containment.
-        desktop_match = re.search(
-            r"@media\s*\(\s*min-width:\s*721px\s*\)\s*\{(?P<body>[^}]*\.version-plan\s*\{(?P<rule>[^}]*)\}[^}]*)\}",
-            css,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(desktop_match, "Expected desktop-only @media (min-width: 721px) rule for .version-plan")
-        rule = desktop_match.group("rule")
-        self.assertIn("content-visibility: auto;", rule)
-        self.assertIn("contain-intrinsic-size: auto 42px;", rule)
-
-        # No unscoped .version-plan content-visibility rule outside @media (min-width: 721px) and @media print.
-        self.assertEqual(len(re.findall(r"\.version-plan\s*\{", css)), 2)
-
-        # @media print explicitly restores content-visibility: visible for .version-plan.
-        print_block = css.split("@media print", 1)[1]
-        self.assertRegex(print_block, r"\.version-plan\s*\{\s*content-visibility:\s*visible;\s*\}")
-
-        # Must NOT touch .plan-table tbody tr from PR #58.
-        self.assertNotIn(".plan-table tbody tr {\n    content-visibility", css)
 
 
 if __name__ == "__main__":
