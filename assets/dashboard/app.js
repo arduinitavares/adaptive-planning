@@ -3336,6 +3336,11 @@
         }
         if (same) return;
       }
+      const activeDoc = container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+      const previouslyFocused = activeDoc && activeDoc.activeElement &&
+        typeof container.contains === 'function' && container.contains(activeDoc.activeElement)
+        ? activeDoc.activeElement
+        : null;
       const desired = [...new Set(nodes)];
       const retained = new Set(desired);
       for (let i = existing.length - 1; i >= 0; i--) {
@@ -3362,16 +3367,23 @@
         for (let i = 0; i < desired.length; i++) {
           moveOrInsertChild(container, desired[i], null);
         }
-        return;
-      }
-      let cursor = container.firstElementChild;
-      for (let i = 0; i < desired.length; i++) {
-        const node = desired[i];
-        if (node === cursor) {
-          cursor = cursor.nextElementSibling;
-        } else {
-          moveOrInsertChild(container, node, cursor);
+      } else {
+        let cursor = container.firstElementChild;
+        for (let i = 0; i < desired.length; i++) {
+          const node = desired[i];
+          if (node === cursor) {
+            cursor = cursor.nextElementSibling;
+          } else {
+            moveOrInsertChild(container, node, cursor);
+          }
         }
+      }
+      // Restore keyboard focus when fallback insertBefore/appendChild (browsers without moveBefore)
+      // briefly detaches a retained focused descendant while reordering.
+      if (previouslyFocused && activeDoc.activeElement !== previouslyFocused &&
+          previouslyFocused.isConnected !== false && container.contains(previouslyFocused) &&
+          typeof previouslyFocused.focus === 'function') {
+        previouslyFocused.focus({ preventScroll: true });
       }
     }
 

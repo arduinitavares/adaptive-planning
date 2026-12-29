@@ -22,6 +22,7 @@ from adaptive_planning.config import Config, http_allowlist
 from adaptive_planning.store import Store
 from adaptive_planning.types import (
     Checkpoint,
+    DomainError,
     Reassessment,
     ResourceClaim,
     Review,
@@ -193,6 +194,25 @@ class TestDashboardTailEventsAndPolling(unittest.TestCase):
         self.assertEqual(ev251["next_before"], ev251["oldest_sequence"])
         self.assertEqual(ev251["total_count"], 251)
 
+        # Tail ceiling: events_mode=tail&events_limit=1000 clamps strictly to 250!
+        st_clamp, _, body_clamp = self.request(
+            f"/api/plans/{self.plan_id}/bundle", query=b"events_mode=tail&events_limit=1000"
+        )
+        self.assertEqual(st_clamp, 200)
+        clamp_ev = json.loads(body_clamp)["events"]
+        self.assertEqual(clamp_ev["mode"], "tail")
+        self.assertEqual(len(clamp_ev["events"]), 250)
+        self.assertEqual([e["sequence"] for e in clamp_ev["events"]], list(range(354, 604)))
+        self.assertTrue(clamp_ev["has_older"])
+        self.assertEqual(clamp_ev["total_count"], 603)
+
+        # Custom smaller limit (e.g., 40) is respected in tail mode.
+        st_40, _, body_40 = self.request(
+            f"/api/plans/{self.plan_id}/bundle", query=b"events_mode=tail&events_limit=40"
+        )
+        self.assertEqual(st_40, 200)
+        self.assertEqual(len(json.loads(body_40)["events"]["events"]), 40)
+
         # Invalid events_mode fails with 400 invalid.
         for bad in (b"events_mode=bogus", b"events_mode="):
             s_bad, _, b_bad = self.request(f"/api/plans/{self.plan_id}/bundle", query=bad)
@@ -295,6 +315,68 @@ class TestDashboardTailEventsAndPolling(unittest.TestCase):
         self.assertEqual(rev_ev1["kind"], "revise_plan")
         self.assertEqual(rev_ev1["plan_revision"], rev1.current_metadata.revision)
         self.assertEqual(rev_ev1["payload"]["summary"], "Added stage d for validation")
+
+        # Mandatory roadmap revision banner: NEVER silently omit latest_roadmap_revision_event on 200!
+        # First verify compaction preserves the banner when full payload exceeds budget.
+        big_rev_bundle = json.loads(b1)
+        empty_ev_with_compact = {
+            **big_rev_bundle["events"],
+            "events": [],
+            "has_older": True,
+            "oldest_sequence": None,
+            "next_before": big_rev_bundle["events"]["next_after"] + 1,
+            "latest_roadmap_revision_event": plans._compact_roadmap_revision_event(rev_ev1),
+        }
+        empty_ev_without_rev = {
+            **empty_ev_with_compact,
+            "latest_roadmap_revision_event": None,
+        }
+        empty_coord = {**big_rev_bundle["coordination"], "items": [], "next_cursor": None}
+        size_with_rev = len(
+            json.dumps(
+                {
+                    "plan": big_rev_bundle["plan"],
+                    "coordination": empty_coord,
+                    "events": empty_ev_with_compact,
+                    "recovery_warnings": None,
+                },
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        )
+        size_without_rev = len(
+            json.dumps(
+                {
+                    "plan": big_rev_bundle["plan"],
+                    "coordination": empty_coord,
+                    "events": empty_ev_without_rev,
+                    "recovery_warnings": None,
+                },
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        )
+        self.assertGreater(size_with_rev, size_without_rev)
+        # Budget strictly between size_without_rev and size_with_rev MUST return 413, never 200 with null!
+        constrained_budget = size_with_rev - 1
+        self.assertGreater(constrained_budget, size_without_rev)
+        with mock.patch.object(plans, "MAX_PAGE_BYTES", constrained_budget):
+            st_413_rev, _, body_413_rev = self.request(
+                f"/api/plans/{self.plan_id}/bundle", query=b"events_mode=tail"
+            )
+        self.assertEqual((st_413_rev, json.loads(body_413_rev)["error"]["code"]), (413, "limit_exceeded"))
+
+        # Exact size_with_rev returns 200 and retains latest_roadmap_revision_event intact!
+        with mock.patch.object(plans, "MAX_PAGE_BYTES", size_with_rev):
+            st_fit_rev, _, body_fit_rev = self.request(
+                f"/api/plans/{self.plan_id}/bundle", query=b"events_mode=tail"
+            )
+        self.assertEqual(st_fit_rev, 200)
+        self.assertLessEqual(len(body_fit_rev), size_with_rev)
+        fit_rev = json.loads(body_fit_rev)["events"]["latest_roadmap_revision_event"]
+        self.assertIsNotNone(fit_rev)
+        self.assertEqual(fit_rev["kind"], "revise_plan")
+        self.assertEqual(fit_rev["payload"]["summary"], "Added stage d for validation")
 
         # Insert a non-apply resolve_reassessment (decision='reject') after seq 302 -> MUST NOT shadow revise_plan!
         def insert_reject(db: sqlite3.Connection) -> None:
@@ -424,6 +506,20 @@ class TestDashboardTailEventsAndPolling(unittest.TestCase):
                 s_bad, _, b_bad = self.request(f"/api/plans/{self.plan_id}/events", query=bad_q)
                 self.assertEqual((s_bad, json.loads(b_bad)["error"]["code"]), (400, "invalid"))
         self.assertEqual(self.request("/api/plans/no-such-plan/events", query=b"before=10")[0], 404)
+
+        # Exact MAX_PAGE_BYTES boundary on ?before= (including single-digit cursor 65-byte wrapper!)
+        for q_exact in (b"before=3&limit=1", b"before=2&limit=1"):
+            with self.subTest(exact_before_query=q_exact):
+                st_ref, _, body_ref = self.request(f"/api/plans/{self.plan_id}/events", query=q_exact)
+                self.assertEqual(st_ref, 200)
+                exact_bytes = len(body_ref)
+                with mock.patch.object(plans, "MAX_PAGE_BYTES", exact_bytes):
+                    s_eq, _, b_eq = self.request(f"/api/plans/{self.plan_id}/events", query=q_exact)
+                    self.assertEqual(s_eq, 200)
+                    self.assertEqual(len(b_eq), exact_bytes)
+                with mock.patch.object(plans, "MAX_PAGE_BYTES", exact_bytes - 1):
+                    s_over, _, b_over = self.request(f"/api/plans/{self.plan_id}/events", query=q_exact)
+                    self.assertEqual((s_over, json.loads(b_over)["error"]["code"]), (413, "limit_exceeded"))
 
         # MAX_PAGE_BYTES 413 enforcement on ?before= (halving limit succeeds cleanly)
         st_10b, _, b_10b = self.request(f"/api/plans/{self.plan_id}/events", query=b"before=20&limit=10")
@@ -635,10 +731,69 @@ class TestDashboardTailEventsAndPolling(unittest.TestCase):
         self.assertEqual(ms_e, 200)
         self.assertIn("has_more", json.loads(mb_e))
 
+        # Nested valid mount prefix (/a/b-1) renders clean prefixed URLs.
+        nested_app = Starlette(routes=[Mount("/a/b-1", routes=dashboard.dashboard_routes(self.f.service))])
+        ns_page, _, nb_page = http_call(nested_app, "GET", f"/a/b-1/plans/{self.plan_id}", headers=[])
+        self.assertEqual(ns_page, 200)
+        n_html = nb_page.decode("utf-8")
+        self.assertIn(f'data-bundle-url="/a/b-1/api/plans/{self.plan_id}/bundle"', n_html)
+        self.assertIn('src="/a/b-1/app.js"', n_html)
+
+        # Unsafe mount prefixes (backslash, double-slash, scheme, traversal, query/fragment, whitespace/controls)
+        # MUST be rejected and fall back cleanly to '' (never emitted in HTML/preload/asset URLs!).
+        direct_app = Starlette(routes=dashboard.dashboard_routes(self.f.service))
+        for bad_prefix in (
+            "/\\example.invalid",
+            "//evil.example",
+            "http://evil.example",
+            "/http://evil.example",
+            "/tools/../etc",
+            "/tools/.",
+            "/tools?x=1",
+            "/tools#frag",
+            "/tools/ bad",
+            "/tools\r\n",
+        ):
+            with self.subTest(bad_prefix=bad_prefix):
+                self.assertEqual(dashboard._safe_mount_prefix(bad_prefix), "")
+                scope_events = []
+
+                async def run_asgi(rp=bad_prefix):
+                    scope = {
+                        "type": "http",
+                        "asgi": {"version": "3.0"},
+                        "http_version": "1.1",
+                        "method": "GET",
+                        "scheme": "http",
+                        "path": f"/plans/{self.plan_id}",
+                        "raw_path": f"/plans/{self.plan_id}".encode(),
+                        "query_string": b"",
+                        "root_path": rp,
+                        "headers": [],
+                    }
+                    async def recv():
+                        return {"type": "http.request", "body": b"", "more_body": False}
+                    async def send(msg):
+                        scope_events.append(msg)
+                    await direct_app(scope, recv, send)
+
+                import asyncio
+                asyncio.run(run_asgi())
+                status_code = next(m["status"] for m in scope_events if m["type"] == "http.response.start")
+                raw_html = b"".join(m.get("body", b"") for m in scope_events if m["type"] == "http.response.body").decode("utf-8")
+                self.assertEqual(status_code, 200)
+                self.assertNotIn(bad_prefix, raw_html)
+                self.assertIn(f'data-bundle-url="/api/plans/{self.plan_id}/bundle"', raw_html)
+                self.assertIn(
+                    f'<link rel="preload" as="fetch" href="/api/plans/{self.plan_id}/bundle?events_mode=tail&amp;include_warnings=1" crossorigin="anonymous">',
+                    raw_html,
+                )
+                self.assertIn('src="/app.js"', raw_html)
+
     # ------------------------------------------------------------------
-    # 6. read_coordination_page skips reservation_projections on non-reservation pages
+    # 6. read_coordination_page preserves full owned & orphan validation parity
     # ------------------------------------------------------------------
-    def test_read_coordination_page_skips_reservation_projections_with_exact_parity(self):
+    def test_read_coordination_page_preserves_owned_and_orphan_validation_parity(self):
         host_id = self.f.store.read(lambda db: db.execute("SELECT host_id FROM installation WHERE id=1").fetchone()[0])
         ts = "2026-10-06T12:00:01+00:00"
 
@@ -646,52 +801,62 @@ class TestDashboardTailEventsAndPolling(unittest.TestCase):
             db.executemany(
                 "INSERT INTO attempts(plan_id, attempt_id, step_id, assignee, state, version, "
                 "definition_version, started_at, stopped_at, payload) VALUES (?, ?, 'a', 'w', 'active', 1, 'v1', ?, NULL, ?)",
-                [(self.plan_id, f"att-{i}", ts, json.dumps({"last_activity": ts})) for i in range(20)],
+                [(self.plan_id, f"att-{i}", ts, json.dumps({"last_activity": ts})) for i in range(5)],
             )
-            for i in range(12):
-                rid = f"ext-res-{i}"
-                db.execute(
-                    "INSERT INTO resources(resource_id, host_id, kind, status, created_at) VALUES (?, ?, 'external', 'active', ?)",
-                    (rid, host_id, ts),
-                )
-                db.execute(
-                    "INSERT INTO resource_uses(use_id, resource_id, plan_id, attempt_id, scope, status, created_at) "
-                    "VALUES (?, ?, ?, ?, 'external', 'active', ?)",
-                    (f"use-{i}", rid, self.plan_id, f"att-{i}", ts),
-                )
+            db.execute(
+                "INSERT INTO resources(resource_id, host_id, kind, status, created_at) VALUES (?, ?, 'external', 'active', ?)",
+                ("ext-parity-1", host_id, ts),
+            )
+            db.execute(
+                "INSERT INTO resource_uses(use_id, resource_id, plan_id, attempt_id, scope, status, created_at) "
+                "VALUES ('use-parity-1', 'ext-parity-1', ?, 'att-0', 'external', 'active', ?)",
+                (self.plan_id, ts),
+            )
 
         self.f.store.write(seed)
 
-        # Compute reference counts via full _aggregates.
-        ref_counts = self.f.store.read(
-            lambda db: dict(plans._aggregates(db, plans._load_plan(db, self.plan_id)).counts)
+        # Healthy attempt-only page succeeds with exact counts.
+        page1 = self.f.store.read(lambda db: plans.read_coordination_page(db, self.plan_id, None, 2))
+        self.assertEqual([item.kind for item in page1.items], ["attempt", "attempt"])
+        self.assertEqual(page1.total_counts["reservations"], 1)
+
+        # Inconsistent owned-resource retirement metadata (retired without redirect) MUST raise 'held'
+        # even on an attempt-only coordination page!
+        self.f.store.write(
+            lambda db: db.execute("UPDATE resources SET status = 'retired' WHERE resource_id = 'ext-parity-1'")
         )
-        self.assertEqual(ref_counts["reservations"], 12)
+        with self.assertRaises(DomainError) as held_ctx:
+            self.f.store.read(lambda db: plans.read_coordination_page(db, self.plan_id, None, 2))
+        self.assertEqual(held_ctx.exception.code, "held")
 
-        # Page 1 (10 of 20 attempts, ZERO reservation rows) MUST NOT call reservation_projections!
-        with mock.patch.object(
-            resources, "reservation_projections", side_effect=AssertionError("must skip reservation_projections")
-        ):
-            page1 = self.f.store.read(lambda db: plans.read_coordination_page(db, self.plan_id, None, 10))
-        self.assertEqual(len(page1.items), 10)
-        self.assertTrue(all(item.kind == "attempt" for item in page1.items))
-        self.assertEqual(page1.total_counts, ref_counts)
-        self.assertIsNotNone(page1.next_cursor)
+        # Restore owned resource, then add a malformed orphan declaration -> MUST raise 'invalid'
+        # even on an attempt-only coordination page!
+        def seed_malformed_orphan(db: sqlite3.Connection) -> None:
+            db.execute("UPDATE resources SET status = 'active' WHERE resource_id = 'ext-parity-1'")
+            db.execute(
+                "INSERT INTO resources(resource_id, host_id, kind, status, created_at) "
+                "VALUES ('orphan-res-1', ?, 'external', 'active', ?)",
+                (host_id, ts),
+            )
+            db.execute(
+                "INSERT INTO absent_host_work(absent_work_id, host_id, resource_id, scope, declared_identity, status, created_at, anchor_use_id, producer_id) "
+                "VALUES ('aw-1', ?, 'orphan-res-1', 'external', 'worker-old', 'unresolved', ?, 'orphan-use-1', 'missing-producer')",
+                (host_id, ts),
+            )
+            db.execute(
+                "INSERT INTO absent_host_work_members(absent_work_id, resource_id, scope) "
+                "VALUES ('aw-1', 'orphan-res-1', 'external')"
+            )
+            db.execute(
+                "INSERT INTO resource_uses(use_id, resource_id, plan_id, attempt_id, absent_work_id, scope, status, created_at) "
+                "VALUES ('orphan-use-1', 'orphan-res-1', NULL, NULL, 'aw-1', 'external', 'unresolved', ?)",
+                (ts,),
+            )
 
-        # Page 2 (remaining 10 attempts, still ZERO reservation rows) also skips reservation_projections!
-        # Wait: page 2 fetches limit+1 = 11 rows, and the 11th lookahead row IS a reservation row,
-        # so page 2 transitions cleanly and page 3 returns all 12 reservations identically!
-        page2 = self.f.store.read(lambda db: plans.read_coordination_page(db, self.plan_id, page1.next_cursor, 10))
-        self.assertEqual(len(page2.items), 10)
-        self.assertTrue(all(item.kind == "attempt" for item in page2.items))
-        self.assertEqual(page2.total_counts, ref_counts)
-        self.assertIsNotNone(page2.next_cursor)
-
-        page3 = self.f.store.read(lambda db: plans.read_coordination_page(db, self.plan_id, page2.next_cursor, 20))
-        self.assertEqual(len(page3.items), 12)
-        self.assertTrue(all(item.kind == "reservation" for item in page3.items))
-        self.assertEqual(page3.total_counts, ref_counts)
-        self.assertIsNone(page3.next_cursor)
+        self.f.store.write(seed_malformed_orphan)
+        with self.assertRaises(DomainError) as inv_ctx:
+            self.f.store.read(lambda db: plans.read_coordination_page(db, self.plan_id, None, 2))
+        self.assertEqual(inv_ctx.exception.code, "invalid")
 
         # When a plan HAS verifier reservation groups (2 physical uses collapsing into 1 anchor),
         # even an attempt-only page preserves the exact anchor count (not physical row count).
@@ -824,6 +989,98 @@ class TestDashboardTailEventsAndPolling(unittest.TestCase):
         self.f.store.read(lambda db: check_eqp(db, "before ANALYZE"))
         self.f.store.write(lambda db: db.execute("ANALYZE"))
         self.f.store.read(lambda db: check_eqp(db, "after ANALYZE"))
+
+    def test_upgrade_from_analyzed_base_db_uses_covering_index_immediately(self):
+        # Reproduce Astra Round 1 Finding #2: analyzed base DB (24 plans x 2 assigned attempts each)
+        # missing idx_attempts_fence_cover — both immediately after ANALYZE and after subsequent
+        # table growth — reopening Store must create the index AND run ANALYZE "attempts" so all
+        # indexes on attempts stay consistent and both fence aggregates pick idx_attempts_fence_cover.
+        for with_growth in (False, True):
+            with self.subTest(with_growth=with_growth), TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "planning.sqlite"
+                clock = FakeClock()
+                plan_ids = []
+                with make_service(Path(tmp), clock=clock) as fx:
+                    for i in range(24):
+                        rec = fx.create(creation_id=f"analyzed-upgrade-{with_growth}-{i}")
+                        pid = rec.current_metadata.plan_id
+                        plan_ids.append(pid)
+
+                    def seed_assigned(db: sqlite3.Connection) -> None:
+                        rows = [
+                            (pid, f"att-{pid}-{k}", "a", "worker", "assigned", 1, "v1", None, None, "{}")
+                            for pid in plan_ids
+                            for k in range(2)
+                        ]
+                        db.executemany(
+                            "INSERT INTO attempts(plan_id, attempt_id, step_id, assignee, state, version, "
+                            "definition_version, started_at, stopped_at, payload) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            rows,
+                        )
+
+                    fx.store.write(seed_assigned)
+
+                # Simulate an analyzed pre-Build-33 v2 database missing idx_attempts_fence_cover.
+                raw = sqlite3.connect(db_path)
+                try:
+                    raw.execute("DROP INDEX idx_attempts_fence_cover")
+                    raw.execute("ANALYZE")
+                    if with_growth:
+                        growth_rows = [
+                            (
+                                pid, f"growth-{pid}-{k}", "a", "worker", "accepted", 2, "v1",
+                                "2026-10-06T12:00:00+00:00", "2026-10-06T12:01:00+00:00", "{}",
+                            )
+                            for pid in plan_ids
+                            for k in range(20)
+                        ]
+                        raw.executemany(
+                            "INSERT INTO attempts(plan_id, attempt_id, step_id, assignee, state, version, "
+                            "definition_version, started_at, stopped_at, payload) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            growth_rows,
+                        )
+                    raw.commit()
+                finally:
+                    raw.close()
+
+                expected_rows = 24 * (22 if with_growth else 2)
+                target_pid = plan_ids[0]
+                agg_sql = (
+                    f"SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(version), 0), "
+                    f"COALESCE(SUM(length(payload)), 0), COALESCE(SUM(state IN ({plans._LIVE_SQL})), 0), "
+                    "COALESCE(SUM(started_at IS NOT NULL), 0) FROM attempts WHERE plan_id = ?"
+                )
+                facts_sql = "SELECT COUNT(*), COALESCE(SUM(started_at IS NOT NULL), 0) FROM attempts WHERE plan_id = ?"
+                live_sql = f"SELECT 1 FROM attempts WHERE plan_id = ? AND state IN ({plans._LIVE_SQL})"
+                step_sql = "SELECT attempt_id, state FROM attempts WHERE plan_id = ? AND step_id = ?"
+
+                with Store(db_path, clock, host_id="synthetic-host") as upgraded:
+                    def verify_plans(db: sqlite3.Connection) -> None:
+                        self.assertIn("COVERING INDEX idx_attempts_fence_cover", "\n".join(_eqp_lines(db, agg_sql, (target_pid,))))
+                        self.assertIn("COVERING INDEX idx_attempts_fence_cover", "\n".join(_eqp_lines(db, facts_sql, (target_pid,))))
+                        self.assertIn("idx_attempts_live_plan", "\n".join(_eqp_lines(db, live_sql, (target_pid,))))
+                        self.assertIn("idx_attempts_step_history", "\n".join(_eqp_lines(db, step_sql, (target_pid, "a"))))
+                        stat_rows = dict(
+                            db.execute(
+                                "SELECT idx, CAST(substr(stat, 1, instr(stat || ' ', ' ') - 1) AS INTEGER) "
+                                "FROM sqlite_stat1 WHERE tbl = 'attempts' AND idx IS NOT NULL"
+                            ).fetchall()
+                        )
+                        self.assertEqual(stat_rows["idx_attempts_fence_cover"], expected_rows)
+                        self.assertEqual(stat_rows["idx_attempts_step_history"], expected_rows)
+                        # Subsequent ensure_indexes() is a zero-DDL no-op.
+                        self.assertEqual(schema.ensure_indexes(db), ())
+
+                    upgraded.read(verify_plans)
+
+                # Second reopen remains idempotent and keeps the exact covering plan.
+                with Store(db_path, clock, host_id="synthetic-host") as reopened:
+                    reopened.read(
+                        lambda db: self.assertIn(
+                            "COVERING INDEX idx_attempts_fence_cover",
+                            "\n".join(_eqp_lines(db, agg_sql, (target_pid,))),
+                        )
+                    )
 
 
 if __name__ == "__main__":

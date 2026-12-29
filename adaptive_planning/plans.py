@@ -1021,7 +1021,6 @@ def _coordination_page_with_size(
     connection: sqlite3.Connection, plan: _Plan, key: tuple[int, int, int], limit: int, base_size: int,
     *, agg: _Aggregates, strict: bool, per_kind_arrays: bool,
     epoch: str | None = None, sequence: int | None = None, fence: str | None = None,
-    prefetched_physical: list[tuple[int, int, int, str]] | None = None,
 ) -> tuple[list[CoordinationItem], str | None, int]:
     """Collect priority-ordered rows after `key` so the whole serialized response stays within MAX_PAGE_BYTES.
 
@@ -1030,11 +1029,8 @@ def _coordination_page_with_size(
     growth of the cursor replacing `null`. Rows are never truncated.
     """
     reservations, hidden = agg.reservations, agg.hidden_reservations
-    if prefetched_physical is not None:
-        physical = prefetched_physical
-    else:
-        physical = connection.execute(_PAGE_SQL, {
-            "p": plan.plan_id, "a": key[0], "b": key[1], "c": key[2], "n": limit + 1 + hidden}).fetchall()
+    physical = connection.execute(_PAGE_SQL, {
+        "p": plan.plan_id, "a": key[0], "b": key[1], "c": key[2], "n": limit + 1 + hidden}).fetchall()
     rows = [row for row in physical if row[3] != "reservation" or row[2] in reservations]
     page_rows = rows[:limit]
     if epoch is None:
@@ -1172,41 +1168,7 @@ def read_coordination_page(
             raise DomainError("conflict", "Coordination cursor no longer matches the plan; restart from read_plan",
                               _metadata(connection, plan_id))
         key = tuple(cursor["k"])  # type: ignore[assignment]
-    physical = connection.execute(_PAGE_SQL, {
-        "p": plan_id, "a": key[0], "b": key[1], "c": key[2], "n": limit + 1}).fetchall()
-    has_page_reservations = any(row[3] == "reservation" for row in physical)
-    facts = _status_facts(connection, plan)
-    # Without verifier reservation groups, every owned resource_uses row maps 1:1 to a public
-    # reservation view; when a non-empty page has no reservation rows, skip full reservation_projections().
-    skip_reservation_projections = (
-        bool(physical)
-        and not has_page_reservations
-        and not connection.execute(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE plan_id = ? AND kind = 'reserve_verification')",
-            (plan_id,),
-        ).fetchone()[0]
-    )
-    if skip_reservation_projections:
-        orphan_uses = connection.execute(
-            "SELECT COUNT(*) FROM resource_uses WHERE plan_id IS NULL AND status!='released'").fetchone()[0]
-        facts.counts.update(
-            reservations=connection.execute(
-                "SELECT COUNT(*) FROM resource_uses WHERE plan_id=?", (plan_id,)).fetchone()[0],
-            reviews=connection.execute(
-                "SELECT COUNT(*) FROM reviews WHERE plan_id=?", (plan_id,)).fetchone()[0],
-            invalidations=connection.execute(
-                "SELECT COUNT(*) FROM events WHERE plan_id=? AND kind='invalidate_result'", (plan_id,)).fetchone()[0],
-            orphan_uses=orphan_uses,
-        )
-        agg = _Aggregates(**vars(facts), reservations={}, hidden_reservations=0)
-        prefetched: list[tuple[int, int, int, str]] | None = physical
-    else:
-        agg = _aggregates_from_facts(connection, plan, facts)
-        prefetched = (
-            None
-            if has_page_reservations and agg.hidden_reservations > 0 and len(physical) == limit + 1
-            else physical
-        )
+    agg = _aggregates(connection, plan)
     empty = CoordinationPage(plan_id=plan_id, revision=plan.revision, store_sequence=sequence,
                              items=(), next_cursor=None, total_counts=dict(agg.counts))
     base_size = len(canonical_bytes(empty))
@@ -1214,7 +1176,7 @@ def read_coordination_page(
         raise DomainError("limit_exceeded", "The coordination page envelope exceeds the 10MB response limit")
     items, next_cursor, _ = _coordination_page_with_size(
         connection, plan, key, limit, base_size, agg=agg, strict=True, per_kind_arrays=False,
-        epoch=epoch, sequence=sequence, fence=current_fence, prefetched_physical=prefetched)
+        epoch=epoch, sequence=sequence, fence=current_fence)
     return dataclasses.replace(empty, items=tuple(items), next_cursor=next_cursor)
 
 
@@ -1464,11 +1426,14 @@ def dashboard_plan_bundle(
         }
 
     use_tail = events_mode == "tail" and after == 0
-    effective_events_limit = (
-        (EVENTS_TAIL_LIMIT_DEFAULT if use_tail else EVENTS_LIMIT_MAX)
-        if events_limit is None
-        else events_limit
-    )
+    if use_tail:
+        effective_events_limit = (
+            EVENTS_TAIL_LIMIT_DEFAULT
+            if events_limit is None
+            else min(events_limit, EVENTS_TAIL_LIMIT_DEFAULT)
+        )
+    else:
+        effective_events_limit = EVENTS_LIMIT_MAX if events_limit is None else events_limit
 
     plan = _load_plan(connection, plan_id)
     agg = _aggregates(connection, plan)
@@ -1576,10 +1541,6 @@ def dashboard_plan_bundle(
         warnings_payload = None
         warnings_key_value = None
         base_size = _envelope_bytes(None, None, min_events)
-    if base_size > MAX_PAGE_BYTES and use_tail and latest_roadmap_rev is not None:
-        latest_roadmap_rev = None
-        min_events = _make_min_events(None)
-        base_size = _envelope_bytes(warnings_payload, warnings_key_value, min_events)
     if base_size > MAX_PAGE_BYTES:
         raise DomainError("limit_exceeded", "The plan bundle exceeds the 10MB response limit")
 
@@ -2228,9 +2189,10 @@ def read_events_page(
                         json.dumps(ev, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
                     ) + (1 if events else 0)
                     running_bytes += ev_bytes
-                    # Strict lower bound on the non-empty before-page JSON wrapper so huge pages fail fast
-                    # without rejecting exact-MAX_PAGE_BYTES responses when has_more is False.
-                    if running_bytes + 67 > max_bytes:
+                    # Strict lower bound on the non-empty before-page JSON wrapper
+                    # ({"events":[],"has_more":true,"oldest_sequence":1,"next_before":1} == 65 bytes)
+                    # so huge pages fail fast without ever rejecting exact-MAX_PAGE_BYTES responses.
+                    if running_bytes + 65 > max_bytes:
                         raise DomainError("limit_exceeded", "The public result exceeds the response limit")
                 events.append(ev)
         events.reverse()

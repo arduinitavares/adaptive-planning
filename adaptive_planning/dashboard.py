@@ -486,6 +486,20 @@ def _bounded_json(value, *, extra_headers: dict[str, str] | None = None) -> JSON
 
 
 _ETAG_TOKEN = re.compile(r'\s*(?:W/)?("(?:[\x21\x23-\x7e\x80-\xff]*)")\s*(?:,|$)')
+_SAFE_MOUNT_SEGMENT = re.compile(r"^[A-Za-z0-9._~-]+$")
+
+
+def _safe_mount_prefix(raw: object) -> str:
+    """Validate an ASGI root_path prefix as clean /segment(/segment)*, falling back to ''."""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    trimmed = raw.rstrip("/")
+    if not trimmed or not trimmed.startswith("/") or "//" in trimmed or "\\" in trimmed:
+        return ""
+    segments = trimmed[1:].split("/")
+    if not segments or any(seg in ("", ".", "..") or _SAFE_MOUNT_SEGMENT.fullmatch(seg) is None for seg in segments):
+        return ""
+    return trimmed
 
 
 def _make_etag(request, *parts, weak: bool = False) -> str:
@@ -661,8 +675,7 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def plan_page(request):
         def read():
             plan_id = service.check_plan_shell(request.path_params["plan_id"])
-            raw_prefix = (request.scope.get("root_path") or "").rstrip("/")
-            prefix = raw_prefix if (raw_prefix.startswith("/") and not raw_prefix.startswith("//")) else ""
+            prefix = _safe_mount_prefix(request.scope.get("root_path"))
             base = prefix + "/api/plans/" + quote(plan_id, safe="")
             bundle_url = base + "/bundle"
             bundle_bootstrap_url = bundle_url + "?events_mode=tail&include_warnings=1"

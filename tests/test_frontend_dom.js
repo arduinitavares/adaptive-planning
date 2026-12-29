@@ -5288,7 +5288,105 @@ async function testSyncServiceChildrenFocusAndO1Prepend() {
   assert.equal(droppedFocus, null);
   assert.equal(h.context.document.activeElement, targetSummary);
   assert.deepEqual(h.errors, []);
-  console.log('syncServiceChildren O(1) prepend, moveBefore focus preservation, and no-JSON.stringify(plan) regressions passed');
+
+  // Fallback without moveBefore (Safari / older browsers):
+  // When attempt A completes and [A, B] reorders to [B, A], focus on B (and descendant inside B)
+  // MUST be preserved via fallback preventScroll focus restore, while removed nodes do not steal focus!
+  const fbView = serviceView();
+  fbView.coordination.store_sequence = 1;
+  let fbItems = [makeAttempt('A'), makeAttempt('B')];
+  let fbDropped = null;
+  const fbFocusCalls = [];
+  const hFb = serviceHarness(url => {
+    if (url.split('?')[0] === '/api/plans/service-plan/bundle') {
+      return response({
+        plan: fbView,
+        coordination: {
+          plan_id: fbView.plan_id, revision: fbView.metadata.revision,
+          store_sequence: fbView.coordination.store_sequence,
+          items: fbItems, next_cursor: null, total_counts: fbView.coordination.total_counts
+        },
+        events: {
+          mode: 'tail', events: [event(1)], has_more: false, has_older: false,
+          oldest_sequence: 1, next_before: null, next_after: 1, total_count: 1,
+          latest_roadmap_revision_event: null
+        },
+        recovery_warnings: null
+      }, 200, {'x-plan-fence': 'f-fb-' + fbView.coordination.store_sequence});
+    }
+    assert.fail('Unexpected endpoint in fallback focus test: ' + url);
+  }, {
+    warnings: null,
+    setup: ({el, body, context}) => {
+      body.dataset.bundleUrl = '/api/plans/service-plan/bundle';
+      const doc = context.document;
+      body.ownerDocument = doc;
+      const list = el('coordination-list');
+      // Deliberately omit list.moveBefore so syncServiceChildren uses insertBefore fallback!
+      assert.equal(list.moveBefore, undefined);
+      const origRemove = list.removeChild.bind(list);
+      list.removeChild = child => {
+        if (doc.activeElement && typeof child.contains === 'function' && child.contains(doc.activeElement)) {
+          fbDropped = doc.activeElement;
+          doc.activeElement = body;
+        }
+        return origRemove(child);
+      };
+      const origCreate = doc.createElement.bind(doc);
+      doc.createElement = tag => {
+        const node = origCreate(tag);
+        const origFocus = node.focus.bind(node);
+        node.focus = (...args) => {
+          fbFocusCalls.push({tag, args});
+          return origFocus(...args);
+        };
+        return node;
+      };
+      body.appendChild(list);
+    }
+  });
+  await hFb.settle();
+  const fbList = hFb.el('coordination-list');
+  assert.equal(fbList.children.length, 2);
+  const [nodeA, nodeB] = fbList.children;
+  const summaryB = nodeB.querySelector('summary');
+
+  // Case 1: focus on descendant <summary> inside B while [A, B] -> [B, A]
+  summaryB.focus();
+  fbFocusCalls.length = 0;
+  fbDropped = null;
+  fbItems = [makeAttempt('B'), {...makeAttempt('A'), value: {...makeAttempt('A').value, state: 'accepted'}}];
+  fbView.coordination.store_sequence = 2;
+  await hFb.tick();
+  assert.equal(fbList.children[0], nodeB);
+  assert.equal(fbList.children[1], nodeA);
+  assert.equal(fbDropped, summaryB, 'Fallback insertBefore detached B and triggered focus drop');
+  assert.equal(hFb.context.document.activeElement, summaryB, 'syncServiceChildren restored focus to descendant inside B');
+  assert.equal(fbFocusCalls.at(-1).args[0]?.preventScroll, true);
+
+  // Case 2: focus directly on element A while [B, A] -> [A, B]
+  nodeA.focus();
+  fbFocusCalls.length = 0;
+  fbDropped = null;
+  fbItems = [makeAttempt('A'), makeAttempt('B')];
+  fbView.coordination.store_sequence = 3;
+  await hFb.tick();
+  assert.equal(fbList.children[0], nodeA);
+  assert.equal(fbList.children[1], nodeB);
+  assert.equal(fbDropped, nodeA);
+  assert.equal(hFb.context.document.activeElement, nodeA, 'syncServiceChildren restored focus directly on moved element');
+  assert.equal(fbFocusCalls.at(-1).args[0]?.preventScroll, true);
+
+  // Case 3: removing focused element A does NOT refocus detached node A
+  fbFocusCalls.length = 0;
+  fbItems = [makeAttempt('B')];
+  fbView.coordination.store_sequence = 4;
+  await hFb.tick();
+  assert.equal(fbList.children.length, 1);
+  assert.notEqual(hFb.context.document.activeElement, nodeA, 'Removed element must never be refocused');
+  assert.equal(fbFocusCalls.length, 0);
+  assert.deepEqual(hFb.errors, []);
+  console.log('syncServiceChildren O(1) prepend, moveBefore + fallback focus preservation, and no-JSON.stringify(plan) regressions passed');
 }
 
 async function testMountedToolsPrefixLinks() {

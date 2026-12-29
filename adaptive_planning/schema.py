@@ -480,12 +480,22 @@ WHERE kind IN ('archive_plan', 'restore_plan');""",
 
 SCHEMA_DDL: str = "\n\n".join(SCHEMA_STATEMENTS)
 
-_NONUNIQUE_INDEX_RE = re.compile(r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)\b")
+_NONUNIQUE_INDEX_RE = re.compile(
+    r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)\s+ON\s+([A-Za-z0-9_]+)\b",
+    re.IGNORECASE,
+)
 NONUNIQUE_INDEX_STATEMENTS: tuple[tuple[str, str], ...] = tuple(
     (match.group(1), statement)
     for statement in SCHEMA_STATEMENTS
     if (match := _NONUNIQUE_INDEX_RE.match(statement)) is not None
 )
+
+
+def _index_table_and_partial(statement: str) -> tuple[str | None, bool]:
+    match = _NONUNIQUE_INDEX_RE.match(statement)
+    table_name = match.group(2) if match is not None else None
+    is_partial = bool(re.search(r"\bWHERE\b", statement, re.IGNORECASE))
+    return table_name, is_partial
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:
@@ -497,16 +507,42 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
 def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
     """Idempotently add missing non-unique indexes to an admitted v2 authority store without leaving partial state.
 
-    When all indexes already exist, executes zero DDL statements. When indexes are missing, runs inside the
-    caller's active transaction if present; otherwise wraps creation in an explicit transaction when in manual
-    transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls back cleanly.
+    When all indexes already exist (and have sqlite_stat1 entries when the store has been analyzed), executes zero
+    DDL statements. When indexes are missing or require sqlite_stat1 backfill on an already-analyzed store, runs
+    inside the caller's active transaction if present; otherwise wraps creation in an explicit transaction when in
+    manual transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls back cleanly.
     """
     existing = {
         row[0]
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
     }
     missing = tuple((name, statement) for name, statement in NONUNIQUE_INDEX_STATEMENTS if name not in existing)
-    if not missing:
+    missing_names = {name for name, _ in missing}
+    has_stat1 = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+        ).fetchone()
+        is not None
+    )
+    tables_to_analyze: list[str] = []
+    seen_tables: set[str] = set()
+    if has_stat1:
+        analyzed_tables = {
+            row[0] for row in connection.execute("SELECT DISTINCT tbl FROM sqlite_stat1")
+        }
+        stat_indexes = {
+            row[0] for row in connection.execute("SELECT idx FROM sqlite_stat1 WHERE idx IS NOT NULL")
+        }
+        for name, statement in NONUNIQUE_INDEX_STATEMENTS:
+            table_name, is_partial = _index_table_and_partial(statement)
+            if table_name is None or table_name in seen_tables:
+                continue
+            if name in missing_names or (
+                not is_partial and table_name in analyzed_tables and name not in stat_indexes
+            ):
+                seen_tables.add(table_name)
+                tables_to_analyze.append(table_name)
+    if not missing and not tables_to_analyze:
         return ()
     manage_tx = not connection.in_transaction and connection.isolation_level is None
     if manage_tx:
@@ -514,6 +550,8 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
     try:
         for _, statement in missing:
             connection.execute(statement)
+        for table_name in tables_to_analyze:
+            connection.execute(f'ANALYZE "{table_name}"')
         if manage_tx:
             connection.execute("COMMIT")
     except Exception:
