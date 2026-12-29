@@ -5,11 +5,15 @@ only; neither registration nor reconciliation alters an execution use.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import hashlib
 import hmac
+import math
 import re
 import sqlite3
+import sys
 import uuid
 from dataclasses import dataclass, replace
 from functools import cache
@@ -18,6 +22,7 @@ from pathlib import PurePosixPath
 from adaptive_planning import plans
 from adaptive_planning.core import MAX_FILE_BYTES, MAX_TEXT_LEN
 from adaptive_planning.ownership import require_kind_capabilities, require_orchestrator
+from adaptive_planning.schema import EVENTS_USE_AUDIT_EXPR
 from adaptive_planning.types import (
     Command, DomainError, ExecutionContext, MutationReceipt, ReservationView, ResourceClaim, ResourceId,
     _to_execution_context,
@@ -202,28 +207,100 @@ class _Registry:
             # Validate complete inbound histories and repository FKs, not only the
             # starting ID. Contradictory redirects must not hide an unresolved use.
             for root, members in self.groups.items():
-                if len(members) == 1:
-                    if members[0].repository_id is None:
-                        self._parent_cache[root] = None
-                    else:
-                        self.parent(root)
-                    continue
-                physicals = set()
-                externals = set()
-                cases = set()
-                for row in members:
-                    att = self.attestations[row.resource_id]
-                    if att is not None:
-                        if att.physical is not None:
-                            physicals.add(att.physical)
-                        if att.external_identity is not None:
-                            externals.add(att.external_identity)
-                        cases.add(att.case_insensitive)
-                if len(physicals) > 1 or len(externals) > 1 or len(cases) > 1:
-                    raise DomainError("held", "Resource identity history is contradictory")
-                parents = {self.parent(row.resource_id) for row in members}
-                if len(parents) > 1:
-                    raise DomainError("held", "Resource repository history is contradictory")
+                self._validate_group(root, members)
+
+    def _validate_group(self, root: str, members: tuple[_Resource, ...]) -> None:
+        if len(members) == 1:
+            if members[0].repository_id is None:
+                self._parent_cache[root] = None
+            else:
+                self.parent(root)
+            return
+        physicals = set()
+        externals = set()
+        cases = set()
+        for row in members:
+            att = self.attestations[row.resource_id]
+            if att is not None:
+                if att.physical is not None:
+                    physicals.add(att.physical)
+                if att.external_identity is not None:
+                    externals.add(att.external_identity)
+                cases.add(att.case_insensitive)
+        if len(physicals) > 1 or len(externals) > 1 or len(cases) > 1:
+            raise DomainError("held", "Resource identity history is contradictory")
+        parents = {self.parent(row.resource_id) for row in members}
+        if len(parents) > 1:
+            raise DomainError("held", "Resource repository history is contradictory")
+
+    def _clear_derived_caches(self) -> None:
+        self._known_cache.clear()
+        self._supported_cache.clear()
+        self._paths_cache.clear()
+        self._norm_paths_cache.clear()
+        self._match_index = None
+
+    def _validate_registered(self, rid: str, new_row: _Resource | None, alias_path: str | None) -> None:
+        """Incrementally validate register_claim writes with exact _Registry.__init__ parity."""
+        if new_row is not None:
+            self.rows[rid] = new_row
+            self.attestations[rid] = _decode(new_row.raw)
+            self.roots.pop(rid, None)
+            resolved = self.resolve(rid)
+            self.groups[resolved] = (new_row,)
+            self._validate_group(resolved, (new_row,))
+        if alias_path is not None:
+            row = self.rows.get(rid)
+            if row is None or row.host_id != self.host:
+                raise DomainError("held", "Resource aliases are not consistent with the host namespace")
+            self._aliases_by_rid.setdefault(rid, []).append(alias_path)
+        self._clear_derived_caches()
+
+    def _validate_reconciled(
+        self,
+        survivor: str,
+        retired_ids: tuple[str, ...],
+        encoded_identity: str,
+        alias_path: str | None,
+    ) -> None:
+        """Incrementally validate reconcile_resources merges with exact _Registry.__init__ parity."""
+        merged_ids = [
+            member.resource_id
+            for root in (survivor, *retired_ids)
+            for member in self.groups[root]
+        ]
+        for rid in retired_ids:
+            self.rows[rid] = replace(self.rows[rid], status="retired")
+            self.redirects[rid] = survivor
+            self.groups.pop(rid, None)
+        self.rows[survivor] = replace(self.rows[survivor], raw=encoded_identity)
+        self.attestations[survivor] = _decode(encoded_identity)
+        for mid in merged_ids:
+            self.roots.pop(mid, None)
+        self._parent_cache.clear()
+        for mid in merged_ids:
+            if self.resolve(mid) != survivor:
+                raise DomainError("held", "Resource redirects are not consistent")
+        merged_members = tuple(self.rows[mid] for mid in merged_ids)
+        self.groups[survivor] = merged_members
+        self._validate_group(survivor, merged_members)
+        if alias_path is not None:
+            row = self.rows.get(survivor)
+            if row is None or row.host_id != self.host:
+                raise DomainError("held", "Resource aliases are not consistent with the host namespace")
+            self._aliases_by_rid.setdefault(survivor, []).append(alias_path)
+        self._clear_derived_caches()
+
+    def _validate_updated_identity(self, rid: str, encoded_identity: str) -> None:
+        """Incrementally validate an active identity update with exact _Registry.__init__ parity."""
+        self.rows[rid] = replace(self.rows[rid], raw=encoded_identity)
+        self.attestations[rid] = _decode(encoded_identity)
+        self.roots.pop(rid, None)
+        resolved = self.resolve(rid)
+        members = tuple(self.rows[member.resource_id] for member in self.groups[resolved])
+        self.groups[resolved] = members
+        self._validate_group(resolved, members)
+        self._clear_derived_caches()
 
     def resolve(self, rid: str) -> str:
         root = self.roots.get(rid)
@@ -511,13 +588,15 @@ def _claim(registry: _Registry, claim: ResourceClaim) -> tuple[ResourceClaim, _A
     return replace(claim, repository_id=parent), _Attestation(values[0], values[1], claim.case_insensitive, external)
 
 
-def _add_alias(db: sqlite3.Connection, host: str, path: str | None, rid: str) -> None:
+def _add_alias(db: sqlite3.Connection, host: str, path: str | None, rid: str) -> bool:
     if path is not None:
         existing = db.execute("SELECT resource_id FROM aliases WHERE host_id=? AND canonical_path=?", (host, path)).fetchone()
         # Existing targets remain immutable, including retired foreign keys.
         if existing is None:
             db.execute("INSERT INTO aliases (alias_id, host_id, canonical_path, resource_id, created_at) VALUES (?, ?, ?, ?, ?)",
                        (str(uuid.uuid4()), host, path, rid, plans._timestamp()))
+            return True
+    return False
 
 
 def register_claim(connection: sqlite3.Connection, claim: ResourceClaim) -> ResourceId:
@@ -530,6 +609,7 @@ def register_claim(connection: sqlite3.Connection, claim: ResourceClaim) -> Reso
     candidates = aliases | keys
     if len(candidates) > 1:
         raise DomainError("resource_conflict", "Physical and alias claims require explicit reconciliation")
+    new_row: _Resource | None = None
     if candidates:
         rid = next(iter(candidates))
         registry.compatible(rid, claim, attestation)
@@ -538,12 +618,14 @@ def register_claim(connection: sqlite3.Connection, claim: ResourceClaim) -> Reso
             raise DomainError("resource_conflict", "Attaching a physical identity requires explicit reconciliation")
     else:
         rid = str(uuid.uuid4())
+        encoded = attestation.encode()
         connection.execute("INSERT INTO resources (resource_id, host_id, kind, repository_id, physical_identity, "
                            "canonical_path, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
-                           (rid, registry.host, claim.kind, claim.repository_id, attestation.encode(),
+                           (rid, registry.host, claim.kind, claim.repository_id, encoded,
                             claim.canonical_path, plans._timestamp()))
-    _add_alias(connection, registry.host, claim.canonical_path, rid)
-    _Registry(connection)
+        new_row = _Resource(rid, registry.host, claim.kind, claim.repository_id, encoded, claim.canonical_path, "active")
+    alias_added = _add_alias(connection, registry.host, claim.canonical_path, rid)
+    registry._validate_registered(rid, new_row, claim.canonical_path if alias_added else None)
     return rid
 
 
@@ -602,15 +684,17 @@ def reconcile_resources(connection: sqlite3.Connection, command: Command) -> Mut
         previous_attestation.device or attestation.device, previous_attestation.inode or attestation.inode,
         previous_attestation.case_insensitive, previous_attestation.external_identity or attestation.external_identity)
     ts = plans._timestamp()
-    for rid in sorted(roots - {survivor}):
+    retired = tuple(sorted(roots - {survivor}))
+    for rid in retired:
         connection.execute("UPDATE resources SET status='retired' WHERE resource_id=?", (rid,))
         connection.execute("INSERT INTO resource_redirects (retired_id, survivor_id, created_at) VALUES (?, ?, ?)",
                            (rid, survivor, ts))
     # Losers leave the active indexes first; their original keys and FKs remain.
-    connection.execute("UPDATE resources SET physical_identity=? WHERE resource_id=?", (accepted.encode(), survivor))
-    _add_alias(connection, registry.host, claim.canonical_path, survivor)
-    _Registry(connection)
-    committed = {"resource_id": survivor, "retired_resource_ids": sorted(roots - {survivor}),
+    encoded = accepted.encode()
+    connection.execute("UPDATE resources SET physical_identity=? WHERE resource_id=?", (encoded, survivor))
+    alias_added = _add_alias(connection, registry.host, claim.canonical_path, survivor)
+    registry._validate_reconciled(survivor, retired, encoded, claim.canonical_path if alias_added else None)
+    committed = {"resource_id": survivor, "retired_resource_ids": list(retired),
                  "identity_was_attested": previous_attestation is not None,
                  "physical_key_was_known": previous_attestation is not None and previous_attestation.physical is not None,
                  "external_key_was_known": previous_attestation is not None and previous_attestation.external_identity is not None}
@@ -659,8 +743,9 @@ def _correct_device(connection, command, plan, previous, registry, claim, attest
         raise DomainError("resource_conflict", "Device correction has ambiguous or unknown identity matches")
     if conflicting_uses(connection, (rid,), repository_exclusive=True, registry=registry):
         raise DomainError("held", "Device correction requires stopped overlapping resource uses")
-    connection.execute("UPDATE resources SET physical_identity=? WHERE resource_id=?", (attestation.encode(), rid))
-    _Registry(connection)
+    encoded = attestation.encode()
+    connection.execute("UPDATE resources SET physical_identity=? WHERE resource_id=?", (encoded, rid))
+    registry._validate_updated_identity(rid, encoded)
     return _publish(connection, command, plan, previous,
                     {"resource_id": rid, "device_corrected": True, "evidence_artifact_digest": artifact.digest})
 
@@ -875,6 +960,189 @@ def _original_coverage(connection, execution, members, owned, get_registry):
 
 _WRITER_EVENT_KINDS = frozenset({"assign_step", "reopen_attempt", "reserve_verification", "release_resource_use"})
 _UNSET = object()
+_MISSING = object()
+_JSON_EXACT_TYPES = frozenset((str, int, bool, float, type(None), dict, list, tuple))
+
+
+class _CanonFallback(Exception):
+    """Signal top-level fallback to exact _canon_eq on deeply nested structures."""
+
+_USE_AUDIT_SQL = (
+    "SELECT sequence,kind,actor,published_at,payload FROM events "
+    f"WHERE plan_id=? AND ({EVENTS_USE_AUDIT_EXPR}) = 1 ORDER BY sequence"
+)
+_USE_AUDIT_FULL_SQL = (
+    "SELECT sequence,kind,actor,published_at,payload FROM events "
+    "WHERE plan_id=? ORDER BY sequence"
+)
+
+
+def _use_audit_query() -> str:
+    if sqlite3.sqlite_version_info < (3, 38, 0):
+        return _USE_AUDIT_FULL_SQL
+    get_limit = getattr(sys, "get_int_max_str_digits", None)
+    if get_limit is not None:
+        limit = get_limit()
+        if 0 < limit < 4300:
+            return _USE_AUDIT_FULL_SQL
+    return _USE_AUDIT_SQL
+
+
+def _canon_bytes(value) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+
+
+def _canon_eq(a, b) -> bool:
+    try:
+        return _canon_bytes(a) == _canon_bytes(b)
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
+def _strict_json_eq(a, b) -> bool:
+    """Enforce exact canonical-JSON byte equality without serializing both sides."""
+    try:
+        return _strict_json_eq_inner(a, b, 0, None, None)
+    except _CanonFallback:
+        return _canon_eq(a, b)
+    except RecursionError:
+        return _canon_eq(a, b)
+
+
+def _strict_json_eq_inner(
+    a, b, depth: int, seen_a: set[int] | None, seen_b: set[int] | None
+) -> bool:
+    ta = type(a)
+    tb = type(b)
+    if ta is str and tb is str:
+        if a != b:
+            return False
+        if a.isascii():
+            return True
+        try:
+            a.encode("utf-8")
+            return True
+        except UnicodeEncodeError:
+            return False
+    if ta is int and tb is int:
+        if a != b:
+            return False
+        if a.bit_length() >= 2000:
+            try:
+                str(a)
+            except ValueError:
+                return False
+        return True
+    if ta is bool and tb is bool:
+        return a is b
+    if a is None and b is None:
+        return True
+    if ta is float and tb is float:
+        return math.isfinite(a) and a == b and (a != 0.0 or math.copysign(1.0, a) == math.copysign(1.0, b))
+    if ta is dict and tb is dict:
+        if len(a) != len(b):
+            return False
+        if not a:
+            return True
+        if depth >= 64:
+            raise _CanonFallback
+        id_a = id(a)
+        id_b = id(b)
+        if seen_a is None:
+            seen_a = {id_a}
+            seen_b = {id_b}
+        else:
+            if id_a in seen_a or id_b in seen_b:
+                return False
+            seen_a.add(id_a)
+            seen_b.add(id_b)
+        try:
+            for k, av in a.items():
+                if type(k) is not str:
+                    raise _CanonFallback
+                if not k.isascii():
+                    try:
+                        k.encode("utf-8")
+                    except UnicodeEncodeError:
+                        return False
+                bv = b.get(k, _MISSING)
+                if bv is _MISSING:
+                    for bk in b:
+                        if type(bk) is not str:
+                            raise _CanonFallback
+                    return False
+                if not _strict_json_eq_inner(av, bv, depth + 1, seen_a, seen_b):
+                    return False
+            for bk in b:
+                if type(bk) is not str:
+                    raise _CanonFallback
+            return True
+        finally:
+            seen_a.remove(id_a)
+            seen_b.remove(id_b)
+    if (ta is list or ta is tuple) and (tb is list or tb is tuple):
+        if len(a) != len(b):
+            return False
+        if not a:
+            return True
+        if depth >= 64:
+            raise _CanonFallback
+        id_a = id(a)
+        id_b = id(b)
+        if seen_a is None:
+            seen_a = {id_a}
+            seen_b = {id_b}
+        else:
+            if id_a in seen_a or id_b in seen_b:
+                return False
+            seen_a.add(id_a)
+            seen_b.add(id_b)
+        try:
+            for av, bv in zip(a, b):
+                if not _strict_json_eq_inner(av, bv, depth + 1, seen_a, seen_b):
+                    return False
+            return True
+        finally:
+            seen_a.remove(id_a)
+            seen_b.remove(id_b)
+    if ta in _JSON_EXACT_TYPES and tb in _JSON_EXACT_TYPES:
+        return False
+    raise _CanonFallback
+
+
+class _ExecutionUseScope:
+    """Read-only validation scope for reusing execution_uses and _Registry within one transaction."""
+
+    __slots__ = ("connection", "plan_id", "attempt_id", "result", "registry")
+
+    def __init__(self, connection: sqlite3.Connection, plan_id: str, attempt_id: str | None):
+        self.connection = connection
+        self.plan_id = plan_id
+        self.attempt_id = attempt_id
+        self.result: tuple[dict, dict] | None = None
+        self.registry: _Registry | None = None
+
+    def get_registry(self) -> _Registry:
+        if self.registry is None:
+            self.registry = _Registry(self.connection)
+        return self.registry
+
+
+_EXECUTION_USE_SCOPE: ContextVar[_ExecutionUseScope | None] = ContextVar(
+    "adaptive_planning_execution_use_scope", default=None
+)
+
+
+@contextmanager
+def _reuse_execution_uses(connection: sqlite3.Connection, plan_id: str, attempt_id: str | None):
+    scope = _ExecutionUseScope(connection, plan_id, attempt_id)
+    token = _EXECUTION_USE_SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _EXECUTION_USE_SCOPE.reset(token)
 
 
 class _PlanUseEventScanner:
@@ -891,10 +1159,7 @@ class _PlanUseEventScanner:
 
     def _start(self):
         if self._cursor is None:
-            self._cursor = self._connection.execute(
-                "SELECT sequence,kind,actor,published_at,payload FROM events WHERE plan_id=? ORDER BY sequence",
-                (self._plan_id,),
-            )
+            self._cursor = self._connection.execute(_use_audit_query(), (self._plan_id,))
 
     def close(self) -> None:
         if self._cursor is not None:
@@ -992,8 +1257,7 @@ def _first_group_events(connection, plan_id, groups, *, scanner: _PlanUseEventSc
     remaining = set(groups)
     if not remaining:
         return
-    for sequence, kind, actor, published, raw in connection.execute(
-            "SELECT sequence,kind,actor,published_at,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
+    for sequence, kind, actor, published, raw in connection.execute(_use_audit_query(), (plan_id,)):
         event = _json_object(raw, "verifier audit event")
         anchor = event.get("use_id")
         if isinstance(anchor, str) and anchor in remaining:
@@ -1044,15 +1308,10 @@ def _group_proof(connection, source, anchor, group, owned, original_ids, first, 
     optional = {"plan_id": source["plan_id"], "producer_step_id": source["step_id"],
                 "result_version": group["cycle"].get("result_version"),
                 "checkpoint_sequence": group["cycle"].get("checkpoint_sequence")}
-    try:
-        def _canon(value):
-            return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
-        links_match = (all(key in original and _canon(original[key]) == _canon(value)
-                           for key, value in required.items())
-                       and all(key not in original or _canon(original[key]) == _canon(value)
-                               for key, value in optional.items()))
-    except (ValueError, TypeError, RecursionError):
-        links_match = False
+    links_match = (all(key in original and _strict_json_eq(original[key], value)
+                       for key, value in required.items())
+                   and all(key not in original or _strict_json_eq(original[key], value)
+                           for key, value in optional.items()))
     if not links_match:
         raise DomainError("invalid", "Original verifier creation links contradict its immutable group")
     transitions = original.get("execution_transitions")
@@ -1077,12 +1336,21 @@ def _group_proof(connection, source, anchor, group, owned, original_ids, first, 
                          "reason": reason, **authority})
     elif handle is not None or reason is not None:
         raise DomainError("invalid", "Separate verification cannot assert an implementation handoff or stop")
-    try:
-        transitions_match = (len(transitions) == len(expected)
-                             and sorted(_canon(item) for item in transitions)
-                             == sorted(_canon(item) for item in expected))
-    except (ValueError, TypeError, RecursionError):
+    if len(transitions) != len(expected):
         transitions_match = False
+    elif len(expected) == 1:
+        transitions_match = _strict_json_eq(transitions[0], expected[0])
+    elif len(expected) == 2:
+        transitions_match = (
+            (_strict_json_eq(transitions[0], expected[0]) and _strict_json_eq(transitions[1], expected[1]))
+            or (_strict_json_eq(transitions[0], expected[1]) and _strict_json_eq(transitions[1], expected[0]))
+        )
+    else:
+        try:
+            transitions_match = (sorted(_canon_bytes(item) for item in transitions)
+                                 == sorted(_canon_bytes(item) for item in expected))
+        except (ValueError, TypeError, RecursionError):
+            transitions_match = False
     if not transitions_match:
         raise DomainError("invalid", "Original verifier creation contradicts its complete cohort and creation authority")
     _writer_proof(connection, source, group["writer"], "verification", anchor, ids, events_by_seq=events_by_seq)
@@ -1092,10 +1360,30 @@ def _group_proof(connection, source, anchor, group, owned, original_ids, first, 
 def execution_uses(connection, plan_id, attempt_id, *, registry: _Registry | None = None,
                    get_registry=None, scanner: _PlanUseEventScanner | None = None, attempt_row=_UNSET, owned=_UNSET):
     """Decode every owned physical row exactly once; absent legacy metadata requires full proof."""
+    scope = _EXECUTION_USE_SCOPE.get()
+    use_scope = (
+        scope is not None
+        and scope.connection is connection
+        and scope.plan_id == plan_id
+        and scope.attempt_id == attempt_id
+        and owned is _UNSET
+    )
+    if use_scope and scope.result is not None:
+        return scope.result
     if get_registry is None:
-        get_registry = (lambda: registry) if registry is not None else cache(lambda: _Registry(connection))
-    return _execution_uses(connection, plan_id, attempt_id, get_registry,
-                           scanner=scanner, attempt_row=attempt_row, owned=owned)
+        if registry is not None:
+            get_registry = lambda: registry
+            if use_scope and scope.registry is None:
+                scope.registry = registry
+        elif use_scope:
+            get_registry = scope.get_registry
+        else:
+            get_registry = cache(lambda: _Registry(connection))
+    result = _execution_uses(connection, plan_id, attempt_id, get_registry,
+                             scanner=scanner, attempt_row=attempt_row, owned=owned)
+    if use_scope:
+        scope.result = result
+    return result
 
 
 def _execution_uses(connection, plan_id, attempt_id, get_registry, *,

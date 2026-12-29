@@ -39,6 +39,39 @@ _RESOURCE_V1 = f"""
                     '$.case_insensitive', '$.external_identity') = '{{}}'
 """
 
+# Skip only the flat report_activity shape written by _insert_activity_event.
+# SQLite releases disagree on whether json_patch preserves duplicate keys.
+# Comparing the original bytes against a reconstruction with fixed keys and
+# scalar values keeps every other shape in the ordered Python audit scan.
+EVENTS_USE_AUDIT_EXPR: str = (
+    "CASE WHEN kind = 'report_activity' "
+    "AND typeof(actor) = 'text' "
+    "AND instr(CAST(actor AS BLOB), X'00') = 0 "
+    "AND actor NOT GLOB '*[^ -~]*' "
+    "AND typeof(published_at) = 'text' "
+    "AND instr(CAST(published_at AS BLOB), X'00') = 0 "
+    "AND published_at NOT GLOB '*[^ -~]*' "
+    "AND typeof(payload) = 'text' "
+    "AND length(CAST(payload AS BLOB)) < 4300 "
+    "AND instr(CAST(payload AS BLOB), X'00') = 0 "
+    "AND payload NOT GLOB '*[^ -~]*' "
+    "AND instr(payload, '\\u') = 0 "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload, '$.attempt_id') = 'text' "
+    "AND json_type(payload, '$.definition_version') = 'text' "
+    "AND json_type(payload, '$.observed_activity') = 'text' "
+    "AND json_type(payload, '$.step_id') = 'text' "
+    "AND json_type(payload, '$.version') = 'integer' "
+    "AND payload = printf("
+    """'{"attempt_id": %s, "definition_version": %s, "observed_activity": %s, "step_id": %s, "version": %d}', """
+    "json_quote(json_extract(payload, '$.attempt_id')), "
+    "json_quote(json_extract(payload, '$.definition_version')), "
+    "json_quote(json_extract(payload, '$.observed_activity')), "
+    "json_quote(json_extract(payload, '$.step_id')), "
+    "json_extract(payload, '$.version')) "
+    "THEN 0 ELSE 1 END ELSE 1 END"
+)
+
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS restore_origins (
     restore_id TEXT PRIMARY KEY,
@@ -439,6 +472,8 @@ WHERE active = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_use_audit ON events (plan_id, ({EVENTS_USE_AUDIT_EXPR}), sequence)
+WHERE ({EVENTS_USE_AUDIT_EXPR}) = 1;""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,
