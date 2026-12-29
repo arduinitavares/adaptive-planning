@@ -172,12 +172,12 @@ class TestEQPAndZeroDisplacementAcrossAnalyzeStates(unittest.TestCase):
 
         # 3. attempts.cancel_attempt -> MERGE (UNION ALL) on idx_capabilities_attempt_cancel (zero temp B-tree)
         cancel_sql = (
-            "SELECT rowid,capability_id,secret_hash,payload FROM capabilities "
+            "SELECT rowid, 0, capability_id, secret_hash, payload FROM capabilities "
             f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR})=? "
             "UNION ALL "
-            "SELECT rowid,capability_id,secret_hash,payload FROM capabilities "
+            "SELECT rowid, 1, NULL, NULL, NULL FROM capabilities "
             f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) IS NULL "
-            "ORDER BY rowid"
+            "ORDER BY 1"
         )
         cancel_qp = _eqp_lines(db, cancel_sql, (epoch, pid, "att-0", epoch, pid))
         cancel_txt = "\n".join(cancel_qp)
@@ -189,11 +189,11 @@ class TestEQPAndZeroDisplacementAcrossAnalyzeStates(unittest.TestCase):
         for ln in search_lines:
             self.assertIn("idx_capabilities_attempt_cancel (epoch=? AND plan_id=? AND <expr>=?)", ln, f"{phase}: {ln}")
 
-        # 3b. Non-ASCII attempt_id single IS NULL arm
+        # 3b. Non-ASCII attempt_id single IS NULL probe arm
         cancel_null_sql = (
-            "SELECT rowid,capability_id,secret_hash,payload FROM capabilities "
+            "SELECT 1 FROM capabilities "
             f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) IS NULL "
-            "ORDER BY rowid"
+            "LIMIT 1"
         )
         cancel_null_qp = _eqp_lines(db, cancel_null_sql, (epoch, pid))
         self.assertTrue(
@@ -201,6 +201,13 @@ class TestEQPAndZeroDisplacementAcrossAnalyzeStates(unittest.TestCase):
             f"{phase} cancel_null: {cancel_null_qp}",
         )
         self.assertFalse(any("TEMP B-TREE" in ln for ln in cancel_null_qp), f"{phase} cancel_null: {cancel_null_qp}")
+
+        # 3c. Base fallback query still selects idx_capabilities_lookup (exact base scan order)
+        cancel_base_qp = _eqp_lines(db, attempts._BASE_CANCEL_CAPS_SQL, (epoch, pid))
+        self.assertTrue(
+            any("idx_capabilities_lookup" in ln for ln in cancel_base_qp),
+            f"{phase} cancel_base: {cancel_base_qp}",
+        )
 
         # 4. Zero displacement of existing events, capabilities, and attempts indexes!
         existing_cases = (
@@ -492,23 +499,37 @@ class TestEnsureIndexesAnalyzedSafety(unittest.TestCase):
                 self.assertEqual(peer.execute("PRAGMA data_version").fetchone()[0], dv_before)
                 self.assertFalse(any("ANALYZE" in s.upper() for s in trace), trace)
 
-            # 5) Analyzed store with ALL tables empty (except installation): steady-state reopen does 0 ANALYZE & 0 data_version!
+            # 5) Analyzed store with ALL tables empty (except installation):
+            #    upgrading missing indexes on empty tables skips ANALYZE, and steady-state reopens are write-free!
             db_empty_path = Path(tmp) / "empty-analyzed.sqlite"
             with Store(db_empty_path, clock, host_id="h1"):
                 pass
             with closing(sqlite3.connect(db_empty_path)) as raw:
+                raw.execute("DROP INDEX IF EXISTS idx_events_plan_has_rev_seq")
+                raw.execute("DROP INDEX IF EXISTS idx_capabilities_attempt_cancel")
                 raw.execute("ANALYZE")
                 raw.commit()
                 raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             with closing(sqlite3.connect(db_empty_path, isolation_level=None)) as raw, \
                     closing(sqlite3.connect(db_empty_path, isolation_level=None)) as peer:
-                dv_before = peer.execute("PRAGMA data_version").fetchone()[0]
                 trace = []
+                raw.set_trace_callback(trace.append)
+                created = schema.ensure_indexes(raw)
+                raw.set_trace_callback(None)
+                self.assertEqual(set(created), {"idx_events_plan_has_rev_seq", "idx_capabilities_attempt_cancel"})
+                self.assertFalse(any("ANALYZE" in s.upper() for s in trace), trace)
+
+                dv_before = peer.execute("PRAGMA data_version").fetchone()[0]
+                trace.clear()
                 raw.set_trace_callback(trace.append)
                 self.assertEqual(schema.ensure_indexes(raw), ())
                 raw.set_trace_callback(None)
                 self.assertEqual(peer.execute("PRAGMA data_version").fetchone()[0], dv_before)
                 self.assertFalse(any("CREATE INDEX" in s.upper() or "ANALYZE" in s.upper() for s in trace), trace)
+
+                with Store(db_empty_path, clock, host_id="h1"):
+                    pass
+                self.assertEqual(peer.execute("PRAGMA data_version").fetchone()[0], dv_before)
 
     def test_ensure_indexes_upgrade_atomic_rollback_and_hostile_rows_integrity(self):
         with TemporaryDirectory() as tmp:
@@ -977,14 +998,17 @@ class TestCancelAttemptParityAndCorruption(unittest.TestCase):
                     with self.subTest(probe=probe):
                         actual = _actual_cancel_capability_ids(db, epoch, pid, probe, gen)
                         expected = _base_cancel_capability_ids(db, epoch, pid, probe, gen)
-                        # Base query has no ORDER BY (ordered by idx_capabilities_lookup's secret_hash);
-                        # actual query preserves exact deterministic rowid order across both UNION ALL arms.
-                        self.assertEqual(sorted(actual), sorted(expected))
+                        self.assertEqual(actual, expected)
                         self.assertEqual(len(actual), len(set(actual)))
 
-                # Confirm exact rowid merge ordering for target attempt!
+                # Confirm all expected anomalous and normal capabilities matched for target attempt.
+                orig_cid = db.execute(
+                    "SELECT capability_id FROM capabilities WHERE plan_id=? AND role='attempt' AND capability_id NOT LIKE 'cap-%'",
+                    (pid,),
+                ).fetchone()[0]
                 matched = _actual_cancel_capability_ids(db, epoch, pid, aid, gen)
-                self.assertEqual(matched[1:], [
+                self.assertEqual(set(matched), {
+                    orig_cid,
                     "cap-revoked-target",
                     "cap-dup-match",
                     "cap-esc-key",
@@ -993,7 +1017,7 @@ class TestCancelAttemptParityAndCorruption(unittest.TestCase):
                     "cap-nan",
                     "cap-utf8-blob",
                     "cap-norm-tail",
-                ])
+                })
 
             f.store.read(verify_all)
 
@@ -1103,6 +1127,114 @@ class TestCancelAttemptParityAndCorruption(unittest.TestCase):
                 ).fetchone()[0]),
                 "released",
             )
+
+    def test_multi_row_malformed_capability_error_precedence_matches_base_in_both_orderings(self):
+        # Regression for Round 1 P2 finding: with two malformed capabilities whose rowid order
+        # disagrees with idx_capabilities_lookup (secret_hash) order — one invalid UTF-8 capability_id
+        # raising OperationalError, one invalid UTF-8 payload containing "blocked" (mapped to
+        # DomainError("busy") by Store._write because "locked" in str(exc).lower()) — cancel_attempt
+        # MUST raise the exact same exception type and message as the base full-scan query in BOTH
+        # opposite orderings, pre- and post-ANALYZE!
+        def _capture_exc_detail(fn):
+            try:
+                fn()
+                return ("ok", None, None)
+            except DomainError as exc:
+                return ("DomainError", exc.code, str(exc))
+            except BaseException as exc:
+                return (type(exc).__name__, None, str(exc))
+
+        def _base_cancel_via_service(f, pid, aid):
+            def run(db):
+                plan = plans._load_plan(db, pid)
+                epoch = plans._installation_epoch(db)
+                _base_cancel_capability_ids(db, epoch, pid, aid, plan.generation)
+            return _capture_exc_detail(lambda: f.service._run_write(run))
+
+        orderings = (
+            # Case A: rowid 1 has blocked payload (high secret_hash 'z'*64),
+            #         rowid 2 has invalid UTF-8 capability_id (low secret_hash '0'*64).
+            # Base visits low secret_hash first -> OperationalError (not DomainError("busy")).
+            ("blocked_first_rowid_bad_cid_first_hash", "z" * 64, "0" * 64, "OperationalError", None),
+            # Case B: rowid 1 has invalid UTF-8 capability_id (high secret_hash 'z'*64),
+            #         rowid 2 has blocked payload (low secret_hash '0'*64).
+            # Base visits low secret_hash first -> Store._write maps "blocked" OperationalError -> DomainError("busy").
+            ("bad_cid_first_rowid_blocked_first_hash", "0" * 64, "z" * 64, "DomainError", "busy"),
+        )
+        for label, blocked_hash, bad_cid_hash, expected_type, expected_code in orderings:
+            for analyze in (False, True):
+                with self.subTest(ordering=label, analyze=analyze), make_service() as f:
+                    _, pid, aid, epoch, gen = self._seed_active_attempt(f)
+
+                    def seed_pair(db: sqlite3.Connection):
+                        if label.startswith("blocked_first"):
+                            db.execute(
+                                "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,valid_until,revoked,payload) "
+                                "VALUES('cap-blocked',?,?,'attempt',?,NULL,1,CAST(X'626C6F636B6564FF' AS TEXT))",
+                                (epoch, pid, blocked_hash),
+                            )
+                            db.execute(
+                                "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,valid_until,revoked,payload) "
+                                "VALUES(CAST(X'FF' AS TEXT),?,?,'attempt',?,NULL,1,'{\"attempt_id\":\"other\"}')",
+                                (epoch, pid, bad_cid_hash),
+                            )
+                        else:
+                            db.execute(
+                                "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,valid_until,revoked,payload) "
+                                "VALUES(CAST(X'FF' AS TEXT),?,?,'attempt',?,NULL,1,'{\"attempt_id\":\"other\"}')",
+                                (epoch, pid, bad_cid_hash),
+                            )
+                            db.execute(
+                                "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,valid_until,revoked,payload) "
+                                "VALUES('cap-blocked',?,?,'attempt',?,NULL,1,CAST(X'626C6F636B6564FF' AS TEXT))",
+                                (epoch, pid, blocked_hash),
+                            )
+                        if analyze:
+                            db.execute("ANALYZE")
+
+                    f.store.write(seed_pair)
+
+                    # Direct DB-level exception type & exact message parity.
+                    base_db = f.store.read(lambda db: _capture_exc_detail(
+                        lambda: _base_cancel_capability_ids(db, epoch, pid, aid, gen)
+                    ))
+                    actual_db = f.store.read(lambda db: _capture_exc_detail(
+                        lambda: _actual_cancel_capability_ids(db, epoch, pid, aid, gen)
+                    ))
+                    self.assertEqual(actual_db, base_db)
+                    self.assertEqual(actual_db[0], "OperationalError")
+
+                    # Full Store._write / cancel_attempt exception type, code, and message parity!
+                    base_svc = _base_cancel_via_service(f, pid, aid)
+                    actual_svc = _capture_exc_detail(
+                        lambda: f.service._run_write(lambda db: attempts.cancel_attempt(db, pid, aid, "precedence check"))
+                    )
+                    self.assertEqual(actual_svc, base_svc)
+                    self.assertEqual(actual_svc[0], expected_type)
+                    self.assertEqual(actual_svc[1], expected_code)
+
+        # Clean production plan (zero IS NULL rows): fast path runs ONLY the indexed UNION ALL query (0 base fallback scans).
+        with make_service() as f:
+            _, pid, aid, epoch, gen = self._seed_active_attempt(f)
+            f.store.write(lambda db: db.executemany(
+                "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,valid_until,revoked,payload) "
+                "VALUES(?,?,?,'attempt',?,NULL,1,?)",
+                [(f"clean-{i}", epoch, pid, f"{i:064x}", json.dumps({"attempt_id": f"old-{i}", "generation": gen}))
+                 for i in range(200)],
+            ))
+            sql_log: list[str] = []
+
+            def check_fast_path(db: sqlite3.Connection):
+                db.set_trace_callback(sql_log.append)
+                try:
+                    return _actual_cancel_capability_ids(db, epoch, pid, aid, gen)
+                finally:
+                    db.set_trace_callback(None)
+
+            matched = f.store.read(check_fast_path)
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(len(sql_log), 1, f"Expected 1 indexed query on clean plan, got {len(sql_log)}: {sql_log}")
+            self.assertIn("UNION ALL", sql_log[0])
 
     def test_int_max_str_digits_4301_and_lowered_limit_parity(self):
         old_limit = sys.get_int_max_str_digits()

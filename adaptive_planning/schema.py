@@ -740,6 +740,14 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _table_has_rows(connection: sqlite3.Connection, table: str) -> bool:
+    return connection.execute(f"SELECT 1 FROM {_quote_ident(table)} LIMIT 1").fetchone() is not None
+
+
 def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
     """Idempotently add missing non-unique indexes to an admitted v2 authority store without leaving partial state.
 
@@ -762,7 +770,6 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
             has_stat1 = True
     missing = tuple((name, statement) for name, statement in NONUNIQUE_INDEX_STATEMENTS if name not in existing)
     stale_analyze_tables: list[str] = []
-    analyzed_tables: set[str] = set()
     if has_stat1:
         stat1_rows = connection.execute("SELECT tbl, idx FROM sqlite_stat1").fetchall()
         analyzed_tables = {tbl for tbl, _ in stat1_rows if isinstance(tbl, str)}
@@ -777,14 +784,14 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
             if tbl is not None and tbl in analyzed_tables and (tbl, name) not in stat1_pairs:
                 missing_stat_by_table.setdefault(tbl, []).append(name)
         for tbl, idx_names in missing_stat_by_table.items():
-            quoted = '"' + tbl.replace('"', '""') + '"'
+            quoted = _quote_ident(tbl)
             non_partial = {
                 row[1]
                 for row in connection.execute(f"PRAGMA index_list({quoted})")
                 if not row[4]
             }
             if any(name in non_partial for name in idx_names):
-                if connection.execute(f"SELECT 1 FROM {quoted} LIMIT 1").fetchone() is not None:
+                if _table_has_rows(connection, tbl):
                     stale_analyze_tables.append(tbl)
     if not missing and not stale_analyze_tables:
         return ()
@@ -809,20 +816,15 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
                 for name, _ in missing:
                     tbl = created_tables.get(name)
                     if tbl is not None and tbl not in seen_tables:
-                        quoted = '"' + tbl.replace('"', '""') + '"'
-                        if (
-                            tbl in analyzed_tables
-                            or connection.execute(f"SELECT 1 FROM {quoted} LIMIT 1").fetchone() is not None
-                        ):
-                            seen_tables.add(tbl)
+                        seen_tables.add(tbl)
+                        if _table_has_rows(connection, tbl):
                             analyze_tables.append(tbl)
             for tbl in stale_analyze_tables:
                 if tbl not in seen_tables:
                     seen_tables.add(tbl)
                     analyze_tables.append(tbl)
             for tbl in analyze_tables:
-                quoted = '"' + tbl.replace('"', '""') + '"'
-                connection.execute(f"ANALYZE {quoted}")
+                connection.execute(f"ANALYZE {_quote_ident(tbl)}")
         if manage_tx:
             connection.execute("COMMIT")
     except Exception:

@@ -89,12 +89,12 @@ class TestCoreSqliteIndexes(unittest.TestCase):
                      "SELECT payload FROM capabilities WHERE plan_id = ? AND role = 'orchestrator' AND revoked = 0 "
                      "ORDER BY rowid DESC LIMIT 1", (pid,)),
                     ("capabilities_attempt_cancel", "idx_capabilities_attempt_cancel",
-                     "SELECT rowid, capability_id, secret_hash, payload FROM capabilities "
+                     "SELECT rowid, 0, capability_id, secret_hash, payload FROM capabilities "
                      f"WHERE epoch = ? AND plan_id = ? AND role = 'attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) = ? "
                      "UNION ALL "
-                     "SELECT rowid, capability_id, secret_hash, payload FROM capabilities "
+                     "SELECT rowid, 1, NULL, NULL, NULL FROM capabilities "
                      f"WHERE epoch = ? AND plan_id = ? AND role = 'attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) IS NULL "
-                     "ORDER BY rowid", (epoch, pid, "att-1", epoch, pid)),
+                     "ORDER BY 1", (epoch, pid, "att-1", epoch, pid)),
                     ("is_archived", "idx_events_lifecycle",
                      "SELECT kind FROM events WHERE plan_id = ? AND kind IN ('archive_plan', 'restore_plan') "
                      "ORDER BY sequence DESC LIMIT 1", (pid,)),

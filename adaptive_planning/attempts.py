@@ -1359,42 +1359,62 @@ def reopen_attempt(connection: sqlite3.Connection, command: Command) -> Mutation
                            view.metadata, view.metadata, False, None)
 
 
+_BASE_CANCEL_CAPS_SQL: str = (
+    "SELECT capability_id,secret_hash,payload FROM capabilities "
+    "WHERE epoch=? AND plan_id=? AND role='attempt'"
+)
+
+
 def _iter_attempt_cancel_capabilities(
     connection: sqlite3.Connection,
     epoch: str,
     plan_id: PlanId,
     attempt_id: AttemptId,
 ):
-    """Yield (capability_id, secret_hash, payload) for attempt capabilities matching attempt_id or sentinel NULL."""
+    """Yield (capability_id, secret_hash, payload) for attempt capabilities with exact base error precedence."""
     int_limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
     if type(attempt_id) is not str or (0 < int_limit < schema.SAFE_JSON_BYTE_LIMIT):
-        with contextlib.closing(connection.execute(
-            "SELECT capability_id,secret_hash,payload FROM capabilities "
-            "WHERE epoch=? AND plan_id=? AND role='attempt' ORDER BY rowid",
-            (epoch, plan_id),
-        )) as cursor:
+        with contextlib.closing(connection.execute(_BASE_CANCEL_CAPS_SQL, (epoch, plan_id))) as cursor:
             yield from cursor
         return
-    if attempt_id.isascii() and "\x00" not in attempt_id:
-        sql = (
-            "SELECT rowid,capability_id,secret_hash,payload FROM capabilities "
-            f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR})=? "
-            "UNION ALL "
-            "SELECT rowid,capability_id,secret_hash,payload FROM capabilities "
+    if not (attempt_id.isascii() and "\x00" not in attempt_id):
+        has_fallback = connection.execute(
+            "SELECT 1 FROM capabilities "
             f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) IS NULL "
-            "ORDER BY rowid"
-        )
-        params = (epoch, plan_id, attempt_id, epoch, plan_id)
-    else:
-        sql = (
-            "SELECT rowid,capability_id,secret_hash,payload FROM capabilities "
-            f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) IS NULL "
-            "ORDER BY rowid"
-        )
-        params = (epoch, plan_id)
-    with contextlib.closing(connection.execute(sql, params)) as cursor:
-        for _, cid, secret_hash, raw in cursor:
-            yield cid, secret_hash, raw
+            "LIMIT 1",
+            (epoch, plan_id),
+        ).fetchone() is not None
+        if has_fallback:
+            with contextlib.closing(connection.execute(_BASE_CANCEL_CAPS_SQL, (epoch, plan_id))) as cursor:
+                yield from cursor
+        return
+    sql = (
+        "SELECT rowid, 0, capability_id, secret_hash, payload FROM capabilities "
+        f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR})=? "
+        "UNION ALL "
+        "SELECT rowid, 1, NULL, NULL, NULL FROM capabilities "
+        f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) IS NULL "
+        "ORDER BY 1"
+    )
+    was_in_transaction = bool(getattr(connection, "in_transaction", False))
+    matched: list[tuple[object, object, object]] = []
+    use_base = False
+    try:
+        with contextlib.closing(connection.execute(sql, (epoch, plan_id, attempt_id, epoch, plan_id))) as cursor:
+            for _, is_fallback, cid, secret_hash, raw in cursor:
+                if is_fallback:
+                    use_base = True
+                    break
+                matched.append((cid, secret_hash, raw))
+    except (sqlite3.OperationalError, OverflowError) as exc:
+        if not _is_batch_prefetch_fallback_error(exc, connection, was_in_transaction):
+            raise
+        use_base = True
+    if use_base:
+        with contextlib.closing(connection.execute(_BASE_CANCEL_CAPS_SQL, (epoch, plan_id))) as cursor:
+            yield from cursor
+        return
+    yield from matched
 
 
 def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: AttemptId, reason: str, *,
