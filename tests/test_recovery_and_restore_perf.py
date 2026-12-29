@@ -1078,6 +1078,31 @@ class TestRecoveryAndRestoreDifferentialParity(unittest.TestCase):
             actual = f.store.read(lambda db: _capture(lambda: recovery._imported_proof(db, pid, aid)))
             self.assertEqual(actual, ("OperationalError",))
 
+    def test_second_restore_of_a_single_native_attempt_preserves_stale_lineage(self):
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            with make_service(directory) as f:
+                plan = f.create()
+                f.start(plan, f.assign(plan))
+                pid = plan.current_metadata.plan_id
+                admin.backup_database(f.store, directory / "first.sqlite")
+            cfg = Config(directory)
+            admin.restore_database(cfg, directory / "first.sqlite", preserve_current=directory / "old.sqlite")
+            with make_service(directory) as f:
+                first, = f.service.read_plan(pid).coordination.attempts
+                self.assertEqual(first.state, "stale")
+                prior, = f.store.read(lambda db: db.execute("SELECT restore_id FROM restore_attempt_origins").fetchone())
+                admin.backup_database(f.store, directory / "second.sqlite")
+            admin.restore_database(cfg, directory / "second.sqlite", preserve_current=directory / "old2.sqlite")
+            with make_service(directory) as f:
+                second, = f.service.read_plan(pid).coordination.attempts
+                self.assertEqual((second.attempt_id, second.state), (first.attempt_id, "stale"))
+                record, = f.store.read(lambda db: db.execute(
+                    "SELECT payload FROM restore_attempt_origins WHERE attempt_id=? AND restore_id<>?",
+                    (first.attempt_id, prior),
+                ).fetchall())
+                self.assertEqual(json.loads(record[0])["prior_restore_id"], prior)
+
     def test_restored_proof_and_restore_record_resolve_attempt_parity(self):
         with TemporaryDirectory() as td:
             directory = Path(td)
