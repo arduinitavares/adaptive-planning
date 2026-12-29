@@ -610,7 +610,7 @@ class TestScopedRegistryParityAndFailClosed(unittest.TestCase):
             self.f.store.read(lambda db: resources.resolve_context(db, context("dup-key-legacy")))
         self.assertEqual(res_err.exception.code, "held")
 
-    def test_register_and_reconcile_post_write_validation_uses_scoped_registry(self):
+    def test_register_and_reconcile_validate_without_a_second_registry(self):
         self.f.store.write(lambda db: _seed_bulk_resources(db, 100))
         seed_calls: list[tuple[bool, object]] = []
         real_init = resources._Registry.__init__
@@ -619,24 +619,25 @@ class TestScopedRegistryParityAndFailClosed(unittest.TestCase):
             seed_calls.append((seed_ids is None, seed_ids))
             return real_init(self_reg, db, seed_ids=seed_ids)
 
-        with mock.patch.object(resources._Registry, "__init__", track_init):
+        with mock.patch.object(resources._Registry, "__init__", track_init), mock.patch.object(
+            resources._Registry, "_validate_registered", autospec=True, side_effect=resources._Registry._validate_registered,
+        ) as validate:
             a = self.f.register(replace(workspace("/synthetic/scoped-post-a", 70), device=None, inode=None), self.p)
-        # First call is full lookup, second call (post-write validation) is scoped to (a,).
-        full_count = sum(1 for is_full, _ in seed_calls if is_full)
-        scoped_count = sum(1 for is_full, _ in seed_calls if not is_full)
-        self.assertEqual(full_count, 1)
-        self.assertGreaterEqual(scoped_count, 1)
+        validate.assert_called_once()
+        self.assertEqual(seed_calls, [(True, None)])
 
         b = self.f.register(replace(workspace("/synthetic/scoped-post-b", 70), device=None, inode=None), self.p)
         seed_calls.clear()
-        with mock.patch.object(resources._Registry, "__init__", track_init):
+        with mock.patch.object(resources._Registry, "__init__", track_init), mock.patch.object(
+            resources._Registry, "_validate_reconciled", autospec=True, side_effect=resources._Registry._validate_reconciled,
+        ) as validate:
             self.f.service.execute(self.f.command("reconcile_resources", {
                 "resource_ids": (a, b),
                 "canonical_claim": workspace("/synthetic/scoped-post-c", 70),
                 "reason": "scoped post-write check",
             }, receipt=self.p))
-        self.assertEqual(sum(1 for is_full, _ in seed_calls if is_full), 1)
-        self.assertGreaterEqual(sum(1 for is_full, _ in seed_calls if not is_full), 1)
+        validate.assert_called_once()
+        self.assertEqual(seed_calls, [(True, None)])
 
 
 class TestReadOnlyBypassParity(unittest.TestCase):
