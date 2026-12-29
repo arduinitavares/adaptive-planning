@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+import weakref
 import zlib
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from typing import Callable
 
+import anyio
 import anyio.lowlevel
 import anyio.to_thread
 from starlette.applications import Starlette
@@ -405,6 +407,28 @@ _ANYIO_THREAD_LIMIT = 2
 _THREAD_LIMIT_STATE: anyio.lowlevel.RunVar[list[int | float | None]] = anyio.lowlevel.RunVar(
     "_adaptive_planning_thread_limit"
 )
+_WRITER_GATES: anyio.lowlevel.RunVar[weakref.WeakKeyDictionary[object, anyio.Lock]] = anyio.lowlevel.RunVar(
+    "_adaptive_planning_writer_gates"
+)
+
+
+def writer_gate(service: object) -> anyio.Lock:
+    """Return the per-(event-loop, service) async writer lock held before acquiring a worker token.
+
+    With AnyIO's default worker limiter capped at 2 tokens, serializing SQLite writers
+    asynchronously on the event loop ensures at most 1 writer occupies a worker token,
+    keeping at least 1 worker token free for concurrent HTTP and MCP reads.
+    """
+    try:
+        gates = _WRITER_GATES.get()
+    except LookupError:
+        gates = weakref.WeakKeyDictionary()
+        _WRITER_GATES.set(gates)
+    gate = gates.get(service)
+    if gate is None:
+        gate = anyio.Lock()
+        gates[service] = gate
+    return gate
 
 
 @contextmanager

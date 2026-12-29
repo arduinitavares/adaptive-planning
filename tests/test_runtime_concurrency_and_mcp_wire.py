@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import json
 from pathlib import Path
 import socket
@@ -11,6 +12,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+import uuid
 
 import anyio.to_thread
 import httpx2
@@ -24,7 +26,7 @@ import uvicorn
 
 from adaptive_planning import plans, transport
 from adaptive_planning.admin import initialize_installation, load_service_token
-from adaptive_planning.app import _ANYIO_THREAD_LIMIT, build_app
+from adaptive_planning.app import _ANYIO_THREAD_LIMIT, build_app, writer_gate
 from adaptive_planning.config import Config
 from adaptive_planning.types import Authorization, Command, PlanDraft, StepDefinition
 from tests.service_fixtures import draft, make_service
@@ -170,6 +172,14 @@ class _LiveUvicornApp:
             return sum(1 for t in asyncio.all_tasks() if not t.done())
 
         return asyncio.run_coroutine_threadsafe(_count(), self.loop).result(timeout=5.0)
+
+    def borrowed_worker_tokens(self) -> int:
+        assert self.loop is not None
+
+        async def _borrowed() -> int:
+            return anyio.to_thread.current_default_thread_limiter().borrowed_tokens
+
+        return asyncio.run_coroutine_threadsafe(_borrowed(), self.loop).result(timeout=5.0)
 
     def __exit__(self, *args) -> None:
         if self.server is not None:
@@ -626,54 +636,62 @@ class TestLiveRuntimeConcurrencyAndStatelessGuard(unittest.TestCase):
             epoch = self._seed_plans(srv, count=30)
             host = f"127.0.0.1:{srv.port}"
             body_bytes = _mcp_2026_body(1, "read_service_info", {})
-
-            async def trickle_post() -> tuple[int, float]:
-                reader, writer = await asyncio.open_connection("127.0.0.1", srv.port)
-                try:
-                    header = (
-                        f"POST /mcp HTTP/1.1\r\n"
-                        f"Host: {host}\r\n"
-                        f"Authorization: Bearer {srv.token}\r\n"
-                        f"Accept: application/json\r\n"
-                        f"Content-Type: application/json\r\n"
-                        f"MCP-Protocol-Version: 2026-07-28\r\n"
-                        f"Mcp-Method: tools/call\r\n"
-                        f"Mcp-Name: read_service_info\r\n"
-                        f"Content-Length: {len(body_bytes)}\r\n"
-                        f"Connection: close\r\n\r\n"
-                    ).encode("ascii")
-                    writer.write(header)
-                    await writer.drain()
-                    chunk_size = max(1, len(body_bytes) // 16)
-                    for off in range(0, len(body_bytes), chunk_size):
-                        writer.write(body_bytes[off : off + chunk_size])
-                        await writer.drain()
-                        await asyncio.sleep(0.025)
-                    resp = await asyncio.wait_for(reader.read(4096), timeout=15.0)
-                    finished = time.perf_counter()
-                    return int(resp.split(b" ", 2)[1]), finished
-                finally:
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
+            split_at = len(body_bytes) // 2
 
             async def run_trickle_test():
+                in_flight = 0
+                all_in_flight = asyncio.Event()
+                release_bodies = asyncio.Event()
+
+                async def trickle_post() -> int:
+                    nonlocal in_flight
+                    reader, writer = await asyncio.open_connection("127.0.0.1", srv.port)
+                    try:
+                        header = (
+                            f"POST /mcp HTTP/1.1\r\n"
+                            f"Host: {host}\r\n"
+                            f"Authorization: Bearer {srv.token}\r\n"
+                            f"Accept: application/json\r\n"
+                            f"Content-Type: application/json\r\n"
+                            f"MCP-Protocol-Version: 2026-07-28\r\n"
+                            f"Mcp-Method: tools/call\r\n"
+                            f"Mcp-Name: read_service_info\r\n"
+                            f"Content-Length: {len(body_bytes)}\r\n"
+                            f"Connection: close\r\n\r\n"
+                        ).encode("ascii")
+                        writer.write(header + body_bytes[:split_at])
+                        await writer.drain()
+                        in_flight += 1
+                        if in_flight == 50:
+                            all_in_flight.set()
+                        await asyncio.wait_for(release_bodies.wait(), timeout=15.0)
+                        writer.write(body_bytes[split_at:])
+                        await writer.drain()
+                        resp = await asyncio.wait_for(reader.read(4096), timeout=15.0)
+                        return int(resp.split(b" ", 2)[1])
+                    finally:
+                        writer.close()
+                        try:
+                            await writer.wait_closed()
+                        except Exception:
+                            pass
+
                 slow_tasks = [asyncio.create_task(trickle_post()) for _ in range(50)]
-                await asyncio.sleep(0.08)  # All 50 slow POSTs are mid-body on the event loop.
-                limits = httpx2.Limits(max_connections=60, max_keepalive_connections=60)
-                async with httpx2.AsyncClient(base_url=srv.config.base_url, limits=limits, timeout=15.0) as client:
-                    t0 = time.perf_counter()
-                    responses = await asyncio.gather(*(client.get("/?limit=25") for _ in range(50)))
-                    fast_done = time.perf_counter()
-                slow_results = await asyncio.gather(*slow_tasks)
-                self.assertTrue(all(r.status_code == 200 for r in responses))
-                self.assertTrue(all(status == 200 for status, _ in slow_results))
-                # Fast GETs must not wait for the 50 slow trickling POST bodies (~400ms+).
-                earliest_slow_done = min(ts for _, ts in slow_results)
-                self.assertLess(fast_done, earliest_slow_done, "Slow trickling POST bodies delayed fast GETs")
-                self.assertLess(fast_done - t0, 5.0)
+                try:
+                    await asyncio.wait_for(all_in_flight.wait(), timeout=5.0)
+                    limits = httpx2.Limits(max_connections=60, max_keepalive_connections=60)
+                    async with httpx2.AsyncClient(base_url=srv.config.base_url, limits=limits, timeout=15.0) as client:
+                        responses = await asyncio.wait_for(
+                            asyncio.gather(*(client.get("/?limit=25") for _ in range(50))),
+                            timeout=5.0,
+                        )
+                    self.assertTrue(all(r.status_code == 200 for r in responses))
+                    # All 50 slow POST bodies are deterministically still paused in-flight.
+                    self.assertFalse(any(task.done() for task in slow_tasks))
+                finally:
+                    release_bodies.set()
+                slow_statuses = await asyncio.wait_for(asyncio.gather(*slow_tasks), timeout=15.0)
+                self.assertTrue(all(status == 200 for status in slow_statuses))
 
             asyncio.run(run_trickle_test())
 
@@ -766,6 +784,290 @@ class TestLiveRuntimeConcurrencyAndStatelessGuard(unittest.TestCase):
 
             with patch.object(svc, "execute", side_effect=slow_execute):
                 asyncio.run(exercise())
+
+    def test_competing_writers_never_starve_concurrent_http_and_mcp_reads(self):
+        with _LiveUvicornApp(self.data_dir) as srv:
+            epoch = self._seed_plans(srv, count=10)
+            svc = srv.app.state.service
+            num_writers = 12
+            entered_count = 0
+            all_writers_arrived = threading.Event()
+            active_in_txn = threading.Event()
+            release_txn = threading.Event()
+            paused_once = False
+            pause_lock = threading.Lock()
+
+            orig_stack = srv.app.middleware_stack
+
+            async def observing_stack(scope, receive, send):
+                nonlocal entered_count
+                if scope["type"] == "http" and scope.get("path") == "/mcp" and scope.get("method") == "POST":
+                    headers = dict((bytes(k).lower(), bytes(v)) for k, v in scope.get("headers", ()))
+                    if headers.get(b"mcp-name") == b"create_plan":
+                        entered_count += 1
+                        if entered_count == num_writers:
+                            all_writers_arrived.set()
+                await orig_stack(scope, receive, send)
+
+            srv.app.middleware_stack = observing_stack
+
+            orig_inner_execute = svc._execute
+
+            def gated_inner_execute(db, command):
+                nonlocal paused_once
+                should_pause = False
+                with pause_lock:
+                    if not paused_once:
+                        paused_once = True
+                        should_pause = True
+                if should_pause:
+                    # Inside the real SQLite BEGIN IMMEDIATE write transaction holding worker token #1.
+                    active_in_txn.set()
+                    if not release_txn.wait(timeout=10.0):
+                        raise RuntimeError("SQLite transaction gate timed out")
+                return orig_inner_execute(db, command)
+
+            async def exercise():
+                limits = httpx2.Limits(max_connections=40, max_keepalive_connections=40)
+                async with httpx2.AsyncClient(base_url=srv.config.base_url, limits=limits, timeout=15.0) as client:
+                    writer_tasks = [
+                        asyncio.create_task(
+                            client.post(
+                                "/mcp",
+                                content=_mcp_2026_body(
+                                    i + 1,
+                                    "create_plan",
+                                    {"command": _create_plan_wire(epoch, f"cmp-k-{i}", f"cmp-c-{i}", f"Competing {i}")},
+                                ),
+                                headers=_mcp_2026_headers(srv.token, "create_plan"),
+                            )
+                        )
+                        for i in range(num_writers)
+                    ]
+                    try:
+                        await asyncio.to_thread(active_in_txn.wait, 5.0)
+                        await asyncio.to_thread(all_writers_arrived.wait, 5.0)
+                        self.assertTrue(active_in_txn.is_set())
+                        self.assertTrue(all_writers_arrived.is_set())
+                        # Give the queued writers a brief event-loop turn to park on writer_gate(service).
+                        await asyncio.sleep(0.05)
+                        # Only 1 worker token may be occupied by the active writer; the other 11 wait asynchronously!
+                        self.assertEqual(srv.borrowed_worker_tokens(), 1)
+
+                        # 10 concurrent HTTP reads + 10 concurrent MCP reads MUST finish without starving.
+                        http_reads = [client.get("/api/plan-index?limit=10") for _ in range(10)]
+                        mcp_reads = [
+                            client.post(
+                                "/mcp",
+                                content=_mcp_2026_body(100 + i, "read_plan_index", {"limit": 10}),
+                                headers=_mcp_2026_headers(srv.token, "read_plan_index"),
+                            )
+                            for i in range(10)
+                        ]
+                        read_responses = await asyncio.wait_for(asyncio.gather(*http_reads, *mcp_reads), timeout=5.0)
+                        self.assertTrue(all(r.status_code == 200 for r in read_responses))
+                        for r in read_responses[10:]:
+                            self.assertFalse(r.json()["result"].get("isError"))
+                        # None of the 12 competing writers has completed yet while reads already finished!
+                        self.assertFalse(any(t.done() for t in writer_tasks))
+                    finally:
+                        release_txn.set()
+
+                    writer_responses = await asyncio.wait_for(asyncio.gather(*writer_tasks), timeout=15.0)
+                    for r in writer_responses:
+                        self.assertEqual(r.status_code, 200)
+                        self.assertFalse(r.json()["result"].get("isError"), r.text)
+
+            with patch.object(svc, "_execute", side_effect=gated_inner_execute):
+                asyncio.run(exercise())
+            self.assertEqual(len(svc.list_plans()), 10 + num_writers)
+
+    def test_writer_gate_cancellation_per_service_isolation_plan_actions_and_catalog_hash(self):
+        # 1. Exact 32-tool MCP catalog SHA-256 unchanged when write tools are gated asynchronously.
+        with make_service() as fa, make_service() as fb:
+            server_a = transport.build_mcp(fa.service)
+            server_b = transport.build_mcp(fb.service)
+            tools = asyncio.run(server_a.list_tools())
+            catalog_32 = [t.model_dump(mode="json", by_alias=True) for t in sorted(tools, key=lambda t: t.name)]
+            digest_32 = hashlib.sha256(
+                json.dumps(catalog_32, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            self.assertEqual(digest_32, "b08b5f7ed81c406a71f1e1b1a315240e161a6f6f0ebede672f961906ef23a7fa")
+
+            epoch_a = fa.service.read_service_info().epoch
+            epoch_b = fb.service.read_service_info().epoch
+
+            # 2. Cancellation while queued on writer_gate leaves subsequent writers healthy + per-service isolation.
+            entered_a = threading.Event()
+            release_a = threading.Event()
+            orig_exec_a = fa.service.execute
+
+            def gated_exec_a(command):
+                if command.key == "cancel-1":
+                    entered_a.set()
+                    if not release_a.wait(timeout=10.0):
+                        raise RuntimeError("gate timeout")
+                return orig_exec_a(command)
+
+            async def exercise_cancel_and_isolation():
+                # Distinct services on the same event loop must use distinct async locks.
+                self.assertIsNot(writer_gate(fa.service), writer_gate(fb.service))
+
+                t1 = asyncio.create_task(
+                    server_a.call_tool(
+                        "create_plan",
+                        {"command": _create_plan_wire(epoch_a, "cancel-1", "cancel-c1", "First writer")},
+                    )
+                )
+                await asyncio.to_thread(entered_a.wait, 5.0)
+                self.assertTrue(entered_a.is_set())
+
+                # Writer on distinct service B must complete immediately even while service A's gate is held!
+                res_b = await asyncio.wait_for(
+                    server_b.call_tool(
+                        "create_plan",
+                        {"command": _create_plan_wire(epoch_b, "iso-b-1", "iso-b-c1", "Service B writer")},
+                    ),
+                    timeout=5.0,
+                )
+                self.assertFalse(res_b.is_error, res_b.content)
+
+                # Queue t2 and t3 behind t1 on service A, cancel t2 while waiting on writer_gate.
+                t2 = asyncio.create_task(
+                    server_a.call_tool(
+                        "create_plan",
+                        {"command": _create_plan_wire(epoch_a, "cancel-2", "cancel-c2", "Cancelled writer")},
+                    )
+                )
+                t3 = asyncio.create_task(
+                    server_a.call_tool(
+                        "create_plan",
+                        {"command": _create_plan_wire(epoch_a, "cancel-3", "cancel-c3", "Subsequent writer")},
+                    )
+                )
+                await asyncio.sleep(0.03)
+                t2.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await t2
+
+                release_a.set()
+                r1, r3 = await asyncio.wait_for(asyncio.gather(t1, t3), timeout=5.0)
+                self.assertFalse(r1.is_error, r1.content)
+                self.assertFalse(r3.is_error, r3.content)
+                self.assertFalse(writer_gate(fa.service).locked())
+
+            with patch.object(fa.service, "execute", side_effect=gated_exec_a):
+                asyncio.run(exercise_cancel_and_isolation())
+            self.assertEqual(len(fa.service.list_plans()), 2)
+            self.assertEqual(len(fb.service.list_plans()), 1)
+
+        # 3. POST /api/plan-actions shares writer_gate(service) with MCP mutations, never starving reads.
+        with _LiveUvicornApp(self.data_dir) as srv:
+            svc = srv.app.state.service
+            epoch = svc.read_service_info().epoch
+            created = svc.execute(
+                Command(
+                    "create_plan",
+                    epoch,
+                    "pa-seed",
+                    "owner",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    {"creation_id": "pa-cid", "draft": draft(), "new_plan_intent": None},
+                )
+            )
+            meta = created.current_metadata
+            owner_token = created.private.orchestrator_token
+            action_entered = threading.Event()
+            mcp_in_txn = threading.Event()
+            release_mcp = threading.Event()
+            orig_stack = srv.app.middleware_stack
+
+            async def observe_plan_actions(scope, receive, send):
+                if scope["type"] == "http" and scope.get("path") == "/api/plan-actions" and scope.get("method") == "POST":
+                    action_entered.set()
+                await orig_stack(scope, receive, send)
+
+            srv.app.middleware_stack = observe_plan_actions
+            orig_inner = svc._execute
+
+            def hold_mcp_txn(db, command):
+                if command.key == "pa-hold-mcp":
+                    mcp_in_txn.set()
+                    if not release_mcp.wait(timeout=10.0):
+                        raise RuntimeError("MCP hold timed out")
+                return orig_inner(db, command)
+
+            async def exercise_shared_plan_actions():
+                limits = httpx2.Limits(max_connections=20, max_keepalive_connections=20)
+                async with httpx2.AsyncClient(base_url=srv.config.base_url, limits=limits, timeout=15.0) as client:
+                    mcp_task = asyncio.create_task(
+                        client.post(
+                            "/mcp",
+                            content=_mcp_2026_body(
+                                1,
+                                "create_plan",
+                                {"command": _create_plan_wire(epoch, "pa-hold-mcp", "pa-hold-c", "Hold MCP")},
+                            ),
+                            headers=_mcp_2026_headers(srv.token, "create_plan"),
+                        )
+                    )
+                    try:
+                        await asyncio.to_thread(mcp_in_txn.wait, 5.0)
+                        action_body = {
+                            "action": "pause",
+                            "targets": [
+                                {
+                                    "plan_id": meta.plan_id,
+                                    "epoch": meta.epoch,
+                                    "generation": meta.generation,
+                                    "revision": meta.revision,
+                                    "ownership_version": meta.ownership_version,
+                                    "key": str(uuid.uuid4()),
+                                    "orchestrator_token": owner_token,
+                                }
+                            ],
+                        }
+                        action_task = asyncio.create_task(
+                            client.post(
+                                "/api/plan-actions",
+                                json=action_body,
+                                headers={
+                                    "Authorization": f"Bearer {srv.token}",
+                                    "Origin": srv.config.base_url,
+                                },
+                            )
+                        )
+                        await asyncio.to_thread(action_entered.wait, 5.0)
+                        await asyncio.sleep(0.05)
+                        # POST /api/plan-actions waits asynchronously on writer_gate(service), NOT a 2nd worker token!
+                        self.assertEqual(srv.borrowed_worker_tokens(), 1)
+                        self.assertFalse(action_task.done())
+
+                        # Concurrent reads still complete promptly!
+                        reads = await asyncio.wait_for(
+                            asyncio.gather(*(client.get("/api/plan-index?limit=10") for _ in range(6))),
+                            timeout=5.0,
+                        )
+                        self.assertTrue(all(r.status_code == 200 for r in reads))
+                    finally:
+                        release_mcp.set()
+
+                    mcp_resp, action_resp = await asyncio.wait_for(asyncio.gather(mcp_task, action_task), timeout=10.0)
+                    self.assertEqual(mcp_resp.status_code, 200)
+                    self.assertFalse(mcp_resp.json()["result"].get("isError"))
+                    self.assertEqual(action_resp.status_code, 200)
+                    self.assertTrue(action_resp.json()["results"][0]["ok"])
+
+            with patch.object(svc, "_execute", side_effect=hold_mcp_txn):
+                asyncio.run(exercise_shared_plan_actions())
 
 
 if __name__ == "__main__":

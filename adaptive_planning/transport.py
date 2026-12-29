@@ -7,6 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import is_dataclass
+import functools
 import json
 import logging
 import math
@@ -1169,6 +1170,17 @@ def _wrap_read_tool(handler: Callable) -> Callable:
     return wrapped
 
 
+def _wrap_write_tool(handler: Callable, service: PlanningService) -> Callable:
+    """Serialize write tools per (event-loop, service) before acquiring an AnyIO worker token."""
+    from adaptive_planning.app import writer_gate
+
+    async def wrapped(**kwargs: Any) -> Any:
+        async with writer_gate(service):
+            return await anyio.to_thread.run_sync(functools.partial(handler, **kwargs))
+
+    return wrapped
+
+
 def _tool_spec(name: str, handler: Callable, annotations: ToolAnnotations) -> _ToolSpec:
     spec = _TOOL_SPECS.get(name)
     if spec is not None:
@@ -1208,10 +1220,15 @@ def build_mcp(service: PlanningService) -> MCPServer:
         output_schema = json.loads(spec.output_schema_json) if spec.output_schema_json is not None else None
         metadata = FuncMetadata(arg_model=spec.arg_model, output_model=spec.output_model,
                                 output_schema=output_schema, wrap_output=spec.wrap_output)
-        tool_fn = _wrap_read_tool(handler) if name in _READ_NAMES else handler
+        if name in _READ_NAMES:
+            tool_fn = _wrap_read_tool(handler)
+            is_async = spec.is_async
+        else:
+            tool_fn = _wrap_write_tool(handler, service)
+            is_async = True
         tools.append(Tool(fn=tool_fn, name=name, description=handler.__doc__ or "",
                           annotations=annotations, parameters=json.loads(spec.parameters_json),
-                          fn_metadata=metadata, is_async=spec.is_async, context_kwarg=spec.context_kwarg))
+                          fn_metadata=metadata, is_async=is_async, context_kwarg=spec.context_kwarg))
     server = _PlanningMCPServer("adaptive-planning", tools=tools, middleware=[_safe_protocol_errors])
     if not any_x_mcp_header and hasattr(server._lowlevel_server, "get_tool_input_schema"):
         server._lowlevel_server.get_tool_input_schema = _no_x_mcp_header_schema

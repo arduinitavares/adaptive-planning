@@ -127,6 +127,8 @@ def _item_success(plan_id: str, action: str, receipt: dict) -> dict:
 
 
 def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[JSONResponse]]:
+    from adaptive_planning.app import writer_gate
+
     async def endpoint(request: Request) -> JSONResponse:
         if request.scope.get("owner_controls") is not True:
             return _request_error(403, "forbidden", "Local owner controls are required.")
@@ -153,7 +155,8 @@ def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[J
                 results.append(_item_error(plan_id, "forbidden"))
                 continue
             try:
-                receipt = await run_in_threadpool(service.manage_plan, action, target)
+                async with writer_gate(service):
+                    receipt = await run_in_threadpool(service.manage_plan, action, target)
                 result = _item_success(plan_id, action, receipt)
             except DomainError as error:
                 result = _domain_failure(plan_id, error)
