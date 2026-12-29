@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import fcntl
 import gc
 import inspect
 import multiprocessing as mp
@@ -25,10 +24,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import scripts.live_plan as lp
-from adaptive_planning.store import Store, _descriptor, _flock, maintenance_ownership
-from adaptive_planning.types import DomainError
 from scripts.live_plan import FileLock
-from tests.service_fixtures import FakeClock
+
+posix_only = unittest.skipIf(sys.platform == "win32", "Requires POSIX file locking")
+if sys.platform != "win32":
+    import fcntl
+
+    from adaptive_planning.store import Store, _descriptor, _flock, maintenance_ownership
+    from adaptive_planning.types import DomainError
+    from tests.service_fixtures import FakeClock
 
 
 def _open_fd_count() -> int:
@@ -177,6 +181,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
             release.set()
             _stop_process(holder)
 
+    @posix_only
     def test_creates_lock_file_mode_0600_without_mutating_umask(self) -> None:
         lock_path = self.root / "perms.lock"
         before_umask = os.umask(0o022)
@@ -193,6 +198,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         finally:
             os.umask(before_umask)
 
+    @posix_only
     def test_fd_reused_across_contention_retries(self) -> None:
         lock_path = self.root / "reuse.lock"
         ready, release = self.ctx.Event(), self.ctx.Event()
@@ -263,7 +269,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
             cpu_elapsed = time.process_time() - cpu0
 
             self.assertIn(f"Could not acquire lock on {os.path.abspath(str(lock_path))} within 0.2s", str(ctx.exception))
-            self.assertIsInstance(ctx.exception.__cause__, BlockingIOError)
+            self.assertIsInstance(ctx.exception.__cause__, PermissionError if sys.platform == "win32" else BlockingIOError)
             self.assertIsNone(lock._fd)
             self.assertIsNone(lock._owner_tid)
             self.assertGreaterEqual(wall_elapsed, 0.19)
@@ -362,6 +368,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         if fd_before >= 0 and fd_after >= 0:
             self.assertEqual(fd_after, fd_before)
 
+    @posix_only
     def test_rejects_non_regular_lock_file_fifo(self) -> None:
         fifo_path = self.root / "fifo.lock"
         try:
@@ -380,6 +387,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         if fd_before >= 0 and fd_after >= 0:
             self.assertEqual(fd_after, fd_before)
 
+    @posix_only
     def test_unlinked_and_replaced_lock_file_reopens_current_inode(self) -> None:
         lock_path = self.root / "replace.lock"
         ready, replaced, release = self.ctx.Event(), self.ctx.Event(), self.ctx.Event()
@@ -416,6 +424,38 @@ class TestFileLockParityAndSafety(unittest.TestCase):
             release.set()
             _stop_process(holder)
 
+    @posix_only
+    def test_replacement_cannot_bypass_a_known_active_publisher(self) -> None:
+        lock_path = self.root / "busy.lock"
+        replacement = self.root / "replacement.lock"
+        replacement.touch()
+        ready, release = self.ctx.Event(), self.ctx.Event()
+        holder = self.ctx.Process(target=_mp_hold_filelock, args=(str(lock_path), ready, release))
+        holder.start()
+        try:
+            self.assertTrue(ready.wait(timeout=5))
+            original = fcntl.flock
+
+            def replace_during_wait(fd, flags):
+                try:
+                    return original(fd, flags)
+                except BlockingIOError:
+                    if replacement.exists():
+                        os.replace(replacement, lock_path)
+                    raise
+
+            with patch.object(fcntl, "flock", side_effect=replace_during_wait):
+                with self.assertRaises(TimeoutError):
+                    with FileLock(str(lock_path), timeout=0.1):
+                        self.fail("The first publisher still owns the original lock")
+            self.assertFalse(replacement.exists())
+        finally:
+            release.set()
+            _stop_process(holder)
+        with FileLock(str(lock_path), timeout=0):
+            pass
+
+    @posix_only
     def test_symlink_swapped_in_while_waiting_raises_permission_error(self) -> None:
         lock_path = self.root / "swap_symlink.lock"
         target = self.root / "swap_target.txt"
@@ -477,6 +517,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
             release.set()
             _stop_process(holder)
 
+    @posix_only
     def test_no_resource_warning_in_subprocess(self) -> None:
         code = (
             "import fcntl, os, tempfile\n"
@@ -572,6 +613,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         self.assertFalse(t.is_alive())
         return result[0]
 
+    @posix_only
     def test_interrupted_unlock_still_closes_fd_and_releases_locks(self) -> None:
         lock_path = self.root / "interrupt_unlock.lock"
         fd_before = _open_fd_count()
@@ -625,6 +667,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
         self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
 
+    @posix_only
     def test_contended_handoff_sigint_never_strands_thread_lock(self) -> None:
         if threading.current_thread() is not threading.main_thread():
             self.skipTest("SIGINT handoff test must run on the main thread")
@@ -719,6 +762,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
         self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
 
+    @posix_only
     def test_filelock_does_not_acquire_after_deadline_elapses_during_sleep(self) -> None:
         lock_path = self.root / "post_deadline.lock"
         fd_before = _open_fd_count()
@@ -749,6 +793,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         if fd_before >= 0 and fd_after >= 0:
             self.assertEqual(fd_after, fd_before)
 
+    @posix_only
     def test_transient_emfile_retries_and_recovers_or_times_out(self) -> None:
         lock_path = self.root / "emfile.lock"
         real_open = os.open
@@ -779,6 +824,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         self.assertEqual(ctx.exception.__cause__.errno, errno.EMFILE)  # type: ignore[union-attr]
         self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
 
+    @posix_only
     def test_directory_and_emlink_raise_permission_error_immediately(self) -> None:
         dir_lock = self.root / "dir_as_lock"
         dir_lock.mkdir()
@@ -805,6 +851,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         existing_target.write_bytes(b"")
 
         opened_flags: list[int] = []
+        share_modes: list[int] = []
         closed_handles: list[int] = []
         osfhandle_calls: list[int] = []
 
@@ -825,6 +872,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
                 self.CloseHandle = _FakeFn(self._close_handle)
 
             def _create_file(self, path, access, share, sec, disp, flags, template):
+                share_modes.append(share)
                 opened_flags.append(flags)
                 # Simulate attacker replacing lock_path with a symlink after pre-check.
                 return 0x1234
@@ -852,6 +900,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
                     pass
 
         self.assertEqual(len(opened_flags), 1)
+        self.assertEqual(share_modes, [0x01 | 0x02], "Share reads and writes but deny rename and deletion")
         self.assertTrue(opened_flags[0] & FileLock._WIN32_FILE_FLAG_OPEN_REPARSE_POINT)
         self.assertEqual(closed_handles, [0x1234], "Win32 handle must be closed when reparse point is rejected")
         self.assertEqual(osfhandle_calls, [], "Reparse-point handle must never be wrapped into an OS fd")
@@ -862,6 +911,30 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         self.assertIsNone(lock._fd)
         self.assertIsNone(lock._owner_tid)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requires Windows handle sharing")
+    def test_windows_held_lock_cannot_be_renamed_or_acquired(self) -> None:
+        lock_path = self.root / "publisher.lock"
+        ready, release = self.ctx.Event(), self.ctx.Event()
+        holder = self.ctx.Process(target=_mp_hold_filelock, args=(str(lock_path), ready, release))
+        holder.start()
+        try:
+            self.assertTrue(ready.wait(timeout=5))
+            with self.assertRaises(PermissionError) as error:
+                lock_path.rename(self.root / "rotated.lock")
+            self.assertEqual(error.exception.winerror, 32)  # ERROR_SHARING_VIOLATION
+            with self.assertRaises(TimeoutError):
+                with FileLock(str(lock_path), timeout=0):
+                    self.fail("Concurrent publisher entered the locked region")
+            release.set()
+            holder.join(timeout=5)
+            self.assertEqual(holder.exitcode, 0)
+        finally:
+            release.set()
+            _stop_process(holder)
+        with FileLock(str(lock_path), timeout=0):
+            pass
+
+    @posix_only
     def test_windows_post_lock_symlink_swap_refused_without_writing_target(self) -> None:
         lock_path = self.root / "win_swap.lock"
         victim = self.root / "win_victim.txt"
@@ -902,6 +975,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
             self.assertEqual(fd_after, fd_before)
 
 
+@posix_only
 class TestStoreFlockParityAndSafety(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="lock-parity-sf-")
@@ -1125,6 +1199,7 @@ class TestMultiProcessContentionPerfAndExclusion(unittest.TestCase):
         self.assertLess(wall_ms, 1500.0, f"FileLock 4p contention wall time regressed: {wall_ms:.1f}ms")
         self.assertLess(p95_ms, 150.0, f"FileLock 4p p95 wait regressed: {p95_ms:.1f}ms")
 
+    @posix_only
     def test_flock_multiprocess_mutual_exclusion_and_low_latency(self) -> None:
         wall_ms, waits = self._run_mp_exclusion("flock", n_procs=4, ops=15, hold_s=0.0005)
         waits_sorted = sorted(waits)

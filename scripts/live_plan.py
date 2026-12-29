@@ -205,12 +205,14 @@ class FileLock:
         close_handle.restype = wintypes.BOOL
 
         generic_rw = 0x80000000 | 0x40000000
-        share_all = 0x00000001 | 0x00000002 | 0x00000004
+        # FILE_SHARE_DELETE would let another process rename the locked file
+        # and start a second publisher on a new inode at the same path.
+        share_read_write = 0x00000001 | 0x00000002
         open_always = 4
         flags = cls._WIN32_FILE_ATTRIBUTE_NORMAL | cls._WIN32_FILE_FLAG_OPEN_REPARSE_POINT
         invalid_handle = ctypes.c_void_p(-1).value
 
-        handle = create_file(lock_path, generic_rw, share_all, None, open_always, flags, None)
+        handle = create_file(lock_path, generic_rw, share_read_write, None, open_always, flags, None)
         if handle in (None, 0, invalid_handle):
             winerr = ctypes.get_last_error()
             if cls._is_reparse_or_symlink(lock_path):
@@ -364,6 +366,8 @@ class FileLock:
                     locked = True
                 except (BlockingIOError, OSError, PermissionError) as e:
                     if not is_win32:
+                        # A replaced pathname does not release the original holder.
+                        # Wait for its lock before rechecking the path below.
                         if not isinstance(e, BlockingIOError) and e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                             self._close_fd(fd, unlock=False, is_win32=False)
                             fd = None
