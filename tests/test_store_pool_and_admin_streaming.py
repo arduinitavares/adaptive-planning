@@ -674,6 +674,324 @@ finally:
                 admin._normalize_target(path)
             self.assertIsNotNone(retained_exc)
 
+    def test_retained_cursor_callback_failure_survives_fork_and_refused_sibling_admission(self) -> None:
+        """TrackedConnection closes cursors synchronously before sqlite3_close_v2 so retained exceptions cannot leak handles."""
+        if not hasattr(os, "fork"):
+            self.skipTest("POSIX fork required")
+        # Part A: Astra R2b fork reproducer — retained cursor exception before fork + parent close + child commit
+        fork_script = """
+import json, os, sqlite3, sys
+from contextlib import closing
+from pathlib import Path
+from adaptive_planning.store import Store
+from tests.service_fixtures import FakeClock
+
+path = Path(sys.argv[1])
+clock = FakeClock()
+now = clock().isoformat()
+parent_store = Store(path, clock, host_id="cursor-fork-host")
+parent_store.write(
+    lambda db: db.executemany(
+        "INSERT INTO events(kind, actor, published_at, payload) VALUES(?, 'p', ?, '{}')",
+        [("a", now), ("b", now)],
+    )
+)
+
+saved_exc = None
+def fail_with_open_cursor(db):
+    cur = db.execute("SELECT * FROM events")
+    cur.fetchone()
+    raise RuntimeError("retained cursor boom")
+
+try:
+    parent_store.write(fail_with_open_cursor)
+except RuntimeError as exc:
+    saved_exc = exc
+
+r_parent_closed, w_parent_closed = os.pipe()
+r_child_done, w_child_done = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(w_parent_closed)
+    os.close(r_child_done)
+    try:
+        os.read(r_parent_closed, 1)
+        os.close(r_parent_closed)
+        child_store = Store(path, clock, host_id="cursor-fork-host")
+        try:
+            child_store.write(
+                lambda db: db.execute(
+                    "INSERT INTO events(kind, actor, published_at, payload) VALUES('child', 'c', ?, '{}')",
+                    (now,),
+                )
+            )
+            child_kinds = child_store.read(
+                lambda db: [row[0] for row in db.execute("SELECT kind FROM events ORDER BY sequence").fetchall()]
+            )
+        finally:
+            child_store.close()
+        os.write(w_child_done, json.dumps({"ok": True, "child_kinds": child_kinds}).encode())
+    except BaseException as exc:
+        os.write(w_child_done, json.dumps({"ok": False, "error": repr(exc)}).encode())
+    finally:
+        os.close(w_child_done)
+    os._exit(0)
+
+os.close(r_parent_closed)
+os.close(w_child_done)
+parent_store.close()
+del saved_exc
+os.write(w_parent_closed, b"1")
+os.close(w_parent_closed)
+raw = b""
+while chunk := os.read(r_child_done, 4096):
+    raw += chunk
+os.close(r_child_done)
+_, status = os.waitpid(pid, 0)
+assert os.waitstatus_to_exitcode(status) == 0
+res = json.loads(raw.decode())
+assert res["ok"], res
+assert res["child_kinds"] == ["a", "b", "child"], res
+with closing(sqlite3.connect(path, isolation_level=None)) as raw_db:
+    raw_kinds = [row[0] for row in raw_db.execute("SELECT kind FROM events ORDER BY sequence").fetchall()]
+assert raw_kinds == ["a", "b", "child"], raw_kinds
+fresh = Store(path, clock, host_id="cursor-fork-host")
+try:
+    fresh_kinds = fresh.read(
+        lambda db: [row[0] for row in db.execute("SELECT kind FROM events ORDER BY sequence").fetchall()]
+    )
+finally:
+    fresh.close()
+assert fresh_kinds == ["a", "b", "child"], fresh_kinds
+"""
+        with TemporaryDirectory() as td:
+            res = subprocess.run(
+                [sys.executable, "-B", "-c", fork_script, str(Path(td) / "planning.sqlite")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+
+        # Part B: Without forking — retained cursor exception + refused sibling admission preserves kernel POSIX lock
+        probe_script = (
+            "import fcntl, os, struct, sys\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+            "try:\n"
+            "    fmt = 'qqihh' if sys.platform == 'darwin' else 'hhqqii'\n"
+            "    fl = struct.pack('qqihh', 0x40000002, 510, 0, fcntl.F_WRLCK, os.SEEK_SET) if sys.platform == 'darwin' "
+            "else struct.pack('hhqqii', fcntl.F_WRLCK, os.SEEK_SET, 0x40000002, 510, 0, 0)\n"
+            "    res = fcntl.fcntl(fd, fcntl.F_GETLK, fl)\n"
+            "    l_type = struct.unpack('qqihh', res)[3] if sys.platform == 'darwin' else struct.unpack('hhqqii', res)[0]\n"
+            "    print(l_type, fcntl.F_RDLCK, fcntl.F_UNLCK)\n"
+            "finally:\n"
+            "    os.close(fd)\n"
+        )
+        def probe_lock(db_path: Path) -> tuple[int, int, int]:
+            out = subprocess.check_output([sys.executable, "-B", "-c", probe_script, str(db_path)]).decode().strip()
+            a, b, c = out.split()
+            return int(a), int(b), int(c)
+
+        with TemporaryDirectory() as td:
+            path = Path(td) / "planning.sqlite"
+            clock = FakeClock()
+            now = clock().isoformat()
+            store = Store(path, clock, host_id="lock-cursor-host")
+            try:
+                store.write(
+                    lambda db: db.executemany(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES(?, 'p', ?, '{}')",
+                        [("a", now), ("b", now)],
+                    )
+                )
+                saved_exc: RuntimeError | None = None
+                def fail_open(db):
+                    cur = db.execute("SELECT * FROM events")
+                    cur.fetchone()
+                    raise RuntimeError("retained cursor lock probe")
+                try:
+                    store.write(fail_open)
+                except RuntimeError as exc:
+                    saved_exc = exc
+                self.assertIsNotNone(saved_exc)
+
+                with self.assertRaises(DomainError) as err:
+                    Store(path, clock, host_id="wrong-host")
+                self.assertEqual(err.exception.code, "invalid")
+
+                store.write(
+                    lambda db: db.execute(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('c', 'p', ?, '{}')",
+                        (now,),
+                    )
+                )
+                ltype, rdlck, _ = probe_lock(path)
+                self.assertEqual(ltype, rdlck, "Kernel POSIX lock must stay F_RDLCK after retained-cursor refusal + write")
+                self.assertIsNotNone(saved_exc)
+            finally:
+                store.close()
+
+    def test_store_close_blocks_past_lock_seconds_for_slow_admission(self) -> None:
+        """Store.close() uses blocking LOCK_SH on gate_fd and never drops the lock on timeout during slow admission."""
+        with TemporaryDirectory() as td:
+            path = Path(td) / "planning.sqlite"
+            clock = FakeClock()
+            now = clock().isoformat()
+            store1 = Store(path, clock)
+            store1.write(
+                lambda db: db.execute(
+                    "INSERT INTO events(kind, actor, published_at, payload) VALUES('slow-adm', 'w', ?, '{}')",
+                    (now,),
+                )
+            )
+            entered = threading.Event()
+            release = threading.Event()
+            real_copy = store_mod._copy_source_file
+
+            def slow_copy(src, dst, *args, **kwargs):
+                if str(src).endswith("-wal"):
+                    entered.set()
+                    if not release.wait(timeout=5.0):
+                        raise RuntimeError("Timed out")
+                return real_copy(src, dst, *args, **kwargs)
+
+            errors: list[BaseException] = []
+            store2_box: list[Store] = []
+            close_done = threading.Event()
+
+            with patch.object(store_mod, "LOCK_SECONDS", 0.15), patch.object(
+                store_mod, "_copy_source_file", side_effect=slow_copy
+            ):
+                t_open = threading.Thread(target=lambda: store2_box.append(Store(path, clock)))
+                t_open.start()
+                self.assertTrue(entered.wait(timeout=5.0))
+
+                def do_close():
+                    try:
+                        store1.close()
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        close_done.set()
+
+                t_close = threading.Thread(target=do_close)
+                t_close.start()
+                # Wait well past LOCK_SECONDS (0.15s): close() MUST stay blocked and WAL must remain intact!
+                self.assertFalse(close_done.wait(timeout=0.35))
+                self.assertTrue(Path(str(path) + "-wal").exists())
+
+                release.set()
+                t_open.join(timeout=5.0)
+                t_close.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(store2_box), 1)
+            try:
+                self.assertEqual(store2_box[0].get_store_sequence(), 1)
+            finally:
+                store2_box[0].close()
+
+    def test_mixed_pool_waiters_writer_wakes_immediately_when_writer_released(self) -> None:
+        """Separate _read_cond/_write_cond ensure releasing a writer wakes a queued writer, not a queued reader."""
+        with TemporaryDirectory() as td:
+            path = Path(td) / "planning.sqlite"
+            clock = FakeClock()
+            now = clock().isoformat()
+            store = Store(path, clock)
+            try:
+                all_readers_in = threading.Barrier(store_mod._MAX_READ_POOL + 1)
+                release_readers = threading.Event()
+                writer1_in = threading.Event()
+                release_writer1 = threading.Event()
+                errors: list[BaseException] = []
+
+                def hold_reader():
+                    try:
+                        def body(db):
+                            all_readers_in.wait(timeout=5.0)
+                            release_readers.wait(timeout=5.0)
+                            return db.execute("SELECT 1").fetchone()[0]
+                        store.read(body)
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                def hold_writer1():
+                    try:
+                        def body(db):
+                            writer1_in.set()
+                            release_writer1.wait(timeout=5.0)
+                            db.execute(
+                                "INSERT INTO events(kind, actor, published_at, payload) VALUES('w1', 'a', ?, '{}')",
+                                (now,),
+                            )
+                        store.write(body)
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                reader_threads = [threading.Thread(target=hold_reader) for _ in range(store_mod._MAX_READ_POOL)]
+                for t in reader_threads:
+                    t.start()
+                all_readers_in.wait(timeout=5.0)
+
+                t_w1 = threading.Thread(target=hold_writer1)
+                t_w1.start()
+                self.assertTrue(writer1_in.wait(timeout=5.0))
+
+                # Queue a 33rd reader FIRST, then queue a 2nd writer
+                queued_reader_done = threading.Event()
+                queued_reader_err: list[BaseException] = []
+                def queued_reader():
+                    try:
+                        store.read(lambda db: db.execute("SELECT 1").fetchone()[0])
+                    except BaseException as exc:
+                        queued_reader_err.append(exc)
+                    finally:
+                        queued_reader_done.set()
+
+                writer2_done = threading.Event()
+                writer2_err: list[BaseException] = []
+                def queued_writer2():
+                    try:
+                        store.write(
+                            lambda db: db.execute(
+                                "INSERT INTO events(kind, actor, published_at, payload) VALUES('w2', 'b', ?, '{}')",
+                                (now,),
+                            )
+                        )
+                    except BaseException as exc:
+                        writer2_err.append(exc)
+                    finally:
+                        writer2_done.set()
+
+                t_qr = threading.Thread(target=queued_reader)
+                t_qr.start()
+                time.sleep(0.05)  # Ensure 33rd reader is parked on _read_cond first
+                t_w2 = threading.Thread(target=queued_writer2)
+                t_w2.start()
+                time.sleep(0.05)  # Ensure 2nd writer is parked on _write_cond
+
+                # Release writer 1 while ALL 32 readers remain held! Writer 2 MUST wake immediately.
+                t0 = time.monotonic()
+                release_writer1.set()
+                self.assertTrue(writer2_done.wait(timeout=0.5), "Queued writer missed wakeup when writer 1 released")
+                elapsed = time.monotonic() - t0
+                self.assertEqual(writer2_err, [])
+                self.assertLess(elapsed, 0.5)
+                self.assertFalse(queued_reader_done.is_set())
+
+                # Release readers and join cleanly
+                release_readers.set()
+                t_w1.join(timeout=5.0)
+                t_w2.join(timeout=5.0)
+                t_qr.join(timeout=5.0)
+                for t in reader_threads:
+                    t.join(timeout=5.0)
+                self.assertEqual(errors, [])
+                self.assertEqual(queued_reader_err, [])
+                self.assertEqual(store.get_store_sequence(), 2)
+            finally:
+                store.close()
+
     def test_fork_after_pool_population_and_mid_transaction_never_closes_inherited_handles(self) -> None:
         if not hasattr(os, "fork"):
             self.skipTest("POSIX fork required")

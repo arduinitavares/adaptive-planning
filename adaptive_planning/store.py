@@ -39,6 +39,46 @@ _FORK_FENCED_DIRS: set[tuple[int, int]] = set()
 _FORK_FENCED_PATHS: set[Path] = set()
 
 
+class _TrackedConnection(sqlite3.Connection):
+    """SQLite connection tracking created cursors so close() always destroys the C handle synchronously."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._tracked_cursors: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
+
+    def cursor(self, *args, **kwargs):
+        cur = super().cursor(*args, **kwargs)
+        self._tracked_cursors.add(cur)
+        return cur
+
+    def execute(self, *args, **kwargs):
+        cur = super().execute(*args, **kwargs)
+        self._tracked_cursors.add(cur)
+        return cur
+
+    def executemany(self, *args, **kwargs):
+        cur = super().executemany(*args, **kwargs)
+        self._tracked_cursors.add(cur)
+        return cur
+
+    def executescript(self, *args, **kwargs):
+        cur = super().executescript(*args, **kwargs)
+        self._tracked_cursors.add(cur)
+        return cur
+
+
+def _close_tracked_cursors(conn: sqlite3.Connection) -> None:
+    tracked = getattr(conn, "_tracked_cursors", None)
+    if not tracked:
+        return
+    for cur in list(tracked):
+        try:
+            cur.close()
+        except Exception:
+            pass
+    tracked.clear()
+
+
 def store_is_held(connection: sqlite3.Connection) -> bool:
     """Every unresolved durable reason applies, including historical epochs."""
     return bool(connection.execute('SELECT store_hold OR EXISTS(SELECT 1 FROM store_hold_reasons WHERE resolved=0) FROM installation WHERE id=1').fetchone()[0])
@@ -164,6 +204,7 @@ def _finalize_store(birth_pid: int, pool_lock: threading.Lock, all_conns: set[sq
         all_conns.clear()
         read_idle.clear()
     for conn in conns:
+        _close_tracked_cursors(conn)
         try:
             conn.close()
         except Exception:
@@ -263,7 +304,8 @@ def _after_fork_child_stores() -> None:
             store._read_checked_out = 0
             store._write_checked_out = 0
             store._pool_lock = threading.Lock()
-            store._pool_cond = threading.Condition(store._pool_lock)
+            store._read_cond = threading.Condition(store._pool_lock)
+            store._write_cond = threading.Condition(store._pool_lock)
             _FORK_FENCED_PATHS.add(store.path)
             dir_id = getattr(store, "_directory_identity", None)
             if dir_id is not None:
@@ -472,7 +514,8 @@ class Store:
         self._listeners: list[Callable[[int], None]] = []
         self._lock = threading.Lock()
         self._pool_lock = threading.Lock()
-        self._pool_cond = threading.Condition(self._pool_lock)
+        self._read_cond = threading.Condition(self._pool_lock)
+        self._write_cond = threading.Condition(self._pool_lock)
         self._read_idle: list[sqlite3.Connection] = []
         self._write_idle: sqlite3.Connection | None = None
         self._read_checked_out = 0
@@ -596,6 +639,7 @@ class Store:
     def _close_connection(self, conn: sqlite3.Connection) -> None:
         if os.getpid() != self._birth_pid:
             return
+        _close_tracked_cursors(conn)
         try:
             conn.close()
         except Exception:
@@ -615,25 +659,25 @@ class Store:
     def _discard_read_connection(self, conn: sqlite3.Connection) -> None:
         if os.getpid() != self._birth_pid:
             return
-        with self._pool_cond:
+        with self._pool_lock:
             self._read_checked_out -= 1
             self._all_conns.discard(conn)
-            self._pool_cond.notify()
+            self._read_cond.notify()
         self._close_connection(conn)
 
     def _discard_write_connection(self, conn: sqlite3.Connection) -> None:
         if os.getpid() != self._birth_pid:
             return
-        with self._pool_cond:
+        with self._pool_lock:
             self._write_checked_out -= 1
             self._all_conns.discard(conn)
-            self._pool_cond.notify()
+            self._write_cond.notify()
         self._close_connection(conn)
 
     def _discard_idle_connections(self) -> None:
         if os.getpid() != self._birth_pid:
             return
-        with self._pool_cond:
+        with self._pool_lock:
             idle = self._pop_idle_locked()
         for conn in idle:
             self._close_connection(conn)
@@ -641,12 +685,13 @@ class Store:
     def _close_all_connections(self) -> None:
         if os.getpid() != self._birth_pid:
             return
-        with self._pool_cond:
+        with self._pool_lock:
             conns = list(self._all_conns)
             self._all_conns.clear()
             self._read_idle.clear()
             self._write_idle = None
-            self._pool_cond.notify_all()
+            self._read_cond.notify_all()
+            self._write_cond.notify_all()
         for conn in conns:
             self._close_connection(conn)
 
@@ -684,14 +729,15 @@ class Store:
                     self._lifecycle.wait()
                 return
             self._closing = True
-            with self._pool_cond:
-                self._pool_cond.notify_all()
+            with self._pool_lock:
+                self._read_cond.notify_all()
+                self._write_cond.notify_all()
             while self._active:
                 self._lifecycle.wait()
-        # Coordinate closing pooled SQLite connections under shared gate_fd
+        # Coordinate closing pooled SQLite connections under blocking shared gate_fd
         # (strict lock order: gate_fd -> _pool_lock) so WAL checkpoint/unlink
-        # cannot race another process's Store.__init__ admission.
-        with self._pool_cond:
+        # cannot race another process's Store.__init__ admission of any duration.
+        with self._pool_lock:
             has_conns = bool(self._all_conns)
         gate_fd: int | None = None
         try:
@@ -702,7 +748,7 @@ class Store:
                         gate_path = self.path.parent / GATE_FILENAME
                         if gate_path.exists():
                             gate_fd = _descriptor(gate_path)
-                            _flock(gate_fd, fcntl.LOCK_SH, seconds=max(LOCK_SECONDS, 10.0))
+                            fcntl.flock(gate_fd, fcntl.LOCK_SH)
                 except (OSError, DomainError):
                     if gate_fd is not None:
                         try:
@@ -784,7 +830,13 @@ class Store:
             old_umask = os.umask(0o077)
             try:
                 target = self.path.as_uri() + "?mode=rw" if self._require_existing else str(self.path)
-                conn = sqlite3.connect(target, uri=self._require_existing, timeout=2.0, isolation_level=None)
+                conn = sqlite3.connect(
+                    target,
+                    uri=self._require_existing,
+                    timeout=2.0,
+                    isolation_level=None,
+                    factory=_TrackedConnection,
+                )
                 if self._require_existing and conn.execute("SELECT 1 FROM installation WHERE id=1").fetchone() is None:
                     raise DomainError("not_initialized", "An existing authority singleton is required")
                 conn.execute("PRAGMA foreign_keys = ON")
@@ -816,6 +868,7 @@ class Store:
                 timeout=2.0,
                 isolation_level=None,
                 check_same_thread=False,
+                factory=_TrackedConnection,
             )
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 2000")
@@ -846,6 +899,7 @@ class Store:
                     timeout=2.0,
                     isolation_level=None,
                     check_same_thread=False,
+                    factory=_TrackedConnection,
                 )
                 if self._require_existing and conn.execute("SELECT 1 FROM installation WHERE id=1").fetchone() is None:
                     raise DomainError("not_initialized", "An existing authority singleton is required")
@@ -869,7 +923,7 @@ class Store:
     def _acquire_read_connection(self) -> sqlite3.Connection:
         deadline = time.monotonic() + LOCK_SECONDS
         conn: sqlite3.Connection | None = None
-        with self._pool_cond:
+        with self._read_cond:
             while True:
                 if os.getpid() != self._birth_pid:
                     raise DomainError("fenced", "Store belongs to another process")
@@ -883,17 +937,17 @@ class Store:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise DomainError("busy", "Database connection pool is busy")
-                self._pool_cond.wait(timeout=remaining)
+                self._read_cond.wait(timeout=remaining)
         if conn is not None:
             return conn
         try:
             conn = self._open_read_connection()
         except BaseException:
-            with self._pool_cond:
+            with self._pool_lock:
                 self._read_checked_out -= 1
-                self._pool_cond.notify()
+                self._read_cond.notify()
             raise
-        with self._pool_cond:
+        with self._pool_lock:
             self._all_conns.add(conn)
         return conn
 
@@ -901,7 +955,7 @@ class Store:
         if os.getpid() != self._birth_pid:
             return
         close_now = False
-        with self._pool_cond:
+        with self._pool_lock:
             self._read_checked_out -= 1
             if (not self._closing and not self._closed
                     and self._read_checked_out + len(self._read_idle) < _MAX_READ_POOL):
@@ -909,14 +963,14 @@ class Store:
             else:
                 self._all_conns.discard(conn)
                 close_now = True
-            self._pool_cond.notify()
+            self._read_cond.notify()
         if close_now:
             self._close_connection(conn)
 
     def _acquire_write_connection(self) -> sqlite3.Connection:
         deadline = time.monotonic() + LOCK_SECONDS
         conn: sqlite3.Connection | None = None
-        with self._pool_cond:
+        with self._write_cond:
             while True:
                 if os.getpid() != self._birth_pid:
                     raise DomainError("fenced", "Store belongs to another process")
@@ -931,17 +985,17 @@ class Store:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise DomainError("busy", "Database connection pool is busy")
-                self._pool_cond.wait(timeout=remaining)
+                self._write_cond.wait(timeout=remaining)
         if conn is not None:
             return conn
         try:
             conn = self._open_write_connection()
         except BaseException:
-            with self._pool_cond:
+            with self._pool_lock:
                 self._write_checked_out -= 1
-                self._pool_cond.notify()
+                self._write_cond.notify()
             raise
-        with self._pool_cond:
+        with self._pool_lock:
             self._all_conns.add(conn)
         return conn
 
@@ -949,14 +1003,14 @@ class Store:
         if os.getpid() != self._birth_pid:
             return
         close_now = False
-        with self._pool_cond:
+        with self._pool_lock:
             self._write_checked_out -= 1
             if not self._closing and not self._closed and self._write_idle is None:
                 self._write_idle = conn
             else:
                 self._all_conns.discard(conn)
                 close_now = True
-            self._pool_cond.notify()
+            self._write_cond.notify()
         if close_now:
             self._close_connection(conn)
 
@@ -1020,10 +1074,7 @@ class Store:
                     pass
             raise
         finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            self._close_connection(conn)
 
     def installation_epoch(self) -> Epoch:
         """Return the immutable installation epoch."""
@@ -1104,6 +1155,8 @@ class Store:
             if os.getpid() != self._birth_pid:
                 raise DomainError("fenced", "Store belongs to another process")
 
+            _close_tracked_cursors(conn)
+
             # Enforce file permissions (including any newly created WAL/SHM files) before COMMIT
             self._enforce_file_permissions()
 
@@ -1112,12 +1165,14 @@ class Store:
 
             conn.execute("COMMIT")
             committed = True
+            _close_tracked_cursors(conn)
         except BaseException as e:
             if os.getpid() != self._birth_pid:
                 raise DomainError("fenced", "Store belongs to another process") from None
             discard = True
-            if conn is not None and not committed:
-                if _is_in_transaction(conn):
+            if conn is not None:
+                _close_tracked_cursors(conn)
+                if not committed and _is_in_transaction(conn):
                     try:
                         conn.execute("ROLLBACK")
                     except Exception:
@@ -1165,22 +1220,26 @@ class Store:
             result = operation(conn)
             if os.getpid() != self._birth_pid:
                 raise DomainError("fenced", "Store belongs to another process")
+            _close_tracked_cursors(conn)
             if _is_in_transaction(conn):
                 try:
                     conn.execute("ROLLBACK")
                 except Exception:
                     discard = True
                     raise
+            _close_tracked_cursors(conn)
             return result
         except BaseException as e:
             if os.getpid() != self._birth_pid:
                 raise DomainError("fenced", "Store belongs to another process") from None
             discard = True
-            if conn is not None and _is_in_transaction(conn):
-                try:
-                    conn.execute("ROLLBACK")
-                except Exception:
-                    pass
+            if conn is not None:
+                _close_tracked_cursors(conn)
+                if _is_in_transaction(conn):
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
             if isinstance(e, sqlite3.OperationalError) and ("locked" in str(e).lower() or "busy" in str(e).lower()):
                 raise DomainError("busy", f"Database is busy: {e}") from e
             raise
