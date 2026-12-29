@@ -1121,6 +1121,13 @@ details details { margin-left: 12px; }
 .version-values dt { color: var(--muted); font-weight: 500; }
 .version-values dd { overflow-wrap: anywhere; font-weight: 600; color: var(--ink); }
 
+@media (min-width: 721px) {
+  .version-plan {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 42px;
+  }
+}
+
 pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1211,4 +1218,5 @@ footer {
   .workspace { padding: 0; }
   .overview, .kpi-group, tr { break-inside: avoid; }
   .activity li { content-visibility: visible; }
+  .version-plan { content-visibility: visible; }
 }

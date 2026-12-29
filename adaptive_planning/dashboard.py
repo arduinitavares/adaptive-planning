@@ -577,18 +577,61 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def tab_page(tab, after, before, limit):
         return service._run_read(lambda db: read_tab(db, tab, after, before, limit))
 
-    def measurements_page(request):
+    def _measurements_response(request, *, is_api: bool):
         def read():
-            from adaptive_planning.measurement_dashboard import COHORTS, render_measurement_limit, render_measurements
-            is_api = request.url.path == "/api/measurements"
+            from adaptive_planning import measurement_service
+            from adaptive_planning.measurement_dashboard import (
+                COHORTS,
+                _INLINE_RAW_LIMIT,
+                render_measurement_limit,
+                render_measurements,
+            )
             allowed = {"plan_id", "after", "limit"} | (set() if is_api else {"cohort"})
             values = _query(request, allowed)
             cohort = values.get("cohort", "all" if values.get("plan_id") else "operational")
             if cohort not in COHORTS:
                 raise DomainError("invalid", "Unsupported measurement cohort")
             plan_id = values.get("plan_id")
+            after = _integer(values, "after", 0)
+            limit = _integer(values, "limit", 100)
+            raw_root = str(request.scope.get("root_path") or "").rstrip("/")
+            base_path = raw_root if (raw_root.startswith("/") and not raw_root.startswith("//")) else ""
+            wildcard, tags = _parse_if_none_match(request)
+
+            def make_wm_etag(wm) -> str:
+                return _make_etag(
+                    request,
+                    "measurements-wm",
+                    wm,
+                    "api" if is_api else "html",
+                    plan_id,
+                    after,
+                    limit,
+                    None if is_api else cohort,
+                    None if is_api else tuple(values.items()),
+                    base_path,
+                    projections.MAX_PAGE_BYTES,
+                    None if is_api else _INLINE_RAW_LIMIT,
+                )
+
+            def make_body_etag(body_bytes: bytes) -> str:
+                return _make_etag(
+                    request,
+                    "measurements-body",
+                    "api" if is_api else "html",
+                    hashlib.sha256(body_bytes).digest(),
+                )
+
             try:
-                data = service.read_measurements(plan_id, _integer(values, "after", 0), _integer(values, "limit", 100))
+                if tags:
+                    wm = measurement_service.measurement_watermark(service, plan_id, after, limit)
+                    if wm is not None:
+                        etag = make_wm_etag(wm)
+                        if _concrete_etag_matches(tags, etag):
+                            return _not_modified(etag)
+
+                with measurement_service.capture_watermark() as wm_box:
+                    data = service.read_measurements(plan_id, after, limit)
                 try:
                     encoded = json.dumps(
                         data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
@@ -602,12 +645,53 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             except DomainError as error:
                 if is_api or error.code != "limit_exceeded":
                     raise
-                return HTMLResponse(render_measurement_limit(bool(plan_id), TABS),
-                                    status_code=413 if plan_id else 200, headers=HEADERS)
+                response = HTMLResponse(
+                    render_measurement_limit(bool(plan_id), TABS),
+                    status_code=413 if plan_id else 200,
+                    headers=HEADERS,
+                )
+                if request.method == "HEAD":
+                    return Response(status_code=response.status_code, headers=dict(response.headers))
+                return response
+
+            wm = wm_box.watermark
             if is_api:
-                return Response(content=encoded, media_type="application/json", headers=HEADERS)
-            return HTMLResponse(render_measurements(data, cohort, values), headers=HEADERS)
+                etag = make_wm_etag(wm) if wm is not None else make_body_etag(encoded)
+                if wildcard or _concrete_etag_matches(tags, etag):
+                    return _not_modified(etag)
+                headers = {**HEADERS, "ETag": etag, "Vary": "Accept-Encoding"}
+                if request.method == "HEAD":
+                    return Response(
+                        media_type="application/json",
+                        headers={**headers, "Content-Length": str(len(encoded))},
+                    )
+                return Response(content=encoded, media_type="application/json", headers=headers)
+
+            if wm is not None:
+                etag = make_wm_etag(wm)
+                if wildcard or _concrete_etag_matches(tags, etag):
+                    return _not_modified(etag)
+                html_bytes = render_measurements(data, cohort, values, raw_bytes=len(encoded)).encode("utf-8")
+            else:
+                html_bytes = render_measurements(data, cohort, values, raw_bytes=len(encoded)).encode("utf-8")
+                etag = make_body_etag(html_bytes)
+                if wildcard or _concrete_etag_matches(tags, etag):
+                    return _not_modified(etag)
+
+            headers = {**HEADERS, "ETag": etag, "Vary": "Accept-Encoding"}
+            if request.method == "HEAD":
+                return Response(
+                    media_type="text/html",
+                    headers={**headers, "Content-Length": str(len(html_bytes))},
+                )
+            return Response(content=html_bytes, media_type="text/html", headers=headers)
         return _public_read(read)
+
+    def measurements_page(request):
+        return _measurements_response(request, is_api=False)
+
+    def measurements_api(request):
+        return _measurements_response(request, is_api=True)
 
     def index(request):
         def read():
@@ -847,7 +931,7 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     return [Route("/", index, methods=["GET", "HEAD"]),
             Route("/api/plan-actions", action_endpoint(service), methods=["POST"]),
             Route("/measurements", measurements_page, methods=["GET", "HEAD"]),
-            Route("/api/measurements", measurements_page, methods=["GET", "HEAD"]),
+            Route("/api/measurements", measurements_api, methods=["GET", "HEAD"]),
             Route("/plans/{plan_id}", plan_page, methods=["GET", "HEAD"]),
             Route("/api/plans", api_plans, methods=["GET", "HEAD"]),
             Route("/api/plan-index", api_plan_index, methods=["GET", "HEAD"]),

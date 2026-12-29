@@ -627,6 +627,14 @@ _ROLLUP_TABLES = (
 )
 
 
+def _lstat_entry(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 class Ledger:
     def __init__(self, path):
         self.path = Path(path)
@@ -643,6 +651,10 @@ class Ledger:
         self._close_gen = 0
         self._permanently_closed = False
         self._fork_fenced = False
+        self._watermark_lock = threading.Lock()
+        self._watermark_gen = 0
+        self._conn_dv: dict[sqlite3.Connection, int] = {}
+        self._conn_inode: dict[sqlite3.Connection, tuple[int, int]] = {}
         with _LEDGERS_LOCK:
             _LIVE_LEDGERS.add(self)
         with self._connect() as db:
@@ -782,6 +794,14 @@ class Ledger:
             finally:
                 os.umask(old_umask)
         self._enforce_sidecar_permissions()
+        if readonly:
+            try:
+                st = os.lstat(self.path)
+            except OSError:
+                st = None
+            if st is not None:
+                with self._watermark_lock:
+                    self._conn_inode[conn] = (st.st_dev, st.st_ino)
         return conn
 
     def _close_idle_before_fork(self) -> None:
@@ -806,6 +826,12 @@ class Ledger:
             finally:
                 self._pool_lock.release()
             for conn in readers:
+                if self._watermark_lock.acquire(blocking=False):
+                    try:
+                        self._conn_dv.pop(conn, None)
+                        self._conn_inode.pop(conn, None)
+                    finally:
+                        self._watermark_lock.release()
                 try:
                     conn.close()
                 except Exception:
@@ -836,6 +862,10 @@ class Ledger:
         self._opening_readers = 0
         self._write_lock = threading.RLock()
         self._pool_lock = threading.Lock()
+        self._watermark_lock = threading.Lock()
+        self._watermark_gen += 1
+        self._conn_dv = {}
+        self._conn_inode = {}
         self._close_gen += 1
         if inherited_live:
             self._fork_fenced = True
@@ -873,6 +903,9 @@ class Ledger:
             self._write_conn = None
             self._write_depth = 0
         for conn in readers:
+            with self._watermark_lock:
+                self._conn_dv.pop(conn, None)
+                self._conn_inode.pop(conn, None)
             try:
                 conn.close()
             except Exception:
@@ -931,7 +964,11 @@ class Ledger:
                 conn = self._ensure_writer()
                 yield conn
                 if outer and conn.in_transaction:
+                    with self._watermark_lock:
+                        self._watermark_gen += 1
                     conn.commit()
+                    with self._watermark_lock:
+                        self._watermark_gen += 1
             except BaseException as exc:
                 if outer and conn is not None:
                     try:
@@ -970,7 +1007,13 @@ class Ledger:
             if conn is not None:
                 try:
                     _ = conn.in_transaction
-                except sqlite3.Error:
+                    with self._watermark_lock:
+                        expected_inode = self._conn_inode.get(conn)
+                    if expected_inode is not None:
+                        st = os.lstat(self.path)
+                        if (st.st_dev, st.st_ino) != expected_inode:
+                            raise sqlite3.OperationalError("Measurement ledger inode changed")
+                except (sqlite3.Error, OSError):
                     dead = conn
                     conn = None
                     if os.getpid() == owner_pid:
@@ -978,6 +1021,10 @@ class Ledger:
                             self._active_reader_conns.discard(dead)
                             self._opening_readers += 1
                             opening = True
+                        with self._watermark_lock:
+                            self._conn_dv.pop(dead, None)
+                            self._conn_inode.pop(dead, None)
+                            self._watermark_gen += 1
                         try:
                             dead.close()
                         except Exception:
@@ -1019,6 +1066,9 @@ class Ledger:
                         self._read_pool.append(conn)
                         reused = True
                 if conn is not None and not reused:
+                    with self._watermark_lock:
+                        self._conn_dv.pop(conn, None)
+                        self._conn_inode.pop(conn, None)
                     try:
                         conn.close()
                     except Exception:
@@ -1530,12 +1580,106 @@ class Ledger:
             acc.apply(seq, obs, track_mutations=False)
             acc.last_sequence = seq
 
+    def _ledger_db_lstat(self) -> tuple[
+        tuple[int, int, int, int, int],
+        tuple[int, int, int, int, int] | None,
+        tuple[int, int, int, int, int] | None,
+    ] | None:
+        """Inspect ledger DB and sidecar metadata via os.lstat() only (never open()/close() live FDs)."""
+        try:
+            main = _lstat_entry(self.path)
+            if main is None:
+                return None
+            base = str(self.path)
+            return (main, _lstat_entry(Path(base + "-wal")), _lstat_entry(Path(base + "-journal")))
+        except OSError:
+            return None
+
+    def _observe_reader_version(
+        self, db: sqlite3.Connection, gen_before: int, lstat_before
+    ) -> tuple[int | None, int]:
+        schema_ver = db.execute("PRAGMA schema_version").fetchone()[0]
+        dv = db.execute("PRAGMA data_version").fetchone()[0]
+        cur_lstat = self._ledger_db_lstat()
+        with self._watermark_lock:
+            inode_ok = (
+                cur_lstat is not None
+                and lstat_before is not None
+                and cur_lstat == lstat_before
+                and self._conn_inode.get(db) == (cur_lstat[0][0], cur_lstat[0][1])
+            )
+            concurrent = self._watermark_gen != gen_before
+            prev_dv = self._conn_dv.get(db)
+            if prev_dv is None or prev_dv != dv:
+                self._conn_dv[db] = dv
+                self._watermark_gen += 1
+            snap_gen = self._watermark_gen if (inode_ok and not concurrent) else None
+        return snap_gen, schema_ver
+
+    def _finalize_watermark(
+        self, snap_gen: int | None, lstat_before, *,
+        max_obs_seq: int, max_call_seq: int, call_total: int,
+        dirty: bool, call_dirty: bool, schema_ver: int,
+    ) -> tuple | None:
+        if snap_gen is None or lstat_before is None:
+            return None
+        lstat_after = self._ledger_db_lstat()
+        with self._watermark_lock:
+            gen_after = self._watermark_gen
+        if gen_after != snap_gen or lstat_after != lstat_before:
+            return None
+        return (snap_gen, max_obs_seq, max_call_seq, call_total, dirty, call_dirty, schema_ver, lstat_before)
+
+    def watermark(self, epoch: str, plan_id: str | None = None) -> tuple | None:
+        """Return a lightweight, race-safe ledger watermark after enforcing MAX_ROWS."""
+        lstat_before = self._ledger_db_lstat()
+        with self._watermark_lock:
+            gen_before = self._watermark_gen
+        with self._read_connect() as db:
+            self._check_limit_on(db, epoch, plan_id)
+            dirty_row = db.execute("SELECT dirty FROM rollup_state WHERE id=1").fetchone()
+            dirty = bool(dirty_row and dirty_row[0])
+            if plan_id is not None:
+                max_obs_seq = db.execute(
+                    "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=? AND plan_id=?",
+                    (epoch, plan_id),
+                ).fetchone()[0]
+            else:
+                max_obs_seq = db.execute(
+                    "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=?",
+                    (epoch,),
+                ).fetchone()[0]
+            max_call_seq = db.execute("SELECT COALESCE(MAX(sequence),0) FROM calls").fetchone()[0]
+            cs_row = db.execute("SELECT total_count,dirty FROM call_stats WHERE id=1").fetchone()
+            if cs_row is not None and not cs_row[1]:
+                call_total = cs_row[0]
+                call_dirty = False
+            else:
+                call_total = db.execute("SELECT count(*) FROM calls").fetchone()[0]
+                call_dirty = True
+            snap_gen, schema_ver = self._observe_reader_version(db, gen_before, lstat_before)
+        return self._finalize_watermark(
+            snap_gen, lstat_before,
+            max_obs_seq=max_obs_seq, max_call_seq=max_call_seq, call_total=call_total,
+            dirty=dirty, call_dirty=call_dirty, schema_ver=schema_ver,
+        )
+
     def aggregate_report(self, epoch: str, cases: list[dict], service_version,
-                         plan_id: str | None = None, after: int = 0, limit: int = 100) -> tuple[dict, list[dict], int | None, dict]:
+                         plan_id: str | None = None, after: int = 0, limit: int = 100,
+                         *, capture_watermark: list | None = None) -> tuple[dict, list[dict], int | None, dict]:
         """Compute report + paginated observations + calls in one consistent WAL snapshot."""
         for attempt in range(2):
             need_catchup = False
             calls_dirty = False
+            lstat_before = self._ledger_db_lstat() if capture_watermark is not None else None
+            if capture_watermark is not None:
+                with self._watermark_lock:
+                    gen_before = self._watermark_gen
+            else:
+                gen_before = 0
+            snap_gen: int | None = None
+            schema_ver = 0
+            max_call_seq = 0
             with self._read_connect() as db:
                 self._check_limit_on(db, epoch, plan_id)
                 dirty_row = db.execute("SELECT dirty FROM rollup_state WHERE id=1").fetchone()
@@ -1584,6 +1728,9 @@ class Ledger:
                             (epoch, after, limit + 1),
                         ).fetchall()
                     mcp_calls, calls_dirty = self._calls_on(db)
+                    if capture_watermark is not None:
+                        max_call_seq = db.execute("SELECT COALESCE(MAX(sequence),0) FROM calls").fetchone()[0]
+                        snap_gen, schema_ver = self._observe_reader_version(db, gen_before, lstat_before)
 
             if need_catchup:
                 self._catch_up(epoch, plan_id)
@@ -1594,6 +1741,15 @@ class Ledger:
                     self._refresh_call_stats()
                 except Exception:
                     pass
+
+            if capture_watermark is not None:
+                wm = self._finalize_watermark(
+                    snap_gen, lstat_before,
+                    max_obs_seq=max_seq, max_call_seq=max_call_seq, call_total=mcp_calls["count"],
+                    dirty=dirty, call_dirty=calls_dirty, schema_ver=schema_ver,
+                )
+                if wm is not None:
+                    capture_watermark.append(wm)
 
             page_rows = [{**json.loads(r[1]), "sequence": r[0]} for r in page_raw[:limit]]
             next_after = page_rows[limit - 1]["sequence"] if len(page_raw) > limit else None

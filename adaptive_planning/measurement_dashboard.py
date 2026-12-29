@@ -464,8 +464,8 @@ def _comparison(plans):
     medians = []
     for plan in plans:
         spans = (_get(plan, "lifecycle", "closed_attempt_elapsed_seconds") or [])
-        medians.append(median(spans) if spans else 0.0)
-    max_med = max(medians) if medians and max(medians) > 0 else 1.0
+        medians.append(median(spans) if spans else None)
+    max_med = max((m for m in medians if m is not None and m > 0), default=1.0)
 
     for plan, med_val in zip(plans, medians):
         lifecycle = plan.get("lifecycle") or {}
@@ -479,11 +479,11 @@ def _comparison(plans):
         caveman_title = _caveman_ultra(raw_title, 7)
         tok_str = _number(input_tokens)
         tok_cls = ' class="cell-unknown"' if tok_str == "Unknown" else ""
-        med_str = _duration(median(spans) if spans else None)
+        med_str = _duration(med_val)
         med_cls = ' class="cell-unknown"' if med_str == "Unknown" else ""
         acc_ratio = (float(accepted) / float(total)) if (accepted is not None and total) else 0.0
         rev_ratio = (float(reviewed) / float(accepted)) if (reviewed is not None and accepted) else 0.0
-        dur_ratio = (float(med_val) / float(max_med)) if (spans and max_med) else 0.0
+        dur_ratio = (float(med_val) / float(max_med)) if (med_val is not None and max_med) else 0.0
         rows.append(
             f'<tr><th scope="row">'
             f'<details class="plan-row-details"><summary>'
@@ -577,7 +577,7 @@ def _versions(plans, data):
             + _raw(version) + '</details></section>')
 
 
-def _details(data, query, cohort, plans):
+def _details(data, query, cohort, plans, raw_bytes: int | None = None):
     api_query = {key: value for key, value in query.items() if key in ("plan_id", "after", "limit")}
     next_link = ""
     if data.get("next_after") is not None:
@@ -588,7 +588,10 @@ def _details(data, query, cohort, plans):
                   "person_time": {key: _get(plan, "resources", key) for key in ("worker_seconds", "human_seconds", "reviewer_seconds")},
                   "estimated_resources": plan.get("estimated_resources")} for plan in plans]
     api_href = _target("/api/measurements", api_query)
-    compact_bytes = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if type(raw_bytes) is int and raw_bytes >= 0:
+        compact_bytes = raw_bytes
+    else:
+        compact_bytes = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     if compact_bytes <= _INLINE_RAW_LIMIT:
         raw_section = _raw(data)
     else:
@@ -644,7 +647,8 @@ def render_measurement_limit(selected: bool, tabs: tuple[str, ...]) -> str:
             f'<nav class="cohorts" aria-label="Plan views">{links}</nav></main></body></html>')
 
 
-def render_measurements(data: dict, cohort: str = "operational", query: dict[str, str] | None = None) -> str:
+def render_measurements(data: dict, cohort: str = "operational", query: dict[str, str] | None = None,
+                        raw_bytes: int | None = None) -> str:
     """Render an existing report. Only an explicit case_kind selects a cohort."""
     if cohort not in COHORTS:
         raise ValueError("Unknown cohort")
@@ -677,6 +681,6 @@ def render_measurements(data: dict, cohort: str = "operational", query: dict[str
             '</div>'
             + _overview(plans, cohort) + _volume(plans) + _comparison(plans) + _kpis(plans)
             + '<div class="evidence-columns">' + _trace(plans) + _versions(plans, data) + '</div>'
-            + _details(data, query, cohort, plans)
+            + _details(data, query, cohort, plans, raw_bytes=raw_bytes)
             + '<footer>Read-only measurements · Missing means unknown · Partial sums are lower bounds</footer>'
             '</main></body></html>')
