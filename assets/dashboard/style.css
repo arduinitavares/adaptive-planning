@@ -1950,3 +1950,13 @@ body {
     animation: none !important;
   }
 }
+
+@media print {
+  .event-item,
+  .coordination-item,
+  .history-item,
+  .roadmap-stage,
+  .plan-card {
+    content-visibility: visible;
+  }
+}

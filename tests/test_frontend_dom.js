@@ -2425,18 +2425,61 @@ function testResizeObserverAndRafCoalescing() {
   assert.equal(hRaf.el('reconnect-banner').hidden, false, 'Consistency conflict banner survives flush');
 
   // Generation replacement + follow-up rev inside one rAF burst still triggers identity reset
+  // and keeps the selection reconciled on gen2Rev1 ('B') even when rev 2 changes nextStepId to 'A'
   const gen2Rev1 = {...plan, generation: 'g-ro-2', revision: 1, nextStepId: 'B', steps: [
     {id: 'A', title: 'A2', status: 'pending', dependsOn: [], check: 'C', evidence: []},
     {id: 'B', title: 'B2', status: 'pending', dependsOn: ['A'], check: 'C', evidence: []}
   ]};
   hRaf.send(gen2Rev1);
-  hRaf.send({...gen2Rev1, revision: 2});
+  hRaf.send({...gen2Rev1, revision: 2, nextStepId: 'A'});
   assert.equal(hRaf.flushRaf(), 1);
   assert.equal(hRaf.el('rev-val').textContent, 'Rev #2 (g-ro-2)');
   assert.equal(hRaf.el('graph-nodes').children.length, 2);
   assert.equal(hRaf.el('details-container').querySelector('.task-id-code').textContent, 'B');
+
+  // Step removal + ID reuse inside one rAF burst must reconcile logical selection synchronously:
+  // (1) user selects pending B ("Build tooling"), (2) rev 4 removes B (selection falls back to A),
+  // (3) rev 5 reintroduces unrelated B ("Publish release notes") before rAF fires -> A stays selected.
+  const hReuse = createPerfLegacyHarness({enableResizeObserver: true, enableRaf: true});
+  const reuseRev1 = {
+    ...plan, generation: 'g-reuse', revision: 1, nextStepId: 'A',
+    steps: [
+      {id: 'A', title: 'Core implementation', status: 'in-progress', dependsOn: [], check: 'C', evidence: []},
+      {id: 'B', title: 'Build tooling', status: 'pending', dependsOn: ['A'], check: 'C', evidence: []}
+    ]
+  };
+  hReuse.send(reuseRev1);
+  assert.equal(hReuse.flushRaf(), 1);
+  const nodeB = hReuse.el('graph-nodes').children.find(n => n.querySelector('.node-id').textContent === 'B');
+  nodeB.listeners.click();
+  assert.equal(hReuse.el('details-container').querySelector('.task-id-code').textContent, 'B');
+
+  const reuseRev2 = {
+    ...reuseRev1, revision: 2, changeSummary: 'Remove B',
+    steps: [{id: 'A', title: 'Core implementation', status: 'in-progress', dependsOn: [], check: 'C', evidence: []}]
+  };
+  const reuseRev3 = {
+    ...reuseRev1, revision: 3, changeSummary: 'Add unrelated B',
+    steps: [
+      {id: 'A', title: 'Core implementation', status: 'in-progress', dependsOn: [], check: 'C', evidence: []},
+      {id: 'B', title: 'Publish release notes', status: 'pending', dependsOn: ['A'], check: 'C', evidence: []}
+    ]
+  };
+  hReuse.send(reuseRev2);
+  hReuse.send(reuseRev3);
+  assert.equal(hReuse.flushRaf(), 1, 'Rev 2 and Rev 3 coalesce into one animation frame');
+  assert.equal(hReuse.el('details-container').querySelector('.task-id-code').textContent, 'A',
+    'Selection must fall back to A when B is removed and an unrelated B is reintroduced before rAF');
+  const finalNodes = new Map(hReuse.el('graph-nodes').children.map(n => [n.querySelector('.node-id').textContent, n]));
+  assert.ok(finalNodes.get('A').classList.contains('step-node--selected'));
+  assert.equal(finalNodes.get('A').getAttribute('aria-pressed'), 'true');
+  assert.ok(!finalNodes.get('B').classList.contains('step-node--selected'));
+  assert.equal(finalNodes.get('B').getAttribute('aria-pressed'), 'false');
+  assert.equal(finalNodes.get('B').querySelector('.node-title').textContent, 'Publish release notes');
+
   assert.deepEqual(hRo.errors, []);
   assert.deepEqual(hRaf.errors, []);
+  assert.deepEqual(hReuse.errors, []);
   console.log('ResizeObserver unchanged-width skip and legacy rAF burst coalescing regressions passed');
 }
 

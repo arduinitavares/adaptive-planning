@@ -738,11 +738,12 @@
           const sourcePos = positions.get(depId);
           if (!sourcePos) continue;
 
-          let key = `${depId}\0${step.id}`;
+          const baseKey = `${depId.length}:${depId}:${step.id}`;
+          let key = baseKey;
           if (seenEdgeKeys.has(key)) {
             let suffix = 1;
-            while (seenEdgeKeys.has(`${key}\0${suffix}`)) suffix++;
-            key = `${key}\0${suffix}`;
+            while (seenEdgeKeys.has(`${suffix}#${baseKey}`)) suffix++;
+            key = `${suffix}#${baseKey}`;
           }
           seenEdgeKeys.add(key);
 
@@ -1653,13 +1654,42 @@
       renderedHistoryEntries = nextEntries;
     }
 
+    function isPlanIdentityChange(prevPlan, nextPlan) {
+      return Boolean(prevPlan && (
+        prevPlan.taskId !== nextPlan.taskId ||
+        (prevPlan.schemaVersion === 2 && nextPlan.generation !== prevPlan.generation)
+      ));
+    }
+
+    function reconcileSelectedStep(plan, readySteps) {
+      const steps = plan.steps || [];
+      const stepIds = new Set();
+      for (let i = 0; i < steps.length; i++) stepIds.add(steps[i].id);
+
+      if (!selectedStepId || !stepIds.has(selectedStepId)) {
+        const inProg = steps.find(s => s.status === 'in-progress');
+        if (inProg) {
+          selectedStepId = inProg.id;
+        } else if (!serviceMode && plan.nextStepId && stepIds.has(plan.nextStepId)) {
+          selectedStepId = plan.nextStepId;
+        } else if (steps.length > 0) {
+          const firstIncomplete = steps.find(s => readySteps?.has(s.id) && s.status === 'pending') ||
+            steps.find(s => s.status !== 'complete' && s.status !== 'retired');
+          selectedStepId = firstIncomplete ? firstIncomplete.id : steps[0].id;
+        } else {
+          selectedStepId = null;
+        }
+      }
+    }
+
     function scheduleLegacyRender(plan, rawText) {
-      if (currentPlan && (currentPlan.taskId !== plan.taskId ||
-          (currentPlan.schemaVersion === 2 && plan.generation !== currentPlan.generation))) {
+      if (isPlanIdentityChange(currentPlan, plan)) {
         pendingIdentityReset = true;
+        selectedStepId = null;
       }
       currentPlan = plan;
       lastRawText = rawText;
+      reconcileSelectedStep(currentPlan);
 
       if (pendingLegacyRafId === null) {
         pendingLegacyRafId = requestAnimationFrame(() => {
@@ -1668,7 +1698,7 @@
           pendingIdentityReset = false;
           updateBanner();
           if (currentPlan) {
-            renderAcceptedPlan(currentPlan, lastRawText, undefined, undefined, forceReset);
+            renderAcceptedPlan(currentPlan, lastRawText, undefined, undefined, forceReset, true);
           }
         });
       }
@@ -1708,7 +1738,7 @@
       }
     }
 
-    function renderAcceptedPlan(plan, rawText, publicationIdentity, readySteps, forceIdentityReset) {
+    function renderAcceptedPlan(plan, rawText, publicationIdentity, readySteps, forceIdentityReset, fromRafFlush) {
       if (pendingResizeRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(pendingResizeRafId);
         pendingResizeRafId = null;
@@ -1716,13 +1746,11 @@
       // Read graph container width BEFORE header/DOM mutations to avoid forced synchronous reflows
       const availableGraphWidth = readGraphContainerWidth();
 
-      const prevRendered = renderedPlan;
-      const identityChanged = Boolean(forceIdentityReset) || Boolean(prevRendered && (
-        prevRendered.taskId !== plan.taskId ||
-        (prevRendered.schemaVersion === 2 && plan.generation !== prevRendered.generation)
-      )) || (publicationIdentity !== undefined && publicationIdentity !== renderedPublicationIdentity);
+      const identityChanged = Boolean(forceIdentityReset) ||
+        isPlanIdentityChange(renderedPlan, plan) ||
+        (publicationIdentity !== undefined && publicationIdentity !== renderedPublicationIdentity);
       if (identityChanged) {
-        selectedStepId = null;
+        if (!fromRafFlush) selectedStepId = null;
         clearGraphNodesAndEdges();
         detailsDom = null;
         renderedDetailsEmptyState = null;
@@ -1738,24 +1766,7 @@
       renderHeader(currentPlan);
 
       // Preserve selection only when meaningful for new state
-      const steps = currentPlan.steps || [];
-      const stepIds = new Set();
-      for (let i = 0; i < steps.length; i++) stepIds.add(steps[i].id);
-
-      if (!selectedStepId || !stepIds.has(selectedStepId)) {
-        const inProg = steps.find(s => s.status === 'in-progress');
-        if (inProg) {
-          selectedStepId = inProg.id;
-        } else if (!serviceMode && currentPlan.nextStepId && stepIds.has(currentPlan.nextStepId)) {
-          selectedStepId = currentPlan.nextStepId;
-        } else if (steps.length > 0) {
-          const firstIncomplete = steps.find(s => readySteps?.has(s.id) && s.status === 'pending') ||
-            steps.find(s => s.status !== 'complete' && s.status !== 'retired');
-          selectedStepId = firstIncomplete ? firstIncomplete.id : steps[0].id;
-        } else {
-          selectedStepId = null;
-        }
-      }
+      reconcileSelectedStep(currentPlan, readySteps);
 
       renderGraph(currentPlan, availableGraphWidth);
       renderDetails();
