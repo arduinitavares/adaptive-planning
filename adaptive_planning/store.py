@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import random
 import shutil
 import sqlite3
 import stat
@@ -47,16 +48,32 @@ def _descriptor(path: Path, *, directory: bool = False) -> int:
         raise DomainError("invalid", "Installation coordination is unavailable") from error
 
 
+_FLOCK_BACKOFF_BASE = 0.00015
+_FLOCK_BACKOFF_FACTOR = 1.5
+_FLOCK_BACKOFF_CAP = 0.002
+_FLOCK_BACKOFF_LONG_WAIT = 0.04
+_FLOCK_BACKOFF_LONG_CAP = 0.005
+
+
 def _flock(descriptor: int, mode: int, seconds: float = LOCK_SECONDS) -> None:
-    deadline = time.monotonic() + seconds
+    start = time.monotonic()
+    deadline = start + seconds
+    delay = _FLOCK_BACKOFF_BASE
+    rng: random.Random | None = None
     while True:
         try:
             fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
             return
         except BlockingIOError as error:
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
                 raise DomainError("busy", "Installation coordination is busy") from error
-            time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+            if rng is None:
+                rng = random.Random(os.urandom(8))
+            time.sleep(min(delay * rng.uniform(0.5, 1.0), remaining))
+            cap = _FLOCK_BACKOFF_CAP if (now - start) < _FLOCK_BACKOFF_LONG_WAIT else _FLOCK_BACKOFF_LONG_CAP
+            delay = min(cap, delay * _FLOCK_BACKOFF_FACTOR)
         except OSError as error:
             raise DomainError("unsupported_filesystem", "Filesystem does not support required flock coordination") from error
 
