@@ -46,6 +46,7 @@ class TestCoreSqliteIndexes(unittest.TestCase):
         "idx_store_hold_reasons_open",
         "idx_steps_unfinished",
         "idx_attempts_live_plan",
+        "idx_attempts_fence_cover",
         "idx_resource_uses_nonreleased_plan",
         "idx_checkpoints_plan_seq",
         "idx_imports_plan",
@@ -97,6 +98,10 @@ class TestCoreSqliteIndexes(unittest.TestCase):
                      "SELECT 1 FROM steps WHERE plan_id = ? AND state NOT IN ('complete', 'retired')", (pid,)),
                     ("attempts_live", "idx_attempts_live_plan",
                      f"SELECT 1 FROM attempts WHERE plan_id = ? AND state IN ({plans._LIVE_SQL})", (pid,)),
+                    ("attempts_fence_cover", "idx_attempts_fence_cover",
+                     f"SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(version), 0), "
+                     f"COALESCE(SUM(length(payload)), 0), COALESCE(SUM(state IN ({plans._LIVE_SQL})), 0), "
+                     "COALESCE(SUM(started_at IS NOT NULL), 0) FROM attempts WHERE plan_id = ?", (pid,)),
                     ("uses_nonreleased", "idx_resource_uses_nonreleased_plan",
                      "SELECT COUNT(*) FROM resource_uses WHERE plan_id = ? AND status != 'released'", (pid,)),
                     ("checkpoints_plan_seq", "idx_checkpoints_plan_seq",

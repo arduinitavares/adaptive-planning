@@ -2059,9 +2059,19 @@ async function testManagedPlanIndex() {
   await h.tick();
   assert.equal(list.children[1], one);
   assert.equal(menu.open, true);
-  assert.equal(detachedFocus(), archiveOne);
+  assert.equal(detachedFocus(), null, 'Cursor-based syncServiceChildren inserts sibling before focused card without detaching it');
   assert.equal(h.context.document.activeElement, archiveOne);
   assert.equal(one.querySelector('input').checked, true);
+  // Moving the focused card itself in a non-moveBefore browser detaches it and renderCompactIndex restores focus.
+  state.page.plans.reverse();
+  await h.tick();
+  assert.equal(list.children[0], one);
+  assert.equal(detachedFocus(), archiveOne);
+  assert.equal(h.context.document.activeElement, archiveOne);
+  state.page.plans.reverse();
+  await h.tick();
+  assert.equal(list.children[1], one);
+  assert.equal(h.context.document.activeElement, archiveOne);
 
   archiveOne.listeners.click();
   let dialog = h.body.querySelector('dialog');
@@ -4054,7 +4064,7 @@ async function testBundleAbortsSupersededDrains() {
   view.coordination.store_sequence = 1002;
   let attempts = 0, abortedBeforeRetry = false, signal, release;
   const h = serviceHarness((url, _, options) => {
-    if (url === base) {
+    if (url.split('?')[0] === base && !url.includes('fence=1')) {
       attempts++;
       if (attempts === 2) abortedBeforeRetry = signal?.aborted;
       return response({
@@ -4135,7 +4145,7 @@ async function testBundleBootstrapSingleFetchAndNoFence() {
     }
   });
   await h.settle();
-  assert.deepEqual(h.calls, ['/api/plans/service-plan/bundle']);
+  assert.deepEqual(h.calls, ['/api/plans/service-plan/bundle?events_mode=tail&include_warnings=1']);
   assert.equal(bundleCalls, 1);
   assert.equal(h.el('conn-label').textContent, 'Connected');
   assert.equal(h.el('reconnect-banner').hidden, true);
@@ -4154,7 +4164,7 @@ async function testBundleBootstrapSingleFetchAndNoFence() {
   const pollStart = h.calls.length;
   await h.tick();
   assert.deepEqual(h.calls.slice(pollStart), [
-    '/api/plans/service-plan/bundle?after=3&epoch=epoch-1&generation=service-generation&known_fence=pub-3&known_sequence=3'
+    '/api/plans/service-plan/bundle?after=3&epoch=epoch-1&generation=service-generation&events_mode=tail&known_fence=pub-3&known_sequence=3&include_warnings=1'
   ]);
   assert.equal(h.el('service-events').children.length, 4);
   assert.strictEqual(h.el('service-events').firstChild, firstEventNode);
@@ -4194,8 +4204,9 @@ async function testBundleOverflowPaginationAndFinalFence() {
   };
   let fenceMismatchOnce = false;
   const h = serviceHarness(async url => {
-    if (url === '/api/plans/service-plan/bundle' || url.startsWith('/api/plans/service-plan/bundle?after=5&')) {
-      const initial = !url.includes('?');
+    if (url.split('?')[0] === '/api/plans/service-plan/bundle' && url !== '/api/plans/service-plan/bundle?fence=1') {
+      const query = new URLSearchParams(url.split('?')[1] || '');
+      const initial = !query.has('after');
       return response({
         plan: view,
         coordination: {
@@ -4259,7 +4270,7 @@ async function testBundleOverflowPaginationAndFinalFence() {
   assert.equal(h.el('coordination-list').children.length, page1Items.length + page2Items.length);
   assert.equal(h.el('service-events').children.length, 5);
   assert.equal(h.el('recovery-warnings').dataset.status, 'current');
-  assert.equal(h.calls[0], '/api/plans/service-plan/bundle');
+  assert.equal(h.calls[0], '/api/plans/service-plan/bundle?events_mode=tail&include_warnings=1');
   assert.ok(h.calls.includes('/api/plans/service-plan/coordination?after=coord-overflow-2&limit=500'));
   assert.ok(h.calls.includes('/api/plans/service-plan/events?after=2&limit=1000'));
   assert.ok(h.calls.includes('/api/plans/service-plan/recovery-warnings'));
@@ -4301,7 +4312,7 @@ async function testBundleFallbackAndUpgradedPaginationLimits() {
       unassessable_activity: []
     };
     const h = serviceHarness(async url => {
-      if (url === '/api/plans/service-plan/bundle') {
+      if (url.split('?')[0] === '/api/plans/service-plan/bundle') {
         // Simulate plain-text 404/405/501 from older server or proxy
         return {
           ok: false,
@@ -4405,7 +4416,7 @@ async function testEventDrain413HalvingAndBundle413Fallback() {
   };
   const seenLimitsOverflow = [];
   const h1 = serviceHarness(async url => {
-    if (url === '/api/plans/service-plan/bundle') {
+    if (url.split('?')[0] === '/api/plans/service-plan/bundle' && url !== '/api/plans/service-plan/bundle?fence=1') {
       return response({
         plan: view1,
         coordination: {
@@ -4468,7 +4479,7 @@ async function testEventDrain413HalvingAndBundle413Fallback() {
   // and /events HTTP 413 halves 1000->500->250->125->62 cleanly until all 221 events are drained.
   const seenLimitsFallback = [];
   const h2 = serviceHarness(async url => {
-    if (url === '/api/plans/service-plan/bundle') {
+    if (url.split('?')[0] === '/api/plans/service-plan/bundle') {
       return response({error: {code: 'limit_exceeded', message: 'Bundle exceeds 10MB'}}, 413);
     }
     if (url === '/api/plans/service-plan') return response(view1);
@@ -4513,7 +4524,7 @@ async function testEventDrain413HalvingAndBundle413Fallback() {
   // Case 3: Single event exceeding 10MB even at limit=1 terminates cleanly without infinite retry.
   let limitOneCalls = 0;
   const h3 = serviceHarness(async url => {
-    if (url === '/api/plans/service-plan/bundle') {
+    if (url.split('?')[0] === '/api/plans/service-plan/bundle') {
       return response({
         plan: view1,
         coordination: {
@@ -4817,5 +4828,582 @@ function testCavemanLinearParityAndPerformance() {
   await testBundleOverflowPaginationAndFinalFence();
   await testBundleFallbackAndUpgradedPaginationLimits();
   await testEventDrain413HalvingAndBundle413Fallback();
+  await testTailBootstrapBeforePaging413AndFocus();
+  await testQuietSingleRequestWarningsTransition();
+  await testSyncServiceChildrenFocusAndO1Prepend();
+  await testMountedToolsPrefixLinks();
   testCavemanLinearParityAndPerformance();
 })().catch(error => {console.error(error); process.exitCode = 1;});
+
+async function testTailBootstrapBeforePaging413AndFocus() {
+  // 600-event plan with a revise_plan at seq #2 (outside tail-250 [351..600]).
+  const view = serviceView();
+  view.metadata.revision = view.legacy_snapshot.revision = 2;
+  view.coordination.store_sequence = 600;
+  view.draft.roadmap = [
+    {stage_id: 'future-1', title: 'Future stage', dependencies: ['a'], condition: 'After a'}
+  ];
+  const allEvents = Array.from({length: 600}, (_, i) => {
+    const seq = i + 1;
+    if (seq === 2) {
+      return {
+        sequence: 2,
+        plan_revision: 2,
+        plan_id: view.plan_id,
+        kind: 'revise_plan',
+        actor: 'owner',
+        origin_worker: null,
+        relay: null,
+        published_at: publishedAt,
+        payload: {summary: 'Added future validation stage'}
+      };
+    }
+    return event(seq);
+  });
+  const warnings = {
+    metadata: JSON.parse(JSON.stringify(view.metadata)),
+    store_sequence: 600,
+    observed_at: publishedAt,
+    threshold_seconds: 900,
+    overdue: [],
+    unassessable_activity: []
+  };
+  const beforeRequests = [];
+  const focusCalls = [];
+  let droppedFocus = null;
+  let maxBeforeLimit = 100; // Force 413 halving: 250 -> 125 -> 62!
+  const h = serviceHarness(async url => {
+    if (url.split('?')[0] === '/api/plans/service-plan/bundle') {
+      const q = new URLSearchParams(url.split('?')[1] || '');
+      assert.equal(q.get('events_mode'), 'tail');
+      const after = q.has('after') ? Number(q.get('after')) : 0;
+      const sameHist = q.get('epoch') === view.metadata.epoch && q.get('generation') === view.metadata.generation;
+      if (sameHist && after > 0) {
+        const inc = allEvents.filter(ev => ev.sequence > after);
+        return response({
+          plan: view,
+          coordination: {
+            plan_id: view.plan_id, revision: view.metadata.revision,
+            store_sequence: view.coordination.store_sequence,
+            items: firstItems, next_cursor: null, total_counts: view.coordination.total_counts
+          },
+          events: {mode: 'incremental', events: inc, has_more: false, next_after: allEvents.at(-1).sequence},
+          recovery_warnings: warnings,
+          warnings_key: 'wk-tail-1'
+        }, 200, {'x-plan-fence': 'tail-fence-' + allEvents.length, 'x-warnings-key': 'wk-tail-1'});
+      }
+      const tailSlice = allEvents.slice(-250);
+      return response({
+        plan: view,
+        coordination: {
+          plan_id: view.plan_id, revision: view.metadata.revision,
+          store_sequence: view.coordination.store_sequence,
+          items: firstItems, next_cursor: null, total_counts: view.coordination.total_counts
+        },
+        events: {
+          mode: 'tail',
+          events: tailSlice,
+          has_more: false,
+          has_older: allEvents.length > tailSlice.length,
+          oldest_sequence: tailSlice[0].sequence,
+          next_before: allEvents.length > tailSlice.length ? tailSlice[0].sequence : null,
+          next_after: tailSlice.at(-1).sequence,
+          total_count: allEvents.length,
+          latest_roadmap_revision_event: allEvents[1]
+        },
+        recovery_warnings: warnings,
+        warnings_key: 'wk-tail-1'
+      }, 200, {'x-plan-fence': 'tail-fence-' + allEvents.length, 'x-warnings-key': 'wk-tail-1'});
+    }
+    if (url.startsWith('/api/plans/service-plan/events?')) {
+      const q = new URLSearchParams(url.split('?')[1]);
+      assert.ok(q.has('before'), 'Older event clicks must use ?before=, never forward drain');
+      const before = Number(q.get('before'));
+      const limit = Number(q.get('limit'));
+      beforeRequests.push([before, limit]);
+      if (limit > maxBeforeLimit) {
+        return response({error: {code: 'limit_exceeded', message: 'Page exceeds 10MB'}}, 413);
+      }
+      const older = allEvents.filter(ev => ev.sequence < before);
+      const slice = older.slice(-limit);
+      const hasMore = older.length > slice.length;
+      return response({
+        events: slice,
+        has_more: hasMore,
+        oldest_sequence: slice.length ? slice[0].sequence : null,
+        next_before: hasMore && slice.length ? slice[0].sequence : null
+      });
+    }
+    assert.fail('Unexpected endpoint in tail bootstrap test: ' + url);
+  }, {
+    warnings: () => assert.fail('Warnings were embedded in bundle'),
+    setup: ({el, body, context}) => {
+      body.dataset.bundleUrl = '/api/plans/service-plan/bundle';
+      const doc = context.document;
+      body.ownerDocument = doc;
+      const list = el('service-events');
+      const origRemove = list.removeChild.bind(list);
+      list.removeChild = child => {
+        if (doc.activeElement && child.contains(doc.activeElement)) {
+          droppedFocus = doc.activeElement;
+          doc.activeElement = body;
+        }
+        return origRemove(child);
+      };
+      const origCreate = doc.createElement.bind(doc);
+      doc.createElement = tag => {
+        const node = origCreate(tag);
+        const origFocus = node.focus.bind(node);
+        node.focus = (...args) => {
+          focusCalls.push({tag, text: node.textContent, args});
+          return origFocus(...args);
+        };
+        return node;
+      };
+      body.appendChild(list);
+      body.appendChild(el('roadmap-panel'));
+    }
+  });
+  await h.settle();
+
+  // Single HTTP request on bootstrap (no 21-request forward drain!)
+  assert.equal(h.calls.length, 1);
+  assert.equal(beforeRequests.length, 0);
+  const list = h.el('service-events');
+  assert.equal(list.children.length, 101, 'Shows latest 100 rows + Show older events control');
+  assert.equal(list.children[1].dataset.eventSequence, '501');
+  assert.equal(list.children[100].dataset.eventSequence, '600');
+  assert.match(h.el('events-summary').textContent, /600 committed events.*showing latest 100 \(500 older hidden\).*Older events load on demand/);
+
+  // latest_roadmap_revision_event renders #roadmap-change banner even though seq #2 is outside tail-250!
+  assert.equal(h.el('roadmap-change').hidden, false);
+  assert.equal(h.el('roadmap-change-revision').textContent, 'Latest plan change · Rev #2');
+  assert.equal(h.el('roadmap-change-reason').textContent, 'Added future validation stage');
+
+  // Click 1: 150 older events are already in tail-250 memory -> synchronous +100, 0 network requests!
+  const btn = list.children[0].querySelector('button');
+  btn.focus();
+  assert.equal(btn.textContent, 'Show older events (500 remaining)');
+  btn.listeners.click();
+  assert.equal(beforeRequests.length, 0);
+  assert.equal(list.children.length, 201);
+  assert.equal(list.children[1].dataset.eventSequence, '401');
+  assert.equal(btn.textContent, 'Show older events (400 remaining)');
+  assert.equal(h.context.document.activeElement, btn);
+
+  // Click 2: only 50 events remain in memory -> fetches ?before=351&limit=250 with 413 halving 250->125->62!
+  btn.listeners.click();
+  await h.settle();
+  assert.deepEqual(beforeRequests, [[351, 250], [351, 125], [351, 62]]);
+  assert.equal(list.children.length, 301);
+  assert.equal(list.children[1].dataset.eventSequence, '301');
+  assert.equal(btn.textContent, 'Show older events (300 remaining)');
+  assert.equal(h.context.document.activeElement, btn, 'Focus stays on button without disabled blur');
+
+  // Live incremental poll adds seq #601 -> preserves loaded older events and increments total count to 601!
+  allEvents.push(event(601));
+  view.coordination.store_sequence = 601;
+  warnings.store_sequence = 601;
+  await h.tick();
+  assert.equal(list.children.length, 302);
+  assert.equal(list.children[1].dataset.eventSequence, '301');
+  assert.equal(list.children[301].dataset.eventSequence, '601');
+  assert.equal(btn.textContent, 'Show older events (300 remaining)');
+
+  // Allow larger limit now and click through remaining 300 events until exhausted!
+  maxBeforeLimit = 250;
+  focusCalls.length = 0;
+  droppedFocus = null;
+  btn.focus();
+  // Click 3: reveals 201..300 (fetches before=289 limit=250 -> gets 39..288)
+  btn.listeners.click();
+  await h.settle();
+  assert.equal(btn.textContent, 'Show older events (200 remaining)');
+  // Click 4: reveals 101..200 from memory
+  btn.listeners.click();
+  assert.equal(btn.textContent, 'Show older events (100 remaining)');
+  // Click 5: reveals 1..100 (fetches before=39 limit=250 -> gets 1..38 with has_more=false -> removes button!)
+  focusCalls.length = 0;
+  btn.listeners.click();
+  await h.settle();
+  assert.equal(list.querySelector('button'), null, 'Control removed when all 601 events are shown');
+  assert.equal(list.children.length, 601);
+  assert.equal(list.children[0].dataset.eventSequence, '1');
+  assert.equal(droppedFocus, btn);
+  const firstSummary = list.children[0].querySelector('summary');
+  assert.equal(h.context.document.activeElement, firstSummary, 'Focus transfers to first newly revealed summary');
+  const explicitFocusCall = focusCalls.at(-1);
+  assert.equal(explicitFocusCall.tag, 'summary');
+  assert.deepEqual(explicitFocusCall.args, [], 'Explicit click uses native .focus() without preventScroll');
+
+  // Background polling eviction (identity reset to fresh small plan) uses {preventScroll: true}!
+  focusCalls.length = 0;
+  droppedFocus = null;
+  view.metadata.epoch = 'epoch-reset-bg';
+  allEvents.splice(5); // 5 events only
+  view.coordination.store_sequence = 5;
+  warnings.metadata.epoch = 'epoch-reset-bg';
+  warnings.store_sequence = 5;
+  await h.tick();
+  assert.equal(list.children.length, 5);
+  const bgFocusCall = focusCalls.at(-1);
+  assert.equal(bgFocusCall.tag, 'summary');
+  assert.equal(bgFocusCall.args.length, 1, 'Background poll fallback must pass options object');
+  assert.equal(bgFocusCall.args[0].preventScroll, true, 'Background poll fallback must pass preventScroll: true');
+  assert.deepEqual(h.errors, []);
+  console.log('Tail-250 bootstrap, ?before= 413 halving, roadmap revision banner parity, and focus regressions passed');
+}
+
+async function testQuietSingleRequestWarningsTransition() {
+  const view = serviceView();
+  view.coordination.store_sequence = 3;
+  const items = firstItems.slice();
+  const events = [event(1), event(2), event(3)];
+  let overdue = [];
+  let warningsKey = 'wk-healthy';
+  let observedAt = publishedAt;
+  let recoveryEndpointCalls = 0;
+
+  const makeWarnings = () => ({
+    metadata: JSON.parse(JSON.stringify(view.metadata)),
+    store_sequence: view.coordination.store_sequence,
+    observed_at: observedAt,
+    threshold_seconds: 900,
+    overdue,
+    unassessable_activity: []
+  });
+
+  const h = serviceHarness(url => {
+    if (url.split('?')[0] === '/api/plans/service-plan/bundle') {
+      const q = new URLSearchParams(url.split('?')[1] || '');
+      if (q.get('known_fence') === 'f-quiet') {
+        assert.equal(q.get('include_warnings'), '1');
+        if (q.get('warnings_key') === warningsKey && q.get('known_sequence') === String(view.coordination.store_sequence)) {
+          return {
+            status: 204,
+            headers: {'x-plan-fence': 'f-quiet', 'x-warnings-key': warningsKey},
+            json: () => assert.fail('204 has no body')
+          };
+        }
+        return response({
+          unchanged: true,
+          fence: 'f-quiet',
+          store_sequence: view.coordination.store_sequence,
+          recovery_warnings: makeWarnings(),
+          warnings_key: warningsKey
+        }, 200, {'x-plan-fence': 'f-quiet', 'x-warnings-key': warningsKey});
+      }
+      return response({
+        plan: view,
+        coordination: {
+          plan_id: view.plan_id, revision: view.metadata.revision,
+          store_sequence: view.coordination.store_sequence,
+          items, next_cursor: null, total_counts: view.coordination.total_counts
+        },
+        events: {
+          mode: 'tail', events, has_more: false, has_older: false,
+          oldest_sequence: 1, next_before: null, next_after: 3, total_count: 3,
+          latest_roadmap_revision_event: null
+        },
+        recovery_warnings: makeWarnings(),
+        warnings_key: warningsKey
+      }, 200, {'x-plan-fence': 'f-quiet', 'x-warnings-key': warningsKey});
+    }
+    assert.fail('Unexpected endpoint in quiet warnings test: ' + url);
+  }, {
+    warnings: () => {
+      recoveryEndpointCalls++;
+      return response(makeWarnings(), 200, {'x-plan-fence': 'f-quiet'});
+    },
+    setup: ({body}) => {
+      body.dataset.bundleUrl = '/api/plans/service-plan/bundle';
+    }
+  });
+  await h.settle();
+  assert.equal(recoveryEndpointCalls, 0);
+  assert.match(h.el('recovery-warnings').textContent, /No overdue recorded inactivity/);
+
+  // Quiet tick 1 (healthy): single 204 bundle request, ZERO /recovery-warnings calls!
+  const beforeTick1 = h.calls.length;
+  await h.tick();
+  assert.equal(h.calls.length - beforeTick1, 1);
+  assert.equal(recoveryEndpointCalls, 0);
+  assert.ok(h.calls.at(-1).includes('warnings_key=wk-healthy'));
+
+  // Transition live attempts from healthy -> overdue purely on server clock!
+  observedAt = '2026-10-06T12:20:00+00:00';
+  overdue = firstItems.filter(i => i.kind === 'attempt').map(({value}) => ({
+    attempt_id: value.attempt_id,
+    version: value.version,
+    state: value.state,
+    last_activity: value.last_activity
+  }));
+  warningsKey = 'wk-overdue';
+
+  const beforeTick2 = h.calls.length;
+  await h.tick();
+  assert.equal(h.calls.length - beforeTick2, 1, 'Overdue transition delivered in 1 single /bundle request');
+  assert.equal(recoveryEndpointCalls, 0, 'Must never fire separate /recovery-warnings');
+  assert.match(h.el('recovery-warnings').textContent, /2 overdue recorded inactivity observations/);
+  assert.equal(h.el('recovery-warnings').dataset.observedAt, observedAt);
+
+  // Quiet tick 3 sends updated warnings_key=wk-overdue and returns to 204!
+  const beforeTick3 = h.calls.length;
+  await h.tick();
+  assert.equal(h.calls.length - beforeTick3, 1);
+  assert.equal(recoveryEndpointCalls, 0);
+  assert.ok(h.calls.at(-1).includes('warnings_key=wk-overdue'));
+  assert.deepEqual(h.errors, []);
+  console.log('Quiet single-request warnings (204 healthy -> 200 overdue -> 204) regressions passed');
+}
+
+async function testSyncServiceChildrenFocusAndO1Prepend() {
+  // Verify cursor-based syncServiceChildren on coordination-list prepend (100 -> 101 items):
+  // 1 DOM insertion, 0 detachments, focus kept natively (both with and without moveBefore)!
+  const view = serviceView();
+  view.coordination.store_sequence = 1;
+  const makeAttempt = n => ({
+    kind: 'attempt',
+    value: {
+      attempt_id: 'att-' + n, step_id: 'a', assignee: 'worker', state: 'active',
+      prior_state: null, version: 1, definition_version: 'v1',
+      last_activity: publishedAt, context: null, recovery_required: false, result_version: null
+    }
+  });
+  let items = Array.from({length: 100}, (_, i) => makeAttempt(i + 1));
+  let domInsertOps = 0;
+  let domMoveBeforeOps = 0;
+  let domRemoveOps = 0;
+  let droppedFocus = null;
+  let stringifyPlanCalls = 0;
+
+  const h = serviceHarness(url => {
+    if (url.split('?')[0] === '/api/plans/service-plan/bundle') {
+      return response({
+        plan: view,
+        coordination: {
+          plan_id: view.plan_id, revision: view.metadata.revision,
+          store_sequence: view.coordination.store_sequence,
+          items, next_cursor: null, total_counts: view.coordination.total_counts
+        },
+        events: {
+          mode: 'tail', events: [event(1)], has_more: false, has_older: false,
+          oldest_sequence: 1, next_before: null, next_after: 1, total_count: 1,
+          latest_roadmap_revision_event: null
+        },
+        recovery_warnings: null
+      }, 200, {'x-plan-fence': 'f-sync-' + view.coordination.store_sequence});
+    }
+    assert.fail('Unexpected endpoint in syncServiceChildren test: ' + url);
+  }, {
+    warnings: null,
+    setup: ({el, body, context}) => {
+      body.dataset.bundleUrl = '/api/plans/service-plan/bundle';
+      const doc = context.document;
+      body.ownerDocument = doc;
+      const list = el('coordination-list');
+      list.isConnected = true;
+      const origAppend = list.appendChild.bind(list);
+      const origInsert = list.insertBefore.bind(list);
+      const origRemove = list.removeChild.bind(list);
+      list.removeChild = child => {
+        domRemoveOps++;
+        if (doc.activeElement && typeof child.contains === 'function' && child.contains(doc.activeElement)) {
+          droppedFocus = doc.activeElement;
+          doc.activeElement = body;
+        }
+        return origRemove(child);
+      };
+      list.appendChild = child => {
+        domInsertOps++;
+        child.isConnected = true;
+        return origAppend(child);
+      };
+      list.insertBefore = (child, ref) => {
+        domInsertOps++;
+        child.isConnected = true;
+        return origInsert(child, ref);
+      };
+      list.moveBefore = (child, ref) => {
+        domMoveBeforeOps++;
+        // Atomic move: never calls removeChild and preserves activeElement!
+        const curIdx = list.childNodes.indexOf(child);
+        if (curIdx >= 0) list.childNodes.splice(curIdx, 1);
+        child.parent = list;
+        child.isConnected = true;
+        if (ref) {
+          const refIdx = list.childNodes.indexOf(ref);
+          list.childNodes.splice(refIdx >= 0 ? refIdx : list.childNodes.length, 0, child);
+        } else {
+          list.childNodes.push(child);
+        }
+        return child;
+      };
+      body.appendChild(list);
+      context.JSON = {
+        parse: JSON.parse,
+        stringify(value, ...rest) {
+          if (value && typeof value === 'object' && value.schemaVersion === 2 && value.taskId === view.plan_id) {
+            stringifyPlanCalls++;
+          }
+          return JSON.stringify(value, ...rest);
+        }
+      };
+    }
+  });
+  await h.settle();
+  const list = h.el('coordination-list');
+  assert.equal(list.children.length, 100);
+  assert.equal(stringifyPlanCalls, 0, 'Service mode must pass null instead of JSON.stringify(state.plan)');
+
+  // Focus item #50 summary, inject a stray text node, and prepend att-0 at index 0!
+  const targetDetails = list.children[50];
+  const targetSummary = targetDetails.querySelector('summary');
+  targetSummary.focus();
+  assert.equal(h.context.document.activeElement, targetSummary);
+  list.childNodes.push({nodeType: 3, textContent: ' ', parent: list});
+
+  domInsertOps = domMoveBeforeOps = domRemoveOps = 0;
+  droppedFocus = null;
+  items = [makeAttempt(0), ...items];
+  view.coordination.store_sequence = 2;
+  await h.tick();
+  assert.equal(list.children.length, 101);
+  assert.equal(list.childNodes.length, 101, 'Stray non-element text node removed cleanly');
+  assert.equal(list.children[51], targetDetails, 'Existing node reused in place');
+  assert.equal(domInsertOps, 1, 'O(1) prepend performs exactly 1 DOM insertion (not 101)');
+  assert.equal(domRemoveOps, 1, 'Only the stray text node was removed');
+  assert.equal(droppedFocus, null, 'Prepending at index 0 never detaches focused sibling');
+  assert.equal(h.context.document.activeElement, targetSummary);
+  assert.equal(stringifyPlanCalls, 0);
+
+  // Reorder the focused item itself (index 51 -> index 0): moveBefore preserves focus atomically!
+  domInsertOps = domMoveBeforeOps = domRemoveOps = 0;
+  items = [items[51], ...items.slice(0, 51), ...items.slice(52)];
+  view.coordination.store_sequence = 3;
+  await h.tick();
+  assert.equal(list.children[0], targetDetails);
+  assert.equal(domMoveBeforeOps, 1, 'Moving connected focused item uses moveBefore atomically');
+  assert.equal(domRemoveOps, 0);
+  assert.equal(droppedFocus, null);
+  assert.equal(h.context.document.activeElement, targetSummary);
+  assert.deepEqual(h.errors, []);
+  console.log('syncServiceChildren O(1) prepend, moveBefore focus preservation, and no-JSON.stringify(plan) regressions passed');
+}
+
+async function testMountedToolsPrefixLinks() {
+  // 1. Mounted /tools plan page: bundle tail, ?before= older events, coordination overflow, ?fence=1, and quiet poll
+  const view = serviceView();
+  view.coordination.store_sequence = 300;
+  const allEvents = Array.from({length: 300}, (_, i) => event(i + 1));
+  const warnings = {
+    metadata: JSON.parse(JSON.stringify(view.metadata)),
+    store_sequence: 300,
+    observed_at: publishedAt,
+    threshold_seconds: 900,
+    overdue: [],
+    unassessable_activity: []
+  };
+  const h = serviceHarness(url => {
+    assert.ok(url.startsWith('/tools/api/plans/service-plan/'), 'Every request must preserve /tools prefix: ' + url);
+    if (url.startsWith('/tools/api/plans/service-plan/bundle?fence=1')) {
+      return response({
+        epoch: view.metadata.epoch, plan_id: view.plan_id, generation: view.metadata.generation,
+        revision: view.metadata.revision, ownership_version: view.metadata.ownership_version,
+        updated_at: view.published_at, store_sequence: 300
+      }, 200, {'x-plan-fence': 'tools-f1'});
+    }
+    if (url.split('?')[0] === '/tools/api/plans/service-plan/bundle') {
+      const q = new URLSearchParams(url.split('?')[1] || '');
+      if (q.get('known_fence') === 'tools-f1') {
+        return {
+          status: 204,
+          headers: {'x-plan-fence': 'tools-f1', 'x-warnings-key': 'wk-tools'},
+          json: () => assert.fail('204 has no body')
+        };
+      }
+      return response({
+        plan: view,
+        coordination: {
+          plan_id: view.plan_id, revision: view.metadata.revision, store_sequence: 300,
+          items: firstItems, next_cursor: 'page-2', total_counts: view.coordination.total_counts
+        },
+        events: {
+          mode: 'tail', events: allEvents.slice(-250), has_more: false, has_older: true,
+          oldest_sequence: 51, next_before: 51, next_after: 300, total_count: 300,
+          latest_roadmap_revision_event: null
+        },
+        recovery_warnings: warnings,
+        warnings_key: 'wk-tools'
+      }, 200, {'x-plan-fence': 'tools-f1', 'x-warnings-key': 'wk-tools'});
+    }
+    if (url === '/tools/api/plans/service-plan/coordination?after=page-2&limit=500') {
+      return response({
+        plan_id: view.plan_id, revision: view.metadata.revision, store_sequence: 300,
+        items: secondItems, next_cursor: null, total_counts: view.coordination.total_counts
+      }, 200, {'x-plan-fence': 'tools-f1'});
+    }
+    if (url.startsWith('/tools/api/plans/service-plan/events?before=51&')) {
+      return response({
+        events: allEvents.slice(0, 50), has_more: false, oldest_sequence: 1, next_before: null
+      });
+    }
+    assert.fail('Unexpected mounted /tools endpoint: ' + url);
+  }, {
+    warnings: () => assert.fail('Warnings were embedded in /tools bundle'),
+    setup: ({body}) => {
+      body.dataset.planUrl = '/tools/api/plans/service-plan?readiness=1';
+      body.dataset.bundleUrl = '/tools/api/plans/service-plan/bundle';
+      body.dataset.coordinationUrl = '/tools/api/plans/service-plan/coordination';
+      body.dataset.eventsUrl = '/tools/api/plans/service-plan/events';
+      body.dataset.recoveryWarningsUrl = '/tools/api/plans/service-plan/recovery-warnings';
+    }
+  });
+  await h.settle();
+  const list = h.el('service-events');
+  const btn = list.children[0].querySelector('button');
+  btn.listeners.click(); // 101..300 from memory
+  btn.listeners.click(); // fetches /tools/api/plans/service-plan/events?before=51&limit=250
+  await h.settle();
+  assert.equal(list.children.length, 300);
+  await h.tick(); // quiet 204 poll on /tools/...
+  assert.ok(h.calls.every(url => url.startsWith('/tools/api/plans/service-plan/')));
+  assert.deepEqual(h.errors, []);
+
+  // 2. Mounted /tools compact plan index preserves /tools/plans/... and /tools/?... navigation links!
+  const idxPlansUrl = '/tools/api/plan-index?tab=open&limit=2';
+  const hIdx = serviceHarness(url => {
+    assert.equal(url, idxPlansUrl);
+    return response({
+      tab: 'open',
+      counts: {open: 3, completed: 0, archived: 0},
+      plans: [{
+        plan_id: 'plan-tools-1', objective: 'Mounted prefix plan', status: 'running',
+        revision: 1, published_at: publishedAt, dashboard_url: 'http://127.0.0.1:8790/tools/plans/plan-tools-1',
+        generation: 'g1', ownership_version: 1, paused: false
+      }],
+      next_cursor: 'next-c1',
+      previous_cursor: 'prev-c1',
+      epoch: 'epoch-tools',
+      collection_fence: {count: 3, max_rowid: 3},
+      store_sequence: 10
+    });
+  }, {
+    index: true,
+    plansUrl: idxPlansUrl,
+    setup: ({el, body}) => {
+      body.dataset.planTab = 'open';
+      body.appendChild(el('plan-list'));
+    }
+  });
+  await hIdx.settle();
+  assert.equal(hIdx.el('plan-list').querySelector('a').getAttribute('href'), '/tools/plans/plan-tools-1');
+  const navLinks = hIdx.body.querySelector('.plan-index-nav').querySelectorAll('a').map(a => a.getAttribute('href'));
+  assert.deepEqual(navLinks, [
+    '/tools/?tab=open&limit=2',
+    '/tools/?tab=open&before=prev-c1&limit=2',
+    '/tools/?tab=open&after=next-c1&limit=2'
+  ]);
+  assert.deepEqual(hIdx.errors, []);
+  console.log('Mounted /tools prefix links (plan bundle, ?before= events, compact index nav) regressions passed');
+}

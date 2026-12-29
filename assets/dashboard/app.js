@@ -460,6 +460,7 @@
     let consistencyWarning = false;
     const SERVICE_EVENTS_WINDOW_THRESHOLD = 250;
     const SERVICE_EVENTS_WINDOW_SIZE = 100;
+    const SERVICE_EVENTS_OLDER_PAGE_SIZE = 250;
     let renderedPublicationIdentity = null;
     let renderedRoadmapVisible = false;
     let renderedRoadmapIdentity = null;
@@ -2230,7 +2231,14 @@
       return button;
     }
 
-    function findLatestRoadmapRevision(identity, events) {
+    function isRoadmapRevisionEvent(ev) {
+      return Boolean(ev && (
+        ev.kind === 'revise_plan' ||
+        (ev.kind === 'resolve_reassessment' && ev.payload?.decision === 'apply')
+      ));
+    }
+
+    function findLatestRoadmapRevision(identity, events, latestRevisionHint = null) {
       const len = events.length;
       const canScanSuffix = roadmapChangeIdentity === identity &&
         len >= roadmapChangeScannedLen &&
@@ -2239,8 +2247,7 @@
       let found = canScanSuffix ? roadmapChangeRevision : null;
       for (let i = len - 1; i >= stopIndex; i--) {
         const ev = events[i];
-        if (ev.kind === 'revise_plan' ||
-            (ev.kind === 'resolve_reassessment' && ev.payload?.decision === 'apply')) {
+        if (isRoadmapRevisionEvent(ev)) {
           found = ev;
           break;
         }
@@ -2249,15 +2256,21 @@
       roadmapChangeScannedLen = len;
       roadmapChangeLastEvent = len > 0 ? events[len - 1] : null;
       roadmapChangeRevision = found;
+      if (isRoadmapRevisionEvent(latestRevisionHint)) {
+        if (!found || (Number.isSafeInteger(latestRevisionHint.sequence) &&
+            (!Number.isSafeInteger(found.sequence) || latestRevisionHint.sequence > found.sequence))) {
+          return latestRevisionHint;
+        }
+      }
       return found;
     }
 
-    function renderRoadmap(plan, outline, readySteps, identity, events) {
+    function renderRoadmap(plan, outline, readySteps, identity, events, latestRevisionHint = null) {
       if (!roadmapPanel || !roadmapList || !roadmapCompleted || !roadmapCompletedList) return;
       // Later worker activity must not displace the reason for the last replan.
       const change = document.getElementById('roadmap-change');
       if (change) {
-        const revision = findLatestRoadmapRevision(identity, events);
+        const revision = findLatestRoadmapRevision(identity, events, latestRevisionHint);
         const reason = revision?.payload?.summary || revision?.payload?.reason;
         change.hidden = typeof reason !== 'string' || !reason.trim();
         setText(document.getElementById('roadmap-change-revision'),
@@ -2560,8 +2573,14 @@
     }
 
     // Compact pages remain separate from the backward-compatible full-plan index.
-    const compactIndexUrl = !bodyData.planId && typeof bodyData.plansUrl === 'string' &&
-      bodyData.plansUrl.split(/[?#]/)[0] === '/api/plan-index' ? bodyData.plansUrl : null;
+    const rawPlansPath = !bodyData.planId && typeof bodyData.plansUrl === 'string'
+      ? bodyData.plansUrl.split(/[?#]/)[0]
+      : '';
+    const compactPrefixMatch = /^((?:\/[A-Za-z0-9._~-]+)*)\/api\/plan-index$/.exec(rawPlansPath);
+    const compactPrefixValid = Boolean(compactPrefixMatch) &&
+      !compactPrefixMatch[1].split('/').some(seg => seg === '.' || seg === '..');
+    const compactIndexUrl = compactPrefixValid ? bodyData.plansUrl : null;
+    const compactBasePrefix = compactPrefixValid ? compactPrefixMatch[1] : '';
     const compactIndexQuery = compactIndexUrl === null ? null :
       new URLSearchParams((compactIndexUrl.split('?')[1] || '').split('#')[0]);
     const planTabs = ['open', 'completed', 'archived'];
@@ -2570,7 +2589,7 @@
     const planTabNav = compactIndexTab && document.getElementById('plan-tabs');
     const compactIndexLimit = compactIndexQuery && compactIndexQuery.has('limit') ? compactIndexQuery.get('limit') : '25';
     const compactIndexLimitQuery = 'limit=' + encodeURIComponent(compactIndexLimit);
-    const compactIndexTabHref = '/?' + (compactIndexTab === null ? '' : 'tab=' + compactIndexTab + '&');
+    const compactIndexTabHref = compactBasePrefix + '/?' + (compactIndexTab === null ? '' : 'tab=' + compactIndexTab + '&');
     const compactIndexFirstHref = compactIndexTabHref + compactIndexLimitQuery;
     const compactIndexContinuation = compactIndexQuery && (compactIndexQuery.has('after') || compactIndexQuery.has('before'));
     let compactIndexNav = null;
@@ -2625,7 +2644,7 @@
       return {
         epoch: value.epoch,
         counts: value.counts,
-        plans: value.plans.map(plan => ({summary: plan, href: '/plans/' + encodeURIComponent(plan.plan_id)})),
+        plans: value.plans.map(plan => ({summary: plan, href: compactBasePrefix + '/plans/' + encodeURIComponent(plan.plan_id)})),
         navigation: [
           ['first', 'First', compactIndexContinuation || value.previous_cursor !== null ? compactIndexFirstHref : null],
           ['newer', 'Newer', value.previous_cursor === null ? null :
@@ -3319,16 +3338,40 @@
       }
       const desired = [...new Set(nodes)];
       const retained = new Set(desired);
-      for (const child of Array.from(container.childNodes)) {
+      for (let i = existing.length - 1; i >= 0; i--) {
+        const child = existing[i];
         if (!retained.has(child)) container.removeChild(child);
       }
-      // Keep the longest desired prefix already in DOM order; append only the remainder.
-      let prefix = 0;
-      for (const child of Array.from(container.children)) {
-        if (child === desired[prefix]) prefix++;
+      if (container.children.length === 0) {
+        if (desired.length === 0) return;
+        if (typeof document.createDocumentFragment === 'function') {
+          let allDetached = true;
+          for (let i = 0; i < desired.length; i++) {
+            if (desired[i].isConnected) {
+              allDetached = false;
+              break;
+            }
+          }
+          if (allDetached) {
+            const frag = document.createDocumentFragment();
+            for (let i = 0; i < desired.length; i++) frag.appendChild(desired[i]);
+            container.appendChild(frag);
+            return;
+          }
+        }
+        for (let i = 0; i < desired.length; i++) {
+          moveOrInsertChild(container, desired[i], null);
+        }
+        return;
       }
-      for (let index = prefix; index < desired.length; index++) {
-        container.appendChild(desired[index]);
+      let cursor = container.firstElementChild;
+      for (let i = 0; i < desired.length; i++) {
+        const node = desired[i];
+        if (node === cursor) {
+          cursor = cursor.nextElementSibling;
+        } else {
+          moveOrInsertChild(container, node, cursor);
+        }
       }
     }
 
@@ -3357,6 +3400,79 @@
       return rec;
     }
 
+    async function handleShowOlderEvents() {
+      if (!serviceEventsLastRender || serviceLoadingOlderEvents) return;
+      const { events, sequence, identityPrefix, startIndex } = serviceEventsLastRender;
+      let availableInMemory = 0;
+      for (let i = startIndex - 1; i >= 0; i--) {
+        if (!serviceEventRowMap.has(events[i].sequence)) availableInMemory++;
+      }
+      if (availableInMemory < SERVICE_EVENTS_WINDOW_SIZE &&
+          serviceHasOlderEvents && serviceNextBefore !== null && bodyData.eventsUrl) {
+        serviceLoadingOlderEvents = true;
+        const btn = serviceEventsLoadMoreRow && serviceEventsLoadMoreRow.btn;
+        const expectedIdentity = serviceIdentity;
+        const beforeSeq = serviceNextBefore;
+        const planId = serviceView ? serviceView.plan_id : bodyData.planId;
+        const anchorSeq = startIndex < events.length ? events[startIndex].sequence : Infinity;
+        if (btn) {
+          btn.setAttribute('aria-busy', 'true');
+          setText(btn, 'Loading older events…');
+        }
+        try {
+          const olderPage = await fetchOlderEventsPage(beforeSeq, SERVICE_EVENTS_OLDER_PAGE_SIZE, planId);
+          if (serviceIdentity !== expectedIdentity || !serviceEventsLastRender ||
+              serviceEventsLastRender.identityPrefix !== identityPrefix) {
+            return;
+          }
+          const currentOldest = serviceEvents.length ? serviceEvents[0].sequence : Infinity;
+          const prepended = olderPage.events.filter(ev => ev.sequence < currentOldest);
+          if (prepended.length) {
+            serviceEvents = prepended.concat(serviceEvents);
+            serviceOldestLoadedSequence = serviceEvents[0].sequence;
+            olderEventsVersion++;
+          }
+          serviceHasOlderEvents = olderPage.has_more;
+          serviceNextBefore = olderPage.next_before;
+          serviceUnloadedOlderCount = olderPage.has_more
+            ? Math.max(1, serviceUnloadedOlderCount - prepended.length)
+            : 0;
+          const currentEvents = serviceEvents;
+          let nextStart = anchorSeq === Infinity
+            ? currentEvents.length
+            : currentEvents.findIndex(ev => ev.sequence >= anchorSeq);
+          if (nextStart < 0) nextStart = currentEvents.length;
+          let remaining = SERVICE_EVENTS_WINDOW_SIZE;
+          for (let i = nextStart - 1; i >= 0 && remaining; i--) {
+            if (serviceEventRowMap.has(currentEvents[i].sequence)) continue;
+            oldestRevealedSequence = currentEvents[i].sequence;
+            remaining--;
+          }
+          renderServiceEventsList(currentEvents, serviceSequence, identityPrefix, { explicitExpand: true });
+        } catch {
+          if (serviceIdentity === expectedIdentity &&
+              serviceEventsLastRender?.identityPrefix === identityPrefix) {
+            renderServiceEventsList(serviceEvents, serviceSequence, identityPrefix);
+          }
+        } finally {
+          serviceLoadingOlderEvents = false;
+          if (serviceEventsLoadMoreRow?.btn && typeof serviceEventsLoadMoreRow.btn.removeAttribute === 'function') {
+            serviceEventsLoadMoreRow.btn.removeAttribute('aria-busy');
+          } else if (serviceEventsLoadMoreRow?.btn) {
+            serviceEventsLoadMoreRow.btn.setAttribute('aria-busy', 'false');
+          }
+        }
+        return;
+      }
+      let remaining = SERVICE_EVENTS_WINDOW_SIZE;
+      for (let i = startIndex - 1; i >= 0 && remaining; i--) {
+        if (serviceEventRowMap.has(events[i].sequence)) continue;
+        oldestRevealedSequence = events[i].sequence;
+        remaining--;
+      }
+      renderServiceEventsList(events, sequence, identityPrefix, { explicitExpand: true });
+    }
+
     function ensureServiceEventsLoadMoreRow() {
       if (!serviceEventsLoadMoreRow) {
         const li = textElement('li', 'event-window-control', '');
@@ -3364,15 +3480,7 @@
         btn.type = 'button';
         btn.setAttribute('aria-controls', 'service-events');
         btn.addEventListener('click', () => {
-          if (!serviceEventsLastRender) return;
-          const { events, sequence, identityPrefix, startIndex } = serviceEventsLastRender;
-          let remaining = SERVICE_EVENTS_WINDOW_SIZE;
-          for (let i = startIndex - 1; i >= 0 && remaining; i--) {
-            if (serviceEventRowMap.has(events[i].sequence)) continue;
-            oldestRevealedSequence = events[i].sequence;
-            remaining--;
-          }
-          renderServiceEventsList(events, sequence, identityPrefix);
+          handleShowOlderEvents();
         });
         li.appendChild(btn);
         serviceEventsLoadMoreRow = { li, btn };
@@ -3380,7 +3488,8 @@
       return serviceEventsLoadMoreRow;
     }
 
-    function renderServiceEventsList(events, sequence, identityPrefix) {
+    function renderServiceEventsList(events, sequence, identityPrefix, options = {}) {
+      const explicitExpand = Boolean(options && options.explicitExpand);
       const eventList = document.getElementById('service-events');
       const activeEl = document.activeElement;
       const focusInsideEventList = Boolean(
@@ -3402,32 +3511,41 @@
         serviceEventRowMap.clear();
       }
 
-      const totalCount = events.length;
+      const unloadedOlder = Math.max(0, serviceUnloadedOlderCount);
+      const totalCount = events.length + unloadedOlder;
       // Only an explicit "Show older" expands the range. An open disclosure
       // keeps its own row, never the closed rows between it and that range.
-      let startIndex = totalCount > SERVICE_EVENTS_WINDOW_THRESHOLD ? totalCount - SERVICE_EVENTS_WINDOW_SIZE : 0;
+      let startIndex = totalCount > SERVICE_EVENTS_WINDOW_THRESHOLD
+        ? Math.max(0, events.length - SERVICE_EVENTS_WINDOW_SIZE)
+        : 0;
       while (startIndex > 0 && events[startIndex - 1].sequence >= oldestRevealedSequence) startIndex--;
       serviceEventsLastRender = { events, sequence, identityPrefix, startIndex };
-      const olderOpen = startIndex && Array.from(serviceEventRowMap.values()).some(
+      const olderOpen = startIndex > 0 && Array.from(serviceEventRowMap.values()).some(
         row => row.details.open && row.event.sequence < events[startIndex].sequence
       );
       const visible = olderOpen
         ? events.filter((event, i) => i >= startIndex || serviceEventRowMap.get(event.sequence)?.details.open)
         : events.slice(startIndex);
-      const hiddenCount = totalCount - visible.length;
+      const hiddenCount = Math.max(0, totalCount - visible.length);
+      const showControl = hiddenCount > 0 || serviceHasOlderEvents;
 
+      const tailSuffix = serviceHasOlderEvents
+        ? 'Older events load on demand.'
+        : 'All pages consumed for this published state.';
       const summaryText = hiddenCount > 0
-        ? `${totalCount} committed events · showing ${olderOpen ? '' : 'latest '}${visible.length} (${hiddenCount} older hidden) · last plan event sequence ${sequence}. All pages consumed for this published state.`
-        : `${totalCount} committed events · last plan event sequence ${sequence}. All pages consumed for this published state.`;
+        ? `${totalCount} committed events · showing ${olderOpen ? '' : 'latest '}${visible.length} (${hiddenCount} older hidden) · last plan event sequence ${sequence}. ${tailSuffix}`
+        : `${totalCount} committed events · last plan event sequence ${sequence}. ${tailSuffix}`;
       setText(document.getElementById('events-summary'), summaryText);
 
       const visibleSequences = new Set();
       const desiredNodes = [];
       let firstNewlyRevealedSummary = null;
 
-      if (hiddenCount > 0) {
+      if (showControl) {
         const control = ensureServiceEventsLoadMoreRow();
-        setText(control.btn, `Show older events (${hiddenCount} remaining)`);
+        setText(control.btn, hiddenCount > 0
+          ? `Show older events (${hiddenCount} remaining)`
+          : 'Show older events');
         desiredNodes.push(control.li);
       }
 
@@ -3454,7 +3572,7 @@
         (!document.activeElement || !eventList.contains(document.activeElement));
       if (focusLost) {
         let fallbackFocus = null;
-        if (hiddenCount > 0 && serviceEventsLoadMoreRow) {
+        if (showControl && serviceEventsLoadMoreRow) {
           fallbackFocus = serviceEventsLoadMoreRow.btn;
         } else if (focusedLoadMore && firstNewlyRevealedSummary) {
           fallbackFocus = firstNewlyRevealedSummary;
@@ -3463,7 +3581,8 @@
           fallbackFocus = target && serviceEventRowMap.get(target.sequence).summary;
         }
         if (fallbackFocus && typeof fallbackFocus.focus === 'function') {
-          fallbackFocus.focus({ preventScroll: true });
+          if (explicitExpand) fallbackFocus.focus();
+          else fallbackFocus.focus({ preventScroll: true });
         }
       }
     }
@@ -3586,6 +3705,17 @@
       return /^[\x21-\x7e]{1,128}$/.test(value) ? value : null;
     }
 
+    function validWarningsKey(value) {
+      if (typeof value !== 'string') return null;
+      return /^[\x21-\x7e]{1,128}$/.test(value) ? value : null;
+    }
+
+    function appendQuery(baseUrl, query) {
+      const qs = typeof query === 'string' ? query : query.toString();
+      if (!qs) return baseUrl;
+      return baseUrl + (baseUrl.includes('?') ? '&' : '?') + qs;
+    }
+
     async function fetchPublicDetailed(url, etag = null, signal = null) {
       const options = {cache: 'no-store', credentials: 'same-origin'};
       if (signal) {
@@ -3596,11 +3726,12 @@
       const response = await fetch(url, options);
       const nextEtag = validResponseEtag(responseHeader(response, 'etag'));
       const fence = validPlanFence(responseHeader(response, 'x-plan-fence'));
-      if (response.status === 204) return {noContent: true, fence};
+      const warningsKey = validWarningsKey(responseHeader(response, 'x-warnings-key'));
+      if (response.status === 204) return {noContent: true, fence, warningsKey};
       if (response.status === 304) {
         if (!etag) throw new Error('Unexpected 304 without conditional ETag');
         if (nextEtag !== null && etagOpaque(nextEtag) !== etagOpaque(etag)) throw cursorConflict();
-        return {notModified: true, etag: nextEtag || etag, fence, value: null};
+        return {notModified: true, etag: nextEtag || etag, fence, warningsKey, value: null};
       }
       let value;
       try {
@@ -3616,7 +3747,7 @@
         error.code = value && value.error && value.error.code;
         throw error;
       }
-      return {notModified: false, etag: nextEtag, fence, value};
+      return {notModified: false, etag: nextEtag, fence, warningsKey, value};
     }
 
     function cursorConflict() {
@@ -3743,12 +3874,20 @@
     let serviceEvents = [];
     let serviceSequence = 0;
     let serviceIdentity = null;
+    let serviceHasOlderEvents = false;
+    let serviceOldestLoadedSequence = null;
+    let serviceNextBefore = null;
+    let serviceUnloadedOlderCount = 0;
+    let serviceLatestRoadmapRevision = null;
+    let serviceLoadingOlderEvents = false;
+    let olderEventsVersion = 0;
     let serviceWarningPublication = null;
     let serviceView = null;
     let serviceItems = [];
     let servicePlanEtag = null;
     let servicePlanFence = null;
     let serviceWarningsLast = null;
+    let serviceWarningsKey = null;
     let serviceIndexEtag = null;
     let consecutiveFailures = 0;
     let ticksUntilNextPoll = 0;
@@ -3790,6 +3929,48 @@
       return nextSeq;
     }
 
+    async function fetchOlderEventsPage(beforeSeq, limit, planId, signal = null) {
+      let effectiveLimit = limit;
+      while (true) {
+        let page;
+        try {
+          const url = appendQuery(bodyData.eventsUrl, new URLSearchParams({
+            before: String(beforeSeq),
+            limit: String(effectiveLimit)
+          }));
+          const res = await fetchPublicDetailed(url, null, signal);
+          page = res.value;
+        } catch (error) {
+          if (error && error.status === 413 && effectiveLimit > 1) {
+            effectiveLimit = Math.max(1, Math.floor(effectiveLimit / 2));
+            continue;
+          }
+          throw error;
+        }
+        if (!isObject(page) || !Array.isArray(page.events) || page.events.length > effectiveLimit ||
+            typeof page.has_more !== 'boolean') {
+          throw new Error('Invalid older event page');
+        }
+        let prevSeq = 0;
+        for (const ev of page.events) {
+          if (!ev || !Number.isSafeInteger(ev.sequence) || ev.sequence <= prevSeq ||
+              ev.sequence >= beforeSeq || (planId && ev.plan_id !== planId)) {
+            throw new Error('Invalid older event sequence');
+          }
+          prevSeq = ev.sequence;
+        }
+        const oldest = page.events.length ? page.events[0].sequence : null;
+        const nextBefore = page.has_more
+          ? (Number.isSafeInteger(page.next_before) && page.next_before > 0 && page.next_before < beforeSeq
+              ? page.next_before : oldest)
+          : null;
+        if (page.has_more && (nextBefore === null || nextBefore >= beforeSeq)) {
+          throw new Error('Older event page made no progress');
+        }
+        return {events: page.events, has_more: page.has_more, oldest_sequence: oldest, next_before: nextBefore};
+      }
+    }
+
     function extractPlanExtras(confirmed) {
       const outline = confirmed.draft.roadmap ?? [];
       if (!Array.isArray(outline) || !outline.every(stage => stage &&
@@ -3820,7 +4001,10 @@
       do {
         if (cursors.has(cursor)) throw new Error('Coordination cursor made no progress');
         cursors.add(cursor);
-        const url = bodyData.coordinationUrl + '?' + (cursor === null ? '' : 'after=' + encodeURIComponent(cursor) + '&') + 'limit=' + limit;
+        const query = new URLSearchParams();
+        if (cursor !== null) query.set('after', cursor);
+        query.set('limit', String(limit));
+        const url = appendQuery(bodyData.coordinationUrl, query);
         const res = await fetchPublicDetailed(url, null, signal);
         const page = validateCoordinationPage(res.value, view, limit, viewFence, res.fence);
         items.push(...page.items);
@@ -3834,7 +4018,10 @@
       while (true) {
         let page;
         try {
-          const url = bodyData.eventsUrl + '?after=' + sequence + '&limit=' + effectiveLimit;
+          const url = appendQuery(bodyData.eventsUrl, new URLSearchParams({
+            after: String(sequence),
+            limit: String(effectiveLimit)
+          }));
           const res = await fetchPublicDetailed(url, null, signal);
           if (viewFence && res.fence && res.fence !== viewFence) throw cursorConflict();
           page = res.value;
@@ -3851,7 +4038,10 @@
       return {events, sequence};
     }
 
-    async function drainServicePages(view, viewFence, firstCoord, events, sequence, moreEvents, embeddedWarnings) {
+    async function drainServicePages(
+      view, viewFence, firstCoord, events, sequence, moreEvents, embeddedWarnings,
+      tailFetchBefore = null, totalCount = null,
+    ) {
       // Parallel continuations belong to this publication only. Stop the other
       // streams before a conflicting or failed attempt can start a retry.
       const controller = new AbortController();
@@ -3859,18 +4049,32 @@
       try {
         const [items, history, advisory] = await Promise.all([
           drainCoordinationPages(view, viewFence, firstCoord, SERVICE_COORD_FALLBACK_LIMIT, signal),
-          moreEvents
-            ? drainEventPages(view, viewFence, events, sequence, SERVICE_EVENTS_FALLBACK_LIMIT, signal)
-            : {events, sequence},
+          tailFetchBefore !== null
+            ? fetchOlderEventsPage(tailFetchBefore, SERVICE_EVENTS_OLDER_PAGE_SIZE, view.plan_id, signal)
+                .then(olderPage => ({
+                  events: olderPage.events,
+                  sequence: olderPage.events.length
+                    ? Math.max(sequence, olderPage.events[olderPage.events.length - 1].sequence)
+                    : sequence,
+                  hasOlderEvents: olderPage.has_more,
+                  oldestLoadedSequence: olderPage.oldest_sequence,
+                  nextBefore: olderPage.next_before,
+                  unloadedOlderCount: olderPage.has_more
+                    ? Math.max(1, (totalCount ?? olderPage.events.length) - olderPage.events.length)
+                    : 0
+                }))
+            : (moreEvents
+                ? drainEventPages(view, viewFence, events, sequence, SERVICE_EVENTS_FALLBACK_LIMIT, signal)
+                : {events, sequence}),
           embeddedWarnings === null && bodyData.recoveryWarningsUrl
             ? fetchPublicDetailed(bodyData.recoveryWarningsUrl, null, signal).catch(error => {
                 if (error.code === 'conflict') throw error;
-                return {value: null, fence: null};
+                return {value: null, fence: null, warningsKey: null};
               })
-            : {value: embeddedWarnings, fence: null}
+            : {value: embeddedWarnings, fence: null, warningsKey: null}
         ]);
         const warnings = validateOptionalWarnings(advisory.value, view, items, viewFence, advisory.fence);
-        return {items, ...history, warnings};
+        return {items, ...history, warnings, warningsKey: warnings ? (advisory.warningsKey || null) : null};
       } catch (error) {
         controller.abort();
         throw error;
@@ -3880,21 +4084,35 @@
     async function unchangedPublication(view, etag, fence) {
       // Even a byte-for-byte unchanged plan can have newly overdue attempts.
       let warnings = serviceWarningsLast;
+      let warningsKey = serviceWarningsKey;
       const warningsRefreshed = Boolean(bodyData.recoveryWarningsUrl && (
         hasNonStaleLiveAttempts(view, serviceItems) || !warnings ||
         warnings.overdue.length || warnings.unassessable_activity.length));
-      if (warningsRefreshed) warnings = await readServiceWarnings(view, serviceItems, fence);
-      return {unchanged: true, view, etag, fence, warnings, warningsRefreshed};
+      if (warningsRefreshed) {
+        warnings = await readServiceWarnings(view, serviceItems, fence);
+        warningsKey = null;
+      }
+      return {unchanged: true, view, etag, fence, warnings, warningsKey, warningsRefreshed};
     }
 
-    async function completeServicePublicationFromBundle(bundle, viewFence) {
+    async function completeServicePublicationFromBundle(bundle, viewFence, responseWarningsKey = null) {
       if (isObject(bundle) && bundle.unchanged !== undefined) {
-        if (!serviceView || !servicePlanFence || bundle.unchanged !== servicePlanFence ||
+        const bundleFence = bundle.unchanged === true ? bundle.fence : bundle.unchanged;
+        if (!serviceView || !servicePlanFence || bundleFence !== servicePlanFence ||
             (viewFence && viewFence !== servicePlanFence) || !Number.isSafeInteger(bundle.store_sequence) ||
             bundle.store_sequence < serviceView.coordination.store_sequence) throw cursorConflict();
         const view = bundle.store_sequence === serviceView.coordination.store_sequence ? serviceView : {
           ...serviceView, coordination: {...serviceView.coordination, store_sequence: bundle.store_sequence}
         };
+        if (bundle.unchanged === true && bundle.recovery_warnings !== undefined && bundle.recovery_warnings !== null) {
+          const warnings = validateOptionalWarnings(
+            bundle.recovery_warnings, view, serviceItems, servicePlanFence, bundleFence || viewFence);
+          const nextWkey = validWarningsKey(bundle.warnings_key) || responseWarningsKey || null;
+          return {
+            unchanged: true, view, etag: null, fence: servicePlanFence,
+            warnings, warningsKey: warnings ? nextWkey : null, warningsRefreshed: true
+          };
+        }
         return unchangedPublication(view, null, servicePlanFence);
       }
       if (!isObject(bundle) || !isObject(bundle.plan) || !isObject(bundle.coordination) || !isObject(bundle.events) ||
@@ -3912,31 +4130,109 @@
       const page = validateCoordinationPage(bundle.coordination, view, SERVICE_COORD_FALLBACK_LIMIT);
       const history = bundle.events;
       if (typeof history.has_more !== 'boolean') throw new Error('Invalid bundle event page');
-      // Never advance the retained history until all streams have been confirmed.
-      const events = full ? [] : serviceEvents.slice();
-      const sequence = appendValidatedEvents(events, history.events, view, full ? 0 : serviceSequence,
-        SERVICE_EVENTS_FALLBACK_LIMIT);
-      if (history.next_after !== sequence) throw new Error('Invalid bundle event cursor');
 
-      const state = {view, plan, ...extractPlanExtras(view), identity, warningPublication, fence: viewFence, etag: null};
-      if (page.next_cursor === null && !history.has_more &&
-          (bundle.recovery_warnings !== null || !bodyData.recoveryWarningsUrl)) {
-        const warnings = validateOptionalWarnings(bundle.recovery_warnings, view, page.items);
-        return {...state, items: page.items, events, sequence, warnings};
+      const isTail = history.mode === 'tail';
+      let events;
+      let sequence;
+      let hasOlderEvents;
+      let oldestLoadedSequence;
+      let nextBefore;
+      let unloadedOlderCount;
+      let latestRoadmapRevision;
+      let tailFetchBefore = null;
+      let tailTotalCount = null;
+      const capturedOlderVersion = olderEventsVersion;
+
+      if (isTail) {
+        if (typeof history.has_older !== 'boolean' ||
+            !Number.isSafeInteger(history.total_count) || history.total_count < history.events.length ||
+            !Number.isSafeInteger(history.next_after) || history.next_after < 0 ||
+            history.next_after > view.coordination.store_sequence) {
+          throw new Error('Invalid bundle tail event page');
+        }
+        events = [];
+        const maxInSlice = appendValidatedEvents(events, history.events, view, 0, SERVICE_EVENTS_FALLBACK_LIMIT);
+        if (events.length > 0) {
+          if (history.oldest_sequence !== events[0].sequence || history.next_after !== maxInSlice) {
+            throw new Error('Invalid bundle tail event bounds');
+          }
+          if (history.has_older) {
+            if (history.next_before !== events[0].sequence) throw new Error('Invalid bundle tail cursor');
+          } else if (history.next_before !== null) {
+            throw new Error('Invalid bundle tail cursor');
+          }
+        } else {
+          if (history.oldest_sequence !== null) throw new Error('Invalid empty tail event bounds');
+          if (history.has_older) {
+            if (!Number.isSafeInteger(history.next_before) || history.next_before < 1 || history.total_count < 1) {
+              throw new Error('Invalid empty tail event cursor');
+            }
+          } else if (history.next_before !== null || history.total_count !== 0) {
+            throw new Error('Invalid empty tail event cursor');
+          }
+        }
+        let revHint = null;
+        if (history.latest_roadmap_revision_event !== null && history.latest_roadmap_revision_event !== undefined) {
+          const rev = history.latest_roadmap_revision_event;
+          if (!isObject(rev) || rev.plan_id !== view.plan_id ||
+              !Number.isSafeInteger(rev.sequence) || rev.sequence < 1 ||
+              rev.sequence > view.coordination.store_sequence) {
+            throw new Error('Invalid bundle roadmap revision event');
+          }
+          revHint = rev;
+        }
+        sequence = history.next_after;
+        hasOlderEvents = history.has_older;
+        oldestLoadedSequence = history.oldest_sequence;
+        nextBefore = history.next_before;
+        unloadedOlderCount = Math.max(0, history.total_count - events.length);
+        latestRoadmapRevision = revHint;
+        tailTotalCount = history.total_count;
+        if (events.length === 0 && hasOlderEvents && nextBefore !== null && bodyData.eventsUrl) {
+          tailFetchBefore = nextBefore;
+        }
+      } else {
+        // Never advance the retained history until all streams have been confirmed.
+        events = full ? [] : serviceEvents.slice();
+        sequence = appendValidatedEvents(events, history.events, view, full ? 0 : serviceSequence,
+          SERVICE_EVENTS_FALLBACK_LIMIT);
+        if (history.next_after !== sequence) throw new Error('Invalid bundle event cursor');
+        hasOlderEvents = full ? false : serviceHasOlderEvents;
+        oldestLoadedSequence = full
+          ? (events.length ? events[0].sequence : null)
+          : (serviceOldestLoadedSequence !== null ? serviceOldestLoadedSequence : (events.length ? events[0].sequence : null));
+        nextBefore = full ? null : serviceNextBefore;
+        unloadedOlderCount = full ? 0 : serviceUnloadedOlderCount;
+        latestRoadmapRevision = full ? null : serviceLatestRoadmapRevision;
       }
 
-      const completed = await drainServicePages(view, viewFence, page, events, sequence, history.has_more,
-        bundle.recovery_warnings);
+      const bundleWarningsKey = validWarningsKey(bundle.warnings_key) || responseWarningsKey || null;
+      const state = {
+        view, plan, ...extractPlanExtras(view), identity, warningPublication, fence: viewFence, etag: null,
+        full: full || isTail, capturedOlderVersion,
+        hasOlderEvents, oldestLoadedSequence, nextBefore, unloadedOlderCount, latestRoadmapRevision
+      };
+      if (page.next_cursor === null && !history.has_more && tailFetchBefore === null &&
+          (bundle.recovery_warnings !== null || !bodyData.recoveryWarningsUrl)) {
+        const warnings = validateOptionalWarnings(bundle.recovery_warnings, view, page.items);
+        return {...state, items: page.items, events, sequence, warnings, warningsKey: warnings ? bundleWarningsKey : null};
+      }
+
+      const completed = await drainServicePages(
+        view, viewFence, page, events, sequence, history.has_more,
+        bundle.recovery_warnings, tailFetchBefore, tailTotalCount
+      );
       // The full readiness projection may exceed the response limit. Confirm
       // overflow against just the plan's identity, version and scoped fence.
-      const check = await fetchPublicDetailed(bodyData.bundleUrl + '?fence=1');
+      const check = await fetchPublicDetailed(appendQuery(bodyData.bundleUrl, 'fence=1'));
       const fence = check.value;
       if (!isObject(fence) || fence.plan_id !== view.plan_id || fence.epoch !== view.metadata.epoch ||
           fence.generation !== view.metadata.generation || fence.revision !== view.metadata.revision ||
           fence.ownership_version !== view.metadata.ownership_version || fence.updated_at !== view.published_at ||
           !matchesPublication(view, viewFence, fence.store_sequence, check.fence)) throw cursorConflict();
       view.coordination.store_sequence = fence.store_sequence;
-      return {...state, ...completed};
+      const finalWkey = completed.warnings ? (completed.warningsKey || bundleWarningsKey) : null;
+      return {...state, ...completed, warningsKey: finalWkey};
     }
 
     async function readServicePublicationFallback(upgraded) {
@@ -3969,6 +4265,7 @@
         : JSON.stringify([view.metadata, view.coordination.store_sequence]);
       if (warningPublication !== serviceWarningPublication) renderServiceWarnings(null);
       const full = identity !== serviceIdentity || view.coordination.store_sequence < serviceSequence;
+      const capturedOlderVersion = olderEventsVersion;
 
       let events = full ? [] : serviceEvents.slice();
       let sequence = full ? 0 : serviceSequence;
@@ -4010,7 +4307,13 @@
       const {outline, readySteps} = extractPlanExtras(confirmed);
       return {
         unchanged: false, view: confirmed, plan, outline, readySteps, items, events, sequence,
-        identity, warnings, warningPublication, etag: confirmedEtag, fence: confirmedFence
+        identity, warnings, warningsKey: null, warningPublication, etag: confirmedEtag, fence: confirmedFence,
+        full, capturedOlderVersion,
+        hasOlderEvents: full ? false : serviceHasOlderEvents,
+        oldestLoadedSequence: full ? (events.length ? events[0].sequence : null) : serviceOldestLoadedSequence,
+        nextBefore: full ? null : serviceNextBefore,
+        unloadedOlderCount: full ? 0 : serviceUnloadedOlderCount,
+        latestRoadmapRevision: full ? null : serviceLatestRoadmapRevision
       };
     }
 
@@ -4029,15 +4332,31 @@
     async function readServicePublication() {
       if (!bundleSupported) return readServicePublicationFallback(Boolean(bodyData.bundleUrl));
 
-      let url = bodyData.bundleUrl;
+      let url;
       if (serviceView) {
         const {epoch, generation} = serviceView.metadata;
-        const query = new URLSearchParams({after: String(serviceSequence), epoch, generation});
+        const query = new URLSearchParams({
+          after: String(serviceSequence),
+          epoch,
+          generation,
+          events_mode: 'tail'
+        });
         if (servicePlanFence) {
           query.set('known_fence', servicePlanFence);
           query.set('known_sequence', String(serviceView.coordination.store_sequence));
         }
-        url += '?' + query;
+        const wantsWarnings = Boolean(bodyData.recoveryWarningsUrl && (
+          hasNonStaleLiveAttempts(serviceView, serviceItems) || !serviceWarningsLast ||
+          serviceWarningsLast.overdue.length || serviceWarningsLast.unassessable_activity.length));
+        if (wantsWarnings) {
+          query.set('include_warnings', '1');
+          if (servicePlanFence && serviceWarningsKey) query.set('warnings_key', serviceWarningsKey);
+        }
+        url = appendQuery(bodyData.bundleUrl, query);
+      } else {
+        const query = new URLSearchParams({events_mode: 'tail'});
+        if (bodyData.recoveryWarningsUrl) query.set('include_warnings', '1');
+        url = appendQuery(bodyData.bundleUrl, query);
       }
       let response;
       try {
@@ -4050,9 +4369,20 @@
       }
       if (response.noContent) {
         if (!serviceView || !servicePlanFence || response.fence !== servicePlanFence) throw cursorConflict();
+        if (response.warningsKey && serviceWarningsKey && response.warningsKey === serviceWarningsKey) {
+          return {
+            unchanged: true,
+            view: serviceView,
+            etag: null,
+            fence: servicePlanFence,
+            warnings: serviceWarningsLast,
+            warningsKey: response.warningsKey,
+            warningsRefreshed: false
+          };
+        }
         return unchangedPublication(serviceView, null, servicePlanFence);
       }
-      return completeServicePublicationFromBundle(response.value, response.fence);
+      return completeServicePublicationFromBundle(response.value, response.fence, response.warningsKey);
     }
 
     async function pollService() {
@@ -4101,11 +4431,35 @@
                 if (state.warningsRefreshed) {
                   renderServiceWarnings(state.warnings);
                   serviceWarningsLast = state.warnings;
+                  serviceWarningsKey = state.warningsKey || null;
+                } else if (state.warningsKey) {
+                  serviceWarningsKey = state.warningsKey;
                 }
               } else {
-                renderAcceptedPlan(state.plan, JSON.stringify(state.plan), state);
-                renderRoadmap(state.plan, state.outline, state.readySteps, state.identity, state.events);
-                renderServiceState(state.view, state.items, state.events, state.sequence);
+                let mergedEvents = state.events;
+                let mergedHasOlder = state.hasOlderEvents;
+                let mergedOldest = state.oldestLoadedSequence;
+                let mergedNextBefore = state.nextBefore;
+                let mergedUnloaded = state.unloadedOlderCount;
+                if (!state.full && state.identity === serviceIdentity &&
+                    state.capturedOlderVersion !== olderEventsVersion) {
+                  const firstSeq = mergedEvents.length ? mergedEvents[0].sequence : Infinity;
+                  const extraOlder = serviceEvents.filter(ev => ev.sequence < firstSeq);
+                  if (extraOlder.length) mergedEvents = extraOlder.concat(mergedEvents);
+                  mergedHasOlder = serviceHasOlderEvents;
+                  mergedOldest = mergedEvents.length ? mergedEvents[0].sequence : serviceOldestLoadedSequence;
+                  mergedNextBefore = serviceNextBefore;
+                  mergedUnloaded = serviceUnloadedOlderCount;
+                }
+                serviceHasOlderEvents = Boolean(mergedHasOlder);
+                serviceOldestLoadedSequence = mergedOldest;
+                serviceNextBefore = mergedNextBefore;
+                serviceUnloadedOlderCount = Math.max(0, mergedUnloaded || 0);
+                serviceLatestRoadmapRevision = state.latestRoadmapRevision || null;
+                renderAcceptedPlan(state.plan, null, state);
+                renderRoadmap(state.plan, state.outline, state.readySteps, state.identity, mergedEvents,
+                  serviceLatestRoadmapRevision);
+                renderServiceState(state.view, state.items, mergedEvents, state.sequence);
                 renderServiceWarnings(state.warnings);
                 serviceWarningPublication = state.warningPublication;
                 serviceView = state.view;
@@ -4113,7 +4467,8 @@
                 servicePlanEtag = state.etag;
                 servicePlanFence = state.fence;
                 serviceWarningsLast = state.warnings;
-                serviceEvents = state.events;
+                serviceWarningsKey = state.warningsKey || null;
+                serviceEvents = mergedEvents;
                 serviceSequence = state.sequence;
                 serviceIdentity = state.identity;
               }
@@ -4139,6 +4494,7 @@
           } catch (error) {
             renderServiceWarnings(null);
             serviceWarningsLast = null;
+            serviceWarningsKey = null;
             const conflict = error?.code === 'conflict';
             if (conflict) {
               servicePlanEtag = null;

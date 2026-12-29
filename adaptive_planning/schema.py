@@ -114,6 +114,7 @@ WHERE state NOT IN ('complete', 'retired');""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_step_history ON attempts (plan_id, step_id);""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_live_plan ON attempts (plan_id, state)
 WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
+    """CREATE INDEX IF NOT EXISTS idx_attempts_fence_cover ON attempts (plan_id, version, state, started_at, length(payload));""",
     # 5. capabilities
     """CREATE TABLE IF NOT EXISTS capabilities (
     capability_id TEXT PRIMARY KEY,
