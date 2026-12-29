@@ -28,7 +28,7 @@ MAX_ROWS = 20000
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _INT64_MAX = (1 << 63) - 1
 _INT64_MIN = -(1 << 63)
-_ROLLUP_VERSION = 2
+_ROLLUP_VERSION = 3
 _CATCHUP_CHUNK = 1000
 _READ_POOL_MAX = 8
 
@@ -580,8 +580,12 @@ _SCHEMA_TABLES = (
     "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, defect_id TEXT NOT NULL, stage TEXT NOT NULL, status TEXT NOT NULL, "
     "PRIMARY KEY(epoch,plan_id,defect_id))",
     "CREATE TABLE IF NOT EXISTS rollup_intervals("
-    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, spans_json TEXT NOT NULL, "
-    "total_seconds REAL NOT NULL, PRIMARY KEY(epoch,plan_id,time_kind))",
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, "
+    "total_us INTEGER NOT NULL, total_seconds REAL NOT NULL, PRIMARY KEY(epoch,plan_id,time_kind))",
+    "CREATE TABLE IF NOT EXISTS rollup_interval_spans("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, "
+    "start_us INTEGER NOT NULL, end_us INTEGER NOT NULL, "
+    "PRIMARY KEY(epoch,plan_id,time_kind,start_us)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS rollup_outcomes("
     "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, step_id TEXT NOT NULL, sequence INTEGER NOT NULL, "
     "observed_us INTEGER NOT NULL, attempt_id TEXT, role TEXT, status TEXT NOT NULL, result_version TEXT, "
@@ -622,8 +626,8 @@ _SCHEMA_TRIGGERS = (
 
 _ROLLUP_TABLES = (
     "rollup_epoch", "rollup_plan", "rollup_contexts", "rollup_coverage",
-    "rollup_metrics", "rollup_money", "rollup_defects", "rollup_intervals", "rollup_outcomes",
-    "defect_index_state", "defect_index",
+    "rollup_metrics", "rollup_money", "rollup_defects", "rollup_intervals", "rollup_interval_spans",
+    "rollup_outcomes", "defect_index_state", "defect_index",
 )
 
 
@@ -654,14 +658,27 @@ class Ledger:
             call_cols = {r[1] for r in db.execute("PRAGMA table_info(call_stats)").fetchall()}
             if "dirty" not in call_cols:
                 db.execute("ALTER TABLE call_stats ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0")
+            interval_cols = {r[1] for r in db.execute("PRAGMA table_info(rollup_intervals)").fetchall()}
+            migrated_intervals = "spans_json" in interval_cols or "total_us" not in interval_cols
+            if migrated_intervals:
+                db.execute("DROP TABLE IF EXISTS rollup_intervals")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS rollup_intervals("
+                    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, "
+                    "total_us INTEGER NOT NULL, total_seconds REAL NOT NULL, PRIMARY KEY(epoch,plan_id,time_kind))"
+                )
+                db.execute("DELETE FROM rollup_interval_spans")
             for stmt in _SCHEMA_TRIGGERS:
                 db.execute(stmt)
             if db.execute("SELECT 1 FROM call_stats WHERE id=1").fetchone() is None:
                 db.execute("INSERT OR IGNORE INTO call_stats(id,total_count,dirty) SELECT 1, COUNT(*), 0 FROM calls")
             state = db.execute("SELECT version FROM rollup_state WHERE id=1").fetchone()
             if state is None:
-                db.execute("INSERT OR IGNORE INTO rollup_state(id,version,dirty) VALUES(1,?,0)", (_ROLLUP_VERSION,))
-            elif state[0] != _ROLLUP_VERSION:
+                db.execute(
+                    "INSERT OR IGNORE INTO rollup_state(id,version,dirty) VALUES(1,?,?)",
+                    (_ROLLUP_VERSION, 1 if migrated_intervals else 0),
+                )
+            elif state[0] != _ROLLUP_VERSION or migrated_intervals:
                 db.execute("UPDATE rollup_state SET version=?, dirty=1 WHERE id=1", (_ROLLUP_VERSION,))
             db.execute("PRAGMA user_version=1")
         self._enforce_sidecar_permissions()
@@ -1249,6 +1266,98 @@ class Ledger:
                 out_rows,
             )
 
+    @staticmethod
+    def _merge_interval_spans(
+        db: sqlite3.Connection,
+        epoch: str,
+        plan_id: str,
+        time_kind: str,
+        new_spans: list[tuple[int, int]],
+    ) -> tuple[int, float]:
+        """Merge new intervals into normalized disjoint rollup_interval_spans in O(log N) per span."""
+        batch = _merge_us_intervals(new_spans)
+        existing = db.execute(
+            "SELECT total_us FROM rollup_intervals WHERE epoch=? AND plan_id=? AND time_kind=?",
+            (epoch, plan_id, time_kind),
+        ).fetchone()
+        if existing is None:
+            total_us = 0
+            for s, e in batch:
+                total_us += e - s
+            db.executemany(
+                "INSERT INTO rollup_interval_spans(epoch,plan_id,time_kind,start_us,end_us) VALUES(?,?,?,?,?)",
+                ((epoch, plan_id, time_kind, s, e) for s, e in batch),
+            )
+            return total_us, total_us / 1_000_000
+
+        total_us: int = existing[0]
+        for ns, ne in batch:
+            pred = db.execute(
+                "SELECT start_us, end_us FROM rollup_interval_spans "
+                "WHERE epoch=? AND plan_id=? AND time_kind=? AND start_us<=? "
+                "ORDER BY start_us DESC LIMIT 1",
+                (epoch, plan_id, time_kind, ns),
+            ).fetchone()
+            merged_s = ns
+            merged_e = ne
+            removed_us = 0
+            del_lo: int | None = None
+            del_hi: int | None = None
+            pred_overlapped = False
+            pred_end = 0
+            if pred is not None:
+                ps, pe = pred[0], pred[1]
+                if pe >= ne:
+                    continue
+                if pe >= ns:
+                    pred_overlapped = True
+                    pred_end = pe
+                    merged_s = ps
+                    removed_us = pe - ps
+                    del_lo = ps
+                    del_hi = ps
+
+            succs = db.execute(
+                "SELECT start_us, end_us FROM rollup_interval_spans "
+                "WHERE epoch=? AND plan_id=? AND time_kind=? AND start_us>? AND start_us<=? "
+                "ORDER BY start_us ASC",
+                (epoch, plan_id, time_kind, ns, ne),
+            ).fetchall()
+            if succs:
+                for ss, se in succs:
+                    removed_us += se - ss
+                    if se > merged_e:
+                        merged_e = se
+                if del_lo is None:
+                    del_lo = succs[0][0]
+                del_hi = succs[-1][0]
+
+            if del_lo is None:
+                db.execute(
+                    "INSERT INTO rollup_interval_spans(epoch,plan_id,time_kind,start_us,end_us) VALUES(?,?,?,?,?)",
+                    (epoch, plan_id, time_kind, merged_s, merged_e),
+                )
+                total_us += merged_e - merged_s
+            elif pred_overlapped and not succs:
+                db.execute(
+                    "UPDATE rollup_interval_spans SET end_us=? "
+                    "WHERE epoch=? AND plan_id=? AND time_kind=? AND start_us=?",
+                    (merged_e, epoch, plan_id, time_kind, merged_s),
+                )
+                total_us += merged_e - pred_end
+            else:
+                db.execute(
+                    "DELETE FROM rollup_interval_spans "
+                    "WHERE epoch=? AND plan_id=? AND time_kind=? AND start_us>=? AND start_us<=?",
+                    (epoch, plan_id, time_kind, del_lo, del_hi),
+                )
+                db.execute(
+                    "INSERT INTO rollup_interval_spans(epoch,plan_id,time_kind,start_us,end_us) VALUES(?,?,?,?,?)",
+                    (epoch, plan_id, time_kind, merged_s, merged_e),
+                )
+                total_us = total_us - removed_us + (merged_e - merged_s)
+        return total_us, total_us / 1_000_000
+
     def _catch_up(self, epoch: str, plan_id: str | None = None) -> None:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1335,17 +1444,8 @@ class Ledger:
                 for did, (stg, sts) in acc._dirty_defects.items():
                     defect_rows.append((epoch, pid, did, stg, sts))
                 for tk in acc._dirty_intervals:
-                    spans = acc.intervals_raw[tk]
-                    existing = db.execute(
-                        "SELECT spans_json FROM rollup_intervals WHERE epoch=? AND plan_id=? AND time_kind=?",
-                        (epoch, pid, tk),
-                    ).fetchone()
-                    if existing is not None:
-                        prior = [(s, e) for s, e in json.loads(existing[0])]
-                        spans = prior + spans
-                    merged = _merge_us_intervals(spans)
-                    total_sec = _merged_us_seconds(merged)
-                    interval_rows.append((epoch, pid, tk, json.dumps(merged, separators=(",", ":")), total_sec))
+                    total_us, total_sec = self._merge_interval_spans(db, epoch, pid, tk, acc.intervals_raw[tk])
+                    interval_rows.append((epoch, pid, tk, total_us, total_sec))
 
             if plan_rows:
                 db.executemany(
@@ -1379,7 +1479,7 @@ class Ledger:
             if interval_rows:
                 db.executemany(
                     "INSERT OR REPLACE INTO rollup_intervals"
-                    "(epoch,plan_id,time_kind,spans_json,total_seconds) VALUES(?,?,?,?,?)",
+                    "(epoch,plan_id,time_kind,total_us,total_seconds) VALUES(?,?,?,?,?)",
                     interval_rows,
                 )
             if plan_id is None:
@@ -1521,12 +1621,13 @@ class Ledger:
                 tk = data.get("time_kind")
                 if tk is not None and data["source"] != "estimate" and tk not in acc._loaded_intervals:
                     acc._loaded_intervals.add(tk)
-                    existing = db.execute(
-                        "SELECT spans_json FROM rollup_intervals WHERE epoch=? AND plan_id=? AND time_kind=?",
-                        (epoch, pid, tk),
-                    ).fetchone()
-                    if existing is not None:
-                        acc.intervals_raw[tk].extend((s, e) for s, e in json.loads(existing[0]))
+                    acc.intervals_raw[tk].extend(
+                        (s, e) for s, e in db.execute(
+                            "SELECT start_us, end_us FROM rollup_interval_spans "
+                            "WHERE epoch=? AND plan_id=? AND time_kind=? ORDER BY start_us",
+                            (epoch, pid, tk),
+                        )
+                    )
             acc.apply(seq, obs, track_mutations=False)
             acc.last_sequence = seq
 

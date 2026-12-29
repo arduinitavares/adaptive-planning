@@ -46,8 +46,10 @@ class TestCoreSqliteIndexes(unittest.TestCase):
         "idx_store_hold_reasons_open",
         "idx_steps_unfinished",
         "idx_attempts_live_plan",
+        "idx_attempts_meas_summary",
         "idx_resource_uses_nonreleased_plan",
         "idx_checkpoints_plan_seq",
+        "idx_checkpoints_plan_outcome_disp",
         "idx_imports_plan",
         "idx_result_versions_plan_step",
     )

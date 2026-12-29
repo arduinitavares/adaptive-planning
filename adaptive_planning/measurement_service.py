@@ -174,32 +174,11 @@ def read(service, plan_id=None, after=0, limit=100):
             rv_created[(pid, rv)] = created
             rv_meta[(pid, sid, rv)] = (kind, ident, summ, dig)
 
-        from adaptive_planning.measurement_lifecycle import _LIVE_STATES, _span, derive_batch
+        from adaptive_planning.measurement_lifecycle import _load_attempt_summary, derive_batch
 
-        latest_attempt: dict[tuple[str, str], tuple[str, str | None]] = {}
-        attempt_count: dict[str, int] = defaultdict(int)
-        closed_by_plan: dict[str, list[float]] = defaultdict(list)
-        live_steps: set[tuple[str, str]] = set()
-        accepted_attempt_raw: dict[tuple[str, str], list[tuple[str, str, str, str]]] = defaultdict(list)
-
-        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in db.execute(
-            f"SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
-            f"FROM attempts WHERE plan_id IN ({in_plans}) ORDER BY plan_id, rowid",
-            plan_ids,
-        ):
-            data = json.loads(raw)
-            rv = data.get("result_version") if isinstance(data, dict) else None
-            latest_attempt[(pid, sid)] = (aid, rv)
-            attempt_count[pid] += 1
-            rv_key = (pid, rv) if isinstance(rv, str) and rv else None
-            end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
-            seconds = _span(start, end_ts)
-            if seconds is not None:
-                closed_by_plan[pid].append(seconds)
-            if state in _LIVE_STATES:
-                live_steps.add((pid, sid))
-            elif state == "accepted":
-                accepted_attempt_raw[(pid, sid)].append((aid, assignee, def_ver, raw))
+        latest_attempt, attempt_count, closed_by_plan, live_steps, accepted_attempt_parsed = _load_attempt_summary(
+            db, plan_ids, rv_created, complete_step_raw,
+        )
 
         cases = []
         for pid, title, status, created_at in rows:
@@ -221,7 +200,7 @@ def read(service, plan_id=None, after=0, limit=100):
                 "attempt_count": attempt_count,
                 "closed_by_plan": closed_by_plan,
                 "live_steps": live_steps,
-                "accepted_attempt_raw": accepted_attempt_raw,
+                "accepted_attempt_parsed": accepted_attempt_parsed,
                 "rv_meta": rv_meta,
             },
         )

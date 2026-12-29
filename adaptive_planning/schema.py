@@ -39,6 +39,57 @@ _RESOURCE_V1 = f"""
                     '$.case_insensitive', '$.external_identity') = '{{}}'
 """
 
+# Covering expression index predicates for read-only measurement summaries.
+# Every expression fails closed to NULL (triggering Python json.loads fallback) on
+# non-TEXT, raw NUL, non-printable/non-ASCII/invalid UTF-8, \u escapes, >=4300-byte
+# 16-digit runs (Python int_max_str_digits default 4300), duplicate keys, invalid JSON,
+# or non-object JSON. Nested CASE guarantees json_type/json_extract never run on
+# malformed JSON or non-TEXT values.
+_INT_MAX_STR_DIGIT_RUN_SQL = "[0-9]" * 16
+
+CHECKPOINT_DISPOSITION_EXPR: str = (
+    "CASE WHEN reassessment IS NULL THEN '' "
+    "WHEN typeof(reassessment) = 'text' THEN "
+    "CASE WHEN reassessment = '' THEN '' "
+    "WHEN instr(reassessment, char(0)) = 0 "
+    "AND reassessment NOT GLOB '*[^ -~]*' "
+    "AND instr(reassessment, char(92) || 'u') = 0 "
+    f"AND NOT (length(reassessment) >= 4300 AND reassessment GLOB '*{_INT_MAX_STR_DIGIT_RUN_SQL}*') "
+    "AND (instr(reassessment, '\"disposition\"') = 0 "
+    "OR instr(substr(reassessment, instr(reassessment, '\"disposition\"') + 1), '\"disposition\"') = 0) "
+    "THEN CASE WHEN json_valid(reassessment) THEN "
+    "CASE WHEN json_type(reassessment) = 'object' THEN "
+    "CASE WHEN json_type(reassessment, '$.disposition') = 'text' "
+    "AND json_extract(reassessment, '$.disposition') IN ('material', 'unchanged') "
+    "THEN json_extract(reassessment, '$.disposition') "
+    "ELSE '' END "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
+
+ATTEMPT_RESULT_VERSION_EXPR: str = (
+    "CASE WHEN typeof(payload) = 'text' THEN "
+    "CASE WHEN instr(payload, char(0)) = 0 "
+    "AND payload NOT GLOB '*[^ -~]*' "
+    "AND instr(payload, char(92) || 'u') = 0 "
+    f"AND NOT (length(payload) >= 4300 AND payload GLOB '*{_INT_MAX_STR_DIGIT_RUN_SQL}*') "
+    "AND (instr(payload, '\"result_version\"') = 0 "
+    "OR instr(substr(payload, instr(payload, '\"result_version\"') + 1), '\"result_version\"') = 0) "
+    "THEN CASE WHEN json_valid(payload) THEN "
+    "CASE WHEN json_type(payload) = 'object' THEN "
+    "CASE WHEN json_type(payload, '$.result_version') IS NULL "
+    "OR json_type(payload, '$.result_version') = 'null' THEN 0 "
+    "WHEN json_type(payload, '$.result_version') = 'text' "
+    "THEN json_extract(payload, '$.result_version') "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
+
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS restore_origins (
     restore_id TEXT PRIMARY KEY,
@@ -114,6 +165,8 @@ WHERE state NOT IN ('complete', 'retired');""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_step_history ON attempts (plan_id, step_id);""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_live_plan ON attempts (plan_id, state)
 WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
+    f"""CREATE INDEX IF NOT EXISTS idx_attempts_meas_summary
+ON attempts (plan_id, attempt_id, step_id, assignee, state, definition_version, started_at, stopped_at, {ATTEMPT_RESULT_VERSION_EXPR});""",
     # 5. capabilities
     """CREATE TABLE IF NOT EXISTS capabilities (
     capability_id TEXT PRIMARY KEY,
@@ -379,6 +432,8 @@ END;""",
     FOREIGN KEY (plan_id, attempt_id) REFERENCES attempts (plan_id, attempt_id) ON DELETE CASCADE
 );""",
     """CREATE INDEX IF NOT EXISTS idx_checkpoints_plan_seq ON checkpoints (plan_id, sequence);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_checkpoints_plan_outcome_disp
+ON checkpoints (plan_id, outcome, {CHECKPOINT_DISPOSITION_EXPR});""",
     # 14. holds
     """CREATE TABLE IF NOT EXISTS holds (
     hold_id TEXT PRIMARY KEY,
