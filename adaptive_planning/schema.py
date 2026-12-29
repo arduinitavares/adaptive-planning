@@ -193,6 +193,42 @@ CHECKPOINT_DISPOSITION_EXPR: str = (
     "ELSE NULL END"
 )
 
+# Covering expression for attempt summaries in read_measurements.
+# Guards every selected TEXT column (plan_id, attempt_id, step_id, assignee,
+# state, definition_version, started_at, stopped_at, payload) so any non-TEXT,
+# raw-NUL, non-printable/non-ASCII/invalid-UTF-8, \u-escaped, duplicate
+# "result_version", >=4300-byte 16-digit-run, malformed, non-object, or
+# non-string/null result_version row fails closed to NULL (triggering Python
+# json.loads fallback by rowid). Returns integer 0 when $.result_version is
+# absent or JSON null, TEXT when it is a JSON string, and NULL otherwise.
+# Nested CASE enforces evaluation order so json_type/json_extract never run
+# on malformed JSON or non-TEXT values.
+ATTEMPTS_RESULT_VERSION_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('plan_id')} "
+    f"AND {_safe_ascii_text('attempt_id')} "
+    f"AND {_safe_ascii_text('step_id')} "
+    f"AND {_safe_ascii_text('assignee')} "
+    f"AND {_safe_ascii_text('state')} "
+    f"AND {_safe_ascii_text('definition_version')} "
+    f"AND {_safe_ascii_text('started_at', nullable=True)} "
+    f"AND {_safe_ascii_text('stopped_at', nullable=True)} "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    "AND (instr(payload, '\"result_version\"') = 0 "
+    "OR instr(substr(payload, instr(payload, '\"result_version\"') + 1), '\"result_version\"') = 0) "
+    "THEN CASE WHEN json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "THEN CASE WHEN json_type(payload, '$.result_version') IS NULL "
+    "OR json_type(payload, '$.result_version') = 'null' THEN 0 "
+    "WHEN json_type(payload, '$.result_version') = 'text' "
+    "THEN json_extract(payload, '$.result_version') "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
+
 # Skip only the flat report_activity shape written by _insert_activity_event.
 # SQLite releases disagree on whether json_patch preserves duplicate keys.
 # Comparing the original bytes against a reconstruction with fixed keys and
@@ -311,6 +347,21 @@ WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
     # SQLite orders equal index keys by rowid.
     """CREATE INDEX IF NOT EXISTS idx_attempts_meas_order ON attempts (plan_id)
 WHERE typeof(plan_id) <> 'null';""",
+    # Covering expression index for read_measurements attempt summaries.
+    # Uses a distinct always-true partial predicate so planning queries and
+    # _attempt_rows never match or get displaced by it.
+    f"""CREATE INDEX IF NOT EXISTS idx_attempts_meas_cover ON attempts (
+    plan_id,
+    attempt_id,
+    step_id,
+    assignee,
+    state,
+    definition_version,
+    started_at,
+    stopped_at,
+    {ATTEMPTS_RESULT_VERSION_EXPR}
+)
+WHERE typeof(attempt_id) <> 'null';""",
     # 5. capabilities
     """CREATE TABLE IF NOT EXISTS capabilities (
     capability_id TEXT PRIMARY KEY,
@@ -706,12 +757,33 @@ WHERE {EVENTS_REVIEW_REF_EXPR} = 1;""",
 
 SCHEMA_DDL: str = "\n\n".join(SCHEMA_STATEMENTS)
 
-_NONUNIQUE_INDEX_RE = re.compile(r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)\b")
+_NONUNIQUE_INDEX_RE = re.compile(
+    r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)\s+ON\s+([A-Za-z0-9_]+)\b"
+)
 NONUNIQUE_INDEX_STATEMENTS: tuple[tuple[str, str], ...] = tuple(
     (match.group(1), statement)
     for statement in SCHEMA_STATEMENTS
     if (match := _NONUNIQUE_INDEX_RE.match(statement)) is not None
 )
+_NONUNIQUE_INDEX_TABLES: dict[str, str] = {
+    match.group(1): match.group(2)
+    for statement in SCHEMA_STATEMENTS
+    if (match := _NONUNIQUE_INDEX_RE.match(statement)) is not None
+}
+# Covering indexes whose WHERE predicate matches 100% of rows in their table;
+# when sqlite_stat1 already has stats for the table, a missing stat1 row for
+# one of these indexes indicates an analyzed store upgraded without ANALYZE.
+_FULL_COVERAGE_ANALYZE_INDEXES: tuple[tuple[str, str], ...] = (
+    ("idx_attempts_meas_cover", "attempts"),
+)
+
+
+def _index_table_name(name: str, statement: str) -> str | None:
+    tbl = _NONUNIQUE_INDEX_TABLES.get(name)
+    if tbl is not None:
+        return tbl
+    match = _NONUNIQUE_INDEX_RE.match(statement)
+    return match.group(2) if match is not None else None
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:
@@ -723,23 +795,62 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
 def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
     """Idempotently add missing non-unique indexes to an admitted v2 authority store without leaving partial state.
 
-    When all indexes already exist, executes zero DDL statements. When indexes are missing, runs inside the
-    caller's active transaction if present; otherwise wraps creation in an explicit transaction when in manual
-    transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls back cleanly.
+    When all indexes already exist (and no analyzed table has stale stats missing a full-coverage index),
+    executes zero DDL, zero ANALYZE, and zero writes so steady-state PRAGMA data_version is unchanged on
+    both empty and populated tables. When indexes are missing, runs inside the caller's active transaction
+    if present; otherwise wraps creation (and table-level ANALYZE on already-analyzed stores) in an explicit
+    transaction when in manual transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls
+    back cleanly.
     """
     existing = {
         row[0]
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
     }
     missing = tuple((name, statement) for name, statement in NONUNIQUE_INDEX_STATEMENTS if name not in existing)
-    if not missing:
+    has_stat1_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+    ).fetchone() is not None
+
+    stale_stat1_tables: list[str] = []
+    if has_stat1_table:
+        for name, statement in missing:
+            tbl = _index_table_name(name, statement)
+            if tbl is not None and tbl not in stale_stat1_tables:
+                stale_stat1_tables.append(tbl)
+        for idx_name, tbl in _FULL_COVERAGE_ANALYZE_INDEXES:
+            if idx_name not in existing or tbl in stale_stat1_tables:
+                continue
+            has_tbl_stats = connection.execute(
+                "SELECT 1 FROM sqlite_stat1 WHERE tbl = ? LIMIT 1", (tbl,)
+            ).fetchone() is not None
+            if not has_tbl_stats:
+                continue
+            has_idx_stats = connection.execute(
+                "SELECT 1 FROM sqlite_stat1 WHERE tbl = ? AND idx = ? LIMIT 1",
+                (tbl, idx_name),
+            ).fetchone() is not None
+            if not has_idx_stats:
+                stale_stat1_tables.append(tbl)
+
+    if not missing and not stale_stat1_tables:
         return ()
+
     manage_tx = not connection.in_transaction and connection.isolation_level is None
     if manage_tx:
         connection.execute("BEGIN IMMEDIATE")
     try:
         for _, statement in missing:
             connection.execute(statement)
+        for tbl in stale_stat1_tables:
+            # Empty-table-safe table-level ANALYZE: skip untouched empty tables,
+            # while refreshing populated tables and clearing stale stat1 rows on
+            # now-empty tables so every index on the table shares consistent stats.
+            has_tbl_stats = connection.execute(
+                "SELECT 1 FROM sqlite_stat1 WHERE tbl = ? LIMIT 1", (tbl,)
+            ).fetchone() is not None
+            has_rows = connection.execute(f'SELECT 1 FROM "{tbl}" LIMIT 1').fetchone() is not None
+            if has_tbl_stats or has_rows:
+                connection.execute(f'ANALYZE "{tbl}"')
         if manage_tx:
             connection.execute("COMMIT")
     except Exception:
