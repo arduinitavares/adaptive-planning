@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 import hashlib
 import json
@@ -289,39 +290,107 @@ class TestAnyioThreadLimiterLifespan(unittest.TestCase):
             asyncio.run(exercise(fixture.service))
 
     def test_cancellation_at_final_worker_checkpoint_prevents_submission(self):
-        async def exercise():
-            workers = workers_for(self)
+        async def exercise(service, native):
+            server = transport.build_mcp(service)
+            epoch = service.read_service_info().epoch
             host = anyio.to_thread.current_default_thread_limiter()
             ready, resume = asyncio.Event(), asyncio.Event()
-            called = threading.Event()
+            scope = anyio.CancelScope()
             limiter_type = type(host)
             acquire = limiter_type.acquire
 
             async def pause_before_submit(limiter):
                 await acquire(limiter)
-                if limiter is host or limiter is workers.capacity:
+                if limiter is not host:
                     return
-                ready.set()
                 try:
-                    await resume.wait()
+                    # A deadline can expire during the shielded yield at the
+                    # end of admission, before the request submits its work.
+                    with anyio.CancelScope(shield=True):
+                        ready.set()
+                        await resume.wait()
                 except BaseException:
                     limiter.release()
                     raise
 
+            async def create():
+                with scope:
+                    await server.call_tool("create_plan", {
+                        "command": _create_plan_wire(epoch, "deadline", "deadline-id", "Cancelled"),
+                    })
+
             with patch.object(limiter_type, "acquire", pause_before_submit):
-                task = asyncio.create_task(workers.write(called.set))
+                task = asyncio.create_task(create())
                 try:
                     await asyncio.wait_for(ready.wait(), 2)
                     resume.set()
-                    task.cancel()
-                    with self.assertRaises(asyncio.CancelledError):
+                    if native:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await asyncio.wait_for(task, 2)
+                    else:
+                        scope.cancel()
                         await asyncio.wait_for(task, 2)
+                        self.assertTrue(scope.cancelled_caught)
                 finally:
                     resume.set()
                     await asyncio.gather(task, return_exceptions=True)
-            self.assertFalse(called.is_set())
+            self.assertEqual(len(service.list_plans()), 0)
             self.assertEqual(host.borrowed_tokens, 0)
-            self.assertEqual(await asyncio.wait_for(workers.write(lambda: 42), 2), 42)
+            result = await asyncio.wait_for(server.call_tool("create_plan", {
+                "command": _create_plan_wire(epoch, "next", "next-id", "Next"),
+            }), 2)
+            self.assertFalse(result.is_error)
+            self.assertEqual(len(service.list_plans()), 1)
+
+        for native in (False, True):
+            with self.subTest(native=native), make_service() as fixture:
+                asyncio.run(exercise(fixture.service, native))
+
+    def test_cancel_submitted_writes_reuses_the_only_worker(self):
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            # asyncio.run owns and shuts down this loop's executor.
+            executor = ThreadPoolExecutor(max_workers=1)
+            loop.set_default_executor(executor)
+            workers = workers_for(self)
+            host = anyio.to_thread.current_default_thread_limiter()
+            host.total_tokens = 1
+            entered, submitted = asyncio.Event(), asyncio.Event()
+            release = threading.Event()
+            calls = []
+
+            def occupy():
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5):
+                    raise RuntimeError("blocked worker timed out")
+                return threading.get_ident()
+
+            busy = loop.run_in_executor(None, occupy)
+            submit = executor.submit
+
+            def observe(*args, **kwargs):
+                future = submit(*args, **kwargs)
+                submitted.set()
+                return future
+
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                with patch.object(executor, "submit", observe):
+                    for i in range(24):
+                        submitted.clear()
+                        task = asyncio.create_task(workers.write(calls.append, i))
+                        await asyncio.wait_for(submitted.wait(), 2)
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await asyncio.wait_for(task, 2)
+                        self.assertEqual(host.borrowed_tokens, 0)
+                        self.assertEqual(workers.capacity.borrowed_tokens, 0)
+            finally:
+                release.set()
+                worker_id = await busy
+            self.assertEqual(await asyncio.wait_for(workers.write(threading.get_ident), 2), worker_id)
+            self.assertEqual(calls, [])
 
         asyncio.run(exercise())
 

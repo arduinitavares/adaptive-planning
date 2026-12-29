@@ -1,12 +1,13 @@
 """Bound the synchronous work shared by a service's dashboard and MCP tools."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
+from contextvars import copy_context
 import threading
 from weakref import WeakValueDictionary
 
 import anyio
-import anyio.from_thread
 import anyio.lowlevel
 import anyio.to_thread
 
@@ -19,9 +20,10 @@ class ServiceWorkers:
         self.writer = anyio.Lock()
 
     async def run(self, fn: Callable, *args):
-        # Keep admission and submission in the request task. No child can
-        # race ahead of a cancellation at the last checkpoint in run_sync.
         async with self.capacity, anyio.to_thread.current_default_thread_limiter():
+            # Admission can yield with cancellation shielded. Check the
+            # enclosing deadline before submitting directly from this task.
+            await anyio.lowlevel.checkpoint_if_cancelled()
             return await _run_admitted(fn, *args)
 
     async def write(self, fn: Callable, *args):
@@ -31,42 +33,33 @@ class ServiceWorkers:
 
 
 async def _run_admitted(fn: Callable, *args):
-    """Cancel before the handler starts, or join it before returning the permits."""
-    gate = threading.Lock()
-    running = False
-    cancel_waiter: anyio.Event | None = None
+    """Use the event loop's executor and drain only work that has started."""
+    started = threading.Event()
+    cancelled = threading.Event()
 
     def invoke():
-        nonlocal running
-        with gate:
-            if cancel_waiter is not None:
-                return
-            running = True
-        try:
+        started.set()
+        if not cancelled.is_set():
             return fn(*args)
-        finally:
-            with gate:
-                running = False
-                waiter = cancel_waiter
-            if waiter is not None:
-                anyio.from_thread.run_sync(waiter.set)
 
+    work = asyncio.get_running_loop().run_in_executor(None, copy_context().run, invoke)
     try:
-        # The request already holds the host permit.
-        return await anyio.to_thread.run_sync(invoke, limiter=anyio.CapacityLimiter(1))
-    except anyio.get_cancelled_exc_class():
-        # Native Task.cancel() can interrupt AnyIO's shield while a thread
-        # continues. Only a handler that won the gate needs to be joined.
-        with gate:
-            cancel_waiter = anyio.Event()
-            if not running:
-                raise
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        # Publish cancellation before checking for a start, so even a job
+        # dequeued concurrently either skips the handler or is joined here.
+        cancelled.set()
+        if not started.is_set():
+            work.cancel()
+            raise
         with anyio.CancelScope(shield=True):
-            while not cancel_waiter.is_set():
+            while not work.done():
                 try:
-                    await cancel_waiter.wait()
-                except anyio.get_cancelled_exc_class():
+                    await asyncio.wait([work])
+                except asyncio.CancelledError:
                     continue
+        if not work.cancelled():
+            work.exception()  # Observe a late failure while preserving cancellation.
         raise
 
 
