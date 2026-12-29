@@ -249,7 +249,7 @@ function serviceHarness(responder, {index = false, warnings = null, date = Date,
     document: {body, readyState: 'complete', getElementById: el, createElement: tag => new Element(tag),
       createElementNS: (_, tag) => new Element(tag), createTextNode: text => ({nodeType: 3, textContent: text, parent: null})},
     EventSource: class {constructor() {assert.fail('Service mode must not subscribe to legacy SSE');}},
-    Date: date, URLSearchParams, encodeURIComponent,
+    Date: date, URLSearchParams, encodeURIComponent, AbortController,
     fetch: async (url, options) => {
       assert.equal(options.cache, 'no-store'); assert.equal(options.credentials, 'same-origin');
       assert.ok(!options.method || options.method === 'GET');
@@ -3787,6 +3787,559 @@ function testResizeObserverAndRafCoalescing() {
   console.log('ResizeObserver unchanged-width skip and legacy rAF burst coalescing regressions passed');
 }
 
+async function testBundleIncrementalHistory() {
+  const base = '/api/plans/service-plan/bundle';
+  const view = serviceView();
+  let events = Array.from({length: 1000}, (_, i) => event(i + 1));
+  let disconnect = false;
+  const received = [];
+  const h = serviceHarness(url => {
+    assert.equal(url.split('?')[0], base);
+    if (disconnect) throw new Error('connection lost');
+    const query = new URLSearchParams(url.split('?')[1]);
+    const same = query.get('epoch') === view.metadata.epoch && query.get('generation') === view.metadata.generation;
+    const after = same ? Number(query.get('after')) : 0;
+    const tail = events.filter(item => item.sequence > after);
+    received.push(tail.length);
+    const last = events.at(-1).sequence;
+    view.coordination.store_sequence = last;
+    return response({
+      plan: view, coordination: {plan_id: view.plan_id, revision: 1, store_sequence: last, items: [], next_cursor: null},
+      events: {events: tail, has_more: false, next_after: last}, recovery_warnings: null
+    });
+  }, {setup: ({body}) => { body.dataset.bundleUrl = base; }});
+  await h.settle();
+  const list = h.el('service-events');
+  assert.equal(list.querySelectorAll('details').length, 100);
+  for (let page = 0; page < 9; page++) list.querySelector('button').listeners.click();
+  const first = list.firstChild;
+  await h.tick();
+  assert.deepEqual(received, [1000, 0], 'A quiet poll must not download 1,000 old events');
+  assert.equal(list.children.length, 1000);
+  assert.strictEqual(list.firstChild, first);
+  disconnect = true;
+  await h.tick();
+  assert.equal(h.el('conn-label').textContent, 'Offline');
+  disconnect = false;
+  events.push(event(1002));
+  await h.tick();
+  assert.deepEqual(received, [1000, 0, 1]);
+  assert.equal(list.children.length, 1001);
+  assert.strictEqual(list.firstChild, first);
+  assert.equal(h.el('published-state').dataset.eventSequence, '1002');
+  view.metadata.epoch = 'restored';
+  events = [event(1100)];
+  await h.tick();
+  assert.equal(list.children.length, 1);
+  assert.equal(list.firstChild.dataset.eventSequence, '1100');
+  view.metadata.generation = view.legacy_snapshot.generation = 'replacement';
+  events = [event(1200)];
+  await h.tick();
+  assert.equal(list.children.length, 1);
+  assert.equal(list.firstChild.dataset.eventSequence, '1200');
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.deepEqual(h.errors, []);
+}
+
+async function testBundleAbortsSupersededDrains() {
+  const base = '/api/plans/service-plan/bundle';
+  const view = serviceView();
+  view.coordination.store_sequence = 1002;
+  let attempts = 0, abortedBeforeRetry = false, signal, release;
+  const h = serviceHarness((url, _, options) => {
+    if (url === base) {
+      attempts++;
+      if (attempts === 2) abortedBeforeRetry = signal?.aborted;
+      return response({
+        plan: view,
+        coordination: {plan_id: view.plan_id, revision: 1, store_sequence: 1002,
+          items: attempts === 1 ? firstItems : firstItems.concat(secondItems), next_cursor: attempts === 1 ? 'stale' : null},
+        events: {events: attempts === 1 ? [event(1)] : [event(1), event(1002)],
+          has_more: attempts === 1, next_after: attempts === 1 ? 1 : 1002},
+        recovery_warnings: null
+      });
+    }
+    if (url.includes('/coordination?')) return response({error: {code: 'conflict'}}, 409);
+    if (url.endsWith('/events?after=1&limit=1000')) {
+      signal = options.signal;
+      // Even a response already being decoded when abort arrives must not start another page.
+      return new Promise(resolve => { release = resolve; });
+    }
+    assert.fail('Abandoned request: ' + url);
+  }, {setup: ({body}) => { body.dataset.bundleUrl = base; }});
+  await h.settle();
+  assert.equal(attempts, 2);
+  release(response({events: Array.from({length: 1000}, (_, i) => event(i + 2))}));
+  await h.settle();
+  assert.equal(abortedBeforeRetry, true);
+  assert.equal(h.calls.filter(url => url.includes('/events?')).length, 1);
+  assert.equal(h.el('published-state').dataset.eventSequence, '1002');
+  assert.equal(h.el('coordination-list').children.length, 7);
+  assert.equal(h.el('service-events').children.length, 2);
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.deepEqual(h.errors, []);
+}
+
+async function testBundleBootstrapSingleFetchAndNoFence() {
+  const view = serviceView();
+  view.coordination.store_sequence = 3;
+  view.ready_step_ids = ['a'];
+  const items = [...firstItems, ...secondItems];
+  const events = [event(1), event(2), event(3)];
+  const warnings = {
+    metadata: JSON.parse(JSON.stringify(view.metadata)),
+    store_sequence: 3,
+    observed_at: publishedAt,
+    threshold_seconds: 900,
+    overdue: [],
+    unassessable_activity: []
+  };
+  let bundleCalls = 0;
+  const h = serviceHarness(url => {
+    if (url.split('?')[0] === '/api/plans/service-plan/bundle') {
+      bundleCalls++;
+      const query = new URLSearchParams(url.split('?')[1]);
+      const after = Number(query.get('after'));
+      if (query.get('known_fence') === 'pub-4') {
+        if (query.get('known_sequence') === '5') {
+          return {status: 204, headers: {'x-plan-fence': 'pub-4'}, json: () => assert.fail('Empty response')};
+        }
+        return response({unchanged: 'pub-4', store_sequence: 5}, 200, {'x-plan-fence': 'pub-4'});
+      }
+      return response({
+        plan: view,
+        coordination: {
+          plan_id: view.plan_id,
+          revision: view.metadata.revision,
+          store_sequence: view.coordination.store_sequence,
+          items,
+          next_cursor: null,
+          total_counts: view.coordination.total_counts
+        },
+        events: {events: events.filter(ev => ev.sequence > after), has_more: false, next_after: events.at(-1).sequence},
+        recovery_warnings: warnings
+      }, 200, {'x-plan-fence': 'pub-' + events.at(-1).sequence});
+    }
+    assert.fail('Single-transaction bundle must not hit secondary endpoint: ' + url);
+  }, {
+    warnings: () => response(warnings, 200, {'x-plan-fence': 'pub-4'}),
+    setup: ({body}) => {
+      body.dataset.bundleUrl = '/api/plans/service-plan/bundle';
+    }
+  });
+  await h.settle();
+  assert.deepEqual(h.calls, ['/api/plans/service-plan/bundle']);
+  assert.equal(bundleCalls, 1);
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('reconnect-banner').hidden, true);
+  assert.equal(h.el('goal-heading').textContent, hostile);
+  assert.equal(h.el('goal-heading').children.length, 0);
+  assert.equal(h.el('coordination-list').children.length, items.length);
+  assert.equal(h.el('service-events').children.length, 3);
+  assert.equal(h.el('recovery-warnings').dataset.status, 'current');
+  assert.equal(h.el('published-state').dataset.storeSequence, '3');
+
+  // Subsequent poll also uses 1 atomic bundle fetch and preserves existing DOM nodes.
+  const firstEventNode = h.el('service-events').firstChild;
+  view.coordination.store_sequence = 4;
+  warnings.store_sequence = 4;
+  events.push(event(4));
+  const pollStart = h.calls.length;
+  await h.tick();
+  assert.deepEqual(h.calls.slice(pollStart), [
+    '/api/plans/service-plan/bundle?after=3&epoch=epoch-1&generation=service-generation&known_fence=pub-3&known_sequence=3'
+  ]);
+  assert.equal(h.el('service-events').children.length, 4);
+  assert.strictEqual(h.el('service-events').firstChild, firstEventNode);
+  assert.equal(h.el('published-state').dataset.storeSequence, '4');
+  // The unchanged plan still needs a fresh time-based advisory for its live attempts.
+  warnings.observed_at = '2026-10-06T12:01:00+00:00';
+  warnings.store_sequence = 6;
+  await h.tick();
+  assert.equal(h.calls.length, pollStart + 3);
+  assert.equal(h.calls.at(-1), '/api/plans/service-plan/recovery-warnings');
+  assert.equal(h.el('recovery-warnings').dataset.observedAt, warnings.observed_at);
+  assert.equal(h.el('published-state').dataset.storeSequence, '5');
+  assert.equal(h.el('published-state').dataset.eventSequence, '4');
+  assert.strictEqual(h.el('service-events').firstChild, firstEventNode);
+  warnings.observed_at = '2026-10-06T12:02:00+00:00';
+  await h.tick();
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('recovery-warnings').dataset.observedAt, warnings.observed_at);
+  assert.equal(h.el('published-state').dataset.storeSequence, '5');
+  assert.deepEqual(h.errors, []);
+  console.log('Bundle single-fetch bootstrap (no second fence) regressions passed');
+}
+
+async function testBundleOverflowPaginationAndFinalFence() {
+  const view = serviceView();
+  view.coordination.store_sequence = 5;
+  const page1Items = firstItems;
+  const page2Items = secondItems;
+  const allEvents = [event(1), event(2), event(3), event(4), event(5)];
+  const warnings = {
+    metadata: JSON.parse(JSON.stringify(view.metadata)),
+    store_sequence: 5,
+    observed_at: publishedAt,
+    threshold_seconds: 900,
+    overdue: [],
+    unassessable_activity: []
+  };
+  let fenceMismatchOnce = false;
+  const h = serviceHarness(async url => {
+    if (url === '/api/plans/service-plan/bundle' || url.startsWith('/api/plans/service-plan/bundle?after=5&')) {
+      const initial = !url.includes('?');
+      return response({
+        plan: view,
+        coordination: {
+          plan_id: view.plan_id,
+          revision: view.metadata.revision,
+          store_sequence: view.coordination.store_sequence,
+          items: page1Items,
+          next_cursor: 'coord-overflow-2',
+          total_counts: view.coordination.total_counts
+        },
+        events: initial ? {events: allEvents.slice(0, 2), has_more: true, next_after: 2}
+          : {events: [], has_more: false, next_after: 5},
+        recovery_warnings: null // Deferred due to MAX_PAGE_BYTES budget
+      });
+    }
+    if (url === '/api/plans/service-plan/bundle?fence=1') {
+      const fence = {
+        epoch: view.metadata.epoch,
+        plan_id: view.plan_id,
+        generation: view.metadata.generation,
+        revision: view.metadata.revision,
+        ownership_version: view.metadata.ownership_version,
+        updated_at: view.published_at,
+        store_sequence: view.coordination.store_sequence
+      };
+      if (fenceMismatchOnce) {
+        fenceMismatchOnce = false;
+        fence.store_sequence = 6;
+      }
+      return response(fence);
+    }
+    if (url === '/api/plans/service-plan') {
+      // Simulate ?readiness=1 returning 413 on a large plan: bundle overflow must fence via ?fence=1, never planUrl.
+      return response({error: {code: 'limit_exceeded', message: 'Oversized legacy_publication'}}, 413);
+    }
+    if (url === '/api/plans/service-plan/coordination?after=coord-overflow-2&limit=500') {
+      return response({
+        plan_id: view.plan_id,
+        revision: view.metadata.revision,
+        store_sequence: view.coordination.store_sequence,
+        items: page2Items,
+        next_cursor: null,
+        total_counts: view.coordination.total_counts
+      });
+    }
+    if (url.startsWith('/api/plans/service-plan/events?')) {
+      const query = new URLSearchParams(url.split('?')[1]);
+      assert.equal(query.get('limit'), '1000');
+      const after = Number(query.get('after'));
+      return response({events: allEvents.filter(item => item.sequence > after)});
+    }
+    assert.fail('Unexpected overflow endpoint: ' + url);
+  }, {
+    warnings: () => response(warnings),
+    setup: ({body}) => {
+      body.dataset.bundleUrl = '/api/plans/service-plan/bundle';
+    }
+  });
+  await h.settle();
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('coordination-list').children.length, page1Items.length + page2Items.length);
+  assert.equal(h.el('service-events').children.length, 5);
+  assert.equal(h.el('recovery-warnings').dataset.status, 'current');
+  assert.equal(h.calls[0], '/api/plans/service-plan/bundle');
+  assert.ok(h.calls.includes('/api/plans/service-plan/coordination?after=coord-overflow-2&limit=500'));
+  assert.ok(h.calls.includes('/api/plans/service-plan/events?after=2&limit=1000'));
+  assert.ok(h.calls.includes('/api/plans/service-plan/recovery-warnings'));
+  assert.equal(h.calls[h.calls.length - 1], '/api/plans/service-plan/bundle?fence=1',
+    'Overflow drain must finish with lightweight ?fence=1 instead of ?readiness=1');
+  assert.ok(!h.calls.includes('/api/plans/service-plan'), 'Overflow drain must not re-fetch oversized planUrl');
+
+  // Unchanged second poll reuses cached overflow events without re-fetching /events.
+  const tick2Start = h.calls.length;
+  await h.tick();
+  const tick2Calls = h.calls.slice(tick2Start);
+  assert.ok(!tick2Calls.some(url => url.startsWith('/api/plans/service-plan/events')),
+    'Unchanged overflow poll should reuse cached events');
+  assert.equal(h.el('service-events').children.length, 5);
+
+  // Fence mismatch during overflow retries cleanly without showing partial state.
+  fenceMismatchOnce = true;
+  const tick3Start = h.calls.length;
+  await h.tick();
+  const tick3Calls = h.calls.slice(tick3Start);
+  assert.equal(tick3Calls.filter(url => url.startsWith('/api/plans/service-plan/bundle?after=5&')).length, 2);
+  assert.equal(tick3Calls.filter(url => url === '/api/plans/service-plan/bundle?fence=1').length, 2);
+  assert.equal(h.el('conn-label').textContent, 'Connected');
+  assert.equal(h.el('reconnect-banner').hidden, true);
+  assert.deepEqual(h.errors, []);
+  console.log('Bundle overflow pagination, deferred warnings, event reuse, and lightweight ?fence=1 regressions passed');
+}
+
+async function testBundleFallbackAndUpgradedPaginationLimits() {
+  for (const fallbackStatus of [404, 405, 501]) {
+    const view = serviceView();
+    view.coordination.store_sequence = 1000;
+    const warnings = {
+      metadata: JSON.parse(JSON.stringify(view.metadata)),
+      store_sequence: 1000,
+      observed_at: publishedAt,
+      threshold_seconds: 900,
+      overdue: [],
+      unassessable_activity: []
+    };
+    const h = serviceHarness(async url => {
+      if (url === '/api/plans/service-plan/bundle') {
+        // Simulate plain-text 404/405/501 from older server or proxy
+        return {
+          ok: false,
+          status: fallbackStatus,
+          json: async () => {throw new SyntaxError('Unexpected token N in JSON');}
+        };
+      }
+      if (url === '/api/plans/service-plan') return response(view);
+      if (url === '/api/plans/service-plan/coordination?limit=500') {
+        await Promise.resolve();
+        return response({
+          plan_id: view.plan_id,
+          revision: view.metadata.revision,
+          store_sequence: view.coordination.store_sequence,
+          items: firstItems,
+          next_cursor: null,
+          total_counts: view.coordination.total_counts
+        });
+      }
+      if (url === '/api/plans/service-plan/events?after=0&limit=1000') {
+        await Promise.resolve();
+        // Exact multiple of 1000 matching store_sequence=1000 -> must NOT send after=1000!
+        return response({events: Array.from({length: 1000}, (_, i) => event(i + 1))});
+      }
+      assert.fail(`Unexpected fallback endpoint (status=${fallbackStatus}): ${url}`);
+    }, {
+      warnings: async () => {
+        await Promise.resolve();
+        return response(warnings);
+      },
+      setup: ({body}) => {
+        body.dataset.bundleUrl = '/api/plans/service-plan/bundle';
+      }
+    });
+    await h.settle();
+    assert.equal(h.el('conn-label').textContent, 'Connected', `Fallback must recover on HTTP ${fallbackStatus}`);
+    assert.equal(h.el('reconnect-banner').hidden, true);
+    assert.equal(h.el('coordination-list').children.length, firstItems.length);
+    assert.match(h.el('events-summary').textContent, /^1000 committed events/);
+    assert.equal(h.el('service-events').querySelectorAll('details').length, 100);
+    assert.equal(h.el('recovery-warnings').dataset.status, 'current');
+    assert.ok(h.maximumActive() >= 2, 'Fallback Wave 2 must fetch coordination, events, and warnings concurrently');
+    assert.ok(!h.calls.includes('/api/plans/service-plan/events?after=1000&limit=1000'),
+      'Must not send trailing empty event page when lastSeq === store_sequence');
+
+    // Subsequent poll remembers bundleSupported=false and skips /bundle.
+    const nextStart = h.calls.length;
+    await h.tick();
+    const nextCalls = h.calls.slice(nextStart);
+    assert.ok(!nextCalls.includes('/api/plans/service-plan/bundle'), 'Subsequent polls should skip unsupported /bundle');
+    assert.ok(!nextCalls.some(url => url.startsWith('/api/plans/service-plan/events')),
+      'Unchanged fallback poll should skip /events when sequence === store_sequence');
+    assert.deepEqual(h.errors, []);
+  }
+
+  // Legacy path (no bundleUrl): exact multiple of 100 matching store_sequence skips wasted trailing empty page.
+  const exactView = serviceView();
+  exactView.coordination.store_sequence = 200;
+  const hLegacy = serviceHarness(url => {
+    if (url === '/api/plans/service-plan') return response(exactView);
+    if (url === '/api/plans/service-plan/coordination?limit=100') {
+      return response({
+        plan_id: exactView.plan_id,
+        revision: exactView.metadata.revision,
+        store_sequence: 200,
+        items: firstItems,
+        next_cursor: null,
+        total_counts: exactView.coordination.total_counts
+      });
+    }
+    if (url.startsWith('/api/plans/service-plan/events?')) {
+      const query = new URLSearchParams(url.split('?')[1]);
+      assert.equal(query.get('limit'), '100');
+      const after = Number(query.get('after'));
+      assert.ok(after < 200, 'Must not send wasted trailing empty page at after=200');
+      return response({events: Array.from({length: 100}, (_, i) => event(after + i + 1))});
+    }
+    assert.fail('Unexpected legacy exact-multiple endpoint: ' + url);
+  });
+  await hLegacy.settle();
+  assert.equal(hLegacy.el('service-events').children.length, 200);
+  assert.ok(!hLegacy.calls.includes('/api/plans/service-plan/events?after=200&limit=100'));
+  assert.deepEqual(hLegacy.errors, []);
+  console.log('Bundle 404/405/501 fallback, upgraded 500/1000 limits, concurrency, and no-trailing-empty-event regressions passed');
+}
+
+async function testEventDrain413HalvingAndBundle413Fallback() {
+  // Case 1: Bundle overflow event drain encounters HTTP 413 on limit=1000 (221 total events, 105 in bundle,
+  // server allows at most 60 events per /events page) and halves 1000->500->250->125->62->31 cleanly,
+  // finishing with lightweight ?fence=1 while ?readiness=1 would 413.
+  const view1 = serviceView();
+  view1.coordination.store_sequence = 221;
+  const all221 = Array.from({length: 221}, (_, i) => event(i + 1));
+  const warnings1 = {
+    metadata: JSON.parse(JSON.stringify(view1.metadata)),
+    store_sequence: 221,
+    observed_at: publishedAt,
+    threshold_seconds: 900,
+    overdue: [],
+    unassessable_activity: []
+  };
+  const seenLimitsOverflow = [];
+  const h1 = serviceHarness(async url => {
+    if (url === '/api/plans/service-plan/bundle') {
+      return response({
+        plan: view1,
+        coordination: {
+          plan_id: view1.plan_id,
+          revision: view1.metadata.revision,
+          store_sequence: 221,
+          items: firstItems,
+          next_cursor: null,
+          total_counts: view1.coordination.total_counts
+        },
+        events: {events: all221.slice(0, 105), has_more: true, next_after: 105},
+        recovery_warnings: warnings1
+      });
+    }
+    if (url === '/api/plans/service-plan/bundle?fence=1') {
+      return response({
+        epoch: view1.metadata.epoch,
+        plan_id: view1.plan_id,
+        generation: view1.metadata.generation,
+        revision: view1.metadata.revision,
+        ownership_version: view1.metadata.ownership_version,
+        updated_at: view1.published_at,
+        store_sequence: 221
+      });
+    }
+    if (url === '/api/plans/service-plan') {
+      return response({error: {code: 'limit_exceeded', message: 'Oversized plan'}}, 413);
+    }
+    if (url.startsWith('/api/plans/service-plan/events?')) {
+      const query = new URLSearchParams(url.split('?')[1]);
+      const after = Number(query.get('after'));
+      const limit = Number(query.get('limit'));
+      seenLimitsOverflow.push([after, limit]);
+      if (limit > 60) {
+        return response({error: {code: 'limit_exceeded', message: 'Event page exceeds 10MB'}}, 413);
+      }
+      return response({events: all221.filter(item => item.sequence > after).slice(0, limit)});
+    }
+    assert.fail('Unexpected bundle-overflow 413 endpoint: ' + url);
+  }, {
+    warnings: () => assert.fail('Warnings were embedded in bundle'),
+    setup: ({body}) => {
+      body.dataset.bundleUrl = '/api/plans/service-plan/bundle';
+    }
+  });
+  await h1.settle();
+  assert.equal(h1.el('conn-label').textContent, 'Connected');
+  assert.equal(h1.el('reconnect-banner').hidden, true);
+  assert.equal(h1.el('service-events').children.length, 221);
+  assert.equal(h1.el('published-state').dataset.eventSequence, '221');
+  assert.deepEqual(seenLimitsOverflow, [
+    [105, 1000], [105, 500], [105, 250], [105, 125], [105, 62],
+    [105, 31], [136, 31], [167, 31], [198, 31]
+  ]);
+  assert.ok(!h1.calls.includes('/api/plans/service-plan'));
+  assert.equal(h1.calls[h1.calls.length - 1], '/api/plans/service-plan/bundle?fence=1');
+  assert.deepEqual(h1.errors, []);
+
+  // Case 2: Defense-in-depth HTTP 413 on /bundle falls back to upgraded multi-endpoint path,
+  // and /events HTTP 413 halves 1000->500->250->125->62 cleanly until all 221 events are drained.
+  const seenLimitsFallback = [];
+  const h2 = serviceHarness(async url => {
+    if (url === '/api/plans/service-plan/bundle') {
+      return response({error: {code: 'limit_exceeded', message: 'Bundle exceeds 10MB'}}, 413);
+    }
+    if (url === '/api/plans/service-plan') return response(view1);
+    if (url === '/api/plans/service-plan/coordination?limit=500') {
+      return response({
+        plan_id: view1.plan_id,
+        revision: view1.metadata.revision,
+        store_sequence: 221,
+        items: firstItems,
+        next_cursor: null,
+        total_counts: view1.coordination.total_counts
+      });
+    }
+    if (url.startsWith('/api/plans/service-plan/events?')) {
+      const query = new URLSearchParams(url.split('?')[1]);
+      const after = Number(query.get('after'));
+      const limit = Number(query.get('limit'));
+      seenLimitsFallback.push([after, limit]);
+      if (limit > 100) {
+        return response({error: {code: 'limit_exceeded', message: 'Event page exceeds 10MB'}}, 413);
+      }
+      return response({events: all221.filter(item => item.sequence > after).slice(0, limit)});
+    }
+    assert.fail('Unexpected 413-fallback endpoint: ' + url);
+  }, {
+    warnings: () => response(warnings1),
+    setup: ({body}) => {
+      body.dataset.bundleUrl = '/api/plans/service-plan/bundle';
+    }
+  });
+  await h2.settle();
+  assert.equal(h2.el('conn-label').textContent, 'Connected');
+  assert.equal(h2.el('reconnect-banner').hidden, true);
+  assert.equal(h2.el('service-events').children.length, 221);
+  assert.equal(h2.el('published-state').dataset.eventSequence, '221');
+  assert.deepEqual(seenLimitsFallback, [
+    [0, 1000], [0, 500], [0, 250], [0, 125],
+    [0, 62], [62, 62], [124, 62], [186, 62]
+  ]);
+  assert.deepEqual(h2.errors, []);
+
+  // Case 3: Single event exceeding 10MB even at limit=1 terminates cleanly without infinite retry.
+  let limitOneCalls = 0;
+  const h3 = serviceHarness(async url => {
+    if (url === '/api/plans/service-plan/bundle') {
+      return response({
+        plan: view1,
+        coordination: {
+          plan_id: view1.plan_id,
+          revision: view1.metadata.revision,
+          store_sequence: 221,
+          items: firstItems,
+          next_cursor: null,
+          total_counts: view1.coordination.total_counts
+        },
+        events: {events: [], has_more: true, next_after: 0},
+        recovery_warnings: warnings1
+      });
+    }
+    if (url.startsWith('/api/plans/service-plan/events?')) {
+      const limit = Number(new URLSearchParams(url.split('?')[1]).get('limit'));
+      if (limit === 1) limitOneCalls++;
+      return response({error: {code: 'limit_exceeded', message: 'Single event exceeds 10MB'}}, 413);
+    }
+    assert.fail('Unexpected terminal-413 endpoint: ' + url);
+  }, {
+    warnings: () => response(warnings1),
+    setup: ({body}) => {
+      body.dataset.bundleUrl = '/api/plans/service-plan/bundle';
+    }
+  });
+  await h3.settle();
+  assert.equal(limitOneCalls, 1, 'Must stop halving once limit reaches 1');
+  assert.equal(h3.el('conn-label').textContent, 'Offline');
+  assert.deepEqual(h3.errors, []);
+  console.log('HTTP 413 adaptive event-limit halving and /bundle 413 fallback regressions passed');
+}
+
 function testCavemanLinearParityAndPerformance() {
   const {performance} = require('node:perf_hooks');
   const sandbox = {module: {exports: {}}, exports: {}, console};
@@ -4047,5 +4600,11 @@ function testCavemanLinearParityAndPerformance() {
   await testKeyedRoadmapNodeIdentityAndFocus();
   await testServiceEventsWindowingAndReuse();
   testResizeObserverAndRafCoalescing();
+  await testBundleIncrementalHistory();
+  await testBundleAbortsSupersededDrains();
+  await testBundleBootstrapSingleFetchAndNoFence();
+  await testBundleOverflowPaginationAndFinalFence();
+  await testBundleFallbackAndUpgradedPaginationLimits();
+  await testEventDrain413HalvingAndBundle413Fallback();
   testCavemanLinearParityAndPerformance();
 })().catch(error => {console.error(error); process.exitCode = 1;});

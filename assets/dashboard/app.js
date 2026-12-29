@@ -3474,20 +3474,33 @@
       return /^[\x21-\x7e]{1,128}$/.test(value) ? value : null;
     }
 
-    async function fetchPublicDetailed(url, etag = null) {
+    async function fetchPublicDetailed(url, etag = null, signal = null) {
       const options = {cache: 'no-store', credentials: 'same-origin'};
+      if (signal) {
+        if (signal.aborted) throw new Error('Publication superseded');
+        options.signal = signal;
+      }
       if (etag) options.headers = {'If-None-Match': etag};
       const response = await fetch(url, options);
       const nextEtag = validResponseEtag(responseHeader(response, 'etag'));
       const fence = validPlanFence(responseHeader(response, 'x-plan-fence'));
+      if (response.status === 204) return {noContent: true, fence};
       if (response.status === 304) {
         if (!etag) throw new Error('Unexpected 304 without conditional ETag');
         if (nextEtag !== null && etagOpaque(nextEtag) !== etagOpaque(etag)) throw cursorConflict();
         return {notModified: true, etag: nextEtag || etag, fence, value: null};
       }
-      const value = await response.json();
+      let value;
+      try {
+        value = await response.json();
+      } catch {
+        const error = new Error('Public read unavailable');
+        error.status = response.status;
+        throw error;
+      }
       if (!response.ok) {
         const error = new Error('Public read unavailable');
+        error.status = response.status;
         error.code = value && value.error && value.error.code;
         throw error;
       }
@@ -3599,6 +3612,12 @@
       }
     }
 
+    const SERVICE_COORD_FALLBACK_LIMIT = 500;
+    const SERVICE_EVENTS_FALLBACK_LIMIT = 1000;
+    const SERVICE_COORD_LEGACY_LIMIT = 100;
+    const SERVICE_EVENTS_LEGACY_LIMIT = 100;
+    let bundleSupported = Boolean(bodyData.bundleUrl);
+
     function hasNonStaleLiveAttempts(view, items) {
       const counts = view && view.coordination && view.coordination.total_counts;
       if (counts && typeof counts.recorded_nonstale_live_attempts === 'number') {
@@ -3624,7 +3643,191 @@
     const MAX_BACKOFF_TICKS = 8;
     const HIDDEN_POLL_TICKS = 10;
 
-    async function readServicePublication() {
+    function matchesPublication(view, viewFence, sequence, pageFence) {
+      const start = view.coordination.store_sequence;
+      return viewFence && pageFence
+        ? viewFence === pageFence && Number.isSafeInteger(sequence) && sequence >= start
+        : sequence === start;
+    }
+
+    function validateCoordinationPage(page, view, maxLimit, viewFence = null, pageFence = null) {
+      if (!isObject(page)) throw new Error('Invalid coordination page');
+      if (page.plan_id !== view.plan_id || page.revision !== view.metadata.revision ||
+          !matchesPublication(view, viewFence, page.store_sequence, pageFence)) throw cursorConflict();
+      if (!Array.isArray(page.items) || page.items.length > maxLimit ||
+          !page.items.every(item => item && ['attempt', 'reservation', 'hold', 'review', 'invalidation'].includes(item.kind) && item.value)) {
+        throw new Error('Invalid coordination page');
+      }
+      if (page.next_cursor !== null && (typeof page.next_cursor !== 'string' || !page.next_cursor)) {
+        throw new Error('Coordination cursor made no progress');
+      }
+      return page;
+    }
+
+    function appendValidatedEvents(target, pageEvents, view, sequence, maxLimit) {
+      if (!Array.isArray(pageEvents) || pageEvents.length > maxLimit) throw new Error('Invalid event page');
+      let nextSeq = sequence;
+      for (const event of pageEvents) {
+        if (!event || !Number.isSafeInteger(event.sequence) || event.sequence <= nextSeq || event.plan_id !== view.plan_id) {
+          throw new Error('Event page made no progress');
+        }
+        if (event.sequence > view.coordination.store_sequence) throw cursorConflict();
+        target.push(event);
+        nextSeq = event.sequence;
+      }
+      return nextSeq;
+    }
+
+    function extractPlanExtras(confirmed) {
+      const outline = confirmed.draft.roadmap ?? [];
+      if (!Array.isArray(outline) || !outline.every(stage => stage &&
+          typeof stage.stage_id === 'string' && typeof stage.title === 'string' && typeof stage.condition === 'string' &&
+          Array.isArray(stage.dependencies) && stage.dependencies.every(id => typeof id === 'string'))) {
+        throw new Error('Invalid public roadmap');
+      }
+      const readyIds = confirmed.ready_step_ids;
+      const readySteps = Array.isArray(readyIds) && readyIds.every(id => typeof id === 'string') ? new Set(readyIds) : null;
+      return {outline, readySteps};
+    }
+
+    function validateOptionalWarnings(rawWarnings, view, items, viewFence = null, warningFence = null) {
+      if (!bodyData.recoveryWarningsUrl || rawWarnings === null || rawWarnings === undefined) return null;
+      try {
+        return validateServiceWarnings(rawWarnings, view, items, viewFence, warningFence);
+      } catch (error) {
+        if (error.code === 'conflict') throw error;
+        return null;
+      }
+    }
+
+    async function drainCoordinationPages(view, viewFence, firstPage, limit, signal) {
+      const items = firstPage ? firstPage.items.slice() : [];
+      const cursors = new Set();
+      let cursor = firstPage ? firstPage.next_cursor : null;
+      if (firstPage && cursor === null) return items;
+      do {
+        if (cursors.has(cursor)) throw new Error('Coordination cursor made no progress');
+        cursors.add(cursor);
+        const url = bodyData.coordinationUrl + '?' + (cursor === null ? '' : 'after=' + encodeURIComponent(cursor) + '&') + 'limit=' + limit;
+        const res = await fetchPublicDetailed(url, null, signal);
+        const page = validateCoordinationPage(res.value, view, limit, viewFence, res.fence);
+        items.push(...page.items);
+        cursor = page.next_cursor;
+      } while (cursor !== null);
+      return items;
+    }
+
+    async function drainEventPages(view, viewFence, events, sequence, limit, signal) {
+      let effectiveLimit = limit;
+      while (true) {
+        let page;
+        try {
+          const url = bodyData.eventsUrl + '?after=' + sequence + '&limit=' + effectiveLimit;
+          const res = await fetchPublicDetailed(url, null, signal);
+          if (viewFence && res.fence && res.fence !== viewFence) throw cursorConflict();
+          page = res.value;
+        } catch (error) {
+          if (error && error.status === 413 && effectiveLimit > 1) {
+            effectiveLimit = Math.max(1, Math.floor(effectiveLimit / 2));
+            continue;
+          }
+          throw error;
+        }
+        sequence = appendValidatedEvents(events, page.events, view, sequence, effectiveLimit);
+        if (page.events.length < effectiveLimit || sequence >= view.coordination.store_sequence) break;
+      }
+      return {events, sequence};
+    }
+
+    async function drainServicePages(view, viewFence, firstCoord, events, sequence, moreEvents, embeddedWarnings) {
+      // Parallel continuations belong to this publication only. Stop the other
+      // streams before a conflicting or failed attempt can start a retry.
+      const controller = new AbortController();
+      const signal = controller.signal;
+      try {
+        const [items, history, advisory] = await Promise.all([
+          drainCoordinationPages(view, viewFence, firstCoord, SERVICE_COORD_FALLBACK_LIMIT, signal),
+          moreEvents
+            ? drainEventPages(view, viewFence, events, sequence, SERVICE_EVENTS_FALLBACK_LIMIT, signal)
+            : {events, sequence},
+          embeddedWarnings === null && bodyData.recoveryWarningsUrl
+            ? fetchPublicDetailed(bodyData.recoveryWarningsUrl, null, signal).catch(error => {
+                if (error.code === 'conflict') throw error;
+                return {value: null, fence: null};
+              })
+            : {value: embeddedWarnings, fence: null}
+        ]);
+        const warnings = validateOptionalWarnings(advisory.value, view, items, viewFence, advisory.fence);
+        return {items, ...history, warnings};
+      } catch (error) {
+        controller.abort();
+        throw error;
+      }
+    }
+
+    async function unchangedPublication(view, etag, fence) {
+      // Even a byte-for-byte unchanged plan can have newly overdue attempts.
+      let warnings = serviceWarningsLast;
+      const warningsRefreshed = Boolean(bodyData.recoveryWarningsUrl && (
+        hasNonStaleLiveAttempts(view, serviceItems) || !warnings ||
+        warnings.overdue.length || warnings.unassessable_activity.length));
+      if (warningsRefreshed) warnings = await readServiceWarnings(view, serviceItems, fence);
+      return {unchanged: true, view, etag, fence, warnings, warningsRefreshed};
+    }
+
+    async function completeServicePublicationFromBundle(bundle, viewFence) {
+      if (isObject(bundle) && bundle.unchanged !== undefined) {
+        if (!serviceView || !servicePlanFence || bundle.unchanged !== servicePlanFence ||
+            (viewFence && viewFence !== servicePlanFence) || !Number.isSafeInteger(bundle.store_sequence) ||
+            bundle.store_sequence < serviceView.coordination.store_sequence) throw cursorConflict();
+        const view = bundle.store_sequence === serviceView.coordination.store_sequence ? serviceView : {
+          ...serviceView, coordination: {...serviceView.coordination, store_sequence: bundle.store_sequence}
+        };
+        return unchangedPublication(view, null, servicePlanFence);
+      }
+      if (!isObject(bundle) || !isObject(bundle.plan) || !isObject(bundle.coordination) || !isObject(bundle.events) ||
+          !(bundle.recovery_warnings === null || isObject(bundle.recovery_warnings))) {
+        throw new Error('Invalid public plan bundle');
+      }
+      const view = bundle.plan;
+      const plan = serviceSnapshot(view);
+      if (view.plan_id !== bodyData.planId) throw new Error('Unexpected public plan identity');
+      const identity = JSON.stringify([view.metadata.epoch, view.plan_id, view.metadata.generation]);
+      const warningPublication = JSON.stringify([view.metadata, viewFence || view.coordination.store_sequence]);
+      if (warningPublication !== serviceWarningPublication) renderServiceWarnings(null);
+      const full = identity !== serviceIdentity || view.coordination.store_sequence < serviceSequence;
+
+      const page = validateCoordinationPage(bundle.coordination, view, SERVICE_COORD_FALLBACK_LIMIT);
+      const history = bundle.events;
+      if (typeof history.has_more !== 'boolean') throw new Error('Invalid bundle event page');
+      // Never advance the retained history until all streams have been confirmed.
+      const events = full ? [] : serviceEvents.slice();
+      const sequence = appendValidatedEvents(events, history.events, view, full ? 0 : serviceSequence,
+        SERVICE_EVENTS_FALLBACK_LIMIT);
+      if (history.next_after !== sequence) throw new Error('Invalid bundle event cursor');
+
+      const state = {view, plan, ...extractPlanExtras(view), identity, warningPublication, fence: viewFence, etag: null};
+      if (page.next_cursor === null && !history.has_more &&
+          (bundle.recovery_warnings !== null || !bodyData.recoveryWarningsUrl)) {
+        const warnings = validateOptionalWarnings(bundle.recovery_warnings, view, page.items);
+        return {...state, items: page.items, events, sequence, warnings};
+      }
+
+      const completed = await drainServicePages(view, viewFence, page, events, sequence, history.has_more,
+        bundle.recovery_warnings);
+      // The full readiness projection may exceed the response limit. Confirm
+      // overflow against just the plan's identity, version and scoped fence.
+      const check = await fetchPublicDetailed(bodyData.bundleUrl + '?fence=1');
+      const fence = check.value;
+      if (!isObject(fence) || fence.plan_id !== view.plan_id || fence.epoch !== view.metadata.epoch ||
+          fence.generation !== view.metadata.generation || fence.revision !== view.metadata.revision ||
+          fence.ownership_version !== view.metadata.ownership_version || fence.updated_at !== view.published_at ||
+          !matchesPublication(view, viewFence, fence.store_sequence, check.fence)) throw cursorConflict();
+      view.coordination.store_sequence = fence.store_sequence;
+      return {...state, ...completed};
+    }
+
+    async function readServicePublicationFallback(upgraded) {
       const first = await fetchPublicDetailed(bodyData.planUrl, servicePlanEtag);
       const view = first.notModified ? serviceView : first.value;
       if (first.notModified) {
@@ -3644,18 +3847,7 @@
         view.coordination.store_sequence > serviceView.coordination.store_sequence &&
         JSON.stringify(view.metadata) === JSON.stringify(serviceView.metadata);
       if (first.notModified || samePlan) {
-        const nextFence = first.fence || servicePlanFence;
-        let warningsRefreshed = false;
-        let warnings = serviceWarningsLast;
-        if (bodyData.recoveryWarningsUrl && (
-            hasNonStaleLiveAttempts(serviceView, serviceItems) ||
-            serviceWarningsLast === null ||
-            (serviceWarningsLast.overdue && serviceWarningsLast.overdue.length > 0) ||
-            (serviceWarningsLast.unassessable_activity && serviceWarningsLast.unassessable_activity.length > 0))) {
-          warnings = await readServiceWarnings(view, serviceItems, nextFence);
-          warningsRefreshed = true;
-        }
-        return {unchanged: true, view, etag: first.etag, fence: nextFence, warnings, warningsRefreshed};
+        return unchangedPublication(view, first.etag, first.fence || servicePlanFence);
       }
       const viewEtag = first.etag;
       const viewFence = first.fence;
@@ -3664,50 +3856,20 @@
         ? JSON.stringify([view.metadata, viewFence])
         : JSON.stringify([view.metadata, view.coordination.store_sequence]);
       if (warningPublication !== serviceWarningPublication) renderServiceWarnings(null);
-      const full = serviceIdentity === null || identity !== serviceIdentity ||
-        view.coordination.store_sequence < serviceSequence;
-      const items = [], cursors = new Set();
-      let cursor = null;
-      do {
-        const url = bodyData.coordinationUrl + '?' + (cursor === null ? '' : 'after=' + encodeURIComponent(cursor) + '&') + 'limit=100';
-        const pageRes = await fetchPublicDetailed(url);
-        const page = pageRes.value;
-        const fencedByHeader = Boolean(viewFence && pageRes.fence);
-        if (page.plan_id !== view.plan_id || page.revision !== view.metadata.revision ||
-            (fencedByHeader ? pageRes.fence !== viewFence : page.store_sequence !== view.coordination.store_sequence)) {
-          throw cursorConflict();
-        }
-        if (!Array.isArray(page.items) || page.items.length > 100 ||
-            !page.items.every(item => item && ['attempt', 'reservation', 'hold', 'review', 'invalidation'].includes(item.kind) && item.value)) {
-          throw new Error('Invalid coordination page');
-        }
-        items.push(...page.items);
-        cursor = page.next_cursor;
-        if (cursor !== null && (typeof cursor !== 'string' || !cursor || cursors.has(cursor))) {
-          throw new Error('Coordination cursor made no progress');
-        }
-        if (cursor !== null) cursors.add(cursor);
-      } while (cursor !== null);
+      const full = identity !== serviceIdentity || view.coordination.store_sequence < serviceSequence;
 
-      const events = full ? [] : serviceEvents.slice();
+      let events = full ? [] : serviceEvents.slice();
       let sequence = full ? 0 : serviceSequence;
-      let page;
-      do {
-        const pageRes = await fetchPublicDetailed(bodyData.eventsUrl + '?after=' + sequence + '&limit=100');
-        if (viewFence && pageRes.fence && pageRes.fence !== viewFence) throw cursorConflict();
-        page = pageRes.value;
-        if (!Array.isArray(page.events) || page.events.length > 100) throw new Error('Invalid event page');
-        for (const event of page.events) {
-          if (!event || !Number.isSafeInteger(event.sequence) || event.sequence <= sequence || event.plan_id !== view.plan_id) {
-            throw new Error('Event page made no progress');
-          }
-          if (event.sequence > view.coordination.store_sequence) throw cursorConflict();
-          events.push(event);
-          sequence = event.sequence;
-        }
-      } while (page.events.length === 100);
-
-      const warnings = await readServiceWarnings(view, items, viewFence);
+      let items, warnings;
+      if (upgraded) {
+        const moreEvents = full || sequence < view.coordination.store_sequence;
+        ({items, events, sequence, warnings} = await drainServicePages(
+          view, viewFence, null, events, sequence, moreEvents, null));
+      } else {
+        items = await drainCoordinationPages(view, viewFence, null, SERVICE_COORD_LEGACY_LIMIT);
+        ({events, sequence} = await drainEventPages(view, viewFence, events, sequence, SERVICE_EVENTS_LEGACY_LIMIT));
+        warnings = await readServiceWarnings(view, items, viewFence);
+      }
 
       // A final public read fences the independently read pages. When an ETag is available,
       // If-None-Match confirms an unchanged plan with 304 instead of redownloading the payload.
@@ -3733,14 +3895,7 @@
               : confirmed.coordination.store_sequence !== view.coordination.store_sequence)) throw cursorConflict();
       }
       const plan = serviceSnapshot(confirmed);
-      const outline = confirmed.draft.roadmap ?? [];
-      if (!Array.isArray(outline) || !outline.every(stage => stage &&
-          typeof stage.stage_id === 'string' && typeof stage.title === 'string' && typeof stage.condition === 'string' &&
-          Array.isArray(stage.dependencies) && stage.dependencies.every(id => typeof id === 'string'))) {
-        throw new Error('Invalid public roadmap');
-      }
-      const readyIds = confirmed.ready_step_ids;
-      const readySteps = Array.isArray(readyIds) && readyIds.every(id => typeof id === 'string') ? new Set(readyIds) : null;
+      const {outline, readySteps} = extractPlanExtras(confirmed);
       return {
         unchanged: false, view: confirmed, plan, outline, readySteps, items, events, sequence,
         identity, warnings, warningPublication, etag: confirmedEtag, fence: confirmedFence
@@ -3757,6 +3912,35 @@
         consecutiveFailures = 0;
         ticksUntilNextPoll = (hidden ? HIDDEN_POLL_TICKS : 1) - 1;
       }
+    }
+
+    async function readServicePublication() {
+      if (!bundleSupported) return readServicePublicationFallback(Boolean(bodyData.bundleUrl));
+
+      let url = bodyData.bundleUrl;
+      if (serviceView) {
+        const {epoch, generation} = serviceView.metadata;
+        const query = new URLSearchParams({after: String(serviceSequence), epoch, generation});
+        if (servicePlanFence) {
+          query.set('known_fence', servicePlanFence);
+          query.set('known_sequence', String(serviceView.coordination.store_sequence));
+        }
+        url += '?' + query;
+      }
+      let response;
+      try {
+        response = await fetchPublicDetailed(url);
+      } catch (error) {
+        if (![404, 405, 413, 501].includes(error?.status)) throw error;
+        const fallback = await readServicePublicationFallback(true);
+        if (error.status !== 413) bundleSupported = false;
+        return fallback;
+      }
+      if (response.noContent) {
+        if (!serviceView || !servicePlanFence || response.fence !== servicePlanFence) throw cursorConflict();
+        return unchangedPublication(serviceView, null, servicePlanFence);
+      }
+      return completeServicePublicationFromBundle(response.value, response.fence);
     }
 
     async function pollService() {
