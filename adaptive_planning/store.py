@@ -5,6 +5,8 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 import uuid
 import time
@@ -272,26 +274,66 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(before=_before_fork_stores, after_in_child=_after_fork_child_stores)
 
 
-def _sibling_stores(path: Path, dir_identity: tuple[int, int], *, exclude: Store | None = None) -> list[Store]:
+def _has_live_same_process_connections(path: Path) -> bool:
+    """Return True if any live same-process Store holds open SQLite handles for path."""
     pid = os.getpid()
+    try:
+        resolved = path.resolve()
+        parent_info = resolved.parent.stat()
+        dir_identity: tuple[int, int] | None = (parent_info.st_dev, parent_info.st_ino)
+    except OSError:
+        resolved = path
+        dir_identity = None
     with _LIVE_STORES_LOCK:
-        return [
+        stores = [
             s for s in _LIVE_STORES
-            if s is not exclude and s._birth_pid == pid and not s._closed
-            and (s.path == path or getattr(s, "_directory_identity", None) == dir_identity)
+            if s._birth_pid == pid and not s._closed
+            and (s.path == resolved or (dir_identity is not None and getattr(s, "_directory_identity", None) == dir_identity))
         ]
+    for s in stores:
+        with s._pool_lock:
+            if s._all_conns:
+                return True
+    return False
 
 
-def _drain_sibling_stores(path: Path, dir_identity: tuple[int, int], *, exclude: Store | None = None) -> None:
-    """Close idle pooled SQLite connections on same-process sibling Stores under exclusive gate/dir lock."""
-    for sibling in _sibling_stores(path, dir_identity, exclude=exclude):
-        sibling._discard_idle_connections()
+def _copy_source_file(source: Path, target: Path, *, isolate_process: bool = False) -> None:
+    """Copy a source file without opening/closing its inode in this process when live SQLite handles exist."""
+    if not isolate_process:
+        shutil.copyfile(source, target)
+        return
+    try:
+        subprocess.run(
+            [sys.executable, "-B", "-c", "import shutil, sys; shutil.copyfile(sys.argv[1], sys.argv[2])",
+             str(source), str(target)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError as error:
+        raise OSError(f"Isolated copy failed for {source}") from error
 
 
-def _mark_sibling_pools_stale(path: Path, dir_identity: tuple[int, int], *, exclude: Store | None = None) -> None:
-    """Mark same-process sibling pools stale so their next op reconnects without mutating files now."""
-    for sibling in _sibling_stores(path, dir_identity, exclude=exclude):
-        sibling._mark_pool_stale()
+def _digest_source_file(source: Path, *, isolate_process: bool = False) -> str:
+    """Hash a source file without opening/closing its inode in this process when live SQLite handles exist."""
+    if not isolate_process:
+        return _file_digest(source)
+    script = (
+        "import hashlib, sys\n"
+        "h = hashlib.sha256()\n"
+        "with open(sys.argv[1], 'rb') as f:\n"
+        "    while chunk := f.read(1048576):\n"
+        "        h.update(chunk)\n"
+        "print(h.hexdigest())\n"
+    )
+    try:
+        out = subprocess.check_output(
+            [sys.executable, "-B", "-c", script, str(source)],
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError as error:
+        raise OSError(f"Isolated digest failed for {source}") from error
+    return out.decode("ascii").strip()
 
 
 def _inspect_connection(db: sqlite3.Connection, versions, authority_kind, host_id) -> dict:
@@ -349,6 +391,7 @@ def admitted_image(path: Path, *, versions: tuple[int, ...] = (SCHEMA_VERSION,),
         try:
             os.chmod(directory, 0o700)
             _validate_source_files(path)
+            isolate_process = _has_live_same_process_connections(path)
             files = []
             for suffix in ('', '-journal', '-shm', '-wal'):
                 source = Path(str(path) + suffix)
@@ -362,12 +405,16 @@ def admitted_image(path: Path, *, versions: tuple[int, ...] = (SCHEMA_VERSION,),
                     raise DomainError("invalid", "Installation sidecar is not regular")
                 if suffix != '-shm':
                     target = Path(str(clone) + suffix)
-                    shutil.copyfile(source, target)
+                    _copy_source_file(source, target, isolate_process=isolate_process)
                     os.chmod(target, 0o600)
-                else:
-                    target = source
-                if compute_digest:
-                    files.append(dict(suffix=suffix, bytes=target.stat().st_size, sha256=_file_digest(target)))
+                    if compute_digest:
+                        files.append(dict(suffix=suffix, bytes=os.lstat(target).st_size, sha256=_file_digest(target)))
+                elif compute_digest:
+                    files.append(dict(
+                        suffix=suffix,
+                        bytes=source_stat.st_size,
+                        sha256=_digest_source_file(source, isolate_process=isolate_process),
+                    ))
             if not compute_digest:
                 source_digest = ""
                 binding: dict = {}
@@ -393,7 +440,7 @@ def inspect_image(path: Path, *, versions: tuple[int, ...] = (SCHEMA_VERSION,),
     """
     path = Path(path)
     has_sidecar = _validate_source_files(path)
-    if not has_sidecar:
+    if not has_sidecar and not _has_live_same_process_connections(path):
         target = (path.parent.resolve() / path.name).as_uri() + "?mode=ro&immutable=1"
         try:
             with closing(sqlite3.connect(target, uri=True, isolation_level=None)) as db:
@@ -430,7 +477,6 @@ class Store:
         self._write_idle: sqlite3.Connection | None = None
         self._read_checked_out = 0
         self._write_checked_out = 0
-        self._stale_pool = False
         self._all_conns: set[sqlite3.Connection] = set()
         self._closed = False
         self._closing = False
@@ -479,12 +525,7 @@ class Store:
                     if not gate.exists():
                         self._directory_identity = dir_identity
                         self._check_identity()
-                        try:
-                            self._admit_source()
-                        except BaseException:
-                            _mark_sibling_pools_stale(self.path, self._directory_identity, exclude=self)
-                            raise
-                        _drain_sibling_stores(self.path, self._directory_identity, exclude=self)
+                        self._admit_source()
                         fd = os.open(gate, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                                      getattr(os, "O_NOFOLLOW", 0), 0o600)
                         os.close(fd)
@@ -503,14 +544,7 @@ class Store:
                 try:
                     _flock(gate_fd, fcntl.LOCK_EX)
                     self._check_identity()
-                    try:
-                        self._admit_source()
-                    except BaseException:
-                        _mark_sibling_pools_stale(self.path, self._directory_identity, exclude=self)
-                        raise
-                    # Close any same-process sibling pooled connections whose POSIX
-                    # locks may have been cleared by admission file I/O before SQLite runs.
-                    _drain_sibling_stores(self.path, self._directory_identity, exclude=self)
+                    self._admit_source()
                     self._ensure_storage_environment()
                     self._init_installation()
                 finally:
@@ -578,13 +612,6 @@ class Store:
             self._all_conns.discard(conn)
         return idle
 
-    def _mark_pool_stale(self) -> None:
-        if os.getpid() != self._birth_pid:
-            return
-        with self._pool_cond:
-            if self._all_conns:
-                self._stale_pool = True
-
     def _discard_read_connection(self, conn: sqlite3.Connection) -> None:
         if os.getpid() != self._birth_pid:
             return
@@ -608,7 +635,6 @@ class Store:
             return
         with self._pool_cond:
             idle = self._pop_idle_locked()
-            self._stale_pool = False
         for conn in idle:
             self._close_connection(conn)
 
@@ -620,7 +646,6 @@ class Store:
             self._all_conns.clear()
             self._read_idle.clear()
             self._write_idle = None
-            self._stale_pool = False
             self._pool_cond.notify_all()
         for conn in conns:
             self._close_connection(conn)
@@ -677,7 +702,7 @@ class Store:
                         gate_path = self.path.parent / GATE_FILENAME
                         if gate_path.exists():
                             gate_fd = _descriptor(gate_path)
-                            _flock(gate_fd, fcntl.LOCK_SH)
+                            _flock(gate_fd, fcntl.LOCK_SH, seconds=max(LOCK_SECONDS, 10.0))
                 except (OSError, DomainError):
                     if gate_fd is not None:
                         try:
@@ -844,16 +869,12 @@ class Store:
     def _acquire_read_connection(self) -> sqlite3.Connection:
         deadline = time.monotonic() + LOCK_SECONDS
         conn: sqlite3.Connection | None = None
-        stale_to_close: list[sqlite3.Connection] = []
         with self._pool_cond:
             while True:
                 if os.getpid() != self._birth_pid:
                     raise DomainError("fenced", "Store belongs to another process")
                 if self._closed or (self._closing and not getattr(self._operation_local, "depth", 0)):
                     raise DomainError("closed", "Store is closed")
-                if self._stale_pool:
-                    stale_to_close.extend(self._pop_idle_locked())
-                    self._stale_pool = False
                 if self._read_checked_out < _MAX_READ_POOL:
                     self._read_checked_out += 1
                     if self._read_idle:
@@ -863,8 +884,6 @@ class Store:
                 if remaining <= 0:
                     raise DomainError("busy", "Database connection pool is busy")
                 self._pool_cond.wait(timeout=remaining)
-        for old in stale_to_close:
-            self._close_connection(old)
         if conn is not None:
             return conn
         try:
@@ -884,7 +903,7 @@ class Store:
         close_now = False
         with self._pool_cond:
             self._read_checked_out -= 1
-            if (not self._closing and not self._closed and not self._stale_pool
+            if (not self._closing and not self._closed
                     and self._read_checked_out + len(self._read_idle) < _MAX_READ_POOL):
                 self._read_idle.append(conn)
             else:
@@ -897,16 +916,12 @@ class Store:
     def _acquire_write_connection(self) -> sqlite3.Connection:
         deadline = time.monotonic() + LOCK_SECONDS
         conn: sqlite3.Connection | None = None
-        stale_to_close: list[sqlite3.Connection] = []
         with self._pool_cond:
             while True:
                 if os.getpid() != self._birth_pid:
                     raise DomainError("fenced", "Store belongs to another process")
                 if self._closed or (self._closing and not getattr(self._operation_local, "depth", 0)):
                     raise DomainError("closed", "Store is closed")
-                if self._stale_pool:
-                    stale_to_close.extend(self._pop_idle_locked())
-                    self._stale_pool = False
                 if self._write_checked_out < _MAX_WRITE_POOL:
                     self._write_checked_out += 1
                     if self._write_idle is not None:
@@ -917,8 +932,6 @@ class Store:
                 if remaining <= 0:
                     raise DomainError("busy", "Database connection pool is busy")
                 self._pool_cond.wait(timeout=remaining)
-        for old in stale_to_close:
-            self._close_connection(old)
         if conn is not None:
             return conn
         try:
@@ -938,7 +951,7 @@ class Store:
         close_now = False
         with self._pool_cond:
             self._write_checked_out -= 1
-            if not self._closing and not self._closed and not self._stale_pool and self._write_idle is None:
+            if not self._closing and not self._closed and self._write_idle is None:
                 self._write_idle = conn
             else:
                 self._all_conns.discard(conn)

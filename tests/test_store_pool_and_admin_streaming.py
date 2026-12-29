@@ -470,40 +470,53 @@ finally:
                 ltype, rdlck, _ = probe_lock(path)
                 self.assertEqual(ltype, rdlck)
 
-                # Open sibling Store B in the same process (triggers admission file copy on WAL DB)
+                # Open sibling Store B in the same process (uses process-isolated copy so locks stay intact)
                 store_b = Store(path, clock, host_id="sibling-host")
-
-                # Subsequent read & write on Store A must hold an intact kernel POSIX lock
-                self.assertEqual(store_a.read(lambda db: db.execute("SELECT COUNT(*) FROM events").fetchone()[0]), 1)
                 ltype, rdlck, _ = probe_lock(path)
-                self.assertEqual(ltype, rdlck, "Store A lost its SQLite kernel POSIX lock after sibling admission")
+                self.assertEqual(ltype, rdlck, "Store A lost its kernel lock immediately during sibling admission")
+
+                # Warm Store B too so TWO sibling pools hold open SQLite connections simultaneously
+                store_b.write(
+                    lambda db: db.execute(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('b2', 'b', ?, '{}')",
+                        (now,),
+                    )
+                )
+                self.assertEqual(store_b.read(lambda db: db.execute("SELECT COUNT(*) FROM events").fetchone()[0]), 2)
+                ltype, rdlck, _ = probe_lock(path)
+                self.assertEqual(ltype, rdlck)
+
+                # Refused sibling admission (wrong host_id) with TWO warm sibling pools must neither
+                # mutate files nor drop kernel locks on Store A or Store B (immediately or on next ops).
+                with self.assertRaises(DomainError) as err:
+                    Store(path, clock, host_id="wrong-host")
+                self.assertEqual(err.exception.code, "invalid")
+                ltype, rdlck, _ = probe_lock(path)
+                self.assertEqual(ltype, rdlck, "Kernel POSIX lock dropped immediately on refused sibling admission")
+
+                self.assertEqual(store_a.read(lambda db: db.execute("SELECT COUNT(*) FROM events").fetchone()[0]), 2)
+                ltype, rdlck, _ = probe_lock(path)
+                self.assertEqual(ltype, rdlck, "Store A lost kernel POSIX lock on read after two-sibling refusal")
 
                 store_a.write(
                     lambda db: db.execute(
-                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('a2', 'a', ?, '{}')",
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('a3', 'a', ?, '{}')",
+                        (now,),
+                    )
+                )
+                ltype, rdlck, _ = probe_lock(path)
+                self.assertEqual(ltype, rdlck, "Store A lost kernel POSIX lock on write after two-sibling refusal")
+
+                # Store B also operates cleanly with intact lock
+                store_b.write(
+                    lambda db: db.execute(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('b4', 'b', ?, '{}')",
                         (now,),
                     )
                 )
                 ltype, rdlck, _ = probe_lock(path)
                 self.assertEqual(ltype, rdlck)
-
-                # Refused sibling admission (wrong host_id) marks Store A stale without mutating files,
-                # and Store A's next op restores an intact POSIX lock.
-                with self.assertRaises(DomainError) as err:
-                    Store(path, clock, host_id="wrong-host")
-                self.assertEqual(err.exception.code, "invalid")
-                self.assertEqual(store_a.read(lambda db: db.execute("SELECT COUNT(*) FROM events").fetchone()[0]), 2)
-                ltype, rdlck, _ = probe_lock(path)
-                self.assertEqual(ltype, rdlck, "Store A lost its SQLite kernel POSIX lock after refused sibling admission")
-
-                # Store B also operates cleanly
-                store_b.write(
-                    lambda db: db.execute(
-                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('b3', 'b', ?, '{}')",
-                        (now,),
-                    )
-                )
-                self.assertEqual(store_a.get_store_sequence(), 3)
+                self.assertEqual(store_a.get_store_sequence(), 4)
             finally:
                 if store_b is not None:
                     store_b.close()
@@ -527,7 +540,7 @@ finally:
 
             entered_wal_copy = threading.Event()
             release_wal_copy = threading.Event()
-            real_copyfile = store_mod.shutil.copyfile
+            real_copyfile = store_mod._copy_source_file
 
             def paused_copyfile(src, dst, *args, **kwargs):
                 if str(src).endswith("-wal"):
@@ -555,7 +568,7 @@ finally:
                 finally:
                     close_done.set()
 
-            with patch.object(store_mod.shutil, "copyfile", side_effect=paused_copyfile):
+            with patch.object(store_mod, "_copy_source_file", side_effect=paused_copyfile):
                 t_open = threading.Thread(target=open_store2)
                 t_open.start()
                 self.assertTrue(entered_wal_copy.wait(timeout=5.0))
