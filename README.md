@@ -218,6 +218,13 @@ serves a read-only view. Keep its state in the current task's directory, outside
 the shared skill installation. Publish updates through `scripts/live_plan.py`;
 do not edit canonical state by hand.
 
+Keep the state directory and its lock file in place while publishing or
+recovering. On POSIX, use a readable local directory that supports `flock`
+on directories. Both operations also lock that directory so replacing
+`live_plan.lock` cannot admit a second writer. If that lock is busy, the
+command exits with code 75. Read the current revision before retrying.
+Stop older publishers before switching versions.
+
 Schema v2 has no roadmap field. It checks dependency order, generation and
 revision conflicts, append-only evidence, retirement, and execution scope.
 A first-step interval retains its claimed step even if that attempt becomes blocked.
