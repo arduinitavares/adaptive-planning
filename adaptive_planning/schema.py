@@ -309,6 +309,8 @@ END;""",
 );""",
     """CREATE INDEX IF NOT EXISTS idx_resource_uses_unresolved ON resource_uses (resource_id, status)
 WHERE status IN ('active', 'unresolved');""",
+    """CREATE INDEX IF NOT EXISTS idx_resource_uses_live_use_id ON resource_uses (use_id, resource_id, scope, status)
+WHERE status IN ('active', 'unresolved');""",
     """CREATE INDEX IF NOT EXISTS idx_resource_uses_plan_attempt ON resource_uses (plan_id, attempt_id);""",
     """CREATE INDEX IF NOT EXISTS idx_resource_uses_absent ON resource_uses (absent_work_id);""",
     """CREATE TRIGGER IF NOT EXISTS trg_resource_uses_scope_insert

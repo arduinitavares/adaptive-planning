@@ -26,7 +26,7 @@ from adaptive_planning.types import (
 _FIELDS = frozenset({"v", "device", "inode", "case_insensitive", "external_identity"})
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Attestation:
     device: str | None
     inode: str | None
@@ -49,17 +49,22 @@ def _decimal(value: object) -> bool:
 
 
 def _canonical_path(path: object) -> bool:
-    return (isinstance(path, str) and bool(path) and len(path) <= MAX_TEXT_LEN and "\0" not in path
-            and PurePosixPath(path).is_absolute() and not path.startswith("//")
-            and str(PurePosixPath(path)) == path and ".." not in path.split("/"))
+    if not isinstance(path, str) or not path or len(path) > MAX_TEXT_LEN or "\0" in path:
+        return False
+    if path == "/":
+        return True
+    if not path.startswith("/") or path.endswith("/") or "//" in path:
+        return False
+    for part in path.split("/"):
+        if part == "." or part == "..":
+            return False
+    return True
 
 
 def _unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate attestation field")
-        result[key] = value
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate attestation field")
     return result
 
 
@@ -84,7 +89,7 @@ def _decode(raw: str | None) -> _Attestation | None:
     return _Attestation(device, inode, case, external)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Resource:
     resource_id: str
     host_id: str
@@ -142,30 +147,76 @@ class _Registry:
         self.attestations = {rid: _decode(row.raw) for rid, row in self.rows.items()}
         self.roots: dict[str, str] = {}
         self.aliases = tuple(db.execute("SELECT canonical_path, resource_id FROM aliases WHERE host_id=?", (self.host,)))
-        for _, rid in self.aliases:
-            if rid not in self.rows or self.rows[rid].host_id != self.host:
+        self._aliases_by_rid: dict[str, list[str]] = {}
+        for path, rid in self.aliases:
+            row = self.rows.get(rid)
+            if row is None or row.host_id != self.host:
                 raise DomainError("held", "Resource aliases are not consistent with the host namespace")
-        for rid, row in self.rows.items():
-            if row.host_id == self.host:
-                self.resolve(rid)
-        grouped = {}
-        for rid, root in self.roots.items():
-            grouped.setdefault(root, []).append(self.rows[rid])
-        self.groups = {root: tuple(rows) for root, rows in grouped.items()}
-        # Validate complete inbound histories and repository FKs, not only the
-        # starting ID. Contradictory redirects must not hide an unresolved use.
-        for root in set(self.roots.values()):
-            members = self.members(root)
-            known = [self.attestations[row.resource_id] for row in members if self.attestations[row.resource_id] is not None]
-            if (len({a.physical for a in known if a.physical is not None}) > 1
-                    or len({a.external_identity for a in known if a.external_identity is not None}) > 1
-                    or len({a.case_insensitive for a in known}) > 1):
-                raise DomainError("held", "Resource identity history is contradictory")
-            parents = {self.parent(row.resource_id) for row in members}
-            if len(parents) > 1:
-                raise DomainError("held", "Resource repository history is contradictory")
+            self._aliases_by_rid.setdefault(rid, []).append(path)
+        self._known_cache: dict[str, bool] = {}
+        self._supported_cache: dict[str, bool] = {}
+        self._parent_cache: dict[str, str | None] = {}
+        self._paths_cache: dict[str, tuple[tuple[str, bool | None], ...]] = {}
+        self._norm_paths_cache: dict[str, tuple[tuple[str, str, str, str, bool | None], ...]] = {}
+        self._match_index = None
+        self._match_calls = 0
+        if not self.redirects:
+            groups: dict[str, tuple[_Resource, ...]] = {}
+            for rid, row in self.rows.items():
+                if row.host_id == self.host:
+                    if row.status == "active":
+                        self.roots[rid] = rid
+                        groups[rid] = (row,)
+                    else:
+                        self.resolve(rid)
+                        groups[self.roots[rid]] = (row,)
+            self.groups = groups
+            for root, members in groups.items():
+                if members[0].repository_id is None:
+                    self._parent_cache[root] = None
+                else:
+                    self.parent(root)
+        else:
+            for rid, row in self.rows.items():
+                if row.host_id == self.host:
+                    if row.status == "active" and rid not in self.redirects:
+                        self.roots[rid] = rid
+                    else:
+                        self.resolve(rid)
+            grouped: dict[str, list[_Resource]] = {}
+            for rid, root in self.roots.items():
+                grouped.setdefault(root, []).append(self.rows[rid])
+            self.groups = {root: tuple(rows) for root, rows in grouped.items()}
+            # Validate complete inbound histories and repository FKs, not only the
+            # starting ID. Contradictory redirects must not hide an unresolved use.
+            for root, members in self.groups.items():
+                if len(members) == 1:
+                    if members[0].repository_id is None:
+                        self._parent_cache[root] = None
+                    else:
+                        self.parent(root)
+                    continue
+                physicals = set()
+                externals = set()
+                cases = set()
+                for row in members:
+                    att = self.attestations[row.resource_id]
+                    if att is not None:
+                        if att.physical is not None:
+                            physicals.add(att.physical)
+                        if att.external_identity is not None:
+                            externals.add(att.external_identity)
+                        cases.add(att.case_insensitive)
+                if len(physicals) > 1 or len(externals) > 1 or len(cases) > 1:
+                    raise DomainError("held", "Resource identity history is contradictory")
+                parents = {self.parent(row.resource_id) for row in members}
+                if len(parents) > 1:
+                    raise DomainError("held", "Resource repository history is contradictory")
 
     def resolve(self, rid: str) -> str:
+        root = self.roots.get(rid)
+        if root is not None:
+            return root
         def lookup(current):
             row = self.rows.get(current)
             return None if row is None else (row.host_id, row.kind, row.status, self.redirects.get(current))
@@ -175,30 +226,59 @@ class _Registry:
         return self.groups[root]
 
     def known(self, rid: str) -> bool:
+        cached = self._known_cache.get(rid)
+        if cached is not None:
+            return cached
         row, attestation = self.rows[rid], self.attestations[rid]
         if attestation is None:
-            return False
-        if ((row.canonical_path is not None and not _canonical_path(row.canonical_path))
-                or any(target == rid and not _canonical_path(path) for path, target in self.aliases)):
-            return False
-        if row.kind == "external":
-            return attestation.external_identity is not None
-        return (attestation.external_identity is None and (attestation.physical is not None
-                or _canonical_path(row.canonical_path)
-                or any(target == rid and _canonical_path(path) for path, target in self.aliases)))
+            result = False
+        else:
+            cpath = row.canonical_path
+            valid = True
+            if cpath is not None and not _canonical_path(cpath):
+                valid = False
+            rid_aliases = self._aliases_by_rid.get(rid)
+            if valid and rid_aliases:
+                for path in rid_aliases:
+                    if path != cpath and not _canonical_path(path):
+                        valid = False
+                        break
+            if not valid:
+                result = False
+            elif row.kind == "external":
+                result = attestation.external_identity is not None
+            else:
+                result = (attestation.external_identity is None and (
+                    attestation.physical is not None
+                    or cpath is not None
+                    or bool(rid_aliases)))
+        self._known_cache[rid] = result
+        return result
 
     def supported_history(self, root: str) -> bool:
+        cached = self._supported_cache.get(root)
+        if cached is not None:
+            return cached
         if not self.known(root):
+            self._supported_cache[root] = False
             return False
-        # Explicit reconciliation can attach absent SQL-NULL evidence to a
-        # canonical representative. Its retired bytes stay NULL; the committed
-        # canonical attestation and durable redirect supply the accepted evidence.
-        return all(self.known(row.resource_id) or (row.resource_id != root and row.raw is None)
-                   for row in self.members(root))
+        members = self.groups[root]
+        if len(members) == 1:
+            self._supported_cache[root] = True
+            return True
+        result = all(
+            self.known(row.resource_id) or (row.resource_id != root and row.raw is None)
+            for row in members
+        )
+        self._supported_cache[root] = result
+        return result
 
     def parent(self, rid: str) -> str | None:
+        if rid in self._parent_cache:
+            return self._parent_cache[rid]
         row = self.rows[rid]
         if row.repository_id is None:
+            self._parent_cache[rid] = None
             return None
         try:
             parent = self.resolve(row.repository_id)
@@ -206,44 +286,161 @@ class _Registry:
             raise DomainError("held", "The resource repository identity is not consistent") from None
         if row.kind != "workspace" or self.rows[parent].kind != "repository":
             raise DomainError("held", "The resource repository relationship is not consistent")
+        self._parent_cache[rid] = parent
         return parent
 
     def paths(self, root: str) -> tuple[tuple[str, bool | None], ...]:
+        cached = self._paths_cache.get(root)
+        if cached is not None:
+            return cached
         paths = []
+        root_supported = None
         for row in self.members(root):
             attestation = self.attestations[row.resource_id]
             policy = attestation.case_insensitive if attestation else None
-            if policy is None and row.raw is None and self.supported_history(root):
-                policy = self.attestations[root].case_insensitive
+            if policy is None and row.raw is None:
+                if root_supported is None:
+                    root_supported = self.supported_history(root)
+                if root_supported:
+                    policy = self.attestations[root].case_insensitive
             if row.canonical_path:
                 paths.append((row.canonical_path, policy))
-            paths.extend((path, policy) for path, rid in self.aliases if rid == row.resource_id)
-        return tuple(paths)
+            for path in self._aliases_by_rid.get(row.resource_id, ()):
+                paths.append((path, policy))
+        result = tuple(paths)
+        self._paths_cache[root] = result
+        return result
+
+    def norm_paths(self, root: str) -> tuple[tuple[str, str, str, str, bool | None], ...]:
+        cached = self._norm_paths_cache.get(root)
+        if cached is not None:
+            return cached
+        normalized = []
+        seen: set[tuple[str, bool | None]] = set()
+        known_single = len(self.groups[root]) == 1 and self._known_cache.get(root) is True
+        for pair in self.paths(root):
+            if pair in seen:
+                continue
+            seen.add(pair)
+            path, policy = pair
+            if known_single or _canonical_path(path):
+                exact = path
+                folded = path.casefold()
+            else:
+                exact = str(PurePosixPath(path))
+                folded = str(PurePosixPath(path.casefold()))
+            normalized.append((exact, exact.rstrip("/") + "/", folded, folded.rstrip("/") + "/", policy))
+        result = tuple(normalized)
+        self._norm_paths_cache[root] = result
+        return result
+
+    def _ensure_match_index(self):
+        if self._match_index is not None:
+            return self._match_index
+        physical_to_roots: dict[tuple[str, str], set[str]] = {}
+        external_to_roots: dict[str, set[str]] = {}
+        folded_path_to_entries: dict[str, list[tuple[str, str, bool | None]]] = {}
+        unsupported_roots: set[str] = set()
+        for root, members in self.groups.items():
+            if not self.supported_history(root):
+                unsupported_roots.add(root)
+            for row in members:
+                old = self.attestations[row.resource_id]
+                if old is not None:
+                    if old.physical is not None:
+                        physical_to_roots.setdefault(old.physical, set()).add(root)
+                    if old.external_identity is not None:
+                        external_to_roots.setdefault(old.external_identity, set()).add(root)
+            seen_paths: set[tuple[str, bool | None]] = set()
+            for pair in self.paths(root):
+                if pair in seen_paths:
+                    continue
+                seen_paths.add(pair)
+                path, policy = pair
+                folded_path_to_entries.setdefault(path.casefold(), []).append((root, path, policy))
+        self._match_index = (physical_to_roots, external_to_roots, folded_path_to_entries, unsupported_roots)
+        return self._match_index
+
+    def _matches_direct(self, claim: ResourceClaim, attestation: _Attestation) -> tuple[set[str], set[str], set[str]]:
+        aliases: set[str] = set()
+        keys: set[str] = set()
+        unknown: set[str] = set()
+        has_key = attestation.physical is not None or attestation.external_identity is not None
+        phys = attestation.physical
+        ext = attestation.external_identity
+        cpath = claim.canonical_path
+        claim_ci = claim.case_insensitive
+        cfold = None if cpath is None else cpath.casefold()
+        attestations = self.attestations
+        aliases_by_rid = self._aliases_by_rid
+        for root, members in self.groups.items():
+            supported = None
+            if has_key:
+                supported = self.supported_history(root)
+                if not supported:
+                    unknown.add(root)
+            matched_alias = False
+            for row in members:
+                rid = row.resource_id
+                old = attestations[rid]
+                if old is not None and ((phys is not None and phys == old.physical)
+                                        or (ext is not None and ext == old.external_identity)):
+                    keys.add(root)
+                if cpath is not None and not matched_alias:
+                    policy = old.case_insensitive if old is not None else None
+                    if policy is None and row.raw is None:
+                        if supported is None:
+                            supported = self.supported_history(root)
+                        if supported:
+                            policy = attestations[root].case_insensitive
+                    folded = claim_ci or policy is not False
+                    rcpath = row.canonical_path
+                    if rcpath:
+                        if (rcpath.casefold() == cfold) if folded else (rcpath == cpath):
+                            matched_alias = True
+                    if not matched_alias:
+                        rid_aliases = aliases_by_rid.get(rid)
+                        if rid_aliases:
+                            for path in rid_aliases:
+                                if rcpath and path == rcpath:
+                                    continue
+                                if (path.casefold() == cfold) if folded else (path == cpath):
+                                    matched_alias = True
+                                    break
+            if matched_alias:
+                aliases.add(root)
+                if supported is None:
+                    supported = self.supported_history(root)
+                if not supported:
+                    unknown.add(root)
+        return aliases, keys, unknown
 
     def matches(self, claim: ResourceClaim, attestation: _Attestation) -> tuple[set[str], set[str], set[str]]:
-        aliases, keys, unknown = set(), set(), set()
-        for rid, row in self.rows.items():
-            if row.host_id != self.host:
-                continue
-            root = self.resolve(rid)
-            old = self.attestations[rid]
-            if not self.supported_history(root):
-                # A legacy physical format is not established. It may already
-                # represent an incoming key; only explicit reconciliation can
-                # positively attach missing information.
-                if attestation.physical is not None or attestation.external_identity is not None:
-                    unknown.add(root)
-            if old is not None and ((attestation.physical is not None and attestation.physical == old.physical)
-                  or (attestation.external_identity is not None and attestation.external_identity == old.external_identity)):
-                keys.add(root)
-            if claim.canonical_path is not None:
-                for path, policy in self.paths(root):
-                    folded = claim.case_insensitive or policy is not False
-                    equal = path.casefold() == claim.canonical_path.casefold() if folded else path == claim.canonical_path
-                    if equal:
-                        aliases.add(root)
-                        if not self.supported_history(root):
-                            unknown.add(root)
+        self._match_calls += 1
+        if self._match_index is None and self._match_calls == 1:
+            return self._matches_direct(claim, attestation)
+        physical_to_roots, external_to_roots, folded_path_to_entries, unsupported_roots = self._ensure_match_index()
+        aliases: set[str] = set()
+        keys: set[str] = set()
+        unknown: set[str] = set()
+        # A legacy physical format is not established. It may already
+        # represent an incoming key; only explicit reconciliation can
+        # positively attach missing information.
+        if attestation.physical is not None or attestation.external_identity is not None:
+            unknown.update(unsupported_roots)
+        if attestation.physical is not None:
+            keys.update(physical_to_roots.get(attestation.physical, ()))
+        if attestation.external_identity is not None:
+            keys.update(external_to_roots.get(attestation.external_identity, ()))
+        if claim.canonical_path is not None:
+            cpath = claim.canonical_path
+            cfold = cpath.casefold()
+            for root, path, policy in folded_path_to_entries.get(cfold, ()):
+                folded = claim.case_insensitive or policy is not False
+                if folded or path == cpath:
+                    aliases.add(root)
+                    if root in unsupported_roots:
+                        unknown.add(root)
         return aliases, keys, unknown
 
     def compatible(self, root: str, claim: ResourceClaim, attestation: _Attestation, *, reconcile=False) -> None:
@@ -436,7 +633,7 @@ def _correct_device(connection, command, plan, previous, registry, claim, attest
         raise DomainError("resource_conflict", "Device correction must preserve the rest of the identity")
     if attestation.physical is None or attestation.device == old.device:
         raise DomainError("invalid", "Device correction requires a different known device")
-    if any(target == rid and path != row.canonical_path for path, target in registry.aliases):
+    if any(path != row.canonical_path for path in registry._aliases_by_rid.get(rid, ())):
         raise DomainError("held", "Additional alias paths require separate identity recovery")
     binding = {"resource_id": row.resource_id, "host_id": row.host_id, "kind": row.kind,
                "repository_id": row.repository_id, "physical_identity": row.raw,
@@ -455,7 +652,7 @@ def _correct_device(connection, command, plan, previous, registry, claim, attest
     aliases, keys, unknown = registry.matches(claim, attestation)
     if aliases != {rid} or keys or unknown:
         raise DomainError("resource_conflict", "Device correction has ambiguous or unknown identity matches")
-    if conflicting_uses(connection, (rid,), repository_exclusive=True):
+    if conflicting_uses(connection, (rid,), repository_exclusive=True, registry=registry):
         raise DomainError("held", "Device correction requires stopped overlapping resource uses")
     connection.execute("UPDATE resources SET physical_identity=? WHERE resource_id=?", (attestation.encode(), rid))
     _Registry(connection)
@@ -463,8 +660,9 @@ def _correct_device(connection, command, plan, previous, registry, claim, attest
                     {"resource_id": rid, "device_corrected": True, "evidence_artifact_digest": artifact.digest})
 
 
-def resolve_context(connection: sqlite3.Connection, context: ExecutionContext) -> tuple[ResourceId, ...]:
-    return _resolve_context(_Registry(connection), context)
+def resolve_context(connection: sqlite3.Connection, context: ExecutionContext, *,
+                    registry: _Registry | None = None) -> tuple[ResourceId, ...]:
+    return _resolve_context(_Registry(connection) if registry is None else registry, context)
 
 
 def _resolve_context(registry: _Registry, context: ExecutionContext) -> tuple[ResourceId, ...]:
@@ -501,6 +699,17 @@ def _resolve_context(registry: _Registry, context: ExecutionContext) -> tuple[Re
     return tuple(dict.fromkeys((*((selected,) if selected else ()), *external)))
 
 
+def _norm_path_overlap(
+    left: tuple[str, str, str, str, bool | None],
+    right: tuple[str, str, str, str, bool | None],
+) -> bool:
+    la, la_pfx, lfa, lfa_pfx, acase = left
+    rb, rb_pfx, rfb, rfb_pfx, bcase = right
+    if acase is False and bcase is False:
+        return la == rb or la.startswith(rb_pfx) or rb.startswith(la_pfx)
+    return lfa == rfb or lfa.startswith(rfb_pfx) or rfb.startswith(lfa_pfx)
+
+
 def _path_overlap(left: tuple[str, bool | None], right: tuple[str, bool | None]) -> bool:
     a, acase = left
     b, bcase = right
@@ -522,8 +731,8 @@ def _resource_overlap(registry, left, right, repository_exclusive, scope):
     if ar is not None and ar == br and (a.kind == "repository" or b.kind == "repository"
                                        or repository_exclusive or scope == "repository"):
         return True
-    apaths, bpaths = registry.paths(left), registry.paths(right)
-    if any(_path_overlap(a, b) for a in apaths for b in bpaths):
+    apaths, bpaths = registry.norm_paths(left), registry.norm_paths(right)
+    if any(_norm_path_overlap(ap, bp) for ap in apaths for bp in bpaths):
         return True
     # Opaque external keys are distinct from filesystem identity. Unknown
     # filesystem location cannot establish isolation from another writer.
@@ -532,16 +741,55 @@ def _resource_overlap(registry, left, right, repository_exclusive, scope):
     return False
 
 
+def _any_request_overlaps(registry, req_info, canonical, repository_exclusive, scope) -> bool:
+    for request, _, _, _, _ in req_info:
+        if request == canonical:
+            return True
+    if not registry.supported_history(canonical):
+        return True
+    b = registry.rows[canonical]
+    br = canonical if b.kind == "repository" else registry.parent(canonical)
+    bpaths = registry.norm_paths(canonical)
+    for _, left_supported, akind, ar, apaths in req_info:
+        if not left_supported:
+            return True
+        if ar is not None and ar == br and (akind == "repository" or b.kind == "repository"
+                                            or repository_exclusive or scope == "repository"):
+            return True
+        if apaths and bpaths and any(_norm_path_overlap(ap, bp) for ap in apaths for bp in bpaths):
+            return True
+        if akind != "external" and b.kind != "external" and (not apaths or not bpaths):
+            return True
+    return False
+
+
 def conflicting_uses(connection: sqlite3.Connection, resource_ids: tuple[ResourceId, ...],
-                     repository_exclusive: bool) -> tuple[str, ...]:
-    registry = _Registry(connection)
+                     repository_exclusive: bool, *, registry: _Registry | None = None) -> tuple[str, ...]:
+    if registry is None:
+        registry = _Registry(connection)
     requested = tuple(dict.fromkeys(registry.resolve(rid) for rid in resource_ids))
+    req_info = []
+    for request in requested:
+        supported = registry.supported_history(request)
+        row = registry.rows[request]
+        repo = request if row.kind == "repository" else registry.parent(request)
+        npaths = registry.norm_paths(request) if supported else ()
+        req_info.append((request, supported, row.kind, repo, npaths))
     conflicts = []
+    overlap_cache: dict[tuple[str, str], bool] = {}
     for use_id, rid, scope in connection.execute(
-            "SELECT use_id, resource_id, scope FROM resource_uses WHERE status IN ('active', 'unresolved') ORDER BY use_id"):
+            "SELECT use_id, resource_id, scope FROM resource_uses WHERE status IN ('active', 'unresolved')"):
         canonical = registry.resolve(rid)
-        if any(_resource_overlap(registry, request, canonical, repository_exclusive, scope) for request in requested):
+        if not req_info:
+            continue
+        key = (canonical, scope)
+        hit = overlap_cache.get(key)
+        if hit is None:
+            hit = _any_request_overlaps(registry, req_info, canonical, repository_exclusive, scope)
+            overlap_cache[key] = hit
+        if hit:
             conflicts.append(use_id)
+    conflicts.sort()
     return tuple(conflicts)
 
 
@@ -549,12 +797,14 @@ def conflicting_uses(connection: sqlite3.Connection, resource_ids: tuple[Resourc
 _USE_NAMESPACE = "execution_uses"
 
 
-def canonical_context(connection, execution):
-    resolve_context(connection, execution)
+def canonical_context(connection, execution, *, registry: _Registry | None = None):
+    if registry is None:
+        registry = _Registry(connection)
+    _resolve_context(registry, execution)
     return replace(execution,
-                   repository_id=None if execution.repository_id is None else resolve_resource_id(connection, execution.repository_id),
-                   workspace_id=None if execution.workspace_id is None else resolve_resource_id(connection, execution.workspace_id),
-                   external_ids=tuple(dict.fromkeys(resolve_resource_id(connection, rid) for rid in execution.external_ids)))
+                   repository_id=None if execution.repository_id is None else registry.resolve(execution.repository_id),
+                   workspace_id=None if execution.workspace_id is None else registry.resolve(execution.workspace_id),
+                   external_ids=tuple(dict.fromkeys(registry.resolve(rid) for rid in execution.external_ids)))
 
 
 def _owned_uses(connection, plan_id, attempt_id):
@@ -583,9 +833,12 @@ def _json_object(raw, label):
     return value
 
 
-def _members(connection, declared, owned):
+def _members(connection, declared, owned, get_registry=None):
     if not isinstance(declared, list):
         raise DomainError("invalid", "Execution-use members must be a complete list")
+    if not declared:
+        return []
+    registry = None if get_registry is None else get_registry()
     ids = []
     for item in declared:
         if (not isinstance(item, dict) or set(item) != {"use_id", "resource_id", "scope", "created_at"}
@@ -593,8 +846,12 @@ def _members(connection, declared, owned):
                 or item != _member(owned[item["use_id"]]) or item["use_id"] in ids):
             raise DomainError("invalid", "Execution-use membership contradicts retained physical rows")
         row = owned[item["use_id"]]
-        canonical = resolve_resource_id(connection, row[1])
-        kind = connection.execute("SELECT kind FROM resources WHERE resource_id=?", (canonical,)).fetchone()[0]
+        if registry is not None:
+            canonical = registry.resolve(row[1])
+            kind = registry.rows[canonical].kind
+        else:
+            canonical = resolve_resource_id(connection, row[1])
+            kind = connection.execute("SELECT kind FROM resources WHERE resource_id=?", (canonical,)).fetchone()[0]
         if row[4] is not None or row[5] != kind:
             raise DomainError("invalid", "Execution use has contradictory ownership or resource scope")
         ids.append(item["use_id"])
@@ -602,13 +859,89 @@ def _members(connection, declared, owned):
 
 
 def _original_coverage(connection, execution, members, owned, get_registry):
-    expected = set(_resolve_context(get_registry(), execution)) if execution.writes else set()
-    covered = {resolve_resource_id(connection, owned[item["use_id"]][1]) for item in members}
+    if not execution.writes and not members:
+        return
+    registry = get_registry()
+    expected = set(_resolve_context(registry, execution)) if execution.writes else set()
+    covered = {registry.resolve(owned[item["use_id"]][1]) for item in members}
     if covered != expected:
         raise DomainError("invalid", "The original implementation cohort contradicts its frozen context")
 
 
-def _writer_proof(connection, source, writer, role, anchor, ids):
+_WRITER_EVENT_KINDS = frozenset({"assign_step", "reopen_attempt", "reserve_verification", "release_resource_use"})
+_UNSET = object()
+
+
+class _PlanUseEventScanner:
+    """Single incremental scan of plan events per projection, preserving exact cross-kind first-seen provenance."""
+
+    def __init__(self, connection: sqlite3.Connection, plan_id: str):
+        self._connection = connection
+        self._plan_id = plan_id
+        self._cursor = None
+        self._first_seen: dict[str, tuple] = {}
+        self.events_by_seq: dict[int, tuple[str, str, dict]] = {}
+        self._exhausted = False
+        self._error: DomainError | None = None
+
+    def _start(self):
+        if self._cursor is None:
+            self._cursor = self._connection.execute(
+                "SELECT sequence,kind,actor,published_at,payload FROM events WHERE plan_id=? ORDER BY sequence",
+                (self._plan_id,),
+            )
+
+    def close(self) -> None:
+        if self._cursor is not None:
+            self._cursor.close()
+            self._cursor = None
+
+    def first_group_events(self, groups):
+        remaining = set(groups)
+        if not remaining:
+            return
+        already = []
+        for anchor in list(remaining):
+            hit = self._first_seen.get(anchor)
+            if hit is not None:
+                remaining.remove(anchor)
+                already.append((anchor, hit))
+        if already:
+            already.sort(key=lambda item: item[1][0])
+            for item in already:
+                yield item
+        if not remaining:
+            return
+        if self._error is not None:
+            raise self._error
+        if self._exhausted:
+            raise DomainError("invalid", "Verifier group lacks coherent original creation proof")
+        self._start()
+        while remaining:
+            row = self._cursor.fetchone()
+            if row is None:
+                self._exhausted = True
+                self.close()
+                raise DomainError("invalid", "Verifier group lacks coherent original creation proof")
+            sequence, kind, actor, published, raw = row
+            try:
+                event = _json_object(raw, "verifier audit event")
+            except DomainError as error:
+                self._error = error
+                self.close()
+                raise
+            if kind in _WRITER_EVENT_KINDS:
+                self.events_by_seq[sequence] = (kind, actor, event)
+            anchor = event.get("use_id")
+            if isinstance(anchor, str) and anchor not in self._first_seen:
+                entry = (sequence, kind, actor, published, event)
+                self._first_seen[anchor] = entry
+                if anchor in remaining:
+                    remaining.remove(anchor)
+                    yield anchor, entry
+
+
+def _writer_proof(connection, source, writer, role, anchor, ids, *, events_by_seq=None):
     if writer is None:  # Coherently proved pre-namespace implementation history has unknown writer liveness.
         if role != "implementation":
             raise DomainError("invalid", "Verifier writer provenance is missing")
@@ -619,22 +952,38 @@ def _writer_proof(connection, source, writer, role, anchor, ids):
             or writer["sequence"] < 1 or any(not isinstance(writer[k], str) or not writer[k].strip()
                                             for k in ("epoch", "generation", "reason", "actor"))):
         raise DomainError("invalid", "Execution writer provenance is malformed")
-    row = connection.execute("SELECT kind,payload,actor FROM events WHERE plan_id=? AND sequence=?",
-                             (source["plan_id"], writer["sequence"])).fetchone()
-    event = None if row is None else _json_object(row[1], "writer audit event")
+    cached = None if events_by_seq is None else events_by_seq.get(writer["sequence"])
+    if cached is not None:
+        ev_kind, ev_actor, event = cached
+        found = True
+    else:
+        row = connection.execute("SELECT kind,payload,actor FROM events WHERE plan_id=? AND sequence=?",
+                                 (source["plan_id"], writer["sequence"])).fetchone()
+        if row is None:
+            found = False
+            ev_kind = ev_actor = event = None
+        else:
+            found = True
+            ev_kind, ev_actor = row[0], row[2]
+            event = _json_object(row[1], "writer audit event")
+            if events_by_seq is not None and ev_kind in _WRITER_EVENT_KINDS:
+                events_by_seq[writer["sequence"]] = (ev_kind, ev_actor, event)
     transition = {"role": role, "anchor": anchor, "use_ids": ids,
                   **{key: writer[key] for key in ("state", "epoch", "generation", "reason", "ownership_version", "actor")}}
     allowed = ("assign_step", "reopen_attempt") if writer["state"] == "active" and role == "implementation" else (
         ("reserve_verification",) if writer["state"] == "active" else ("reserve_verification", "release_resource_use"))
-    if (row is None or row[0] not in allowed or row[2] != writer["actor"] or event.get("attempt_id") != source["attempt_id"]
+    if (not found or ev_kind not in allowed or ev_actor != writer["actor"] or event.get("attempt_id") != source["attempt_id"]
             or event.get("step_id") != source["step_id"] or event.get("definition") != source["definition"]
             or not isinstance(event.get("execution_transitions"), list)
             or event["execution_transitions"].count(transition) != 1):
         raise DomainError("invalid", "Execution writer transition lacks exact original audit proof")
 
 
-def _first_group_events(connection, plan_id, groups):
+def _first_group_events(connection, plan_id, groups, *, scanner: _PlanUseEventScanner | None = None):
     """Stream the first reference to each anchor, including non-creation events."""
+    if scanner is not None:
+        yield from scanner.first_group_events(groups)
+        return
     remaining = set(groups)
     if not remaining:
         return
@@ -650,19 +999,19 @@ def _first_group_events(connection, plan_id, groups):
     raise DomainError("invalid", "Verifier group lacks coherent original creation proof")
 
 
-def _group_proof(connection, source, anchor, group, owned, original_ids, first, submissions, get_registry):
+def _group_proof(connection, source, anchor, group, owned, original_ids, first, submissions, get_registry, *, events_by_seq=None):
     fields = {"anchor", "members", "verifier", "context", "artifact", "cycle", "definition", "source_use_ids", "creation", "writer"}
     if (not isinstance(group, dict) or set(group) != fields or group["anchor"] != anchor
             or not isinstance(anchor, str) or not isinstance(group["verifier"], str) or not group["verifier"].strip()
             or group["verifier"] == source["assignee"] or group["definition"] != source["definition"]):
         raise DomainError("invalid", "Verifier group binding is malformed")
-    ids = _members(connection, group["members"], owned)
+    ids = _members(connection, group["members"], owned, get_registry)
     if not ids or anchor not in ids or len({owned[item][6] for item in ids}) != 1:
         raise DomainError("invalid", "Verifier group has missing or inconsistent physical members")
     execution = _to_execution_context(group["context"])
     registry = get_registry()
     resources = _resolve_context(registry, execution)
-    if not execution.writes or set(resources) != {resolve_resource_id(connection, owned[item][1]) for item in ids}:
+    if not execution.writes or set(resources) != {registry.resolve(owned[item][1]) for item in ids}:
         raise DomainError("invalid", "Verifier members contradict their immutable execution context")
     sources = group["source_use_ids"]
     if (not isinstance(sources, list) or any(not isinstance(item, str) for item in sources) or len(sources) != len(set(sources))
@@ -691,9 +1040,11 @@ def _group_proof(connection, source, anchor, group, owned, original_ids, first, 
                 "result_version": group["cycle"].get("result_version"),
                 "checkpoint_sequence": group["cycle"].get("checkpoint_sequence")}
     try:
-        links_match = (all(key in original and plans.canonical_bytes(original[key]) == plans.canonical_bytes(value)
+        def _canon(value):
+            return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        links_match = (all(key in original and _canon(original[key]) == _canon(value)
                            for key, value in required.items())
-                       and all(key not in original or plans.canonical_bytes(original[key]) == plans.canonical_bytes(value)
+                       and all(key not in original or _canon(original[key]) == _canon(value)
                                for key, value in optional.items()))
     except (ValueError, TypeError, RecursionError):
         links_match = False
@@ -723,24 +1074,30 @@ def _group_proof(connection, source, anchor, group, owned, original_ids, first, 
         raise DomainError("invalid", "Separate verification cannot assert an implementation handoff or stop")
     try:
         transitions_match = (len(transitions) == len(expected)
-                             and sorted(plans.canonical_bytes(item) for item in transitions)
-                             == sorted(plans.canonical_bytes(item) for item in expected))
+                             and sorted(_canon(item) for item in transitions)
+                             == sorted(_canon(item) for item in expected))
     except (ValueError, TypeError, RecursionError):
         transitions_match = False
     if not transitions_match:
         raise DomainError("invalid", "Original verifier creation contradicts its complete cohort and creation authority")
-    _writer_proof(connection, source, group["writer"], "verification", anchor, ids)
+    _writer_proof(connection, source, group["writer"], "verification", anchor, ids, events_by_seq=events_by_seq)
     return ids
 
 
-def execution_uses(connection, plan_id, attempt_id):
+def execution_uses(connection, plan_id, attempt_id, *, registry: _Registry | None = None,
+                   get_registry=None, scanner: _PlanUseEventScanner | None = None, attempt_row=_UNSET, owned=_UNSET):
     """Decode every owned physical row exactly once; absent legacy metadata requires full proof."""
-    return _execution_uses(connection, plan_id, attempt_id, cache(lambda: _Registry(connection)))
+    if get_registry is None:
+        get_registry = (lambda: registry) if registry is not None else cache(lambda: _Registry(connection))
+    return _execution_uses(connection, plan_id, attempt_id, get_registry,
+                           scanner=scanner, attempt_row=attempt_row, owned=owned)
 
 
-def _execution_uses(connection, plan_id, attempt_id, get_registry):
-    row = connection.execute("SELECT step_id,assignee,definition_version,payload FROM attempts WHERE plan_id=? AND attempt_id=?",
-                             (plan_id, attempt_id)).fetchone()
+def _execution_uses(connection, plan_id, attempt_id, get_registry, *,
+                    scanner: _PlanUseEventScanner | None = None, attempt_row=_UNSET, owned=_UNSET):
+    row = (connection.execute("SELECT step_id,assignee,definition_version,payload FROM attempts WHERE plan_id=? AND attempt_id=?",
+                              (plan_id, attempt_id)).fetchone()
+           if attempt_row is _UNSET else attempt_row)
     if row is None:
         raise DomainError("invalid", "Execution-use owner is missing")
     data = _json_object(row[3], "execution-use attempt")
@@ -752,14 +1109,15 @@ def _execution_uses(connection, plan_id, attempt_id, get_registry):
                        for key in ("assignee", "origin_epoch", "origin_generation"))):
         raise DomainError("invalid", "Execution-use frozen source is malformed")
     execution = _to_execution_context(data.get("context"))
-    owned = _owned_uses(connection, plan_id, attempt_id)
+    if owned is _UNSET:
+        owned = _owned_uses(connection, plan_id, attempt_id)
     if _USE_NAMESPACE not in data:
         for (raw,) in connection.execute("SELECT payload FROM events WHERE plan_id=? AND kind IN ('reserve_verification','assign_step')", (plan_id,)):
             event = _json_object(raw, "verification history")
             if event.get("attempt_id") == attempt_id and ("use_id" in event or "execution_transitions" in event):
                 raise DomainError("invalid", "Missing explicit execution metadata cannot be inferred as legacy implementation")
         members = [_member(item) for item in owned.values()]
-        _members(connection, members, owned)
+        _members(connection, members, owned, get_registry)
         if len({item["resource_id"] for item in members}) != len(members):
             raise DomainError("invalid", "Legacy implementation membership is ambiguous")
         _original_coverage(connection, execution, members, owned, get_registry)
@@ -772,16 +1130,18 @@ def _execution_uses(connection, plan_id, attempt_id, get_registry):
             or set(namespace["implementation"]) != {"members", "writer"} or not isinstance(namespace["groups"], dict)):
         raise DomainError("invalid", "Execution-use namespace is unknown or contradictory")
     implementation = namespace["implementation"]
-    original_ids = _members(connection, implementation["members"], owned)
+    original_ids = _members(connection, implementation["members"], owned, get_registry)
     _original_coverage(connection, execution, implementation["members"], owned, get_registry)
-    _writer_proof(connection, source, implementation["writer"], "implementation", None, original_ids)
+    events_by_seq = None if scanner is None else scanner.events_by_seq
+    _writer_proof(connection, source, implementation["writer"], "implementation", None, original_ids,
+                  events_by_seq=events_by_seq)
     classified = set(original_ids)
     # A checkpoint proof is valid only for this frozen source and database snapshot.
     submissions = {}
     groups = namespace["groups"]
-    for anchor, first in _first_group_events(connection, plan_id, groups):
+    for anchor, first in _first_group_events(connection, plan_id, groups, scanner=scanner):
         ids = _group_proof(connection, source, anchor, groups[anchor], owned, original_ids, first, submissions,
-                           get_registry)
+                           get_registry, events_by_seq=events_by_seq)
         if classified.intersection(ids):
             raise DomainError("invalid", "Execution-use roles have overlapping membership")
         classified.update(ids)
@@ -816,40 +1176,255 @@ def writer_transition(namespace, role, anchor, state, command, plan, sequence, r
             **{key: writer[key] for key in ("state", "epoch", "generation", "reason", "ownership_version", "actor")}}
 
 
-def _writer_active(connection, plan_id, writer, rows):
+def _writer_active(connection, plan_id, writer, rows, *, authority=None):
     if all(row[6] == "released" for row in rows):
         return False
-    authority = connection.execute("SELECT generation FROM plans WHERE plan_id=?", (plan_id,)).fetchone()[0]
-    return (writer is None or writer["state"] != "stopped" or writer["epoch"] != plans._installation_epoch(connection)
-            or writer["generation"] != authority)
+    if authority is not None:
+        epoch, generation = authority()
+    else:
+        generation = connection.execute("SELECT generation FROM plans WHERE plan_id=?", (plan_id,)).fetchone()[0]
+        epoch = plans._installation_epoch(connection)
+    return (writer is None or writer["state"] != "stopped" or writer["epoch"] != epoch
+            or writer["generation"] != generation)
 
 
-def _inventory_declaration(connection, producer_id, work_id, actor, host, visited=None):
+class _OrphanContext:
+    """Transaction-local cache for orphan cohort proof across W unresolved orphans."""
+
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        get_registry=None,
+        validated_origins: dict[str, tuple[dict, str, str]] | None = None,
+    ):
+        self.connection = connection
+        self._get_registry = get_registry
+        self._host: str | None = None
+        self._declared_events: dict[str, list[tuple[str, dict]]] | None = None
+        self._validated_origins: dict[str, tuple[dict, str, str]] = (
+            {} if validated_origins is None else validated_origins
+        )
+        self._producers_cache: list = []
+        self._roots: dict[str, str] = {}
+        self._res_meta: dict[str, tuple[str, str, str, str | None] | None] = {}
+        self._preloaded_work_ids: set[str] | None = None
+        self._parents: dict[str, tuple] = {}
+        self._declarations: dict[tuple[str, str], list[tuple]] = {}
+        self._uses_by_work: dict[str, list[tuple]] = {}
+        self._members_by_work: dict[str, list[tuple]] = {}
+
+    def _registry_if_loaded(self) -> _Registry | None:
+        if self._get_registry is not None and getattr(self._get_registry, "_loaded", False):
+            return self._get_registry()
+        return None
+
+    @property
+    def host(self) -> str:
+        if self._host is None:
+            reg = self._registry_if_loaded()
+            if reg is not None:
+                self._host = reg.host
+            else:
+                self._host = self.connection.execute("SELECT host_id FROM installation WHERE id=1").fetchone()[0]
+        return self._host
+
+    def declared_events(self) -> dict[str, list[tuple[str, dict]]]:
+        if self._declared_events is None:
+            by_producer: dict[str, list[tuple[str, dict]]] = {}
+            for event_actor, raw in self.connection.execute(
+                    "SELECT actor,payload FROM events WHERE plan_id IS NULL AND plan_revision IS NULL AND kind='host_work_declared'"):
+                event = _json_object(raw, "host work producer event")
+                pid = event.get("producer_id")
+                if isinstance(pid, str):
+                    by_producer.setdefault(pid, []).append((event_actor, event))
+            self._declared_events = by_producer
+        return self._declared_events
+
+    def record_declared_event(self, actor: str, event: dict) -> None:
+        if self._declared_events is not None:
+            pid = event.get("producer_id")
+            if isinstance(pid, str):
+                self._declared_events.setdefault(pid, []).append((actor, event))
+
+    def invalidate_work(self, work_id: str | None = None, *, events_changed: bool = False,
+                        resources_changed: bool = False) -> None:
+        if events_changed:
+            self._declared_events = None
+        if resources_changed:
+            self._roots.clear()
+            self._res_meta.clear()
+            self._get_registry = None
+        if self._preloaded_work_ids is not None:
+            if work_id is None:
+                self._preloaded_work_ids = None
+                self._parents.clear()
+                self._declarations.clear()
+                self._uses_by_work.clear()
+                self._members_by_work.clear()
+            else:
+                self._preloaded_work_ids.discard(work_id)
+                self._parents.pop(work_id, None)
+                self._uses_by_work.pop(work_id, None)
+                self._members_by_work.pop(work_id, None)
+                for key in [k for k in self._declarations if k[1] == work_id]:
+                    self._declarations.pop(key, None)
+
+    def validate_restore_origin(self, restore_id: str) -> tuple[str, str]:
+        from adaptive_planning import recovery
+        entry = self._validated_origins.get(restore_id)
+        if entry is None:
+            recovery._validate_restore_origin_chain(
+                self.connection, restore_id, self._validated_origins, self._producers_cache
+            )
+            entry = self._validated_origins[restore_id]
+        return entry[1], entry[2]
+
+    def preload(self, work_ids) -> None:
+        ids = list(dict.fromkeys(work_ids))
+        if not ids:
+            return
+        payload = json.dumps(ids)
+        self._preloaded_work_ids = set(ids)
+        self._parents = {
+            row[0]: row for row in self.connection.execute(
+                "SELECT absent_work_id,host_id,resource_id,scope,declared_identity,status,created_at,anchor_use_id,producer_id "
+                "FROM absent_host_work WHERE absent_work_id IN (SELECT value FROM json_each(?))",
+                (payload,),
+            )
+        }
+        self._declarations = {}
+        for row in self.connection.execute(
+                "SELECT producer_id,absent_work_id,kind,actor,state,payload "
+                "FROM host_work_declarations WHERE absent_work_id IN (SELECT value FROM json_each(?))",
+                (payload,),
+        ):
+            self._declarations.setdefault((row[0], row[1]), []).append(row[2:])
+        self._uses_by_work = {wid: [] for wid in ids}
+        rids_needed: set[str] = set()
+        for row in self.connection.execute(
+                "SELECT use_id,resource_id,plan_id,attempt_id,absent_work_id,scope,status,created_at,rowid "
+                "FROM resource_uses WHERE absent_work_id IN (SELECT value FROM json_each(?)) ORDER BY rowid,use_id",
+                (payload,),
+        ):
+            self._uses_by_work[row[4]].append(row)
+            rids_needed.add(row[1])
+        self._members_by_work = {wid: [] for wid in ids}
+        for wid, rid, scope in self.connection.execute(
+                "SELECT absent_work_id,resource_id,scope "
+                "FROM absent_host_work_members WHERE absent_work_id IN (SELECT value FROM json_each(?))",
+                (payload,),
+        ):
+            self._members_by_work[wid].append((rid, scope))
+        if rids_needed and self._registry_if_loaded() is None:
+            rids_json = json.dumps(list(rids_needed))
+            for row in self.connection.execute(
+                    "SELECT r.resource_id, r.host_id, r.kind, r.status, d.survivor_id "
+                    "FROM resources r LEFT JOIN resource_redirects d ON d.retired_id = r.resource_id "
+                    "WHERE r.resource_id IN (SELECT value FROM json_each(?))",
+                    (rids_json,),
+            ):
+                self._res_meta[row[0]] = row[1:]
+
+    def _lookup_res(self, rid: str):
+        if rid in self._res_meta:
+            return self._res_meta[rid]
+        row = self.connection.execute(
+            "SELECT r.host_id, r.kind, r.status, d.survivor_id FROM resources r "
+            "LEFT JOIN resource_redirects d ON d.retired_id = r.resource_id WHERE r.resource_id = ?",
+            (rid,),
+        ).fetchone()
+        self._res_meta[rid] = row
+        return row
+
+    def resource_host_kind(self, rid: str) -> tuple[str, str] | None:
+        reg = self._registry_if_loaded()
+        if reg is not None:
+            row = reg.rows.get(rid)
+            return None if row is None else (row.host_id, row.kind)
+        meta = self._lookup_res(rid)
+        return None if meta is None else (meta[0], meta[1])
+
+    def resolve_rid(self, rid: str) -> str:
+        reg = self._registry_if_loaded()
+        if reg is not None:
+            return reg.resolve(rid)
+        root = self._roots.get(rid)
+        if root is not None:
+            return root
+        return _resolve_identity(rid, self.host, self._lookup_res, self._roots)
+
+    def get_parent(self, work_id: str):
+        if self._preloaded_work_ids is not None and work_id in self._preloaded_work_ids:
+            return self._parents.get(work_id)
+        return self.connection.execute(
+            "SELECT absent_work_id,host_id,resource_id,scope,declared_identity,status,created_at,anchor_use_id,producer_id "
+            "FROM absent_host_work WHERE absent_work_id=?",
+            (work_id,),
+        ).fetchone()
+
+    def get_declarations(self, producer_id: str, work_id: str):
+        if self._preloaded_work_ids is not None and work_id in self._preloaded_work_ids:
+            return self._declarations.get((producer_id, work_id), [])
+        return self.connection.execute(
+            "SELECT kind,actor,state,payload FROM host_work_declarations WHERE producer_id=? AND absent_work_id=?",
+            (producer_id, work_id),
+        ).fetchall()
+
+    def get_uses(self, work_id: str):
+        if self._preloaded_work_ids is not None and work_id in self._preloaded_work_ids:
+            return self._uses_by_work.get(work_id, [])
+        return self.connection.execute(
+            "SELECT use_id,resource_id,plan_id,attempt_id,absent_work_id,scope,status,created_at,rowid "
+            "FROM resource_uses WHERE absent_work_id=? ORDER BY rowid,use_id",
+            (work_id,),
+        ).fetchall()
+
+    def get_members(self, work_id: str):
+        if self._preloaded_work_ids is not None and work_id in self._preloaded_work_ids:
+            return self._members_by_work.get(work_id, [])
+        return self.connection.execute(
+            "SELECT resource_id,scope FROM absent_host_work_members WHERE absent_work_id=?",
+            (work_id,),
+        ).fetchall()
+
+
+def _inventory_declaration(connection, producer_id, work_id, actor, host, visited=None, *, _ctx: _OrphanContext | None = None):
     from adaptive_planning import recovery
     visited=set() if visited is None else visited
     if producer_id in visited:
         raise DomainError('invalid','Orphan producer ancestry is cyclic')
     visited.add(producer_id)
-    saved=connection.execute('SELECT kind,actor,state,payload FROM host_work_declarations WHERE producer_id=? AND absent_work_id=?',(producer_id,work_id)).fetchone()
+    if _ctx is not None:
+        decls = _ctx.get_declarations(producer_id, work_id)
+        saved = decls[0] if decls else None
+    else:
+        saved=connection.execute('SELECT kind,actor,state,payload FROM host_work_declarations WHERE producer_id=? AND absent_work_id=?',(producer_id,work_id)).fetchone()
     if saved is None or saved[0]!='inventory' or saved[1]!=actor:
         raise DomainError('invalid','Orphan producer ancestry is absent or contradictory')
     record=_json_object(saved[3],'orphan inventory producer')
-    origin=connection.execute('SELECT new_epoch,host_id FROM restore_origins WHERE restore_id=?',(record['restore_id'],)).fetchone()
-    recovery.restore_origin(connection,record['restore_id'])
+    if _ctx is not None:
+        origin=_ctx.validate_restore_origin(record['restore_id'])
+    else:
+        origin=connection.execute('SELECT new_epoch,host_id FROM restore_origins WHERE restore_id=?',(record['restore_id'],)).fetchone()
+        recovery.restore_origin(connection,record['restore_id'])
     if (record.get('format')!=1 or record.get('producer')!='inventory' or origin!=(record['epoch'],host) or
             record['work']['work_id']!=work_id or record['work']['actor']!=actor or record['work']['state']!=saved[2]):
         raise DomainError('invalid','Inventory orphan has no exact restore/source binding')
-    matches=[]
-    for event_actor,raw in connection.execute("SELECT actor,payload FROM events WHERE plan_id IS NULL AND plan_revision IS NULL AND kind='host_work_declared'"):
-        event=_json_object(raw,'host work producer event')
-        if event.get('producer_id')==producer_id:
-            matches.append((event_actor,event))
+    if _ctx is not None:
+        matches=_ctx.declared_events().get(producer_id, [])
+    else:
+        matches=[]
+        for event_actor,raw in connection.execute("SELECT actor,payload FROM events WHERE plan_id IS NULL AND plan_revision IS NULL AND kind='host_work_declared'"):
+            event=_json_object(raw,'host work producer event')
+            if event.get('producer_id')==producer_id:
+                matches.append((event_actor,event))
     expected=dict(producer_id=producer_id,absent_work_id=work_id,actor=actor,record_digest=hashlib.sha256(saved[3].encode()).hexdigest())
     if matches!=[('local-administrator',expected)]:
         raise DomainError('invalid','Inventory producer contradicts its retained event')
     prior=record.get('prior_producer_id')
     if prior is not None:
-        previous=_inventory_declaration(connection,prior,work_id,actor,host,visited)
+        previous=_inventory_declaration(connection,prior,work_id,actor,host,visited,_ctx=_ctx)
         if (record['members'][:len(previous['members'])]!=previous['members'] or
                 record.get('identity_reason_id')!=previous.get('identity_reason_id')):
             raise DomainError('invalid','Inventory attachment removed its original producer obligation')
@@ -863,14 +1438,19 @@ def _inventory_declaration(connection, producer_id, work_id, actor, host, visite
     return record
 
 
-def orphan_cohort(connection, work_id):
+def orphan_cohort(connection, work_id, *, _ctx: _OrphanContext | None = None):
     """Prove one actual historical work cohort before projection or release."""
     try:
-        parent=connection.execute('SELECT absent_work_id,host_id,resource_id,scope,declared_identity,status,created_at,anchor_use_id,producer_id FROM absent_host_work WHERE absent_work_id=?',(work_id,)).fetchone()
-        host=connection.execute('SELECT host_id FROM installation').fetchone()[0]
+        if _ctx is not None:
+            parent=_ctx.get_parent(work_id)
+            host=_ctx.host
+        else:
+            parent=connection.execute('SELECT absent_work_id,host_id,resource_id,scope,declared_identity,status,created_at,anchor_use_id,producer_id FROM absent_host_work WHERE absent_work_id=?',(work_id,)).fetchone()
+            host=connection.execute('SELECT host_id FROM installation').fetchone()[0]
         if parent is None or parent[1]!=host or not parent[4] or not parent[8]:
             raise DomainError('invalid','Orphan parent has no coherent local producer')
-        declarations=connection.execute('SELECT kind,actor,state,payload FROM host_work_declarations WHERE producer_id=? AND absent_work_id=?',(parent[8],work_id)).fetchall()
+        declarations=(_ctx.get_declarations(parent[8],work_id) if _ctx is not None else
+                      connection.execute('SELECT kind,actor,state,payload FROM host_work_declarations WHERE producer_id=? AND absent_work_id=?',(parent[8],work_id)).fetchall())
         if len(declarations)!=1 or declarations[0][1]!=parent[4]:
             raise DomainError('invalid','Orphan declaration is absent or contradictory')
         kind,actor,state,raw=declarations[0]
@@ -882,24 +1462,31 @@ def orphan_cohort(connection, work_id):
             if original[:5]!=list(parent[:5]) or original[6]!=parent[6]:
                 raise DomainError('invalid','Migration orphan parent differs from retained history')
         elif kind=='inventory':
-            record=_inventory_declaration(connection,parent[8],work_id,actor,host)
+            record=_inventory_declaration(connection,parent[8],work_id,actor,host,_ctx=_ctx)
         else:
             raise DomainError('invalid','Orphan producer kind is unsupported')
-        rows=connection.execute('SELECT use_id,resource_id,plan_id,attempt_id,absent_work_id,scope,status,created_at,rowid FROM resource_uses WHERE absent_work_id=? ORDER BY rowid,use_id',(work_id,)).fetchall()
+        rows=(_ctx.get_uses(work_id) if _ctx is not None else
+              connection.execute('SELECT use_id,resource_id,plan_id,attempt_id,absent_work_id,scope,status,created_at,rowid FROM resource_uses WHERE absent_work_id=? ORDER BY rowid,use_id',(work_id,)).fetchall())
         actual=[dict(use_id=row[0],resource_id=row[1],scope=row[5],created_at=row[7]) for row in rows]
         if actual!=record['members'] or any(row[2] is not None or row[3] is not None for row in rows):
             raise DomainError('invalid','Orphan physical rows differ from immutable membership')
-        members=connection.execute('SELECT resource_id,scope FROM absent_host_work_members WHERE absent_work_id=?',(work_id,)).fetchall()
+        members=(_ctx.get_members(work_id) if _ctx is not None else
+                 connection.execute('SELECT resource_id,scope FROM absent_host_work_members WHERE absent_work_id=?',(work_id,)).fetchall())
         if set(members)!={(row[1],row[5]) for row in rows}:
             raise DomainError('invalid','Orphan member relation is incomplete or contradictory')
+        resolved_by_rid: dict[str, str] = {}
         for row in rows:
-            if connection.execute('SELECT host_id,kind FROM resources WHERE resource_id=?',(row[1],)).fetchone()!=(host,row[5]):
+            rid = row[1]
+            info = (_ctx.resource_host_kind(rid) if _ctx is not None else
+                    connection.execute('SELECT host_id,kind FROM resources WHERE resource_id=?',(rid,)).fetchone())
+            if info!=(host,row[5]):
                 raise DomainError('invalid','Orphan raw member belongs to another host or scope')
-            resolve_resource_id(connection,row[1])
+            if rid not in resolved_by_rid:
+                resolved_by_rid[rid] = _ctx.resolve_rid(rid) if _ctx is not None else resolve_resource_id(connection,rid)
         if (rows and parent[7]!=rows[0][0]) or (not rows and parent[7] is not None):
             raise DomainError('invalid','Orphan stable anchor is not its retained first use')
         remaining=[row for row in rows if row[6]!='released']
-        canonical=tuple(sorted({resolve_resource_id(connection,row[1]) for row in remaining}))
+        canonical=tuple(sorted({resolved_by_rid[row[1]] for row in remaining}))
         return dict(parent=parent,record=record,rows=rows,remaining=remaining,resource_ids=canonical,
                     anchor=rows[0] if rows else None,actor=actor,identity_reason_id=record.get('identity_reason_id'))
     except DomainError:
@@ -934,50 +1521,130 @@ def reservation_projections(connection, plan_id):
         "SELECT u.use_id,u.resource_id,u.plan_id,u.attempt_id,u.absent_work_id,u.scope,u.status,u.created_at,u.rowid,"
         "h.declared_identity FROM resource_uses u LEFT JOIN absent_host_work h ON h.absent_work_id=u.absent_work_id "
         "WHERE u.plan_id=? OR (u.plan_id IS NULL AND u.status!='released') ORDER BY u.rowid", (plan_id,)))
+    if not rows:
+        return {}, 0
     decoded, failed = {}, set()
     # Keep this lazy and local. Legacy rows may not need a registry, and even
     # the same transaction can change identities between projections.
-    get_registry = cache(lambda: _Registry(connection))
+    registry_box: list[_Registry] = []
+
+    def get_registry():
+        if registry_box:
+            return registry_box[0]
+        reg = _Registry(connection)
+        registry_box.append(reg)
+        get_registry._loaded = True
+        return reg
+    get_registry._loaded = False
+
+    owned_by_attempt: dict[str, dict[str, tuple]] = {}
+    attempt_ids: list[str] = []
+    orphan_work_ids: list[str] = []
+    seen_orphans: set[str] = set()
     for row in rows:
-        if row[2] is not None and row[3] not in decoded and row[3] not in failed:
+        if row[2] is not None:
+            aid = row[3]
+            if aid not in owned_by_attempt:
+                owned_by_attempt[aid] = {}
+                attempt_ids.append(aid)
+            owned_by_attempt[aid][row[0]] = row[:9]
+        elif row[4] not in seen_orphans:
+            seen_orphans.add(row[4])
+            orphan_work_ids.append(row[4])
+
+    attempt_rows: dict[str, tuple] = {}
+    if attempt_ids:
+        for arow in connection.execute(
+                "SELECT attempt_id,step_id,assignee,definition_version,payload FROM attempts "
+                "WHERE plan_id=? AND attempt_id IN (SELECT value FROM json_each(?))",
+                (plan_id, json.dumps(attempt_ids)),
+        ):
+            attempt_rows[arow[0]] = arow[1:]
+
+    scanner = _PlanUseEventScanner(connection, plan_id)
+    try:
+        for aid in attempt_ids:
             try:
-                decoded[row[3]] = _execution_uses(connection, row[2], row[3], get_registry)
+                decoded[aid] = _execution_uses(
+                    connection, plan_id, aid, get_registry,
+                    scanner=scanner,
+                    attempt_row=attempt_rows.get(aid),
+                    owned=owned_by_attempt[aid],
+                )
             except (DomainError, ValueError, TypeError, KeyError, RecursionError):
-                failed.add(row[3])
+                failed.add(aid)
+    finally:
+        scanner.close()
+
+    orphan_ctx = None
+    if orphan_work_ids:
+        orphan_ctx = _OrphanContext(connection, get_registry=get_registry)
+        orphan_ctx.preload(orphan_work_ids)
+
+    authority_box: list[tuple[str, str]] = []
+    def get_authority():
+        if not authority_box:
+            epoch = plans._installation_epoch(connection)
+            generation = connection.execute("SELECT generation FROM plans WHERE plan_id=?", (plan_id,)).fetchone()[0]
+            authority_box.append((epoch, generation))
+        return authority_box[0]
+
+    fallback_roots: dict[str, str] = {}
+    fallback_host: list[str] = []
+    def resolve_rid(rid: str) -> str:
+        if registry_box:
+            return registry_box[0].resolve(rid)
+        root = fallback_roots.get(rid)
+        if root is not None:
+            return root
+        if not fallback_host:
+            fallback_host.append(connection.execute("SELECT host_id FROM installation WHERE id=1").fetchone()[0])
+        def lookup(current):
+            return connection.execute(
+                "SELECT r.host_id, r.kind, r.status, d.survivor_id FROM resources r "
+                "LEFT JOIN resource_redirects d ON d.retired_id = r.resource_id WHERE r.resource_id = ?",
+                (current,),
+            ).fetchone()
+        return _resolve_identity(rid, fallback_host[0], lookup, fallback_roots)
+
+    originals_by_attempt = {
+        aid: {item["use_id"] for item in ns["implementation"]["members"]}
+        for aid, (ns, _) in decoded.items()
+    }
     result = {}
-    orphan_work=set()
+    orphan_work = set()
     for row in rows:
         actor, writer, selected = row[9] or "", row[6] != "released", [row]
         if row[2] is None:
             if row[4] in orphan_work:
                 continue
             orphan_work.add(row[4])
-            cohort=orphan_cohort(connection,row[4])
-            anchor=cohort['anchor']
-            result[anchor[8]]=ReservationView(anchor[0],None,None,row[4],cohort['resource_ids'],cohort['actor'],
-                                            bool(cohort['remaining']),bool(cohort['remaining']),
-                                            any(item[5]=='repository' for item in cohort['remaining']))
+            cohort = orphan_cohort(connection, row[4], _ctx=orphan_ctx)
+            anchor = cohort['anchor']
+            result[anchor[8]] = ReservationView(
+                anchor[0], None, None, row[4], cohort['resource_ids'], cohort['actor'],
+                bool(cohort['remaining']), bool(cohort['remaining']),
+                any(item[5] == 'repository' for item in cohort['remaining']),
+            )
             continue
-        if row[2] is not None:
-            actor = ""
-            if row[3] in decoded:
-                namespace, owned = decoded[row[3]]
-                implementation = namespace["implementation"]
-                originals = {item["use_id"] for item in implementation["members"]}
-                if row[0] in originals:
-                    actor = namespace["source"]["assignee"]
-                    writer = _writer_active(connection, row[2], implementation["writer"], [row])
-                else:
-                    # execution_uses proved that groups are keyed by their physical anchor
-                    # and classified every member exactly once.
-                    group = namespace["groups"].get(row[0])
-                    if group is None:
-                        continue
-                    selected = [owned[item["use_id"]] for item in group["members"]]
-                    actor, writer = group["verifier"], _writer_active(connection, row[2], group["writer"], selected)
+        actor = ""
+        if row[3] in decoded:
+            namespace, owned = decoded[row[3]]
+            if row[0] in originals_by_attempt[row[3]]:
+                actor = namespace["source"]["assignee"]
+                writer = _writer_active(connection, row[2], namespace["implementation"]["writer"], [row], authority=get_authority)
+            else:
+                # execution_uses proved that groups are keyed by their physical anchor
+                # and classified every member exactly once.
+                group = namespace["groups"].get(row[0])
+                if group is None:
+                    continue
+                selected = [owned[item["use_id"]] for item in group["members"]]
+                actor = group["verifier"]
+                writer = _writer_active(connection, row[2], group["writer"], selected, authority=get_authority)
         result[row[8]] = ReservationView(
             use_id=row[0], plan_id=row[2], attempt_id=row[3], absent_work_id=row[4],
-            resource_ids=tuple(dict.fromkeys(resolve_resource_id(connection, item[1]) for item in selected)),
+            resource_ids=tuple(dict.fromkeys(resolve_rid(item[1]) for item in selected)),
             actor=actor, writer_active=writer, unresolved=any(item[6] == "unresolved" for item in selected),
             repository_exclusive=any(item[5] == "repository" for item in selected))
     return result, len(rows) - len(result)
