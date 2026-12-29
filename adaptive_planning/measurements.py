@@ -10,11 +10,12 @@ import platform
 import sqlite3
 import stat
 import threading
+import weakref
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from adaptive_planning.store import _UMASK_LOCK
+from adaptive_planning import store as _store_module
 from adaptive_planning.types import DomainError
 
 METRICS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "tool_calls",
@@ -27,9 +28,43 @@ MAX_ROWS = 20000
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _INT64_MAX = (1 << 63) - 1
 _INT64_MIN = -(1 << 63)
-_ROLLUP_VERSION = 1
+_ROLLUP_VERSION = 2
 _CATCHUP_CHUNK = 1000
 _READ_POOL_MAX = 8
+
+_LEDGERS_LOCK = threading.Lock()
+_LIVE_LEDGERS: weakref.WeakSet[Ledger] = weakref.WeakSet()
+# Inherited connections from a contended parent fork are parked here in the child
+# so SQLite's sqlite3_close() is never invoked on a parent's active handle.
+_FORK_ABANDONED: list[object] = []
+
+
+def _at_fork_before() -> None:
+    """Close idle SQLite connections in the parent before fork without ever blocking."""
+    if not _LEDGERS_LOCK.acquire(blocking=False):
+        return
+    try:
+        ledgers = list(_LIVE_LEDGERS)
+    finally:
+        _LEDGERS_LOCK.release()
+    for led in ledgers:
+        led._close_idle_before_fork()
+
+
+def _at_fork_after_in_child() -> None:
+    """Reset inherited locks and abandon any in-flight parent handles in the child."""
+    global _LEDGERS_LOCK
+    # Single-threaded right after fork: never acquire any inherited lock.
+    _LEDGERS_LOCK = threading.Lock()
+    if _store_module._UMASK_LOCK.locked():
+        _store_module._UMASK_LOCK = threading.Lock()
+    child_pid = os.getpid()
+    for led in list(_LIVE_LEDGERS):
+        led._reset_after_fork(child_pid)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=_at_fork_before, after_in_child=_at_fork_after_in_child)
 
 
 def timestamp(value):
@@ -57,6 +92,18 @@ def _decode_num(val):
     if isinstance(val, str) and val.startswith("I:"):
         return int(val[2:])
     return val
+
+
+def _encode_json_optional(val) -> str | None:
+    if val is None:
+        return None
+    return json.dumps(val, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _decode_json_optional(raw: str | None):
+    if raw is None:
+        return None
+    return json.loads(raw)
 
 
 def _text(value, maximum=2000):
@@ -273,9 +320,12 @@ class _PlanAccumulator:
             if role is not None and not isinstance(role, str):
                 role = None
             obs_us = _timestamp_us(obs["observed_at"])
-            rec = (seq, obs_us, obs.get("attempt_id"), role, data["status"], data.get("result_version"))
+            rv = data.get("result_version")
+            rec = (seq, obs_us, obs.get("attempt_id"), role, data["status"], rv)
             if track_mutations:
-                self._new_outcomes.append((obs["step_id"], *rec))
+                self._new_outcomes.append(
+                    (obs["step_id"], seq, obs_us, obs.get("attempt_id"), role, data["status"], _encode_json_optional(rv))
+                )
             else:
                 self.outcomes_by_step[obs["step_id"]].append(rec)
         elif kind == "effort":
@@ -494,23 +544,18 @@ def _assemble_report(cases: list[dict], by_plan: dict[str, _PlanAccumulator], se
     }
 
 
-_SCHEMA_DDL = (
+_SCHEMA_TABLES = (
     "CREATE TABLE IF NOT EXISTS observations("
     "sequence INTEGER PRIMARY KEY AUTOINCREMENT, epoch TEXT NOT NULL, plan_id TEXT NOT NULL, "
     "source_record_id TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(epoch,source_record_id))",
     "CREATE INDEX IF NOT EXISTS observation_plan ON observations(epoch,plan_id,sequence)",
     "CREATE INDEX IF NOT EXISTS observation_epoch_seq ON observations(epoch,sequence)",
-    "CREATE INDEX IF NOT EXISTS observation_plan_defect "
-    "ON observations(epoch,plan_id,json_extract(payload,'$.data.defect_id'),sequence) "
-    "WHERE json_extract(payload,'$.kind')='defect'",
+    "DROP INDEX IF EXISTS observation_plan_defect",
     "CREATE TABLE IF NOT EXISTS calls("
     "sequence INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, tool TEXT NOT NULL, "
     "duration_ms REAL NOT NULL, outcome TEXT NOT NULL, service_code TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS call_stats(id INTEGER PRIMARY KEY CHECK(id=1), total_count INTEGER NOT NULL)",
-    "CREATE TRIGGER IF NOT EXISTS calls_ai AFTER INSERT ON calls BEGIN "
-    "UPDATE call_stats SET total_count = total_count + 1 WHERE id = 1; END",
-    "CREATE TRIGGER IF NOT EXISTS calls_ad AFTER DELETE ON calls BEGIN "
-    "UPDATE call_stats SET total_count = total_count - 1 WHERE id = 1; END",
+    "CREATE TABLE IF NOT EXISTS call_stats("
+    "id INTEGER PRIMARY KEY CHECK(id=1), total_count INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS rollup_state(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS rollup_epoch(epoch TEXT PRIMARY KEY, last_sequence INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS rollup_plan("
@@ -541,6 +586,34 @@ _SCHEMA_DDL = (
     "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, step_id TEXT NOT NULL, sequence INTEGER NOT NULL, "
     "observed_us INTEGER NOT NULL, attempt_id TEXT, role TEXT, status TEXT NOT NULL, result_version TEXT, "
     "PRIMARY KEY(epoch,plan_id,sequence))",
+    "CREATE TABLE IF NOT EXISTS defect_index_state("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, last_sequence INTEGER NOT NULL DEFAULT 0, "
+    "PRIMARY KEY(epoch,plan_id))",
+    "CREATE TABLE IF NOT EXISTS defect_index("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, defect_id TEXT NOT NULL, "
+    "cause TEXT NOT NULL, stage TEXT NOT NULL, last_sequence INTEGER NOT NULL, "
+    "PRIMARY KEY(epoch,plan_id,defect_id))",
+)
+
+_SCHEMA_TRIGGERS = (
+    # Catch REPLACE on calls even from external connections with recursive_triggers=OFF.
+    "CREATE TRIGGER IF NOT EXISTS calls_bi BEFORE INSERT ON calls "
+    "WHEN NEW.sequence IS NOT NULL AND EXISTS(SELECT 1 FROM calls WHERE sequence = NEW.sequence) BEGIN "
+    "UPDATE call_stats SET dirty = 1 WHERE id = 1; END",
+    "CREATE TRIGGER IF NOT EXISTS calls_ai AFTER INSERT ON calls BEGIN "
+    "UPDATE call_stats SET total_count = total_count + 1 WHERE id = 1; END",
+    "CREATE TRIGGER IF NOT EXISTS calls_ad AFTER DELETE ON calls BEGIN "
+    "UPDATE call_stats SET total_count = total_count - 1 WHERE id = 1; END",
+    # Catch REPLACE (PK or UNIQUE), out-of-order historical inserts, updates, and deletes on observations.
+    "CREATE TRIGGER IF NOT EXISTS observations_bi BEFORE INSERT ON observations "
+    "WHEN EXISTS(SELECT 1 FROM observations WHERE epoch = NEW.epoch AND source_record_id = NEW.source_record_id) "
+    "  OR (NEW.sequence IS NOT NULL AND EXISTS(SELECT 1 FROM observations WHERE sequence = NEW.sequence)) BEGIN "
+    "UPDATE rollup_state SET dirty = 1 WHERE id = 1; END",
+    "CREATE TRIGGER IF NOT EXISTS observations_ai AFTER INSERT ON observations "
+    "WHEN EXISTS(SELECT 1 FROM rollup_epoch WHERE epoch = NEW.epoch AND last_sequence >= NEW.sequence) "
+    "  OR EXISTS(SELECT 1 FROM rollup_plan WHERE epoch = NEW.epoch AND plan_id = NEW.plan_id AND last_sequence >= NEW.sequence) "
+    "  OR EXISTS(SELECT 1 FROM defect_index_state WHERE epoch = NEW.epoch AND plan_id = NEW.plan_id AND last_sequence >= NEW.sequence) BEGIN "
+    "UPDATE rollup_state SET dirty = 1 WHERE id = 1; END",
     "CREATE TRIGGER IF NOT EXISTS observations_au AFTER UPDATE ON observations BEGIN "
     "UPDATE rollup_state SET dirty = 1 WHERE id = 1; END",
     "CREATE TRIGGER IF NOT EXISTS observations_ad AFTER DELETE ON observations BEGIN "
@@ -550,22 +623,15 @@ _SCHEMA_DDL = (
 _ROLLUP_TABLES = (
     "rollup_epoch", "rollup_plan", "rollup_contexts", "rollup_coverage",
     "rollup_metrics", "rollup_money", "rollup_defects", "rollup_intervals", "rollup_outcomes",
+    "defect_index_state", "defect_index",
 )
 
 
 class Ledger:
     def __init__(self, path):
         self.path = Path(path)
-        self._check_no_symlinks()
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise DomainError("invalid", "Measurement database must be an unlinked regular file")
-        finally:
-            os.close(fd)
-        if os.name != "nt":
-            os.chmod(self.path, 0o600)
+        self._validate_file_security(create_main=True)
+        self._enforce_sidecar_permissions()
         self._pid = os.getpid()
         self._write_lock = threading.RLock()
         self._write_conn: sqlite3.Connection | None = None
@@ -573,14 +639,22 @@ class Ledger:
         self._pool_lock = threading.Lock()
         self._read_pool: list[sqlite3.Connection] = []
         self._close_gen = 0
+        self._permanently_closed = False
+        with _LEDGERS_LOCK:
+            _LIVE_LEDGERS.add(self)
         with self._connect() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):
                 raise DomainError("schema_newer", "Measurement schema is newer")
-            for stmt in _SCHEMA_DDL:
+            for stmt in _SCHEMA_TABLES:
+                db.execute(stmt)
+            call_cols = {r[1] for r in db.execute("PRAGMA table_info(call_stats)").fetchall()}
+            if "dirty" not in call_cols:
+                db.execute("ALTER TABLE call_stats ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0")
+            for stmt in _SCHEMA_TRIGGERS:
                 db.execute(stmt)
             if db.execute("SELECT 1 FROM call_stats WHERE id=1").fetchone() is None:
-                db.execute("INSERT OR IGNORE INTO call_stats(id,total_count) SELECT 1, COUNT(*) FROM calls")
+                db.execute("INSERT OR IGNORE INTO call_stats(id,total_count,dirty) SELECT 1, COUNT(*), 0 FROM calls")
             state = db.execute("SELECT version FROM rollup_state WHERE id=1").fetchone()
             if state is None:
                 db.execute("INSERT OR IGNORE INTO rollup_state(id,version,dirty) VALUES(1,?,0)", (_ROLLUP_VERSION,))
@@ -589,37 +663,87 @@ class Ledger:
             db.execute("PRAGMA user_version=1")
         self._enforce_sidecar_permissions()
 
-    def _sidecar_paths(self):
+    def _sidecar_only_paths(self):
         base = str(self.path)
-        return (self.path, Path(base + "-journal"), Path(base + "-wal"), Path(base + "-shm"))
+        return (Path(base + "-journal"), Path(base + "-wal"), Path(base + "-shm"))
 
-    def _check_no_symlinks(self) -> None:
-        for candidate in self._sidecar_paths():
+    def _all_file_paths(self):
+        return (self.path, *self._sidecar_only_paths())
+
+    def _validate_file_security(self, *, create_main: bool = False) -> None:
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        # Validate every existing sidecar BEFORE opening SQLite so hard-linked or
+        # symlinked -wal/-shm/-journal files can never overwrite unrelated files.
+        for candidate in self._sidecar_only_paths():
             if candidate.is_symlink():
                 raise DomainError("invalid", "Measurement paths cannot be symbolic links")
+            try:
+                fd = os.open(candidate, os.O_RDONLY | nofollow)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise DomainError("invalid", "Measurement sidecars must be unlinked regular files") from None
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise DomainError("invalid", "Measurement sidecars must be unlinked regular files")
+            finally:
+                os.close(fd)
+
+        if self.path.is_symlink():
+            raise DomainError("invalid", "Measurement paths cannot be symbolic links")
+        flags = (os.O_CREAT | os.O_RDWR) if create_main else os.O_RDONLY
+        try:
+            fd = os.open(self.path, flags | nofollow, 0o600)
+        except OSError:
+            raise DomainError("invalid", "Measurement database must be an unlinked regular file") from None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise DomainError("invalid", "Measurement database must be an unlinked regular file")
+        finally:
+            os.close(fd)
 
     def _enforce_sidecar_permissions(self) -> None:
         if os.name == "nt":
             return
-        for candidate in (self.path, Path(str(self.path) + "-wal"), Path(str(self.path) + "-shm")):
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        for candidate in self._all_file_paths():
             if candidate.is_symlink():
                 raise DomainError("invalid", "Measurement paths cannot be symbolic links")
-            if candidate.exists():
+            try:
+                fd = os.open(candidate, os.O_RDONLY | nofollow)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise DomainError("invalid", "Failed to verify measurement file permissions") from None
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise DomainError("invalid", "Measurement files must be unlinked regular files")
                 try:
-                    os.chmod(candidate, 0o600)
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, 0o600)
+                    else:
+                        os.chmod(candidate, 0o600)
+                    if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+                        raise DomainError("invalid", "Measurement file permissions do not match 0600")
                 except OSError:
-                    pass
+                    raise DomainError("invalid", "Failed to enforce measurement file permissions") from None
+            finally:
+                os.close(fd)
 
     def _open_raw_connection(self, *, readonly: bool = False) -> sqlite3.Connection:
-        self._check_no_symlinks()
+        self._validate_file_security(create_main=False)
         conn: sqlite3.Connection | None = None
-        with _UMASK_LOCK:
+        with _store_module._UMASK_LOCK:
             old_umask = os.umask(0o077)
             try:
                 conn = sqlite3.connect(self.path, timeout=2.0, check_same_thread=False)
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA busy_timeout = 2000")
                 conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute("PRAGMA recursive_triggers = ON")
                 if readonly:
                     conn.execute("PRAGMA query_only = ON")
                 else:
@@ -634,21 +758,56 @@ class Ledger:
                 raise
             finally:
                 os.umask(old_umask)
-        if not readonly:
-            self._enforce_sidecar_permissions()
+        self._enforce_sidecar_permissions()
         return conn
+
+    def _close_idle_before_fork(self) -> None:
+        if getattr(self, "_pid", None) != os.getpid():
+            return
+        if self._write_lock.acquire(blocking=False):
+            try:
+                if self._write_depth == 0 and self._write_conn is not None:
+                    writer = self._write_conn
+                    self._write_conn = None
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+            finally:
+                self._write_lock.release()
+        if self._pool_lock.acquire(blocking=False):
+            try:
+                readers = self._read_pool
+                self._read_pool = []
+                self._close_gen += 1
+            finally:
+                self._pool_lock.release()
+            for conn in readers:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _reset_after_fork(self, new_pid: int) -> None:
+        # Must NEVER acquire inherited locks or call sqlite3_close() on inherited handles.
+        writer = self._write_conn
+        readers = self._read_pool
+        if writer is not None:
+            _FORK_ABANDONED.append(writer)
+        if readers:
+            _FORK_ABANDONED.extend(readers)
+        self._write_conn = None
+        self._write_depth = 0
+        self._read_pool = []
+        self._write_lock = threading.RLock()
+        self._pool_lock = threading.Lock()
+        self._close_gen += 1
+        self._pid = new_pid
 
     def _check_fork(self) -> None:
         pid = os.getpid()
         if pid != self._pid:
-            with self._write_lock, self._pool_lock:
-                if pid != self._pid:
-                    # Do not close inherited parent connections across fork; drop references cleanly.
-                    self._write_conn = None
-                    self._write_depth = 0
-                    self._read_pool = []
-                    self._close_gen += 1
-                    self._pid = pid
+            self._reset_after_fork(pid)
 
     def __enter__(self):
         return self
@@ -662,10 +821,14 @@ class Ledger:
         except Exception:
             pass
 
-    def close(self) -> None:
+    def close(self, *, permanent: bool = False) -> None:
         if getattr(self, "_pid", None) != os.getpid():
+            if permanent:
+                self._permanently_closed = True
             return
         with self._write_lock, self._pool_lock:
+            if permanent:
+                self._permanently_closed = True
             self._close_gen += 1
             readers = self._read_pool
             self._read_pool = []
@@ -684,6 +847,8 @@ class Ledger:
                 pass
 
     def _ensure_writer(self) -> sqlite3.Connection:
+        if self._permanently_closed:
+            raise DomainError("closed", "Measurement ledger is closed")
         conn = self._write_conn
         if conn is not None:
             try:
@@ -736,6 +901,8 @@ class Ledger:
     def _read_connect(self):
         self._check_fork()
         with self._pool_lock:
+            if self._permanently_closed:
+                raise DomainError("closed", "Measurement ledger is closed")
             gen = self._close_gen
             conn = self._read_pool.pop() if self._read_pool else None
         if conn is not None:
@@ -770,7 +937,8 @@ class Ledger:
             else:
                 reused = False
                 with self._pool_lock:
-                    if gen == self._close_gen and os.getpid() == self._pid and len(self._read_pool) < _READ_POOL_MAX:
+                    if (not self._permanently_closed and gen == self._close_gen
+                            and os.getpid() == self._pid and len(self._read_pool) < _READ_POOL_MAX):
                         self._read_pool.append(conn)
                         reused = True
                 if not reused:
@@ -779,48 +947,107 @@ class Ledger:
                     except Exception:
                         pass
 
+    @staticmethod
+    def _clear_dirty_rollups(db: sqlite3.Connection) -> None:
+        dirty_row = db.execute("SELECT dirty FROM rollup_state WHERE id=1").fetchone()
+        if dirty_row is not None and dirty_row[0]:
+            for table in _ROLLUP_TABLES:
+                db.execute(f"DELETE FROM {table}")
+            db.execute("UPDATE rollup_state SET dirty=0 WHERE id=1")
+
+    @staticmethod
+    def _catch_up_defect_index(db: sqlite3.Connection, epoch: str, plan_id: str, start_seq: int, max_seq: int) -> None:
+        """Build per-plan defect index strictly with Python json.loads for exact duplicate-key semantics."""
+        cursor_seq = start_seq
+        updates: dict[str, tuple[str, str, int]] = {}
+        while cursor_seq < max_seq:
+            chunk = db.execute(
+                "SELECT sequence,payload FROM observations "
+                "WHERE epoch=? AND plan_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?",
+                (epoch, plan_id, cursor_seq, max_seq, _CATCHUP_CHUNK),
+            ).fetchall()
+            if not chunk:
+                break
+            for seq, raw in chunk:
+                cursor_seq = seq
+                entry = json.loads(raw)
+                if entry.get("kind") == "defect":
+                    d = entry["data"]
+                    updates[d["defect_id"]] = (d["cause"], d["stage"], seq)
+        if updates:
+            db.executemany(
+                "INSERT OR REPLACE INTO defect_index(epoch,plan_id,defect_id,cause,stage,last_sequence) "
+                "VALUES(?,?,?,?,?,?)",
+                ((epoch, plan_id, did, cause, stage, seq) for did, (cause, stage, seq) in updates.items()),
+            )
+        db.execute(
+            "INSERT OR REPLACE INTO defect_index_state(epoch,plan_id,last_sequence) VALUES(?,?,?)",
+            (epoch, plan_id, max_seq),
+        )
+
     def record(self, value, provenance, recorded_at, service_version):
         validate_observation(value)
         encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
         digest = hashlib.sha256(encoded.encode()).hexdigest()
+        epoch = value["epoch"]
+        plan_id = value["plan_id"]
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             previous = db.execute("SELECT sequence,digest FROM observations WHERE epoch=? AND source_record_id=?",
-                                  (value["epoch"], value["source_record_id"])).fetchone()
+                                  (epoch, value["source_record_id"])).fetchone()
             if previous:
                 if previous["digest"] != digest:
                     raise DomainError("conflict", "Source record ID already has different content")
                 return {"sequence": previous["sequence"], "replayed": True}
+
+            self._clear_dirty_rollups(db)
+            prev_plan_max = db.execute(
+                "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=? AND plan_id=?",
+                (epoch, plan_id),
+            ).fetchone()[0]
+            idx_row = db.execute(
+                "SELECT last_sequence FROM defect_index_state WHERE epoch=? AND plan_id=?",
+                (epoch, plan_id),
+            ).fetchone()
+            idx_seq = idx_row[0] if idx_row is not None else 0
+
             data = value["data"]
             rework = value["kind"] == "effort" and data["corrective_rework"]
             if value["kind"] == "defect" or rework:
+                if prev_plan_max > idx_seq:
+                    self._catch_up_defect_index(db, epoch, plan_id, idx_seq, prev_plan_max)
+                    idx_seq = prev_plan_max
                 defect_id = data["cause_id"] if rework else data["defect_id"]
+                found = db.execute(
+                    "SELECT cause,stage FROM defect_index WHERE epoch=? AND plan_id=? AND defect_id=?",
+                    (epoch, plan_id, defect_id),
+                ).fetchone()
                 if rework:
-                    found = db.execute(
-                        "SELECT 1 FROM observations WHERE epoch=? AND plan_id=? "
-                        "AND json_extract(payload,'$.kind')='defect' "
-                        "AND json_extract(payload,'$.data.defect_id')=? "
-                        "ORDER BY sequence DESC LIMIT 1",
-                        (value["epoch"], value["plan_id"], defect_id),
-                    ).fetchone()
                     if found is None:
                         raise DomainError("invalid", "Rework must link a recorded defect in this plan")
-                else:
-                    found = db.execute(
-                        "SELECT payload FROM observations WHERE epoch=? AND plan_id=? "
-                        "AND json_extract(payload,'$.kind')='defect' "
-                        "AND json_extract(payload,'$.data.defect_id')=? "
-                        "ORDER BY sequence DESC LIMIT 1",
-                        (value["epoch"], value["plan_id"], defect_id),
-                    ).fetchone()
-                    if found is not None:
-                        entry = json.loads(found[0])
-                        if any(entry["data"][f] != data[f] for f in ("cause", "stage")):
-                            raise DomainError("conflict", "A defect's cause and stage are immutable")
+                elif found is not None:
+                    if found[0] != data["cause"] or found[1] != data["stage"]:
+                        raise DomainError("conflict", "A defect's cause and stage are immutable")
+
             payload = {**value, "provenance": provenance, "recorded_at": recorded_at, "service_version": service_version}
-            cursor = db.execute("INSERT INTO observations(epoch,plan_id,source_record_id,digest,payload) VALUES(?,?,?,?,?)",
-                                (value["epoch"], value["plan_id"], value["source_record_id"], digest, json.dumps(payload, allow_nan=False)))
-            return {"sequence": cursor.lastrowid, "replayed": False}
+            cursor = db.execute(
+                "INSERT INTO observations(epoch,plan_id,source_record_id,digest,payload) VALUES(?,?,?,?,?)",
+                (epoch, plan_id, value["source_record_id"], digest, json.dumps(payload, allow_nan=False)),
+            )
+            new_seq = cursor.lastrowid
+            # Keep defect_index current without calling json.loads on ordinary efforts.
+            if idx_seq == prev_plan_max:
+                if value["kind"] == "defect":
+                    db.execute(
+                        "INSERT OR REPLACE INTO defect_index(epoch,plan_id,defect_id,cause,stage,last_sequence) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (epoch, plan_id, data["defect_id"], data["cause"], data["stage"], new_seq),
+                    )
+                db.execute(
+                    "INSERT OR REPLACE INTO defect_index_state(epoch,plan_id,last_sequence) VALUES(?,?,?)",
+                    (epoch, plan_id, new_seq),
+                )
+            return {"sequence": new_seq, "replayed": False}
 
     def check_limit(self, epoch, plan_id=None) -> None:
         with self._read_connect() as db:
@@ -855,16 +1082,35 @@ class Ledger:
             db.execute("INSERT INTO calls(observed_at,tool,duration_ms,outcome,service_code) VALUES(?,?,?,?,?)",
                        (datetime.now(timezone.utc).isoformat(), tool, duration_ms, outcome, service_code))
 
+    def _refresh_call_stats(self) -> None:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT dirty FROM call_stats WHERE id=1").fetchone()
+            if row is None or row[0]:
+                total = db.execute("SELECT count(*) FROM calls").fetchone()[0]
+                db.execute("INSERT OR REPLACE INTO call_stats(id,total_count,dirty) VALUES(1,?,0)", (total,))
+
     @staticmethod
-    def _calls_on(db: sqlite3.Connection, limit=20) -> dict:
-        row = db.execute("SELECT total_count FROM call_stats WHERE id=1").fetchone()
-        total = row[0] if row is not None else db.execute("SELECT count(*) FROM calls").fetchone()[0]
+    def _calls_on(db: sqlite3.Connection, limit=20) -> tuple[dict, bool]:
+        row = db.execute("SELECT total_count,dirty FROM call_stats WHERE id=1").fetchone()
+        if row is not None and not row[1]:
+            total = row[0]
+            was_dirty = False
+        else:
+            total = db.execute("SELECT count(*) FROM calls").fetchone()[0]
+            was_dirty = True
         rows = [dict(r) for r in db.execute("SELECT * FROM calls ORDER BY sequence DESC LIMIT ?", (limit,))]
-        return {"count": total, "recent": rows, "scope": "MCP tool calls observed by this server only"}
+        return {"count": total, "recent": rows, "scope": "MCP tool calls observed by this server only"}, was_dirty
 
     def calls(self, limit=20):
         with self._read_connect() as db:
-            return self._calls_on(db, limit)
+            result, was_dirty = self._calls_on(db, limit)
+        if was_dirty:
+            try:
+                self._refresh_call_stats()
+            except Exception:
+                pass
+        return result
 
     # ------------------------------------------------------------------ incremental rollups
     @staticmethod
@@ -907,8 +1153,8 @@ class Ledger:
                     ctx_rows.append((epoch, pid, seq, entry_json))
                 acc._new_contexts.clear()
             if acc._new_outcomes:
-                for step_id, seq, obs_us, att_id, role, status, rv in acc._new_outcomes:
-                    out_rows.append((epoch, pid, step_id, seq, obs_us, att_id, role, status, rv))
+                for step_id, seq, obs_us, att_id, role, status, rv_json in acc._new_outcomes:
+                    out_rows.append((epoch, pid, step_id, seq, obs_us, att_id, role, status, rv_json))
                 acc._new_outcomes.clear()
         if ctx_rows:
             db.executemany(
@@ -927,11 +1173,7 @@ class Ledger:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._check_limit_on(db, epoch, plan_id)
-            dirty_row = db.execute("SELECT dirty FROM rollup_state WHERE id=1").fetchone()
-            if dirty_row is not None and dirty_row[0]:
-                for table in _ROLLUP_TABLES:
-                    db.execute(f"DELETE FROM {table}")
-                db.execute("UPDATE rollup_state SET dirty=0 WHERE id=1")
+            self._clear_dirty_rollups(db)
 
             if plan_id is not None:
                 max_seq = db.execute(
@@ -1128,13 +1370,40 @@ class Ledger:
         ):
             get_acc(pid).intervals_seconds[tk] = total_sec
 
-        for pid, step_id, seq, obs_us, att_id, role, status, rv in db.execute(
+        for pid, step_id, seq, obs_us, att_id, role, status, rv_raw in db.execute(
             "SELECT plan_id,step_id,sequence,observed_us,attempt_id,role,status,result_version "
             "FROM rollup_outcomes " + where,
             args,
         ):
-            get_acc(pid).outcomes_by_step[step_id].append((seq, obs_us, att_id, role, status, rv))
+            get_acc(pid).outcomes_by_step[step_id].append(
+                (seq, obs_us, att_id, role, status, _decode_json_optional(rv_raw))
+            )
 
+        return by_plan
+
+    @staticmethod
+    def _build_from_raw_snapshot(db: sqlite3.Connection, epoch: str, plan_id: str | None) -> dict[str, _PlanAccumulator]:
+        """Build accumulators exclusively from raw observations (never reading stale rollup tables)."""
+        by_plan: dict[str, _PlanAccumulator] = {}
+        if plan_id is not None:
+            cursor = db.execute(
+                "SELECT sequence,plan_id,payload FROM observations "
+                "WHERE epoch=? AND plan_id=? ORDER BY sequence",
+                (epoch, plan_id),
+            )
+        else:
+            cursor = db.execute(
+                "SELECT sequence,plan_id,payload FROM observations "
+                "WHERE epoch=? ORDER BY sequence",
+                (epoch,),
+            )
+        for seq, pid, raw in cursor:
+            acc = by_plan.get(pid)
+            if acc is None:
+                acc = _PlanAccumulator()
+                by_plan[pid] = acc
+            acc.apply(seq, json.loads(raw), track_mutations=False)
+            acc.last_sequence = seq
         return by_plan
 
     @staticmethod
@@ -1186,6 +1455,7 @@ class Ledger:
         """Compute report + paginated observations + calls in one consistent WAL snapshot."""
         for attempt in range(2):
             need_catchup = False
+            calls_dirty = False
             with self._read_connect() as db:
                 self._check_limit_on(db, epoch, plan_id)
                 dirty_row = db.execute("SELECT dirty FROM rollup_state WHERE id=1").fetchone()
@@ -1205,20 +1475,23 @@ class Ledger:
                     wrow = db.execute("SELECT last_sequence FROM rollup_epoch WHERE epoch=?", (epoch,)).fetchone()
                 rollup_seq = wrow[0] if wrow is not None else 0
 
-                if (dirty or max_seq > rollup_seq) and attempt == 0:
+                if (dirty or max_seq != rollup_seq) and attempt == 0:
                     need_catchup = True
                 else:
-                    if dirty:
-                        # Fallback if concurrent mutation invalidated state between attempts
+                    if not cases:
                         by_plan: dict[str, _PlanAccumulator] = {}
-                        self._fold_tail_in_snapshot(db, epoch, plan_id, 0, max_seq, by_plan)
+                    elif dirty or max_seq < rollup_seq:
+                        # Concurrent mutation/deletion invalidated rollups: rebuild purely from raw rows.
+                        by_plan = self._build_from_raw_snapshot(db, epoch, plan_id)
                     else:
-                        by_plan = self._load_rollups_snapshot(db, epoch, plan_id) if cases else {}
-                        if max_seq > rollup_seq and cases:
+                        by_plan = self._load_rollups_snapshot(db, epoch, plan_id)
+                        if max_seq > rollup_seq:
                             self._fold_tail_in_snapshot(db, epoch, plan_id, rollup_seq, max_seq, by_plan)
 
                     # Paginate observations directly in SQL inside the exact same WAL snapshot
-                    if plan_id is not None:
+                    if after >= _INT64_MAX:
+                        page_raw = []
+                    elif plan_id is not None:
                         page_raw = db.execute(
                             "SELECT sequence,payload FROM observations "
                             "WHERE epoch=? AND plan_id=? AND sequence>? ORDER BY sequence LIMIT ?",
@@ -1230,11 +1503,17 @@ class Ledger:
                             "WHERE epoch=? AND sequence>? ORDER BY sequence LIMIT ?",
                             (epoch, after, limit + 1),
                         ).fetchall()
-                    mcp_calls = self._calls_on(db)
+                    mcp_calls, calls_dirty = self._calls_on(db)
 
             if need_catchup:
                 self._catch_up(epoch, plan_id)
                 continue
+
+            if calls_dirty:
+                try:
+                    self._refresh_call_stats()
+                except Exception:
+                    pass
 
             page_rows = [{**json.loads(r[1]), "sequence": r[0]} for r in page_raw[:limit]]
             next_after = page_rows[limit - 1]["sequence"] if len(page_raw) > limit else None

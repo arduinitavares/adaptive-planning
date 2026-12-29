@@ -388,25 +388,23 @@ def derive_batch(db: sqlite3.Connection, cases: list[dict[str, Any]], *,
         closed_by_plan = defaultdict(list)
         live_steps = set()
         accepted_attempt_raw = defaultdict(list)
-        for pid, aid, sid, assignee, state, def_ver, start, stop, rv, acc_raw in db.execute(
-            "SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,"
-            "  CASE WHEN json_valid(payload) AND json_type(payload)='object' "
-            "            AND json_type(payload,'$.result_version')='text' "
-            "       THEN json_extract(payload,'$.result_version') ELSE NULL END,"
-            "  CASE WHEN state='accepted' THEN payload ELSE NULL END "
+        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in db.execute(
+            f"SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
             f"FROM attempts WHERE plan_id IN ({in_plans}) ORDER BY plan_id, rowid",
             plan_ids,
         ):
+            data = json.loads(raw)
+            rv = data.get("result_version") if isinstance(data, dict) else None
             attempt_count[pid] += 1
-            rv_key = (pid, rv) if rv else None
+            rv_key = (pid, rv) if isinstance(rv, str) and rv else None
             end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
             seconds = _span(start, end_ts)
             if seconds is not None:
                 closed_by_plan[pid].append(seconds)
             if state in _LIVE_STATES:
                 live_steps.add((pid, sid))
-            elif state == "accepted" and acc_raw is not None:
-                accepted_attempt_raw[(pid, sid)].append((aid, assignee, def_ver, acc_raw))
+            elif state == "accepted":
+                accepted_attempt_raw[(pid, sid)].append((aid, assignee, def_ver, raw))
 
     # 2. Event counters & min/max timestamps per plan
     counters: dict[str, dict[str, int]] = defaultdict(dict)
@@ -423,56 +421,48 @@ def derive_batch(db: sqlite3.Connection, cases: list[dict[str, Any]], *,
         if max_ts is not None and (pid not in last_at or last_at[pid] is None or max_ts > last_at[pid]):
             last_at[pid] = max_ts
 
-    # 3. Latest 40 trace events per plan (extract only the 3 projected scalar fields in SQL)
+    # 3. Latest 40 trace events per plan (parsed via Python json.loads for exact key semantics)
     traces: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    _trace_cols = (
-        "plan_id,sequence,kind,published_at,"
-        "json_extract(payload,'$.step_id'),"
-        "CASE WHEN json_type(payload,'$.checkpoint')='object' "
-        "     THEN json_extract(payload,'$.checkpoint.outcome') "
-        "     ELSE json_extract(payload,'$.outcome') END,"
-        "CASE WHEN json_type(payload,'$.checkpoint')='object' "
-        "     THEN json_extract(payload,'$.checkpoint.reassessment.disposition') "
-        "     ELSE json_extract(payload,'$.reassessment.disposition') END"
-    )
     if len(plan_ids) == 1:
         trace_cursor = db.execute(
-            f"SELECT {_trace_cols} FROM events WHERE plan_id=? ORDER BY sequence DESC LIMIT 40",
+            "SELECT plan_id,sequence,kind,published_at,payload FROM events WHERE plan_id=? ORDER BY sequence DESC LIMIT 40",
             (plan_ids[0],),
         )
     else:
         trace_cursor = db.execute(
-            f"SELECT {_trace_cols} FROM ("
+            "SELECT plan_id,sequence,kind,published_at,payload FROM ("
             "  SELECT plan_id,sequence,kind,published_at,payload,"
             "         ROW_NUMBER() OVER (PARTITION BY plan_id ORDER BY sequence DESC) AS rn "
             f"  FROM events WHERE plan_id IN ({in_plans})"
             ") WHERE rn <= 40 ORDER BY plan_id, sequence DESC",
             plan_ids,
         )
-    for pid, seq, kind, at, step_id, outcome, disposition in trace_cursor:
+    for pid, seq, kind, at, raw in trace_cursor:
+        value = json.loads(raw)
+        cp = value.get("checkpoint", value)
+        reassessment = cp.get("reassessment") or {}
         traces[pid].append({
-            "sequence": seq, "kind": kind, "at": at, "step_id": step_id,
-            "outcome": outcome, "disposition": disposition,
+            "sequence": seq, "kind": kind, "at": at, "step_id": value.get("step_id"),
+            "outcome": cp.get("outcome"), "disposition": reassessment.get("disposition"),
         })
 
-    # 4. Checkpoint outcome & reassessment counts in SQL
+    # 4. Checkpoint outcome & reassessment counts (parsed via Python json.loads for exact key semantics)
     outcomes_by_plan: dict[str, dict[str, int]] = {
         pid: {"passed": 0, "failed": 0, "blocked": 0} for pid in plan_ids
     }
     reassessments_by_plan: dict[str, dict[str, int]] = {
         pid: {"material": 0, "unchanged": 0} for pid in plan_ids
     }
-    for pid, outcome, disp, cnt in db.execute(
-        "SELECT plan_id,outcome,"
-        "  CASE WHEN reassessment IS NOT NULL AND reassessment != '' AND json_valid(reassessment) "
-        "       THEN json_extract(reassessment,'$.disposition') ELSE NULL END AS disp,"
-        f"  count(*) FROM checkpoints WHERE plan_id IN ({in_plans}) GROUP BY plan_id, outcome, disp",
+    for pid, outcome, raw_reassessment in db.execute(
+        f"SELECT plan_id,outcome,reassessment FROM checkpoints WHERE plan_id IN ({in_plans})",
         plan_ids,
     ):
         plan_outcomes = outcomes_by_plan[pid]
-        plan_outcomes[outcome] = plan_outcomes.get(outcome, 0) + cnt
-        if disp in ("material", "unchanged"):
-            reassessments_by_plan[pid][disp] += cnt
+        plan_outcomes[outcome] = plan_outcomes.get(outcome, 0) + 1
+        value = json.loads(raw_reassessment) if raw_reassessment else {}
+        disposition = value.get("disposition") if isinstance(value, dict) else None
+        if disposition in ("material", "unchanged"):
+            reassessments_by_plan[pid][disposition] += 1
 
     # 5. Active holds per plan (single scan across all selected plans)
     active_holds: dict[str, int] = dict(db.execute(

@@ -732,7 +732,9 @@ class _PlanningMCPServer(MCPServer):
             if sink is not None:
                 public_name = name if isinstance(name, str) and name in _ARGUMENTS else "unknown"
                 elapsed_ms = (time.perf_counter() - started) * 1000
-                await anyio.to_thread.run_sync(sink, public_name, elapsed_ms, outcome)
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(sink, public_name, elapsed_ms, outcome)
+                await anyio.lowlevel.checkpoint_if_cancelled()
 
     async def _dispatch_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> CallToolResult:
         # The SDK's public dispatch method owns schema validation. Returning an official

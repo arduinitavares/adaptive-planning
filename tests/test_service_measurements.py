@@ -211,6 +211,169 @@ class ServiceMeasurements(unittest.TestCase):
         # Trace is immediately visible after call_tool returns
         self.assertGreaterEqual(led.calls()["count"], 1)
 
+    def test_duplicate_canonical_result_version_key_uses_python_last_key(self):
+        from tests.service_fixtures import seed_accepted_result, checkpoint
+        seeded = seed_accepted_result(self.f, self.plan_id, "a", checkpoint().artifact)
+        row = self.f.store.read(lambda db: db.execute(
+            "SELECT attempt_id,payload FROM attempts WHERE plan_id=? AND step_id='a'", (self.plan_id,)
+        ).fetchone())
+        data = json.loads(row[1])
+        value = {**self.obs, "source_record_id": "verified-dup", "kind": "outcome", "step_id": "a",
+                 "attempt_id": row[0], "checkpoint_sequence": data["checkpoint_sequence"],
+                 "data": {"status": "verified", "independent": True, "verifier": "independent-checker",
+                          "result_version": seeded.result_version, "evidence": "fixture receipt"}}
+        self.f.service.record_measurement(value, orchestrator_token=self.p.private.orchestrator_token)
+        self.assertEqual(self.f.service.read_measurements(self.plan_id)["plans"][0]["outcomes"]["verified"], 1)
+        # Rewrite attempts.payload with duplicate "result_version": first matches seeded, last is "other-rv".
+        # Python json.loads picks the last key ("other-rv"), so verified count MUST drop to 0.
+        raw_base = json.dumps(data)
+        assert raw_base.endswith("}")
+        dup_json = raw_base[:-1] + ',"result_version":"other-rv"}'
+        self.f.store.write(lambda db: db.execute(
+            "UPDATE attempts SET payload=? WHERE plan_id=? AND attempt_id=?", (dup_json, self.plan_id, row[0])
+        ))
+        self.assertEqual(self.f.service.read_measurements(self.plan_id)["plans"][0]["outcomes"]["verified"], 0)
+
+    def test_anyio_cancellation_after_dispatch_still_records_trace_and_propagates(self):
+        import anyio
+        from adaptive_planning import measurement_service
+        from adaptive_planning.transport import build_mcp
+
+        led = measurement_service.ledger(self.f.service)
+        before_count = led.calls()["count"]
+        server = build_mcp(self.f.service)
+        orig_dispatch = server._dispatch_tool
+
+        async def exercise():
+            cancelled = False
+            with anyio.CancelScope() as scope:
+                async def dispatch_and_cancel(name, arguments, context=None):
+                    result = await orig_dispatch(name, arguments, context)
+                    scope.cancel()
+                    return result
+                server._dispatch_tool = dispatch_and_cancel
+                try:
+                    await server.call_tool("read_service_info", {})
+                except anyio.get_cancelled_exc_class():
+                    cancelled = True
+            return cancelled
+
+        was_cancelled = asyncio.run(exercise())
+        self.assertTrue(was_cancelled, "AnyIO cancellation must still propagate after shielded trace")
+        self.assertEqual(led.calls()["count"], before_count + 1)
+
+    def test_store_close_prevents_paused_read_record_trace_from_leaking_connections(self):
+        import sqlite3
+        import threading
+        from adaptive_planning import measurement_service
+
+        # 1. Paused read_measurements resuming after Store.close() must NOT open any ledger connection
+        real_run_read = self.f.service._run_read
+        paused_read = threading.Event()
+        resume_read = threading.Event()
+        read_errors = []
+
+        def pause_once(op):
+            res = real_run_read(op)
+            paused_read.set()
+            resume_read.wait(timeout=5.0)
+            return res
+
+        # Ensure ledger exists first so we test both closing existing and refusing reopen
+        led = measurement_service.ledger(self.f.service)
+        orig_connect = sqlite3.connect
+        connect_calls_after_close = []
+
+        def read_worker():
+            try:
+                with patch.object(self.f.service, "_run_read", side_effect=pause_once):
+                    self.f.service.read_measurements(self.plan_id)
+            except DomainError as err:
+                read_errors.append(err.code)
+
+        t = threading.Thread(target=read_worker)
+        t.start()
+        self.assertTrue(paused_read.wait(timeout=2.0))
+        self.f.store.close()
+        with patch("sqlite3.connect", side_effect=lambda *a, **kw: (connect_calls_after_close.append(a), orig_connect(*a, **kw))[1]):
+            resume_read.set()
+            t.join(timeout=5.0)
+            # Also try direct ledger reuse, fresh record, and trace after Store.close()
+            with self.assertRaises(DomainError) as closed_err:
+                led.rows(self.f.epoch, self.plan_id)
+            self.assertEqual(closed_err.exception.code, "closed")
+            # Reset _measurement_ledger to ensure fresh cold init also fails closed without connecting
+            self.f.service._measurement_ledger = None
+            with self.assertRaises(DomainError) as init_err:
+                measurement_service.ledger(self.f.service)
+            self.assertEqual(init_err.exception.code, "closed")
+            drops_before = getattr(self.f.service, "_measurement_drops", 0)
+            self.f.service.trace_measurement_call("read_service_info", 1.0, "ok")
+            self.assertEqual(self.f.service._measurement_drops, drops_before + 1)
+
+        self.assertEqual(read_errors, ["closed"])
+        self.assertEqual(connect_calls_after_close, [])
+        self.assertEqual(self.f.store._measurement_ledgers, [])
+
+    def test_store_close_blocks_paused_record_and_waits_for_inflight_ledger_op(self):
+        import sqlite3
+        import threading
+        from adaptive_planning import measurement_service
+
+        # 1. Paused record_measurement resuming after Store.close() must NOT open any connection
+        real_run_read = self.f.service._run_read
+        paused = threading.Event()
+        resume = threading.Event()
+        rec_errors = []
+
+        def pause_authorize(op):
+            res = real_run_read(op)
+            paused.set()
+            resume.wait(timeout=5.0)
+            return res
+
+        def record_worker():
+            try:
+                with patch.object(self.f.service, "_run_read", side_effect=pause_authorize):
+                    self.f.service.record_measurement(self.obs)
+            except DomainError as err:
+                rec_errors.append(err.code)
+
+        t = threading.Thread(target=record_worker)
+        t.start()
+        self.assertTrue(paused.wait(timeout=2.0))
+        self.f.store.close()
+        orig_connect = sqlite3.connect
+        connects = []
+        with patch("sqlite3.connect", side_effect=lambda *a, **kw: (connects.append(a), orig_connect(*a, **kw))[1]):
+            resume.set()
+            t.join(timeout=5.0)
+        self.assertEqual(rec_errors, ["closed"])
+        self.assertEqual(connects, [])
+
+        # 2. Store.close() waits for an active in-flight measurement_operation to finish before closing ledgers
+        with make_service() as f2:
+            led2 = measurement_service.ledger(f2.service)
+            entered = threading.Event()
+            release = threading.Event()
+            close_finished = threading.Event()
+            def active_op():
+                with f2.store.measurement_operation():
+                    entered.set()
+                    release.wait(timeout=5.0)
+                    led2.call("read_service_info", 1.0, "ok", "c")
+            t_op = threading.Thread(target=active_op)
+            t_op.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            t_close = threading.Thread(target=lambda: (f2.store.close(), close_finished.set()))
+            t_close.start()
+            self.assertFalse(close_finished.wait(timeout=0.1))
+            release.set()
+            t_op.join(timeout=5.0)
+            t_close.join(timeout=5.0)
+            self.assertTrue(close_finished.is_set())
+            self.assertTrue(led2._permanently_closed)
+
 
 if __name__ == "__main__":
     unittest.main()

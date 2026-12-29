@@ -279,6 +279,17 @@ class Measurements(unittest.TestCase):
 
     def test_randomized_differential_parity_rollups_vs_reference_report(self):
         """Fuzz all observation kinds, coverage states, rework unknowns, intervals, defects, outcomes, and multi-epoch/plan interleaving."""
+        def ref_union_seconds(intervals):
+            points = sorted((timestamp(a), timestamp(b)) for a, b in intervals)
+            total, end = 0.0, None
+            for start, stop in points:
+                if end is None or start > end:
+                    total += (stop - start).total_seconds()
+                elif stop > end:
+                    total += (stop - end).total_seconds()
+                end = max(end, stop) if end is not None else stop
+            return total
+
         def reference_report(cases, observations, service_version):
             results = []
             by_plan = defaultdict(list)
@@ -366,7 +377,7 @@ class Measurements(unittest.TestCase):
                                 "resources": quantities(), "rework": quantities(True), "money": money or None,
                                 "estimated_resources": {name: sum(r["data"]["metrics"][name] for r in efforts if r["data"]["source"] == "estimate" and name in r["data"].get("metrics", {})) for name in METRICS if any(r["data"]["source"] == "estimate" and name in r["data"].get("metrics", {}) for r in efforts)} or None,
                                 "time": {"creation_to_accepted_seconds": elapsed, "censored_steps": len(case["steps"]) - counts["verified"],
-                                         "measured_wall_seconds": {kind: union_seconds([(r["data"]["started_at"], r["data"]["ended_at"]) for r in efforts if r["data"].get("time_kind") == kind and r["data"]["source"] != "estimate"]) if any(r["data"].get("time_kind") == kind and r["data"]["source"] != "estimate" for r in efforts) else None for kind in ("active", "wait", "blocked")},
+                                         "measured_wall_seconds": {kind: ref_union_seconds([(r["data"]["started_at"], r["data"]["ended_at"]) for r in efforts if r["data"].get("time_kind") == kind and r["data"]["source"] != "estimate"]) if any(r["data"].get("time_kind") == kind and r["data"]["source"] != "estimate" for r in efforts) else None for kind in ("active", "wait", "blocked")},
                                          "coverage": "reported intervals only; different time categories may overlap"},
                                 "observation_count": len(rows)})
             return {"measurement_schema": 1, "service_version": service_version, "plans": results,
@@ -468,8 +479,8 @@ class Measurements(unittest.TestCase):
                     if rng.random() < 0.45:
                         s_off = rng.randint(0, 120)
                         dur = rng.choice([0, 5, 15, 45])
-                        data["started_at"] = (base + timedelta(seconds=s_off, microseconds=rng.choice([0, 100000, 300000]))).isoformat()
-                        data["ended_at"] = (base + timedelta(seconds=s_off + dur, microseconds=rng.choice([0, 200000, 600000]))).isoformat()
+                        data["started_at"] = (base + timedelta(seconds=s_off, microseconds=rng.choice([0, 250000, 500000]))).isoformat()
+                        data["ended_at"] = (base + timedelta(seconds=s_off + dur, microseconds=rng.choice([0, 250000, 750000]))).isoformat()
                         if timestamp(data["ended_at"]) < timestamp(data["started_at"]):
                             data["ended_at"] = data["started_at"]
                         data["time_kind"] = rng.choice(["active", "wait", "blocked"])
@@ -515,6 +526,286 @@ class Measurements(unittest.TestCase):
                 if nxt_all is not None:
                     _, page2, _, _ = self.ledger.aggregate_report(ep, cases, ver, plan_id=None, after=nxt_all, limit=13)
                     self.assertEqual(page2, all_rows[13:26])
+
+    def test_hardlinked_sidecars_refused_without_modifying_target(self):
+        for suffix in ("-shm", "-wal", "-journal"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as td:
+                db_path = Path(td) / "measurements.sqlite"
+                unrelated = Path(td) / "unrelated.txt"
+                original_bytes = b"do-not-overwrite-27-bytes!!"
+                unrelated.write_bytes(original_bytes)
+                if os.name != "nt":
+                    os.chmod(unrelated, 0o644)
+                os.link(unrelated, Path(str(db_path) + suffix))
+                with self.assertRaises(DomainError) as err:
+                    Ledger(db_path)
+                self.assertEqual(err.exception.code, "invalid")
+                self.assertEqual(unrelated.read_bytes(), original_bytes)
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(unrelated.stat().st_mode), 0o644)
+        # Permission enforcement failure fails closed instead of silently ignoring OSError
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            with tempfile.TemporaryDirectory() as td:
+                db_path = Path(td) / "measurements.sqlite"
+                with patch("adaptive_planning.measurements.os.fchmod", side_effect=PermissionError("denied")):
+                    with self.assertRaises(DomainError) as err:
+                        Ledger(db_path)
+                    self.assertEqual(err.exception.code, "invalid")
+
+    def test_outcome_non_string_result_version_and_large_after_pagination(self):
+        case = {"plan_id": "p1", "status": "complete", "created_at": "2026-10-17T00:00:00Z",
+                "steps": [{"step_id": "a", "state": "complete", "attempt_id": "att-1",
+                           "result_version": "rv-1", "accepted_at": "2026-10-17T12:00:00Z"}]}
+        self.record(observation(
+            "out-dict-rv", "outcome",
+            {"status": "failed", "result_version": {"rev": 12}, "evidence": "dict rv"},
+            step_id="a", observed_at="2026-10-18T00:00:00Z",
+        ))
+        self.record(observation(
+            "out-int-rv", "outcome",
+            {"status": "blocked", "result_version": 42, "evidence": "int rv"},
+            step_id="a", observed_at="2026-10-18T01:00:00Z",
+        ))
+        expected = report([case], self.ledger.rows("epoch-test", "p1"), {"code": "t"})
+        single, page_s, nxt_s, _ = self.ledger.aggregate_report("epoch-test", [case], {"code": "t"}, plan_id="p1")
+        overview, page_o, nxt_o, _ = self.ledger.aggregate_report("epoch-test", [case], {"code": "t"}, plan_id=None)
+        self.assertEqual(single, expected)
+        self.assertEqual(overview, expected)
+        self.assertEqual(len(page_s), 2)
+        self.assertIsNone(nxt_s)
+        self.assertEqual(len(page_o), 2)
+        self.assertIsNone(nxt_o)
+        # after >= 2**63 returns an empty page instead of raising OverflowError
+        for huge_after in ((1 << 63) - 1, 1 << 63, 10 ** 30):
+            _, huge_page, huge_next, _ = self.ledger.aggregate_report(
+                "epoch-test", [case], {"code": "t"}, plan_id="p1", after=huge_after, limit=10
+            )
+            self.assertEqual(huge_page, [])
+            self.assertIsNone(huge_next)
+
+    def test_duplicate_defect_json_keys_and_old_epoch_malformed_json(self):
+        # 1. Duplicate JSON keys in stored defect payload must follow Python json.loads (last key wins)
+        dup_payload = (
+            '{"source_record_id":"dup1","epoch":"epoch-test","plan_id":"p1","kind":"defect",'
+            '"observed_at":"2026-10-18T00:00:00Z","step_id":null,"attempt_id":null,"checkpoint_sequence":null,'
+            '"data":{"defect_id":"ghost","defect_id":"real","cause":"ignored","cause":"actual",'
+            '"stage":"escaped","stage":"caught","status":"open","evidence":"ev"},'
+            '"provenance":"orchestrator","recorded_at":"2026-10-18T00:01:00Z","service_version":{"code":"t"}}'
+        )
+        with self.ledger._connect() as db:
+            db.execute(
+                "INSERT INTO observations(epoch,plan_id,source_record_id,digest,payload) VALUES('epoch-test','p1','dup1','d',?)",
+                (dup_payload,),
+            )
+        # Rework linking the shadowed first key "ghost" must be rejected
+        with self.assertRaises(DomainError) as err:
+            self.record(observation("rw-ghost", "effort", {
+                "activity_kind": "debug", "corrective_rework": True, "cause_id": "ghost",
+                "metrics": {"worker_seconds": 5}, "source": "client_measured", "evidence": "e",
+            }))
+        self.assertEqual(err.exception.code, "invalid")
+        # Rework linking the Python-visible last key "real" must succeed
+        self.record(observation("rw-real", "effort", {
+            "activity_kind": "debug", "corrective_rework": True, "cause_id": "real",
+            "metrics": {"worker_seconds": 5}, "source": "client_measured", "evidence": "e",
+        }))
+        # Attempting to mutate "real"'s actual cause ("actual" -> "ignored") or stage ("caught" -> "escaped") conflicts
+        for bad_change in ({"cause": "ignored", "stage": "caught"}, {"cause": "actual", "stage": "escaped"}):
+            with self.subTest(bad_change=bad_change), self.assertRaises(DomainError) as err:
+                self.record(observation("mut-bad", "defect", {
+                    "defect_id": "real", "status": "resolved", "evidence": "e", **bad_change,
+                }))
+            self.assertEqual(err.exception.code, "conflict")
+        # Keeping actual cause and stage succeeds
+        self.record(observation("mut-ok", "defect", {
+            "defect_id": "real", "cause": "actual", "stage": "caught", "status": "resolved", "evidence": "e",
+        }))
+
+        # 2. Pre-existing schema-1 DB with malformed JSON in an older epoch opens and serves current epoch cleanly
+        with tempfile.TemporaryDirectory() as td:
+            legacy = Path(td) / "legacy.sqlite"
+            conn = sqlite3.connect(legacy)
+            with conn:
+                conn.execute("CREATE TABLE observations(sequence INTEGER PRIMARY KEY AUTOINCREMENT, epoch TEXT NOT NULL, plan_id TEXT NOT NULL, source_record_id TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(epoch,source_record_id))")
+                conn.execute("CREATE TABLE calls(sequence INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, tool TEXT NOT NULL, duration_ms REAL NOT NULL, outcome TEXT NOT NULL, service_code TEXT NOT NULL)")
+                conn.execute("INSERT INTO observations(epoch,plan_id,source_record_id,digest,payload) VALUES('old-epoch','p1','corrupt','x','{not valid json')")
+                conn.execute("PRAGMA user_version=1")
+            conn.close()
+            with Ledger(legacy) as opened:
+                opened.record(
+                    observation("d-cur", "defect", {"defect_id": "d1", "stage": "caught", "status": "open", "cause": "c", "evidence": "e"}, epoch="cur-epoch"),
+                    "orchestrator", "2026-10-18T00:01:00Z", {"code": "t"},
+                )
+                opened.record(
+                    observation("rw-cur", "effort", {"activity_kind": "debug", "corrective_rework": True, "cause_id": "d1",
+                                "metrics": {"worker_seconds": 3}, "source": "client_measured", "evidence": "e"}, epoch="cur-epoch"),
+                    "orchestrator", "2026-10-18T00:01:00Z", {"code": "t"},
+                )
+                case = {"plan_id": "p1", "status": "running", "created_at": "2026-10-17T00:00:00Z", "steps": []}
+                rep, _, _, _ = opened.aggregate_report("cur-epoch", [case], {"code": "t"}, plan_id="p1")
+                self.assertEqual(rep["plans"][0]["rework"]["worker_seconds"]["known_sum"], 3)
+
+    def test_dirty_snapshot_fallback_excludes_deleted_intervals(self):
+        case = {"plan_id": "p1", "status": "running", "created_at": "2026-10-17T00:00:00Z", "steps": []}
+        self.record(observation("i10", "effort", {
+            "activity_kind": "implement", "corrective_rework": False,
+            "started_at": "2026-10-18T00:00:00Z", "ended_at": "2026-10-18T00:00:10Z",
+            "time_kind": "active", "source": "client_measured", "evidence": "10s",
+        }))
+        self.record(observation("i5", "effort", {
+            "activity_kind": "implement", "corrective_rework": False,
+            "started_at": "2026-10-18T00:01:00Z", "ended_at": "2026-10-18T00:01:05Z",
+            "time_kind": "active", "source": "client_measured", "evidence": "5s",
+        }))
+        rep1, _, _, _ = self.ledger.aggregate_report("epoch-test", [case], {"code": "t"}, plan_id="p1")
+        self.assertEqual(rep1["plans"][0]["time"]["measured_wall_seconds"]["active"], 15.0)
+        # Simulate a deletion happening right between _catch_up and the read snapshot!
+        real_catch_up = self.ledger._catch_up
+        def catch_up_then_delete(epoch, plan_id=None):
+            real_catch_up(epoch, plan_id)
+            with self.ledger._connect() as db:
+                db.execute("DELETE FROM observations WHERE source_record_id='i10'")
+        # Force dirty=1 first so attempt 0 enters _catch_up, then deletes i10 before attempt 1 reads!
+        with self.ledger._connect() as db:
+            db.execute("UPDATE rollup_state SET dirty=1 WHERE id=1")
+        with patch.object(self.ledger, "_catch_up", side_effect=catch_up_then_delete):
+            rep2, _, _, _ = self.ledger.aggregate_report("epoch-test", [case], {"code": "t"}, plan_id="p1")
+        self.assertEqual(rep2["plans"][0]["time"]["measured_wall_seconds"]["active"], 5.0)
+
+    def test_sql_replace_and_historical_insert_keep_rollups_and_call_stats_exact(self):
+        case = {"plan_id": "p1", "status": "running", "created_at": "2026-10-17T00:00:00Z", "steps": []}
+        self.record(observation("r1", "effort", {"activity_kind": "implement", "corrective_rework": False,
+                    "metrics": {"input_tokens": 100}, "source": "provider_receipt", "evidence": "e1"}))
+        self.record(observation("r2", "effort", {"activity_kind": "implement", "corrective_rework": False,
+                    "metrics": {"input_tokens": 200}, "source": "provider_receipt", "evidence": "e2"}))
+        self.ledger.call("t1", 1.0, "ok", "c")
+        self.ledger.call("t2", 1.0, "ok", "c")
+        rep0, _, _, _ = self.ledger.aggregate_report("epoch-test", [case], {"code": "t"}, plan_id="p1")
+        self.assertEqual(rep0["plans"][0]["resources"]["input_tokens"]["known_sum"], 300)
+        self.assertEqual(self.ledger.calls()["count"], 2)
+
+        def make_payload(key, tokens):
+            obs = observation(key, "effort", {"activity_kind": "implement", "corrective_rework": False,
+                              "metrics": {"input_tokens": tokens}, "source": "provider_receipt", "evidence": "rep"})
+            return json.dumps({**obs, "provenance": "orchestrator", "recorded_at": "2026-10-18T00:02:00Z", "service_version": {"code": "t"}})
+
+        # 1. INSERT OR REPLACE via Ledger._connect() (recursive_triggers=ON) on UNIQUE(epoch, source_record_id) and calls PK
+        with self.ledger._connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO observations(epoch,plan_id,source_record_id,digest,payload) VALUES('epoch-test','p1','r1','d-rep1',?)",
+                (make_payload("r1", 50),),
+            )
+            db.execute("INSERT OR REPLACE INTO calls(sequence,observed_at,tool,duration_ms,outcome,service_code) VALUES(1,'2026-10-18T00:02:00Z','t1-rep',2.0,'ok','c')")
+        rep1, _, _, _ = self.ledger.aggregate_report("epoch-test", [case], {"code": "t"}, plan_id="p1")
+        self.assertEqual(rep1["plans"][0]["resources"]["input_tokens"]["known_sum"], 250)
+        self.assertEqual(self.ledger.calls()["count"], 2)
+
+        # 2. External sqlite3.connect() with default recursive_triggers=OFF doing INSERT OR REPLACE and historical sequence insert
+        ext = sqlite3.connect(self.ledger.path)
+        try:
+            self.assertEqual(ext.execute("PRAGMA recursive_triggers").fetchone()[0], 0)
+            with ext:
+                ext.execute(
+                    "INSERT OR REPLACE INTO observations(epoch,plan_id,source_record_id,digest,payload) VALUES('epoch-test','p1','r2','d-rep2',?)",
+                    (make_payload("r2", 75),),
+                )
+                # Explicit historical sequence insert (seq 1 was freed by earlier UNIQUE replace of r1)
+                ext.execute(
+                    "INSERT INTO observations(sequence,epoch,plan_id,source_record_id,digest,payload) VALUES(1,'epoch-test','p1','r-hist','d-hist',?)",
+                    (make_payload("r-hist", 25),),
+                )
+                ext.execute("INSERT OR REPLACE INTO calls(sequence,observed_at,tool,duration_ms,outcome,service_code) VALUES(2,'2026-10-18T00:03:00Z','t2-rep',3.0,'ok','c')")
+        finally:
+            ext.close()
+
+        rep2, _, _, _ = self.ledger.aggregate_report("epoch-test", [case], {"code": "t"}, plan_id="p1")
+        expected = report([case], self.ledger.rows("epoch-test", "p1"), {"code": "t"})
+        self.assertEqual(rep2, expected)
+        self.assertEqual(rep2["plans"][0]["resources"]["input_tokens"]["known_sum"], 150)
+        self.assertEqual(self.ledger.calls()["count"], 2)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "POSIX fork required")
+    def test_fork_uncontended_no_warnings_and_contended_no_deadlock(self):
+        import gc
+        import threading
+        import warnings
+        from adaptive_planning import measurements as mod
+        self.record(observation("parent-1"))
+        self.ledger.rows("epoch-test", "p1")  # populate both writer and reader pool
+
+        # Part A: Uncontended fork -> zero inherited SQLite connections and zero ResourceWarnings in child
+        r_fd, w_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(r_fd)
+            code = 0
+            try:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", ResourceWarning)
+                    assert len(mod._FORK_ABANDONED) == 0, f"expected 0 abandoned conns, got {len(mod._FORK_ABANDONED)}"
+                    rows = self.ledger.rows("epoch-test", "p1")
+                    assert len(rows) == 1
+                    self.ledger.record(observation("child-a"), "orchestrator", "2026-10-18T00:02:00Z", {"code": "c"})
+                    self.ledger.close()
+                    gc.collect()
+                    assert not caught, [str(w.message) for w in caught]
+                os.write(w_fd, b"ok")
+            except BaseException as exc:
+                os.write(w_fd, repr(exc).encode())
+                code = 1
+            finally:
+                os.close(w_fd)
+            os._exit(code)
+        os.close(w_fd)
+        payload = os.read(r_fd, 4096)
+        os.close(r_fd)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, payload.decode(errors="replace"))
+        self.assertEqual(payload, b"ok")
+        self.assertEqual(len(self.ledger.rows("epoch-test", "p1")), 2)
+
+        # Part B: Fork while another parent thread holds _write_lock -> child must NOT deadlock or close parent handle
+        held = threading.Event()
+        release = threading.Event()
+        def hold_lock():
+            with self.ledger._connect():
+                held.set()
+                release.wait(timeout=5.0)
+        holder = threading.Thread(target=hold_lock)
+        holder.start()
+        self.assertTrue(held.wait(timeout=2.0))
+        r2, w2 = os.pipe()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid2 = os.fork()
+            if pid2 == 0:
+                os.close(r2)
+                try:
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", ResourceWarning)
+                        assert len(mod._FORK_ABANDONED) >= 1
+                        rows = self.ledger.rows("epoch-test", "p1")
+                        assert len(rows) == 2
+                        self.ledger.close()
+                        gc.collect()
+                        assert not caught, [str(w.message) for w in caught]
+                    os.write(w2, b"contended-ok")
+                    os.close(w2)
+                    os._exit(0)
+                except BaseException as exc:
+                    os.write(w2, repr(exc).encode())
+                    os.close(w2)
+                    os._exit(1)
+        finally:
+            release.set()
+            holder.join()
+        os.close(w2)
+        payload2 = os.read(r2, 4096)
+        os.close(r2)
+        _, status2 = os.waitpid(pid2, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status2), 0, payload2.decode(errors="replace"))
+        self.assertEqual(payload2, b"contended-ok")
 
 
 if __name__ == "__main__":

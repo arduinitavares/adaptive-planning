@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import nullcontext
 import json
 import logging
 import sqlite3
@@ -15,7 +16,17 @@ _LEDGER_INIT_LOCK = threading.Lock()
 _DROPS_LOCK = threading.Lock()
 
 
+def _measurement_op(service):
+    store = getattr(service, "_store", None)
+    op = getattr(store, "measurement_operation", None)
+    return op() if op is not None else nullcontext()
+
+
 def _register_on_store(store, led) -> None:
+    register = getattr(store, "register_measurement_ledger", None)
+    if register is not None:
+        register(led)
+        return
     ledgers = getattr(store, "_measurement_ledgers", None)
     if ledgers is None:
         return
@@ -31,18 +42,23 @@ def ledger(service):
     existing = getattr(service, "_measurement_ledger", None)
     if existing is not None:
         return existing
-    with _LEDGER_INIT_LOCK:
-        existing = getattr(service, "_measurement_ledger", None)
-        if existing is not None:
-            return existing
-        version = measurements.fingerprint()
-        led = measurements.Ledger(service._store.path.parent / "measurements.sqlite")
-        # Set version BEFORE publishing ledger so concurrent threads never observe
-        # _measurement_ledger without _measurement_version.
-        service._measurement_version = version
-        _register_on_store(service._store, led)
-        service._measurement_ledger = led
-        return led
+    with _measurement_op(service):
+        with _LEDGER_INIT_LOCK:
+            existing = getattr(service, "_measurement_ledger", None)
+            if existing is not None:
+                return existing
+            version = measurements.fingerprint()
+            led = measurements.Ledger(service._store.path.parent / "measurements.sqlite")
+            try:
+                _register_on_store(service._store, led)
+            except BaseException:
+                led.close(permanent=True)
+                raise
+            # Set version BEFORE publishing ledger so concurrent threads never observe
+            # _measurement_ledger without _measurement_version.
+            service._measurement_version = version
+            service._measurement_ledger = led
+            return led
 
 
 def record(service, observation, orchestrator_token=None, attempt_token=None):
@@ -100,8 +116,9 @@ def record(service, observation, orchestrator_token=None, attempt_token=None):
 
     provenance = service._run_read(authorize)
     try:
-        store = ledger(service)
-        return store.record(observation, provenance, service._clock().isoformat(), service._measurement_version)
+        with _measurement_op(service):
+            store = ledger(service)
+            return store.record(observation, provenance, service._clock().isoformat(), service._measurement_version)
     except sqlite3.OperationalError:
         raise DomainError("busy", "Measurement ledger unavailable") from None
 
@@ -165,26 +182,24 @@ def read(service, plan_id=None, after=0, limit=100):
         live_steps: set[tuple[str, str]] = set()
         accepted_attempt_raw: dict[tuple[str, str], list[tuple[str, str, str, str]]] = defaultdict(list)
 
-        for pid, aid, sid, assignee, state, def_ver, start, stop, rv, acc_raw in db.execute(
-            "SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,"
-            "  CASE WHEN json_valid(payload) AND json_type(payload)='object' "
-            "            AND json_type(payload,'$.result_version')='text' "
-            "       THEN json_extract(payload,'$.result_version') ELSE NULL END,"
-            "  CASE WHEN state='accepted' THEN payload ELSE NULL END "
+        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in db.execute(
+            f"SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
             f"FROM attempts WHERE plan_id IN ({in_plans}) ORDER BY plan_id, rowid",
             plan_ids,
         ):
+            data = json.loads(raw)
+            rv = data.get("result_version") if isinstance(data, dict) else None
             latest_attempt[(pid, sid)] = (aid, rv)
             attempt_count[pid] += 1
-            rv_key = (pid, rv) if rv else None
+            rv_key = (pid, rv) if isinstance(rv, str) and rv else None
             end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
             seconds = _span(start, end_ts)
             if seconds is not None:
                 closed_by_plan[pid].append(seconds)
             if state in _LIVE_STATES:
                 live_steps.add((pid, sid))
-            elif state == "accepted" and acc_raw is not None:
-                accepted_attempt_raw[(pid, sid)].append((aid, assignee, def_ver, acc_raw))
+            elif state == "accepted":
+                accepted_attempt_raw[(pid, sid)].append((aid, assignee, def_ver, raw))
 
         cases = []
         for pid, title, status, created_at in rows:
@@ -192,7 +207,7 @@ def read(service, plan_id=None, after=0, limit=100):
             for sid, state in steps_by_plan.get(pid, ()):
                 current = latest_attempt.get((pid, sid))
                 version = current[1] if current else None
-                accepted_at = rv_created.get((pid, version)) if version else None
+                accepted_at = rv_created.get((pid, version)) if isinstance(version, str) and version else None
                 steps.append({
                     "step_id": sid, "state": state, "attempt_id": current[0] if current else None,
                     "result_version": version, "accepted_at": accepted_at,
@@ -217,10 +232,11 @@ def read(service, plan_id=None, after=0, limit=100):
 
     epoch, cases, sequence = service._run_read(canonical)
     try:
-        store = ledger(service)
-        result, page_rows, next_after, mcp_calls = store.aggregate_report(
-            epoch, cases, service._measurement_version, plan_id=plan_id, after=after, limit=limit
-        )
+        with _measurement_op(service):
+            store = ledger(service)
+            result, page_rows, next_after, mcp_calls = store.aggregate_report(
+                epoch, cases, service._measurement_version, plan_id=plan_id, after=after, limit=limit
+            )
         for case, item in zip(cases, result["plans"]):
             item["lifecycle"] = case["lifecycle"]
         from adaptive_planning.measurement_contract import contract
@@ -244,8 +260,9 @@ def read(service, plan_id=None, after=0, limit=100):
 
 def trace(service, tool, duration_ms, outcome):
     try:
-        store = ledger(service)
-        store.call(tool, duration_ms, outcome, service._measurement_version["code"])
+        with _measurement_op(service):
+            store = ledger(service)
+            store.call(tool, duration_ms, outcome, service._measurement_version["code"])
     except Exception:
         with _DROPS_LOCK:
             service._measurement_drops = getattr(service, "_measurement_drops", 0) + 1
