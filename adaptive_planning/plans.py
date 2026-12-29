@@ -1550,27 +1550,20 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
             # Every plan that passes the O(1) idx_steps_plan_bad_payload covering pre-check is
             # guaranteed to contain only clean printable-ASCII, NUL-free, \u-free, non-duplicate,
             # RFC-8259 JSON objects with normative definition.dependencies arrays and optional
-            # evidence arrays across ALL step states. For clean plans, a pending step is definitely
-            # blocked iff every dependency is text and at least one is missing, non-complete, or
-            # has missing/empty/non-text/ASCII-whitespace-only evidence. Any ready step or non-text
-            # dependency yields 0 in ascending step_id order (idx_steps_plan_state) and is verified
-            # in Python (routing non-ready or non-text-dep plans to the exact Python fallback).
+            # evidence arrays across ALL step states. A non-text dependency must reach the
+            # ordered Python fallback even if another dependency would block the step.
+            # Otherwise rule out missing or unfinished prerequisites before inspecting
+            # evidence. Python checks the first candidate's evidence once per prerequisite
+            # below and falls back to the full evaluator if that candidate is not ready.
             definitely_blocked_sql = (
-                f"COALESCE(("
-                f"  SELECT MAX(CASE "
-                f"    WHEN dep.type IS NOT 'text' THEN 2 "
-                f"    WHEN p.step_id IS NULL OR p.state != 'complete' THEN 1 "
-                f"    WHEN json_type(p.payload, '$.evidence') IS NULL "
-                f"      OR json_array_length(p.payload, '$.evidence') = 0 "
-                f"      OR EXISTS ("
-                f"        SELECT 1 FROM json_each(p.payload, '$.evidence') ev "
-                f"        WHERE ev.type IS NOT 'text' OR trim(ev.value, {_ASCII_WS_SQL}) = ''"
-                f"      ) THEN 1 "
-                f"    ELSE 0 "
-                f"  END) "
-                f"  FROM json_each(s.payload, '$.definition.dependencies') dep "
-                f"  LEFT JOIN steps p ON p.plan_id = s.plan_id AND p.step_id = dep.value"
-                f"), 0) = 1"
+                "CASE WHEN EXISTS ("
+                "  SELECT 1 FROM json_each(s.payload, '$.definition.dependencies') dep "
+                "  WHERE dep.type IS NOT 'text'"
+                ") THEN 0 ELSE EXISTS ("
+                "  SELECT 1 FROM json_each(s.payload, '$.definition.dependencies') dep "
+                "  LEFT JOIN steps p ON p.plan_id = s.plan_id AND p.step_id = dep.value "
+                "  WHERE p.step_id IS NULL OR p.state != 'complete'"
+                ") END"
             )
 
             candidate_steps: list[tuple[str, str, tuple[Any, ...]]] = []

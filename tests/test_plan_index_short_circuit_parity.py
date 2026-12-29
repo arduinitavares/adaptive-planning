@@ -254,6 +254,34 @@ class TestPlanIndexCoveringIndexAndShortCircuit(unittest.TestCase):
 
                 store.write(check_members_eqp)
 
+    def test_blocked_fanout_does_not_rescan_shared_evidence(self):
+        with make_service() as f:
+            # The ready gate sorts last. The completed step comes first in
+            # each dependent's list, so checking evidence eagerly is costly.
+            steps = (step("shared"), step("z-gate")) + tuple(
+                step(f"waiting-{i:03d}", ("shared", "z-gate")) for i in range(190)
+            )
+            pid = f.create(steps=steps).current_metadata.plan_id
+            evidence = tuple(f"shared proof {i}" for i in range(50))
+            set_step_state(f.store, pid, "shared", "complete", evidence)
+
+            def check(db):
+                checks = 0
+
+                def trim(value, chars):
+                    nonlocal checks
+                    if value in evidence:
+                        checks += 1
+                    return value.strip(chars)
+
+                db.create_function("trim", 2, trim)
+                with mock.patch.object(plans.json, "loads", wraps=json.loads) as loads:
+                    self.assertEqual(plans._plan_summary(db, pid)["status"], "running")
+                self.assertEqual(checks, 0)
+                self.assertLessEqual(loads.call_count, 4)
+
+            f.service._run_read(check)
+
     def test_short_circuit_avoids_deserializing_all_steps_on_large_ready_plan(self):
         with make_service() as f:
             steps_def = tuple(
