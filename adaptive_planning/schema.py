@@ -39,18 +39,12 @@ _RESOURCE_V1 = f"""
                     '$.case_insensitive', '$.external_identity') = '{{}}'
 """
 
-# Partial expression index predicate for verifier-group provenance scans.
-# Returns 0 only when all selected text columns (kind, actor, published_at,
-# payload) are printable-ASCII NUL-free TEXT and payload is a provably clean,
-# duplicate-key-free, array-free, use_id-free, <4300-byte JSON object; every
-# other row (including raw non-ASCII, non-TEXT, NUL, or invalid UTF-8 in any
-# selected column) returns 1 and enters idx_events_plan_use_audit so scans
-# stay strictly fail-closed. Nested CASE enforces evaluation order so
-# json_type/json_patch/json only run on validated JSON text.
+# Skip only the flat report_activity shape written by _insert_activity_event.
+# SQLite releases disagree on whether json_patch preserves duplicate keys.
+# Comparing the original bytes against a reconstruction with fixed keys and
+# scalar values keeps every other shape in the ordered Python audit scan.
 EVENTS_USE_AUDIT_EXPR: str = (
-    "CASE WHEN typeof(kind) = 'text' "
-    "AND instr(CAST(kind AS BLOB), X'00') = 0 "
-    "AND kind NOT GLOB '*[^ -~]*' "
+    "CASE WHEN kind = 'report_activity' "
     "AND typeof(actor) = 'text' "
     "AND instr(CAST(actor AS BLOB), X'00') = 0 "
     "AND actor NOT GLOB '*[^ -~]*' "
@@ -61,12 +55,20 @@ EVENTS_USE_AUDIT_EXPR: str = (
     "AND length(CAST(payload AS BLOB)) < 4300 "
     "AND instr(CAST(payload AS BLOB), X'00') = 0 "
     "AND payload NOT GLOB '*[^ -~]*' "
-    "AND instr(payload, 'use_id') = 0 "
     "AND instr(payload, '\\u') = 0 "
-    "AND instr(payload, '[') = 0 "
     "AND json_valid(payload) "
-    "THEN CASE WHEN json_type(payload) = 'object' "
-    "AND json_patch('{}', payload) = json(payload) "
+    "THEN CASE WHEN json_type(payload, '$.attempt_id') = 'text' "
+    "AND json_type(payload, '$.definition_version') = 'text' "
+    "AND json_type(payload, '$.observed_activity') = 'text' "
+    "AND json_type(payload, '$.step_id') = 'text' "
+    "AND json_type(payload, '$.version') = 'integer' "
+    "AND payload = printf("
+    """'{"attempt_id": %s, "definition_version": %s, "observed_activity": %s, "step_id": %s, "version": %d}', """
+    "json_quote(json_extract(payload, '$.attempt_id')), "
+    "json_quote(json_extract(payload, '$.definition_version')), "
+    "json_quote(json_extract(payload, '$.observed_activity')), "
+    "json_quote(json_extract(payload, '$.step_id')), "
+    "json_extract(payload, '$.version')) "
     "THEN 0 ELSE 1 END ELSE 1 END"
 )
 

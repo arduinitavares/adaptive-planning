@@ -229,6 +229,10 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
             ("dup_two_objs", '{"a":{"x":1},"a":{"y":2}}'),
             ("dup_inside_array", '{"a":[{"k":1,"k":2}]}'),
             ("dup_on_heartbeat_shape", '{"attempt_id":"x","attempt_id":"x","step_id":"a","version":3}'),
+            ("dup_in_activity", '{"attempt_id": "x", "definition_version": "v1", '
+             '"observed_activity": {"x":1,"x":2}, "step_id": "a", "version": 3}'),
+            ("dup_in_activity_array", '{"attempt_id": "x", "definition_version": "v1", '
+             '"observed_activity": [{"x":1,"x":2}], "step_id": "a", "version": 3}'),
             ("escaped_use_id", f'{{"\\u0075se_id":"{base_anchor}"}}'),
             ("cross_kind_literal_use_id", json.dumps({"use_id": base_anchor, "observed_activity": "tampered"})),
             ("trailing_nul", '{"a":1}\x00junk'),
@@ -269,6 +273,10 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
                 with self.assertRaises(DomainError, msg=f"{label} MUST fail closed in execution_uses") as err:
                     base_f.store.read(lambda db: resources.execution_uses(db, base_pid, base_aid))
                 self.assertEqual(err.exception.code, "invalid")
+                with mock.patch.object(resources, "_use_audit_query", return_value=resources._USE_AUDIT_FULL_SQL):
+                    with self.assertRaises(DomainError) as full:
+                        base_f.store.read(lambda db: resources.execution_uses(db, base_pid, base_aid))
+                self.assertEqual(full.exception.code, err.exception.code)
                 # reservation_projections must conservatively fall back (actor="") instead of trusting the group.
                 projected = base_f.store.read(lambda db: resources.reservation_projections(db, base_pid)[0])
                 by_use = {v.use_id: v for v in projected.values()}
@@ -302,6 +310,8 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
             (pid,),
         ).fetchone()[0])
         for label, payload in (
+            ("unexpected_shape", '{"future_field":"x"}'),
+            ("nested_object", '{"x":{"a":1}}'),
             ("null_value", '{"a":null,"step_id":"a"}'),
             ("nested_null_value", '{"x":{"a":null}}'),
             ("array_value", '{"tags":["ok","clean"]}'),
@@ -328,15 +338,15 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
             "SELECT sequence FROM events WHERE plan_id=? AND kind='report_activity' ORDER BY sequence LIMIT 1",
             (pid,),
         ).fetchone()[0])
-        # 700-digit integer is < 4300 bytes so it stays out of idx_events_plan_use_audit under default 4300 limit,
-        # yet MUST fail closed when sys.set_int_max_str_digits(640) is active!
+        # A foreign shape always reaches the decoder, including when its
+        # integer fits the default limit but exceeds a custom limit.
         payload_700 = '{"n":' + "9" * 700 + "}"
         f.store.write(lambda db: db.execute("UPDATE events SET payload=? WHERE sequence=?", (payload_700, hb_seq)))
         self.assertEqual(
             f.store.read(lambda db: db.execute(
                 f"SELECT ({schema.EVENTS_USE_AUDIT_EXPR}) FROM events WHERE sequence=?", (hb_seq,),
             ).fetchone()[0]),
-            0,
+            1,
         )
         # Under default 4300 limit, 700 digits is legal JSON and passes.
         ns, _ = f.store.read(lambda db: resources.execution_uses(db, pid, aid))
