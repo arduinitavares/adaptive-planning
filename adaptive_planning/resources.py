@@ -629,7 +629,24 @@ def _writer_proof(connection, source, writer, role, anchor, ids):
         raise DomainError("invalid", "Execution writer transition lacks exact original audit proof")
 
 
-def _group_proof(connection, source, anchor, group, owned, original_ids):
+def _first_group_events(connection, plan_id, groups):
+    """Stream the first reference to each anchor, including non-creation events."""
+    remaining = set(groups)
+    if not remaining:
+        return
+    for sequence, kind, actor, published, raw in connection.execute(
+            "SELECT sequence,kind,actor,published_at,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
+        event = _json_object(raw, "verifier audit event")
+        anchor = event.get("use_id")
+        if isinstance(anchor, str) and anchor in remaining:
+            remaining.remove(anchor)
+            yield anchor, (sequence, kind, actor, published, event)
+            if not remaining:
+                return
+    raise DomainError("invalid", "Verifier group lacks coherent original creation proof")
+
+
+def _group_proof(connection, source, anchor, group, owned, original_ids, first, submissions):
     fields = {"anchor", "members", "verifier", "context", "artifact", "cycle", "definition", "source_use_ids", "creation", "writer"}
     if (not isinstance(group, dict) or set(group) != fields or group["anchor"] != anchor
             or not isinstance(anchor, str) or not isinstance(group["verifier"], str) or not group["verifier"].strip()
@@ -653,21 +670,14 @@ def _group_proof(connection, source, anchor, group, owned, original_ids):
             or any(not isinstance(creation[key], str) or not creation[key].strip()
                    for key in ("epoch", "generation", "actor", "published_at"))):
         raise DomainError("invalid", "Verifier creation authority is malformed")
-    first = None
-    for sequence, kind, actor, published, raw in connection.execute(
-            "SELECT sequence,kind,actor,published_at,payload FROM events WHERE plan_id=? ORDER BY sequence", (source["plan_id"],)):
-        event = _json_object(raw, "verifier audit event")
-        if event.get("use_id") == anchor:
-            first = (sequence, kind, actor, published, event)
-            break
     immutable = {key: value for key, value in group.items() if key != "writer"}
-    if (first is None or first[:4] != (creation["sequence"], "reserve_verification", creation["actor"], creation["published_at"])
+    if (first[:4] != (creation["sequence"], "reserve_verification", creation["actor"], creation["published_at"])
             or first[4].get("verification_group") != immutable
             or first[4].get("attempt_id") != source["attempt_id"]
             or first[4].get("step_id") != source["step_id"] or first[4].get("definition") != source["definition"]):
         raise DomainError("invalid", "Verifier group lacks coherent original creation proof")
     from adaptive_planning.reviews import _validate_review_cycle
-    _validate_review_cycle(connection, source, group["cycle"], group["artifact"], creation["sequence"])
+    _validate_review_cycle(connection, source, group["cycle"], group["artifact"], creation["sequence"], submissions)
     original = first[4]
     required = {"artifact": group["artifact"], "cycle": group["cycle"], "verification_group": immutable,
                 "attempt_id": source["attempt_id"], "step_id": source["step_id"], "definition": source["definition"],
@@ -758,8 +768,11 @@ def execution_uses(connection, plan_id, attempt_id):
     _original_coverage(connection, execution, implementation["members"], owned)
     _writer_proof(connection, source, implementation["writer"], "implementation", None, original_ids)
     classified = set(original_ids)
-    for anchor, group in namespace["groups"].items():
-        ids = _group_proof(connection, source, anchor, group, owned, original_ids)
+    # A checkpoint proof is valid only for this frozen source and database snapshot.
+    submissions = {}
+    groups = namespace["groups"]
+    for anchor, first in _first_group_events(connection, plan_id, groups):
+        ids = _group_proof(connection, source, anchor, groups[anchor], owned, original_ids, first, submissions)
         if classified.intersection(ids):
             raise DomainError("invalid", "Execution-use roles have overlapping membership")
         classified.update(ids)
@@ -943,9 +956,10 @@ def reservation_projections(connection, plan_id):
                     actor = namespace["source"]["assignee"]
                     writer = _writer_active(connection, row[2], implementation["writer"], [row])
                 else:
-                    anchor, group = next((anchor, group) for anchor, group in namespace["groups"].items()
-                                         if any(item["use_id"] == row[0] for item in group["members"]))
-                    if row[0] != anchor:
+                    # execution_uses proved that groups are keyed by their physical anchor
+                    # and classified every member exactly once.
+                    group = namespace["groups"].get(row[0])
+                    if group is None:
                         continue
                     selected = [owned[item["use_id"]] for item in group["members"]]
                     actor, writer = group["verifier"], _writer_active(connection, row[2], group["writer"], selected)

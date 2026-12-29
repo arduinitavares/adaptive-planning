@@ -8,9 +8,10 @@ import asyncio
 import hashlib
 import json
 import unittest
+from unittest.mock import patch
 import uuid
 
-from adaptive_planning import plans, resources
+from adaptive_planning import checkpoints, plans, resources
 from adaptive_planning.core import MAX_FILE_BYTES, MAX_TEXT_LEN
 from adaptive_planning.transport import build_mcp
 from adaptive_planning.types import DomainError, ResourceClaim
@@ -50,6 +51,34 @@ class TestVerificationHistoryLimit(unittest.TestCase):
         return self.f.store.read(lambda db: json.loads(db.execute(
             "SELECT payload FROM attempts WHERE attempt_id=?", (self.a.committed["attempt_id"],)).fetchone()[0]))
 
+    def test_verifier_groups_share_one_history_scan_and_checkpoint_per_read(self):
+        first = self.reserve().committed["use_id"]
+        self.f.service.execute(self.release_command(first, "Stopped"))
+        second = self.reserve().committed["use_id"]
+        attempt = self.a.committed["attempt_id"]
+
+        def verify(db):
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                with patch.object(checkpoints, "_linked_checkpoint", wraps=checkpoints._linked_checkpoint) as linked:
+                    namespace, _ = resources.execution_uses(db, self.pid, attempt)
+                self.assertEqual(set(namespace["groups"]), {first, second})
+                self.assertEqual(linked.call_count, 1)
+                scans = [s for s in statements if "FROM events WHERE plan_id=" in s and "ORDER BY sequence" in s]
+                self.assertEqual(len(scans), 1)
+            finally:
+                db.set_trace_callback(None)
+
+        self.f.store.read(verify)
+        # A conflicting earlier reference cannot be repaired by a later genuine reservation.
+        self.f.store.write(lambda db: db.execute(
+            "UPDATE events SET payload=? WHERE sequence=(SELECT MIN(sequence) FROM events WHERE plan_id=?)",
+            (json.dumps({"use_id": second}), self.pid)))
+        with self.assertRaises(DomainError) as failure:
+            self.f.store.read(lambda db: resources.execution_uses(db, self.pid, attempt))
+        self.assertEqual(failure.exception.code, "invalid")
+
     def seed_repeated_public_history(self):
         """Fast-forward repetitions of a real reserve/release pair, without mocked limits.
 
@@ -78,14 +107,15 @@ class TestVerificationHistoryLimit(unittest.TestCase):
             final["writer"]["reason"] = "Declared writable verification"
             addition = len(plans.canonical_bytes({anchor: final})) - 1
             target = MAX_FILE_BYTES - 2 * addition - 8000
+            # The groups map already contains the template. Every new UUID has
+            # the same width, so a clone adds its encoded entry and one comma.
+            clone_bytes = len(plans.canonical_bytes({anchor: template})) - 1
+            count = (target - len(plans.canonical_bytes(data))) // clone_bytes
             clones = []
-            while True:
+            for _ in range(count):
                 group = deepcopy(template)
                 new_anchor = str(uuid.uuid4())
                 namespace["groups"][new_anchor] = group
-                if len(plans.canonical_bytes(data)) > target:
-                    del namespace["groups"][new_anchor]
-                    break
                 # Start with producer-shaped identities; fill the bounded reason below.
                 group["anchor"] = new_anchor
                 group["members"][0]["use_id"] = new_anchor
@@ -133,10 +163,15 @@ class TestVerificationHistoryLimit(unittest.TestCase):
 
         self.f.store.write(seed)
 
+    @staticmethod
+    def row_digests(db, query):
+        # Compare every ordered row without retaining or re-encoding an entire table at once.
+        return tuple(hashlib.sha256(plans.canonical_bytes(row)).digest() for row in db.execute(query))
+
     def authority(self):
         # Hash private-free rows so failed rollback assertions never dump grant material.
         return self.f.store.read(lambda db: tuple(
-            (table, hashlib.sha256(plans.canonical_bytes(list(db.execute(query)))).hexdigest())
+            (table, self.row_digests(db, query))
             for table, query in {
                 "plans": "SELECT * FROM plans ORDER BY rowid",
                 "attempts": "SELECT * FROM attempts ORDER BY rowid",
@@ -152,10 +187,11 @@ class TestVerificationHistoryLimit(unittest.TestCase):
         second = self.reserve(execution=self.second_execution)
         second_anchor = second.committed["use_id"]
         before = self.data()
-        self.assertLessEqual(len(plans.canonical_bytes(before)), MAX_FILE_BYTES)
-        self.assertGreater(len(plans.canonical_bytes(before)), MAX_FILE_BYTES - MAX_TEXT_LEN)
-        frozen = deepcopy(before["execution_uses"])
-        old_events = self.f.store.read(lambda db: tuple(db.execute("SELECT * FROM events ORDER BY sequence")))
+        size = len(plans.canonical_bytes(before))
+        self.assertLessEqual(size, MAX_FILE_BYTES)
+        self.assertGreater(size, MAX_FILE_BYTES - MAX_TEXT_LEN)
+        frozen = before["execution_uses"]
+        old_events = self.f.store.read(lambda db: self.row_digests(db, "SELECT * FROM events ORDER BY sequence"))
         reason = "🧪" * MAX_TEXT_LEN
         command = self.release_command(anchor, reason, key="limit-release")
         unchanged = self.authority()
@@ -179,7 +215,7 @@ class TestVerificationHistoryLimit(unittest.TestCase):
         self.assertEqual(self.f.store.read(lambda db: tuple(db.execute(
             "SELECT status FROM resource_uses WHERE use_id IN (?,?) ORDER BY use_id", ids))),
                          (("released",), ("released",)))
-        latest = self.f.store.read(lambda db: tuple(db.execute("SELECT * FROM events ORDER BY sequence")))
+        latest = self.f.store.read(lambda db: self.row_digests(db, "SELECT * FROM events ORDER BY sequence"))
         self.assertEqual(latest[:-1], old_events)
         event = json.loads(self.f.store.read(lambda db: db.execute(
             "SELECT payload FROM events WHERE sequence=(SELECT MAX(sequence) FROM events)").fetchone()[0]))
