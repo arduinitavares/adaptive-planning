@@ -2,6 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from adaptive_planning.measurements import Ledger, validate_observation, report, union_seconds
 from adaptive_planning.types import DomainError
@@ -67,6 +68,40 @@ class Measurements(unittest.TestCase):
         self.assertEqual(result["resources"]["worker_seconds"]["known_sum"], 40)
         self.assertEqual(result["rework"]["worker_seconds"]["known_sum"], 20)
         self.assertEqual(result["regressions"]["caught"], 1)
+
+    def test_ordinary_effort_does_not_decode_history(self):
+        self.record(observation("old"))
+        for flag in (False, None):
+            with self.subTest(flag=flag), patch("adaptive_planning.measurements.json.loads",
+                                                side_effect=AssertionError("unrelated history")):
+                self.record(observation(str(flag), "effort", {"activity_kind": "implement", "corrective_rework": flag,
+                    "metrics": {"worker_seconds": 1}, "source": "client_measured", "evidence": "timing"}))
+
+    def test_defect_lookup_keeps_scope_and_immutable_fields_across_interleaved_receipts(self):
+        defect = {"defect_id": "d", "stage": "caught", "status": "open", "cause": "one", "evidence": "test"}
+        self.record(observation("first", "defect", defect))
+        self.record(observation("other", "defect", {**defect, "cause": "two"}, plan_id="p2"))
+        self.record(observation("later", "defect", {**defect, "status": "resolved"}))
+        self.record(observation("unrelated"))
+        for change in ({"cause": "two"}, {"stage": "escaped"}):
+            with self.subTest(change=change), self.assertRaises(DomainError) as error:
+                self.record(observation("bad", "defect", {**defect, **change}))
+            self.assertEqual(error.exception.code, "conflict")
+        with self.assertRaises(DomainError) as error:
+            self.record(observation("unlinked", "effort", {"activity_kind": "debug", "corrective_rework": True,
+                "cause_id": "d", "metrics": {"worker_seconds": 3}, "source": "client_measured", "evidence": "time"},
+                epoch="different"))
+        self.assertEqual(error.exception.code, "invalid")
+
+    def test_report_limit_is_checked_before_decoding_and_respects_plan_scope(self):
+        for i, plan in enumerate(("p1", "p2", "p1")):
+            self.record(observation(str(i), plan_id=plan))
+        with patch("adaptive_planning.measurements.MAX_ROWS", 2):
+            self.assertEqual([r["sequence"] for r in self.ledger.rows("epoch-test", "p1")], [1, 3])
+            with patch("adaptive_planning.measurements.json.loads", side_effect=AssertionError("over limit")), \
+                    self.assertRaises(DomainError) as error:
+                self.ledger.rows("epoch-test")
+            self.assertEqual(error.exception.code, "limit_exceeded")
 
     def test_overlapping_active_intervals_use_union(self):
         self.assertEqual(union_seconds([("2026-10-18T00:00:00Z", "2026-10-18T00:01:00Z"),
