@@ -784,7 +784,7 @@ def check_plan_shell(connection: sqlite3.Connection, plan_id: PlanId) -> PlanId:
                     raise ValueError("Stored plan roadmap has duplicate stage IDs")
                 seen_stages.add(stage.stage_id)
         draft_check = {k: v for k, v in draft_raw.items() if k != "roadmap"}
-        draft_check["steps"] = []
+        draft_check.setdefault("steps", [])
         parsed = _to_plan_draft(draft_check)
         if not parsed.objective.strip():
             raise ValueError("Stored plan objective is empty")

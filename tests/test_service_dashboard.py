@@ -1157,6 +1157,88 @@ class TestService(unittest.TestCase):
             self.assertNotEqual(etag1, etag2)
             self.assertEqual(self.request("/style.css", extra=(("if-none-match", etag2.encode()),))[0], 304)
 
+    def test_static_asset_cache_detects_same_size_same_mtime_in_place_writes(self):
+        import gzip
+        import os
+        import time
+        from adaptive_planning import dashboard
+
+        installed = self.root / "in-place-pkg"
+        assets = installed / "assets" / "dashboard"
+        assets.mkdir(parents=True)
+        css_file = assets / "style.css"
+        v1 = b"body { color: #111111; } /* padding " + b"a" * 600 + b" */"
+        v2 = b"body { color: #222222; } /* padding " + b"b" * 600 + b" */"
+        v3 = b"body { color: #333333; } /* padding " + b"c" * 600 + b" */"
+        self.assertEqual(len(v1), len(v2))
+        self.assertEqual(len(v1), len(v3))
+
+        def overwrite_preserving_mtime(content: bytes) -> None:
+            before = css_file.stat()
+            with css_file.open("r+b") as handle:
+                handle.write(content)
+                handle.truncate(len(content))
+            os.utime(css_file, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = css_file.stat()
+            self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+
+        # 1. Real POSIX in-place same-size + restored-mtime overwrite (settled stat-key path and racily-clean path).
+        css_file.write_bytes(v1)
+        with mock.patch("adaptive_planning.dashboard.resources.files", return_value=installed):
+            before_ctime = css_file.stat().st_ctime_ns
+            # Advance clock past the racily-clean grace window so the POSIX stat key is actively cached.
+            settled_now = before_ctime + dashboard._STAT_CACHE_GRACE_NS * 10
+            with mock.patch("adaptive_planning.dashboard.time.time_ns", return_value=settled_now):
+                s1, h1, b1 = self.request("/style.css")
+                etag1 = dict(h1)["etag"]
+                self.assertEqual((s1, b1), (200, v1))
+                sgz1, hgz1, bgz1 = self.request("/style.css", extra=(("accept-encoding", b"gzip"),))
+                gz_etag1 = dict(hgz1)["etag"]
+                self.assertEqual((sgz1, gzip.decompress(bgz1)), (200, v1))
+                # Steady-state hit uses stat cache (no extra gzip recomputation).
+                with mock.patch("adaptive_planning.dashboard._gzip_bytes", side_effect=AssertionError("should hit cache")):
+                    s_hit, _, b_hit = self.request("/style.css", extra=(("if-none-match", etag1.encode()),))
+                self.assertEqual((s_hit, b_hit), (304, b""))
+
+                # Overwrite in place with equal-length bytes and restored mtime; ctime advances so cache invalidates.
+                overwrite_preserving_mtime(v2)
+                if os.name == "posix" and css_file.stat().st_ctime_ns == before_ctime:
+                    time.sleep(0.015)
+                    overwrite_preserving_mtime(v2)
+                s2, h2, b2 = self.request("/style.css", extra=(("if-none-match", etag1.encode()),))
+                etag2 = dict(h2)["etag"]
+                self.assertEqual((s2, b2), (200, v2))
+                self.assertNotEqual(etag1, etag2)
+                self.assertEqual(self.request("/style.css", extra=(("if-none-match", etag2.encode()),))[0], 304)
+                sgz2, hgz2, bgz2 = self.request(
+                    "/style.css", extra=(("if-none-match", gz_etag1.encode()), ("accept-encoding", b"gzip"))
+                )
+                self.assertEqual((sgz2, gzip.decompress(bgz2)), (200, v2))
+                self.assertNotEqual(gz_etag1, dict(hgz2)["etag"])
+
+            # Real wall-clock back-to-back write (inside racily-clean window) also invalidates reliably.
+            overwrite_preserving_mtime(v3)
+            s3, h3, b3 = self.request("/style.css", extra=(("if-none-match", etag2.encode()),))
+            etag3 = dict(h3)["etag"]
+            self.assertEqual((s3, b3), (200, v3))
+            self.assertNotEqual(etag2, etag3)
+            self.assertEqual(self.request("/style.css", extra=(("if-none-match", etag3.encode()),))[0], 304)
+
+            # 2. Non-POSIX fallback (e.g. Windows where st_ctime_ns is creation time): verifies bytes while reusing gzip/ETag.
+            with mock.patch("adaptive_planning.dashboard._POSIX_CHANGE_TIME", False):
+                sn1, hn1, bn1 = self.request("/style.css")
+                nt_etag1 = dict(hn1)["etag"]
+                self.assertEqual((sn1, bn1), (200, v3))
+                with mock.patch("adaptive_planning.dashboard._gzip_bytes", side_effect=AssertionError("should reuse cached gzip")):
+                    self.assertEqual(self.request("/style.css", extra=(("if-none-match", nt_etag1.encode()),))[0], 304)
+                overwrite_preserving_mtime(v1)
+                sn2, hn2, bn2 = self.request("/style.css", extra=(("if-none-match", nt_etag1.encode()),))
+                nt_etag2 = dict(hn2)["etag"]
+                self.assertEqual((sn2, bn2), (200, v1))
+                self.assertNotEqual(nt_etag1, nt_etag2)
+                self.assertEqual(self.request("/style.css", extra=(("if-none-match", nt_etag2.encode()),))[0], 304)
+
+    def test_dynamic_routes_preserve_no_store(self):
         # CRITICAL INVARIANT: dynamic HTML and API routes keep Cache-Control: no-store.
         for path in (
             "/",
@@ -1214,18 +1296,36 @@ class TestService(unittest.TestCase):
                 s_api, _, _ = self.request("/api/plans/" + roadmap_pid, query=b"readiness=1")
                 self.assertEqual(s_api, 200)
 
-        # Corrupt plans.payload (invalid JSON, non-dict draft, empty draft, missing objective/authorization, bad roadmap)
-        # fails closed with constant public 500.
+        # Older stored drafts (e.g. pre-horizon drafts or drafts carrying a valid steps array) still return 200.
         stored_row = self.f.store.read(
             lambda db: db.execute("SELECT payload FROM plans WHERE plan_id = ?", (self.plan_id,)).fetchone()[0]
         )
         stored_obj = json.loads(stored_row)
+        legacy_no_horizon = {"draft": {k: v for k, v in stored_obj["draft"].items() if k != "horizon"}}
+        legacy_with_steps = {"draft": {**stored_obj["draft"], "steps": [plans.to_jsonable(step("a"))]}}
+        for label, valid_payload in (("no-horizon", legacy_no_horizon), ("valid-steps", legacy_with_steps)):
+            with self.subTest(legacy_draft=label):
+                self.f.store.write(
+                    lambda db, p=json.dumps(valid_payload): db.execute(
+                        "UPDATE plans SET payload = ? WHERE plan_id = ?", (p, self.plan_id)
+                    )
+                )
+                with mock.patch("adaptive_planning.plans.project_plan", side_effect=AssertionError("full projection must not run")):
+                    s_old, h_old, b_old = self.request("/plans/" + self.plan_id)
+                self.assertEqual((s_old, b_old), (200, baseline_body))
+                self.assertEqual(dict(h_old)["cache-control"], "no-store")
+
+        # Corrupt plans.payload (invalid JSON, non-dict draft, empty draft, missing objective/authorization,
+        # bad roadmap, or malformed steps) fails closed with constant public 500.
         missing_objective = {"draft": {k: v for k, v in stored_obj["draft"].items() if k != "objective"}}
         missing_authorization = {"draft": {k: v for k, v in stored_obj["draft"].items() if k != "authorization"}}
         bad_roadmap_str = {"draft": {**stored_obj["draft"], "roadmap": "not-an-array"}}
         bad_roadmap_dict = {"draft": {**stored_obj["draft"], "roadmap": {}}}
         bad_roadmap_null = {"draft": {**stored_obj["draft"], "roadmap": None}}
         bad_roadmap_stage = {"draft": {**stored_obj["draft"], "roadmap": [{"stage_id": "s1"}]}}
+        bad_steps_str = {"draft": {**stored_obj["draft"], "steps": "CORRUPT PRIVATE MARKER"}}
+        bad_steps_null = {"draft": {**stored_obj["draft"], "steps": None}}
+        bad_steps_item = {"draft": {**stored_obj["draft"], "steps": [{"step_id": "CORRUPT PRIVATE MARKER"}]}}
         for corrupt_payload in (
             "{CORRUPT PRIVATE MARKER",
             "[]",
@@ -1237,6 +1337,9 @@ class TestService(unittest.TestCase):
             json.dumps(bad_roadmap_dict),
             json.dumps(bad_roadmap_null),
             json.dumps(bad_roadmap_stage),
+            json.dumps(bad_steps_str),
+            json.dumps(bad_steps_null),
+            json.dumps(bad_steps_item),
         ):
             with self.subTest(corrupt_payload=corrupt_payload[:48]):
                 self.f.store.write(

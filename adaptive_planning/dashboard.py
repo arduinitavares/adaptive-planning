@@ -6,6 +6,7 @@ import math
 import os
 import re
 import threading
+import time
 import zlib
 from collections.abc import Iterable
 from datetime import datetime
@@ -36,9 +37,11 @@ STATIC_HEADERS = {"Cache-Control": "no-cache", "Content-Security-Policy": CSP,
                   "Vary": "Accept-Encoding"}
 
 _ASSET_CACHE_LOCK = threading.Lock()
-_ASSET_CACHE: dict[str, tuple[tuple[str, int, int, int, int], bytes, str, bytes | None, str | None]] = {}
+_ASSET_CACHE: dict[str, tuple[tuple[str, int, int, int, int, int] | None, bytes, str, bytes | None, str | None]] = {}
 _STATIC_GZIP_MIN_BYTES = 512
 _STATIC_GZIP_LEVEL = 4
+_STAT_CACHE_GRACE_NS = 1_000_000_000
+_POSIX_CHANGE_TIME = os.name == "posix"
 
 
 def accepts_gzip(header_values: Iterable[str]) -> bool:
@@ -91,36 +94,52 @@ def _gzip_bytes(data: bytes) -> bytes | None:
     return compressed if len(compressed) < len(data) else None
 
 
+def _stat_cache_key(resolved: Path, st: os.stat_result) -> tuple[str, int, int, int, int, int] | None:
+    """Return a stat cache key only when the platform provides a reliable POSIX change timestamp."""
+    if not _POSIX_CHANGE_TIME:
+        return None
+    # Coarse kernel clocks (e.g. Linux jiffies) can share a ctime across back-to-back writes;
+    # fall back to byte verification until the change timestamp is outside the racily-clean window.
+    if abs(time.time_ns() - st.st_ctime_ns) < _STAT_CACHE_GRACE_NS:
+        return None
+    return (str(resolved), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
 def _asset_entry(name: str) -> tuple[bytes, str, bytes | None, str | None]:
     """Task 9 includes these same assets in the package; source checkouts reuse the original tree."""
     installed = resources.files("adaptive_planning").joinpath("assets", "dashboard", name)
     target = installed if installed.is_file() else (Path(__file__).resolve().parent.parent / "assets" / "dashboard" / name)
-    cache_key: tuple[str, int, int, int, int] | None
+    resolved: Path | None = None
+    cache_key: tuple[str, int, int, int, int, int] | None = None
     try:
         resolved = Path(os.fspath(target)).resolve()
-        st = resolved.stat()
-        cache_key = (str(resolved), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        cache_key = _stat_cache_key(resolved, resolved.stat())
     except (TypeError, OSError):
+        resolved = None
         cache_key = None
 
-    if cache_key is not None:
-        with _ASSET_CACHE_LOCK:
-            cached = _ASSET_CACHE.get(name)
-            if cached is not None and cached[0] == cache_key:
-                return cached[1], cached[2], cached[3], cached[4]
+    with _ASSET_CACHE_LOCK:
+        cached = _ASSET_CACHE.get(name)
+    if cache_key is not None and cached is not None and cached[0] == cache_key:
+        return cached[1], cached[2], cached[3], cached[4]
 
     data = target.read_bytes()
-    etag = _etag(data)
-    gz_data = _gzip_bytes(data)
-    gz_etag = _etag(gz_data) if gz_data is not None else None
-    if cache_key is not None:
+    if cached is not None and cached[1] == data:
+        etag, gz_data, gz_etag = cached[2], cached[3], cached[4]
+    else:
+        etag = _etag(data)
+        gz_data = _gzip_bytes(data)
+        gz_etag = _etag(gz_data) if gz_data is not None else None
+
+    stored_key: tuple[str, int, int, int, int, int] | None = None
+    if resolved is not None and cache_key is not None:
         try:
-            st2 = resolved.stat()
-            if (str(resolved), st2.st_dev, st2.st_ino, st2.st_mtime_ns, st2.st_size) == cache_key:
-                with _ASSET_CACHE_LOCK:
-                    _ASSET_CACHE[name] = (cache_key, data, etag, gz_data, gz_etag)
+            if _stat_cache_key(resolved, resolved.stat()) == cache_key:
+                stored_key = cache_key
         except OSError:
             pass
+    with _ASSET_CACHE_LOCK:
+        _ASSET_CACHE[name] = (stored_key, data, etag, gz_data, gz_etag)
     return data, etag, gz_data, gz_etag
 
 
