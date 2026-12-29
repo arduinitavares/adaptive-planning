@@ -662,6 +662,7 @@ class Ledger:
         self._opening_readers = 0
         self._close_gen = 0
         self._identity_gen = 0
+        self._file_key = self.path.resolve()
         self._admitted_inode = self._path_identity()
         # Independent of pool membership. A closing handle can still unlink
         # sidecars until SQLite returns from close().
@@ -869,9 +870,13 @@ class Ledger:
         even after discarding the writer, so retries cannot bypass this check.
         A coordinated replacement drains users and retires all old sidecars.
         """
-        if ident == self._admitted_inode:
+        # A fresh pool has no history of its own. Make one admission
+        # decision for all live pools using this canonical database path.
+        with _LEDGERS_LOCK:
+            peers = [pool for pool in _LIVE_LEDGERS if pool._file_key == self._file_key]
+        if all(pool._admitted_inode == ident for pool in peers):
             return
-        if self._open_handles:
+        if any(pool._open_handles for pool in peers):
             raise DomainError("busy", "Measurement ledger connections still active")
         for path in self._sidecar_only_paths():
             try:
@@ -881,7 +886,8 @@ class Ledger:
             except OSError:
                 raise DomainError("busy", "Cannot verify measurement ledger replacement") from None
             raise DomainError("busy", "Measurement ledger replacement has unretired sidecars")
-        self._admitted_inode = ident
+        for pool in peers:
+            pool._admitted_inode = ident
 
     def _open_raw_connection(
         self, *, readonly: bool = False, holding_write_lock: bool = False

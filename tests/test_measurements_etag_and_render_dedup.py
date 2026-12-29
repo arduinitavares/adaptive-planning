@@ -857,6 +857,15 @@ class MeasurementsEtagConditionalTests(unittest.TestCase):
             self.assertGreater(Path(str(led.path) + "-wal").stat().st_size, 0)
             os.replace(led.path, original)
             os.replace(replacement, led.path)
+            # A second service can create a fresh pool for the same path.
+            # Merely connecting SQLite would replay the old WAL here.
+            alias = self.root / "ledger-parent"
+            alias.symlink_to(led.path.parent, target_is_directory=True)
+            with patch.object(measurements.sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                with self.assertRaises(DomainError) as caught:
+                    measurements.Ledger(alias / led.path.name)
+                self.assertEqual(caught.exception.code, "busy")
+                connect.assert_not_called()
             for action in (lambda: svc.record_measurement(observation("late")), svc.read_measurements):
                 with self.assertRaises(DomainError) as caught:
                     action()
@@ -876,6 +885,8 @@ class MeasurementsEtagConditionalTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT source_record_id FROM observations").fetchall(), [("old",)])
         os.replace(replacement, led.path)
+        with measurements.Ledger(led.path) as second, second._read_connect() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT source_record_id FROM observations")], ["new"])
         self.assertEqual([o["source_record_id"] for o in svc.read_measurements()["observations"]], ["new"])
 
     def test_checkpoint_and_same_path_ledger_replacement_preserves_acknowledged_writes_across_shutdown(self):
