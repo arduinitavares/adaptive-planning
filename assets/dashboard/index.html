@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none';">
   <title>Live Plan</title>
   <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
 </head>
 <body data-mode="legacy">
   <div class="app-container">
@@ -80,10 +81,20 @@
       </section>
 
       <details id="dependency-map" class="dependency-map" open>
-        <summary id="dependency-map-toggle" hidden>Executable dependency map</summary>
+        <summary id="dependency-map-toggle" hidden>Dependency map</summary>
         <section class="panel panel--graph" aria-label="Step Dependency Map">
           <div class="panel-header">
-            <h2 class="panel-title">Dependency Map</h2>
+            <h2 class="panel-title" id="map-title">Dependency map</h2>
+            <fieldset id="map-views" class="map-views" aria-label="Dependency map view" hidden>
+              <label>
+                <input type="radio" name="map-view" id="map-full" checked>
+                <span>Full route <span class="map-count" id="map-full-count"></span></span>
+              </label>
+              <label>
+                <input type="radio" name="map-view" id="map-executable">
+                <span>Executable only <span class="map-count" id="map-executable-count"></span></span>
+              </label>
+            </fieldset>
             <div class="legend" aria-label="Legend">
               <span class="legend-item badge badge--complete">
                 <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="status-icon"><path d="m4 8 3 3 5-6"/></svg>
@@ -101,10 +112,16 @@
                 <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="status-icon"><circle cx="8" cy="8" r="6"/></svg>
                 <span>Pending</span>
               </span>
+              <span class="legend-item badge badge--provisional" id="map-provisional-key" hidden>
+                <svg viewBox="0 0 24 12" width="24" height="12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M0 6h21" stroke-dasharray="4 3"/><path d="m17 2 5 4-5 4"/>
+                </svg>
+                Provisional
+              </span>
             </div>
           </div>
 
-          <div class="graph-container" id="graph-container">
+          <div class="graph-container" id="graph-container" role="region" aria-label="Dependencies" tabindex="0">
             <div id="graph-empty" class="empty-message">No plan steps published yet. Waiting for initial agent publish.</div>
             <div id="graph-viewport" class="graph-viewport" hidden>
               <svg id="graph-svg" class="graph-svg" aria-hidden="true">
@@ -117,6 +134,9 @@
                   </marker>
                   <marker id="arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                     <path d="M 0 1 L 10 5 L 0 9 z" fill="#92400e"></path>
+                  </marker>
+                  <marker id="arrow-provisional" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#4338ca"></path>
                   </marker>
                 </defs>
               </svg>
@@ -180,7 +200,5 @@
       </div>
     </section>
   </div>
-
-  <script src="/app.js"></script>
 </body>
 </html>
