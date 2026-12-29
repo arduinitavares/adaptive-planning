@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import sqlite3
 import stat
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -198,16 +199,21 @@ class Ledger:
                 if previous["digest"] != digest:
                     raise DomainError("conflict", "Source record ID already has different content")
                 return {"sequence": previous["sequence"], "replayed": True}
-            if value["kind"] in ("effort", "defect"):
-                history = [json.loads(r[0]) for r in db.execute("SELECT payload FROM observations WHERE epoch=? AND plan_id=?", (value["epoch"], value["plan_id"]))]
-                data = value["data"]
-                if value["kind"] == "effort" and data.get("corrective_rework"):
-                    if not any(r["kind"] == "defect" and r["data"]["defect_id"] == data["cause_id"] for r in history):
-                        raise DomainError("invalid", "Rework must link a recorded defect in this plan")
-                if value["kind"] == "defect":
-                    previous_defects = [r for r in history if r["kind"] == "defect" and r["data"]["defect_id"] == data["defect_id"]]
-                    if previous_defects and any(previous_defects[-1]["data"][f] != data[f] for f in ("cause", "stage")):
+            data = value["data"]
+            rework = value["kind"] == "effort" and data["corrective_rework"]
+            if value["kind"] == "defect" or rework:
+                defect_id = data["cause_id"] if rework else data["defect_id"]
+                for (raw,) in db.execute("SELECT payload FROM observations WHERE epoch=? AND plan_id=? ORDER BY sequence DESC",
+                                         (value["epoch"], value["plan_id"])):
+                    entry = json.loads(raw)
+                    if entry["kind"] != "defect" or entry["data"]["defect_id"] != defect_id:
+                        continue
+                    if not rework and any(entry["data"][f] != data[f] for f in ("cause", "stage")):
                         raise DomainError("conflict", "A defect's cause and stage are immutable")
+                    break
+                else:
+                    if rework:
+                        raise DomainError("invalid", "Rework must link a recorded defect in this plan")
             payload = {**value, "provenance": provenance, "recorded_at": recorded_at, "service_version": service_version}
             cursor = db.execute("INSERT INTO observations(epoch,plan_id,source_record_id,digest,payload) VALUES(?,?,?,?,?)",
                                 (value["epoch"], value["plan_id"], value["source_record_id"], digest, json.dumps(payload, allow_nan=False)))
@@ -215,14 +221,17 @@ class Ledger:
 
     def rows(self, epoch, plan_id=None):
         with self._connect() as db:
-            sql = "SELECT sequence,payload FROM observations WHERE epoch=?"
+            scope = " FROM observations WHERE epoch=?"
             args = [epoch]
             if plan_id is not None:
-                sql += " AND plan_id=?"
+                scope += " AND plan_id=?"
                 args.append(plan_id)
-            rows = db.execute(sql + " ORDER BY sequence LIMIT ?", (*args, MAX_ROWS + 1)).fetchall()
-            if len(rows) > MAX_ROWS:
+            # Check the limit without fetching payloads. Both reads must see the
+            # same snapshot even when another client appends a receipt.
+            db.execute("BEGIN")
+            if db.execute("SELECT 1" + scope + " LIMIT 1 OFFSET ?", (*args, MAX_ROWS)).fetchone():
                 raise DomainError("limit_exceeded", "Select one plan to bound measurement aggregation")
+            rows = db.execute("SELECT sequence,payload" + scope + " ORDER BY sequence", args)
             return [{**json.loads(r["payload"]), "sequence": r["sequence"]} for r in rows]
 
     def call(self, tool, duration_ms, outcome, service_code):
@@ -251,8 +260,11 @@ def union_seconds(intervals):
 
 def report(cases, observations, service_version):
     results = []
+    by_plan = defaultdict(list)
+    for observation in observations:
+        by_plan[observation["plan_id"]].append(observation)
     for case in cases:
-        rows = [r for r in observations if r["plan_id"] == case["plan_id"]]
+        rows = by_plan[case["plan_id"]]
         contexts = [r for r in rows if r["kind"] == "context"]
         classification = next((r["data"]["case_kind"] for r in reversed(contexts) if "case_kind" in r["data"]), "unknown")
         efforts = [r for r in rows if r["kind"] == "effort"]
@@ -276,16 +288,17 @@ def report(cases, observations, service_version):
                 result[name] = {"known_sum": known, "coverage": "client_attested_complete" if complete else "partial" if items else "none"}
             return result
         defects = {}
+        outcomes = defaultdict(list)
         for r in rows:
             if r["kind"] == "defect":
                 defects[r["data"]["defect_id"]] = r["data"]
+            elif r["kind"] == "outcome":
+                outcomes[r["step_id"]].append(r)
         counts = dict(verified=0, accepted_without_attestation=0, failed=0, blocked=0, unresolved=0)
         elapsed = []
         for step in case["steps"]:
             eligible = []
-            for row in rows:
-                if row["kind"] != "outcome" or row["step_id"] != step["step_id"]:
-                    continue
+            for row in outcomes.get(step["step_id"], ()):
                 data = row["data"]
                 if step.get("attempt_id") and row["attempt_id"] is not None and row["attempt_id"] != step["attempt_id"]:
                     continue

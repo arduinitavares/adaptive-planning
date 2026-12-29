@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from itertools import islice
 
 from adaptive_planning import measurements
 from adaptive_planning.ownership import hash_token, _require_attempt_capability
@@ -116,7 +117,7 @@ def read(service, plan_id=None, after=0, limit=100):
             item["lifecycle"] = case["lifecycle"]
         from adaptive_planning.measurement_contract import contract
         result["receipt_contract"] = contract()
-        page = [r for r in rows if r["sequence"] > after][:limit + 1]
+        page = list(islice((r for r in rows if r["sequence"] > after), limit + 1))
         result.update(epoch=epoch, canonical_store_sequence=sequence, observations=page[:limit],
                       next_after=page[limit - 1]["sequence"] if len(page) > limit else None,
                       mcp_calls=store.calls(), collection_health={"dropped_call_traces_since_process_start": getattr(service, "_measurement_drops", 0),
