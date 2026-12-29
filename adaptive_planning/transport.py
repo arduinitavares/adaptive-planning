@@ -667,6 +667,10 @@ _PUBLIC_DTOS = {
 }
 
 
+_PUBLIC_DTO_FIELD_SETS = {cls: frozenset(fields) for cls, fields in _PUBLIC_DTOS.items()}
+_PUBLIC_PRIMITIVES = frozenset((type(None), str, bool, int))
+
+
 def _public_json(value: Any) -> Any:
     """Detach known public DTOs and JSON; refuse typed private or unknown shapes.
 
@@ -674,42 +678,80 @@ def _public_json(value: Any) -> Any:
     be distinguished from identical legitimate JSON without a new domain policy.
     """
     active: set[int] = set()
+    primitives = _PUBLIC_PRIMITIVES
+    dto_field_sets = _PUBLIC_DTO_FIELD_SETS
+    frozen_dict = domain.FrozenDict
+    plan_draft = domain.PlanDraft
 
     def reject():
         raise DomainError("internal_error", "The public result violates the release contract.") from None
 
     def convert(item):
         item_type = type(item)
-        if item_type in (type(None), str, bool, int):
+        if item_type in primitives:
             return item
+        if item_type is dict or item_type is frozen_dict:
+            identity = id(item)
+            if identity in active:
+                reject()
+            active.add(identity)
+            try:
+                result = {}
+                for key, child in item.items():
+                    if type(key) is not str:
+                        reject()
+                    result[key] = child if type(child) in primitives else convert(child)
+                return result
+            finally:
+                active.remove(identity)
+        if item_type is list or item_type is tuple:
+            identity = id(item)
+            if identity in active:
+                reject()
+            active.add(identity)
+            try:
+                return [child if type(child) in primitives else convert(child) for child in item]
+            finally:
+                active.remove(identity)
         if item_type is float:
             if not math.isfinite(item):
                 reject()
             return item
-        fields = _PUBLIC_DTOS.get(item_type)
-        if fields is None and (is_dataclass(item) or not isinstance(item, Mapping) and item_type not in (list, tuple)):
+        field_set = dto_field_sets.get(item_type)
+        if field_set is not None:
+            identity = id(item)
+            if identity in active:
+                reject()
+            active.add(identity)
+            try:
+                attrs = item.__dict__
+                if attrs.keys() != field_set:
+                    reject()
+                if item_type is plan_draft and attrs["roadmap"] is None:
+                    return {
+                        field: child if type(child) in primitives else convert(child)
+                        for field, child in attrs.items()
+                        if field != "roadmap"
+                    }
+                return {
+                    field: child if type(child) in primitives else convert(child)
+                    for field, child in attrs.items()
+                }
+            finally:
+                active.remove(identity)
+        if is_dataclass(item) or not isinstance(item, Mapping):
             reject()
         identity = id(item)
         if identity in active:
             reject()
         active.add(identity)
         try:
-            if fields is not None:
-                if set(vars(item)) != set(fields):
+            result = {}
+            for key, child in item.items():
+                if type(key) is not str:
                     reject()
-                return {
-                    field: convert(getattr(item, field))
-                    for field in fields
-                    if item_type is not domain.PlanDraft or field != "roadmap" or item.roadmap is not None
-                }
-            if isinstance(item, Mapping):
-                result = {}
-                for key, child in item.items():
-                    if type(key) is not str:
-                        reject()
-                    result[key] = convert(child)
-                return result
-            return [convert(child) for child in item]
+                result[key] = child if type(child) in primitives else convert(child)
+            return result
         finally:
             active.remove(identity)
 

@@ -18,7 +18,7 @@ _SUMMARIES = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Target:
     plan_id: str
     epoch: str
@@ -152,7 +152,7 @@ def manage_plan(db: sqlite3.Connection, action: str, target: dict) -> dict:
     if request.revision != metadata.revision:
         raise DomainError("conflict", "The plan revision has changed")
     plan = plans._load_plan(db, request.plan_id)
-    agg = plans._aggregates(db, plan)
+    agg = plans._status_facts(db, plan)
     status = plans._derive_status(plan, agg)
     archived = is_archived(db, plan.plan_id)
     stop, next_archived = _transition(db, action, plan, agg, status, archived)

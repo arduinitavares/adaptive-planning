@@ -303,7 +303,7 @@ def record_review(connection: sqlite3.Connection, command: Command) -> MutationR
     _review_content(review, target)
     if review.verification_use_id is not None:
         _group_reference(connection, target, review.verification_use_id, review.reviewer)
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     identity, revision, ts = str(uuid.uuid4()), plan.revision + 1, plans._timestamp(plan.updated_at)
     connection.execute("INSERT INTO reviews(review_id,plan_id,attempt_id,step_id,reviewer,verdict,findings,evidence,artifact,verification_use_id,created_at) "
                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -442,13 +442,13 @@ def reserve_verification(connection: sqlite3.Connection, command: Command) -> Mu
         conflicts -= set(originals)
     if conflicts:
         raise DomainError("resource_conflict", "Writable verification overlaps a retained resource obligation")
-    coordination = plans._validation_coordination(connection, plan.plan_id)
+    coordination = plans._validation_coordination(connection, plan.plan_id, plan=plan)
     allowed_invalidations = {item["invalidation_id"] for item in target.cycle.get("invalidations", ())}
     if (plan.draft_json.get("stop_reason") or plan.draft_json.get("block_reason")
             or any(h.step_id in (None, target.step.step_id) and not (h.kind == "invalidation" and h.source_id in allowed_invalidations)
                    for h in coordination.holds)):
         raise DomainError("held", "Verification has an unrelated unresolved plan hold")
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     revision, ts = plan.revision + 1, plans._timestamp(plan.updated_at)
     members = []
     for rid in selected:
@@ -546,7 +546,7 @@ def release_resource_use(connection: sqlite3.Connection, command: Command) -> Mu
             raise DomainError("invalid", "Verifier release must name its real immutable group anchor")
     if supplied != expected:
         raise DomainError("invalid", "Release must name the entire exact current canonical resource set")
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     revision, ts = plan.revision + 1, plans._timestamp(plan.updated_at)
     event = {"use_id": row[0], "resource_ids": sorted(supplied), "stopped": payload["stopped"],
              "reason": payload["reason"], "use_ids": ids}

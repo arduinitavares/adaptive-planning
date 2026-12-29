@@ -1076,7 +1076,7 @@ def resolve_store_hold(db,command):
     recovery._validate_restore_origin_chain(db,restore_id,validated_origins)
     origin=validated_origins[restore_id][0]
     allowed={restore_id,*origin['lineage_restore_ids']}
-    previous=plans.project_plan(db,plan.plan_id)
+    previous=plans._snapshot_proposal(plan)
     ts=plans._timestamp(plan.updated_at)
     declared={work.work_id for work in payload['absent_work_inventory']}
     if len(declared)!=len(payload['absent_work_inventory']):
@@ -1149,7 +1149,7 @@ def resolve_store_hold(db,command):
             orphan_ctx.invalidate_work()
             cohorts.clear()
             plan=plans._load_plan(db,plan.plan_id)
-            previous=plans.project_plan(db,plan.plan_id)
+            previous=plans._snapshot_proposal(plan)
             continue
         if resolution.absent_work_id is None or resolution.use_id is not None or resolution.resolution!='stopped':
             raise DomainError('unsupported','This inventory resolution is not an explicit orphan stop')

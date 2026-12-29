@@ -201,10 +201,15 @@ def install_holds(connection: sqlite3.Connection, plan_id: PlanId, checkpoint_id
     reassessment = _to_reassessment(reassessment)
     if reassessment != stored.reassessment:
         raise DomainError("invalid", "Hold reassessment does not match its durable checkpoint")
-    snapshot = plans.project_plan(connection, plan_id).legacy_snapshot
-    closure = _validate_reassessment(snapshot, reassessment)
     if reassessment.disposition == "unchanged":
+        _text(reassessment.summary, "Reassessment summary")
+        _text(reassessment.reason, "Reassessment reason")
+        for item in (*reassessment.facts, *reassessment.assumptions):
+            _text(item, "Reassessment finding")
+        if reassessment.affected_steps or reassessment.unbounded:
+            raise DomainError("invalid", "Unchanged reassessment cannot declare affected or unbounded effects")
         return
+    closure = _validate_reassessment(_graph(plans._load_plan(connection, plan_id)), reassessment)
     targets = (None,) if reassessment.unbounded else closure
     for sid in targets:
         reason = {"kind": "reassessment", "step_id": sid, "source_id": checkpoint_id, "reason": reassessment.reason}
@@ -329,9 +334,9 @@ def record_checkpoint(connection: sqlite3.Connection, command: Command) -> Mutat
     if target is not None and target[3] == "stale":
         return _recovery_checkpoint(connection, command)
     plan, row, data, step = _active_target(connection, command)
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     value = _to_checkpoint(command.payload["checkpoint"])
-    evidence = _validate_checkpoint(value, previous.legacy_snapshot, step.evidence)
+    evidence = _validate_checkpoint(value, previous, step.evidence)
     _require_new_artifact_version(connection, plan.plan_id, row[0], value.artifact,
                                   checkpoint=value, active_target=(row, data, step))
     _require_consistent_checkpoint_reassessment(value.reassessment)
@@ -376,9 +381,9 @@ def _recovery_checkpoint(connection, command):
     if command.payload["checkpoint"].relay is not None:
         plans._check_preconditions(plan, command)
     row, data, step, marker = swept_target(connection, plan, command)
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     value = _to_checkpoint(command.payload["checkpoint"])
-    _validate_checkpoint(value, previous.legacy_snapshot, [])
+    _validate_checkpoint(value, previous, [])
     version, revision, ts = row[4] + 1, plan.revision + 1, plans._timestamp(plan.updated_at)
     committed = {"attempt_id": row[0], "step_id": row[1], "version": version, "definition_version": row[5],
                  "recovery_only": True}
@@ -521,7 +526,7 @@ def resolve_reassessment(connection: sqlite3.Connection, command: Command) -> Mu
             raise DomainError("invalid", "Applying reassessment requires an actual revised graph")
     elif decision not in ("reject", "hold") or draft is not None:
         raise DomainError("invalid", "Rejecting or holding reassessment cannot apply a draft")
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     before_definitions = {s.step_id: s.definition for s in plan.steps}
     if draft is not None:
         plans._apply_revision_draft(connection, plan, draft)
@@ -546,6 +551,8 @@ def resolve_reassessment(connection: sqlite3.Connection, command: Command) -> Mu
     _event_limits(event)
     plans._insert_event(connection, plan.plan_id, revision, command.kind, command.actor, ts, event)
     view = plans._commit_projection(connection, plan.plan_id, previous)
+    if draft is not None:
+        view.draft
     committed = {"checkpoint_id": payload["checkpoint_id"], "decision": decision,
                  "affected_steps": list(closure), "unbounded": payload["unbounded"]}
     return MutationReceipt(committed, view.metadata, view.metadata, False, None)
@@ -636,7 +643,7 @@ def apply_result_invalidation(connection: sqlite3.Connection, plan_id: PlanId, s
 
 def invalidate_result(connection: sqlite3.Connection, command: Command) -> MutationReceipt:
     plan = _owner_target(connection, command, "invalidate_result")
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     payload = command.payload
     identity = apply_result_invalidation(connection, plan.plan_id, payload["step_id"], payload["result_version"],
                                          payload["reason"], payload["evidence"])
@@ -804,7 +811,7 @@ def resolve_invalidation(connection: sqlite3.Connection, command: Command) -> Mu
         proof = {"step_id": source, "attempt_id": attempt_id, "result_version": version,
                  "definition_version": definition["definition_version"], "definition": definition,
                  "artifact": plans.to_jsonable(artifact)}
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     ts, revision = plans._timestamp(plan.updated_at), plan.revision + 1
     event = {**plans.to_jsonable(payload), **proof, "summary": payload["reason"]}
     _event_limits(event)

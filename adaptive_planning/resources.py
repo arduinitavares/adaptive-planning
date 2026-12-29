@@ -551,7 +551,7 @@ def _begin(connection: sqlite3.Connection, command: Command, kind: str):
     require_orchestrator(connection, command)
     plan = plans._load_plan(connection, command.plan_id)
     plans._check_preconditions(plan, command)
-    return plan, plans.project_plan(connection, plan.plan_id)
+    return plan, plans._snapshot_proposal(plan)
 
 
 def _publish(connection: sqlite3.Connection, command: Command, plan, previous, committed) -> MutationReceipt:
