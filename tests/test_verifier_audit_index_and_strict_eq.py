@@ -54,8 +54,10 @@ class TestVerifierAuditIndexDDLAndQueryPlan(unittest.TestCase):
                 sql = resources._use_audit_query()
                 eqp = db.execute(f"EXPLAIN QUERY PLAN {sql}", (pid,)).fetchall()
                 plan_txt = "\n".join(row[3] for row in eqp)
+                self.assertEqual(len(eqp), 1, plan_txt)
                 self.assertIn("SEARCH events USING INDEX idx_events_plan_use_audit (plan_id=? AND <expr>=?)", plan_txt)
-                self.assertNotIn("TEMP B-TREE", plan_txt)
+                self.assertNotIn("SCAN", plan_txt)
+                self.assertNotIn("USE TEMP B-TREE", plan_txt)
 
             f.store.read(check)
 
@@ -79,6 +81,11 @@ class TestVerifierAuditIndexDDLAndQueryPlan(unittest.TestCase):
                             "VALUES(NULL, 'note', 'tester', '2026-01-01T00:00:00Z', ?)",
                             (payload,),
                         )
+                    db.execute(
+                        "INSERT INTO events(plan_id, kind, actor, published_at, payload) "
+                        "VALUES(NULL, 'note', 'tester', '2026-01-01T00:00:00Z', "
+                        "CAST(X'7B2278223A22FF227D' AS TEXT))"
+                    )
                 store.write(seed)
 
             with closing(sqlite3.connect(db_path)) as raw:
@@ -289,6 +296,7 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
             ("nested_null_value", '{"x":{"a":null}}'),
             ("array_value", '{"tags":["ok","clean"]}'),
             ("escaped_unicode_note", '{"note":"\\u0041"}'),
+            ("valid_non_ascii_utf8", '{"note":"🧪"}'),
             ("literal_use_id_in_value", '{"note":"checked use_id field"}'),
             ("blob_valid_json_object", b'{"a":1}'),
             ("large_clean_object_4500_bytes", json.dumps({"note": "x" * 4500})),
@@ -339,6 +347,123 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
             self.assertIn(anchor, ns_unlim["groups"])
         finally:
             sys.set_int_max_str_digits(old_limit)
+
+    def test_invalid_utf8_text_before_and_after_verifier_events_matches_base_operational_error(self):
+        # Invalid UTF-8 stored as SQLite TEXT passes SQLite's json_valid()=1 and PRAGMA integrity_check=ok,
+        # yet Python's sqlite3 decoder raises OperationalError when reading the row.
+        # Verify exact parity with base full-scan both BEFORE and AFTER verifier-group events.
+        with make_service() as f:
+            p = f.create(steps=(step("a", review_required=True), step("b", review_required=True)))
+            pid = p.current_metadata.plan_id
+            imp_a = f.register(workspace("/synthetic/utf8-imp-a", 6251), p)
+            ver_a = f.register(workspace("/synthetic/utf8-ver-a", 6252), p)
+            imp_b = f.register(workspace("/synthetic/utf8-imp-b", 6253), p)
+            ver_b = f.register(workspace("/synthetic/utf8-ver-b", 6254), p)
+
+            # Attempt A + verifier group A
+            a0 = f.service.execute(f.command(
+                "assign_step", {"step_id": "a", "assignee": "worker-a", "context": context(imp_a)}, receipt=p,
+            ))
+            a0_cur = replace(f.start(p, a0), private=a0.private)
+            f.service.execute(_worker_hb_command(f, p, a0_cur, "hb-before-ver-a"))
+            f.submit(p, a0_cur, checkpoint())
+            v0 = f.service.execute(f.command(
+                "reserve_verification",
+                {"step_id": "a", "verifier": "reviewer-a", "context": context(ver_a),
+                 "handoff_from": None, "stopped_reason": None},
+                receipt=p,
+            ))
+            aid0, anchor0 = a0.committed["attempt_id"], v0.committed["use_id"]
+
+            # Attempt B + verifier group B (created AFTER verifier group A)
+            a1 = f.service.execute(f.command(
+                "assign_step", {"step_id": "b", "assignee": "worker-a", "context": context(imp_b)}, receipt=p,
+            ))
+            a1_cur = replace(f.start(p, a1), private=a1.private)
+            f.service.execute(_worker_hb_command(f, p, a1_cur, "hb-between-ver-a-and-b"))
+            f.submit(p, a1_cur, checkpoint())
+            v1 = f.service.execute(f.command(
+                "reserve_verification",
+                {"step_id": "b", "verifier": "reviewer-b", "context": context(ver_b),
+                 "handoff_from": None, "stopped_reason": None},
+                receipt=p,
+            ))
+            aid1, anchor1 = a1.committed["attempt_id"], v1.committed["use_id"]
+
+            hb_before_a, hb_between = f.store.read(lambda db: [
+                row[0] for row in db.execute(
+                    "SELECT sequence FROM events WHERE plan_id=? AND kind='report_activity' ORDER BY sequence",
+                    (pid,),
+                )
+            ])
+
+            # 1) Plant invalid UTF-8 AFTER all verifier-group events:
+            #    Both indexed scan and base full scan succeed for existing anchors (stop before trailing event),
+            #    and both raise sqlite3.OperationalError when scanning past all anchors.
+            trailing_seq = f.store.write(lambda db: db.execute(
+                "INSERT INTO events(plan_id, kind, actor, published_at, payload) "
+                "VALUES(?, 'report_activity', 'worker-a', '2026-01-01T00:00:00Z', "
+                "CAST(X'7B2278223A22FF227D' AS TEXT))",
+                (pid,),
+            ).lastrowid)
+            meta = f.store.read(lambda db: db.execute(
+                f"SELECT typeof(payload), json_valid(payload), ({schema.EVENTS_USE_AUDIT_EXPR}) "
+                "FROM events WHERE sequence=?",
+                (trailing_seq,),
+            ).fetchone())
+            self.assertEqual(meta, ("text", 1, 1))
+            self.assertEqual(f.store.read(lambda db: db.execute("PRAGMA integrity_check").fetchone()[0]), "ok")
+
+            for mode, query_sql in (("indexed", resources._USE_AUDIT_SQL), ("base_full", resources._USE_AUDIT_FULL_SQL)):
+                with self.subTest(position="after_all", mode=mode), mock.patch.object(
+                    resources, "_use_audit_query", return_value=query_sql
+                ):
+                    ns0, _ = f.store.read(lambda db: resources.execution_uses(db, pid, aid0))
+                    ns1, _ = f.store.read(lambda db: resources.execution_uses(db, pid, aid1))
+                    self.assertIn(anchor0, ns0["groups"])
+                    self.assertIn(anchor1, ns1["groups"])
+                    with self.assertRaises(sqlite3.OperationalError):
+                        f.store.read(lambda db: list(resources._first_group_events(db, pid, {"missing-anchor"})))
+
+            f.store.write(lambda db: db.execute("DELETE FROM events WHERE sequence=?", (trailing_seq,)))
+
+            # 2) Plant invalid UTF-8 AFTER verifier A and BEFORE verifier B:
+            #    Attempt A succeeds identically, while Attempt B and reservation_projections fail closed with OperationalError.
+            orig_between = f.store.read(lambda db: db.execute(
+                "SELECT payload FROM events WHERE sequence=?", (hb_between,),
+            ).fetchone()[0])
+            f.store.write(lambda db: db.execute(
+                "UPDATE events SET payload = CAST(X'7B2278223A22FF227D' AS TEXT) WHERE sequence=?",
+                (hb_between,),
+            ))
+            for mode, query_sql in (("indexed", resources._USE_AUDIT_SQL), ("base_full", resources._USE_AUDIT_FULL_SQL)):
+                with self.subTest(position="between_a_and_b", mode=mode), mock.patch.object(
+                    resources, "_use_audit_query", return_value=query_sql
+                ):
+                    ns0, _ = f.store.read(lambda db: resources.execution_uses(db, pid, aid0))
+                    self.assertIn(anchor0, ns0["groups"])
+                    with self.assertRaises(sqlite3.OperationalError):
+                        f.store.read(lambda db: resources.execution_uses(db, pid, aid1))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        f.store.read(lambda db: resources.reservation_projections(db, pid))
+            f.store.write(lambda db: db.execute(
+                "UPDATE events SET payload=? WHERE sequence=?", (orig_between, hb_between),
+            ))
+
+            # 3) Plant invalid UTF-8 BEFORE verifier A:
+            #    Both execution_uses(aid0) and reservation_projections fail closed with OperationalError.
+            f.store.write(lambda db: db.execute(
+                "UPDATE events SET payload = CAST(X'7B2278223A22FF227D' AS TEXT) WHERE sequence=?",
+                (hb_before_a,),
+            ))
+            for mode, query_sql in (("indexed", resources._USE_AUDIT_SQL), ("base_full", resources._USE_AUDIT_FULL_SQL)):
+                with self.subTest(position="before_a", mode=mode), mock.patch.object(
+                    resources, "_use_audit_query", return_value=query_sql
+                ):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        f.store.read(lambda db: resources.execution_uses(db, pid, aid0))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        f.store.read(lambda db: resources.reservation_projections(db, pid))
 
 
 class TestStrictJsonEqParity(unittest.TestCase):

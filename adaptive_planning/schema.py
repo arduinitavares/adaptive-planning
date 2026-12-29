@@ -40,15 +40,17 @@ _RESOURCE_V1 = f"""
 """
 
 # Partial expression index predicate for verifier-group provenance scans.
-# Returns 0 only for provably clean, duplicate-key-free, array-free,
-# use_id-free, NUL-free, <4300-byte JSON objects; every other row returns 1
-# and enters idx_events_plan_use_audit so scans stay strictly fail-closed.
+# Returns 0 only for provably clean, printable-ASCII, duplicate-key-free,
+# array-free, use_id-free, NUL-free, <4300-byte JSON objects; every other row
+# (including raw non-ASCII or invalid UTF-8 stored as TEXT) returns 1 and
+# enters idx_events_plan_use_audit so scans stay strictly fail-closed.
 # Nested CASE enforces evaluation order so json_type/json_patch/json only run
 # on validated JSON text.
 EVENTS_USE_AUDIT_EXPR: str = (
     "CASE WHEN typeof(payload) = 'text' "
     "AND length(CAST(payload AS BLOB)) < 4300 "
     "AND instr(CAST(payload AS BLOB), X'00') = 0 "
+    "AND payload NOT GLOB '*[^ -~]*' "
     "AND instr(payload, 'use_id') = 0 "
     "AND instr(payload, '\\u') = 0 "
     "AND instr(payload, '[') = 0 "
