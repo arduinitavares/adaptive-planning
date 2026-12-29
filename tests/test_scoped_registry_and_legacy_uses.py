@@ -88,8 +88,10 @@ class TestScopedRegistryQueryPlansAndScaling(unittest.TestCase):
                     resources._LEGACY_EVENTS_INDEXED_SQL,
                     (pid, pid),
                 ))
-                self.assertIn("idx_events_plan_kind_seq", legacy_plan)
+                self.assertIn("MERGE (UNION ALL)", legacy_plan)
+                self.assertEqual(legacy_plan.count("idx_events_plan_kind_seq"), 2, legacy_plan)
                 self.assertNotIn("SCAN events", legacy_plan)
+                self.assertNotIn("TEMP B-TREE", legacy_plan)
 
             f.store.read(check)
 
@@ -244,21 +246,26 @@ class TestScopedRegistryQueryPlansAndScaling(unittest.TestCase):
                     "VALUES(?,NULL,'report_activity','worker-0','worker-0',NULL,?,'{}')",
                     [(pid, ts)] * 50_000,
                 )
-                db.execute("ANALYZE")
 
             f.store.write(seed_50k)
 
-            def check(db: sqlite3.Connection):
-                eqp_text = "\n".join(_eqp_lines(db, resources._LEGACY_EVENTS_INDEXED_SQL, (pid, pid)))
-                self.assertEqual(eqp_text.count("idx_events_plan_kind_seq"), 2, eqp_text)
-                self.assertNotIn("SCAN events", eqp_text)
+            for stage in ("pre-analyze", "post-analyze"):
+                if stage == "post-analyze":
+                    f.store.write(lambda db: db.execute("ANALYZE"))
 
-                projected, hidden = resources.reservation_projections(db, pid)
-                self.assertEqual(len(projected), 3)
-                self.assertEqual(hidden, 0)
-                self.assertEqual({v.actor for v in projected.values()}, {"worker-0", "worker-1", "worker-2"})
+                def check(db: sqlite3.Connection, st=stage):
+                    eqp_text = "\n".join(_eqp_lines(db, resources._LEGACY_EVENTS_INDEXED_SQL, (pid, pid)))
+                    self.assertIn("MERGE (UNION ALL)", eqp_text, f"{st}:\n{eqp_text}")
+                    self.assertEqual(eqp_text.count("idx_events_plan_kind_seq"), 2, f"{st}:\n{eqp_text}")
+                    self.assertNotIn("SCAN events", eqp_text, f"{st}:\n{eqp_text}")
+                    self.assertNotIn("TEMP B-TREE", eqp_text, f"{st}:\n{eqp_text}")
 
-            f.store.read(check)
+                    projected, hidden = resources.reservation_projections(db, pid)
+                    self.assertEqual(len(projected), 3)
+                    self.assertEqual(hidden, 0)
+                    self.assertEqual({v.actor for v in projected.values()}, {"worker-0", "worker-1", "worker-2"})
+
+                f.store.read(check)
 
             # Verify graceful fallback if idx_events_plan_kind_seq is absent on an unmigrated DB.
             f.store.write(lambda db: db.execute("DROP INDEX IF EXISTS idx_events_plan_kind_seq"))
@@ -992,6 +999,102 @@ class TestLegacyExecutionUsesMemoization(unittest.TestCase):
                     scanner2.close()
 
             f.store.read(check_scanner_reuse)
+
+    def test_mixed_kind_legacy_event_interleaving_parity_before_undecodable_row(self):
+        scenarios = (
+            (
+                "rv-use-id-before-undecodable-assign",
+                "assign_step", json.dumps({"attempt_id": "leg-a-000", "step_id": "ls-000"}),
+                "reserve_verification", json.dumps({"attempt_id": "leg-a-000", "use_id": "u-ver"}),
+                "assign_step",
+            ),
+            (
+                "rv-malformed-before-undecodable-assign",
+                "assign_step", json.dumps({"attempt_id": "leg-a-000", "step_id": "ls-000"}),
+                "reserve_verification", "{broken-json",
+                "assign_step",
+            ),
+            (
+                "assign-transitions-before-undecodable-rv",
+                "reserve_verification", json.dumps({"attempt_id": "other-attempt"}),
+                "assign_step", json.dumps({"attempt_id": "leg-a-000", "execution_transitions": []}),
+                "reserve_verification",
+            ),
+            (
+                "assign-malformed-before-undecodable-rv",
+                "reserve_verification", json.dumps({"attempt_id": "other-attempt"}),
+                "assign_step", "{broken-json",
+                "reserve_verification",
+            ),
+        )
+        for name, k1, p1, k2, p2, k_bad in scenarios:
+            for mode in ("pre-analyze", "post-analyze", "missing-index-fallback"):
+                with self.subTest(scenario=name, mode=mode), make_service() as f:
+                    _, pid = self._seed_legacy_plan(f, n_attempts=2, n_events=0)
+
+                    def seed_mixed(db: sqlite3.Connection, _k1=k1, _p1=p1, _k2=k2, _p2=p2, _kb=k_bad, _m=mode):
+                        ts = "2026-01-01T00:00:01+00:00"
+                        db.execute(
+                            "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) "
+                            "VALUES(?,NULL,?,'owner',?,?)",
+                            (pid, _k1, ts, _p1),
+                        )
+                        db.execute(
+                            "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) "
+                            "VALUES(?,NULL,?,'owner',?,?)",
+                            (pid, _k2, ts, _p2),
+                        )
+                        db.execute(
+                            "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) "
+                            "VALUES(?,NULL,?,'owner',?,CAST(X'80FF' AS TEXT))",
+                            (pid, _kb, ts),
+                        )
+                        # Keep only leg-a-000's resource_use on the plan for read_plan / read_coordination checks.
+                        db.execute(
+                            "DELETE FROM resource_uses WHERE plan_id=? AND attempt_id='leg-a-001'",
+                            (pid,),
+                        )
+                        if _m == "post-analyze":
+                            db.execute("ANALYZE")
+                        elif _m == "missing-index-fallback":
+                            db.execute("DROP INDEX IF EXISTS idx_events_plan_kind_seq")
+
+                    f.store.write(seed_mixed)
+
+                    # read_plan and read_coordination must stop lazily at event 2 (DomainError)
+                    # and project leg-a-000 conservatively without raising OperationalError.
+                    plan_view = f.service.read_plan(pid)
+                    coord_page = f.service.read_coordination(pid)
+                    plan_res = {r.attempt_id: r for r in plan_view.coordination.reservations}
+                    coord_res = {
+                        item.value.attempt_id: item.value
+                        for item in coord_page.items
+                        if item.kind == "reservation"
+                    }
+                    self.assertEqual(set(plan_res), {"leg-a-000"})
+                    self.assertEqual(plan_res, coord_res)
+                    self.assertEqual(plan_res["leg-a-000"].actor, "")
+                    self.assertTrue(plan_res["leg-a-000"].writer_active)
+                    self.assertTrue(plan_res["leg-a-000"].unresolved)
+
+                    def check_direct_and_reuse(db: sqlite3.Connection):
+                        # Without scanner: stops lazily at event 2 with DomainError('invalid').
+                        with self.assertRaises(DomainError) as err_no_sc:
+                            resources.execution_uses(db, pid, "leg-a-000", scanner=None)
+                        self.assertEqual(err_no_sc.exception.code, "invalid")
+
+                        # With scanner reuse: leg-a-000 stops lazily twice with exact same DomainError('invalid').
+                        scanner = resources._PlanUseEventScanner(db, pid)
+                        try:
+                            for _ in range(2):
+                                with self.assertRaises(DomainError) as err_sc:
+                                    resources.execution_uses(db, pid, "leg-a-000", scanner=scanner)
+                                self.assertEqual(err_sc.exception.code, "invalid")
+                                self.assertEqual(str(err_sc.exception), str(err_no_sc.exception))
+                        finally:
+                            scanner.close()
+
+                    f.store.read(check_direct_and_reuse)
 
 
 class TestPartialOrphanReleaseParity(unittest.TestCase):

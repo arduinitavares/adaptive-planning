@@ -1177,16 +1177,18 @@ _WRITER_EVENT_KINDS = frozenset({"assign_step", "reopen_attempt", "reserve_verif
 _UNSET = object()
 
 _LEGACY_EVENTS_INDEXED_SQL = (
-    "SELECT payload FROM events INDEXED BY idx_events_plan_kind_seq "
+    "SELECT sequence, payload FROM events INDEXED BY idx_events_plan_kind_seq "
     "WHERE plan_id=? AND kind='assign_step' "
     "UNION ALL "
-    "SELECT payload FROM events INDEXED BY idx_events_plan_kind_seq "
-    "WHERE plan_id=? AND kind='reserve_verification'"
+    "SELECT sequence, payload FROM events INDEXED BY idx_events_plan_kind_seq "
+    "WHERE plan_id=? AND kind='reserve_verification' "
+    "ORDER BY sequence"
 )
 _LEGACY_EVENTS_FALLBACK_SQL = (
-    "SELECT payload FROM events WHERE plan_id=? AND kind='assign_step' "
+    "SELECT sequence, payload FROM events WHERE plan_id=? AND kind='assign_step' "
     "UNION ALL "
-    "SELECT payload FROM events WHERE plan_id=? AND kind='reserve_verification'"
+    "SELECT sequence, payload FROM events WHERE plan_id=? AND kind='reserve_verification' "
+    "ORDER BY sequence"
 )
 
 
@@ -1245,7 +1247,12 @@ class _PlanUseEventScanner:
             raise self._legacy_error
         if self._legacy_exhausted:
             return False
-        self._start_legacy()
+        try:
+            self._start_legacy()
+        except Exception as error:
+            self._legacy_error = error
+            self._close_legacy()
+            raise
         while True:
             try:
                 row = self._legacy_cursor.fetchone()
@@ -1258,7 +1265,7 @@ class _PlanUseEventScanner:
                 self._close_legacy()
                 return False
             try:
-                event = _json_object(row[0], "verification history")
+                event = _json_object(row[1], "verification history")
             except DomainError as error:
                 self._legacy_error = error
                 self._close_legacy()
@@ -1520,7 +1527,7 @@ def _execution_uses(connection, plan_id, attempt_id, get_registry, *,
         else:
             cursor = _open_legacy_events_cursor(connection, plan_id)
             try:
-                for (raw,) in cursor:
+                for _, raw in cursor:
                     event = _json_object(raw, "verification history")
                     if event.get("attempt_id") == attempt_id and ("use_id" in event or "execution_transitions" in event):
                         raise DomainError("invalid", "Missing explicit execution metadata cannot be inferred as legacy implementation")
