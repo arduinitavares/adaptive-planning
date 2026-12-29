@@ -124,6 +124,8 @@ def _sanitize_batch_item(plan_id: str, action: str, item: object) -> dict:
 
 
 def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[JSONResponse]]:
+    from adaptive_planning.transport import writer_gate
+
     async def endpoint(request: Request) -> JSONResponse:
         if request.scope.get("owner_controls") is not True:
             return _request_error(403, "forbidden", "Local owner controls are required.")
@@ -156,7 +158,8 @@ def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[J
                     runnable_targets.append(target)
             if runnable_targets:
                 try:
-                    batch_results = await run_in_threadpool(manage_plans, action, runnable_targets)
+                    async with writer_gate(service):
+                        batch_results = await run_in_threadpool(manage_plans, action, runnable_targets)
                 except DomainError as error:
                     for idx, target in zip(runnable_indices, runnable_targets):
                         results[idx] = _domain_failure(target["plan_id"], error)
@@ -179,7 +182,8 @@ def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[J
                 results.append(_item_error(plan_id, "forbidden"))
                 continue
             try:
-                receipt = await run_in_threadpool(service.manage_plan, action, target)
+                async with writer_gate(service):
+                    receipt = await run_in_threadpool(service.manage_plan, action, target)
                 result = _item_success(plan_id, action, receipt)
             except DomainError as error:
                 result = _domain_failure(plan_id, error)

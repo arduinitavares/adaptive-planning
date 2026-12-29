@@ -7,6 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import is_dataclass
+import functools
 import json
 import logging
 import math
@@ -18,6 +19,8 @@ from typing import Annotated, Any, Literal, NamedTuple, TYPE_CHECKING
 import weakref
 
 import anyio
+import anyio.lowlevel
+import anyio.to_thread
 import pydantic_core
 from mcp import MCPError
 from mcp.server import MCPServer, ServerRequestContext
@@ -1211,6 +1214,67 @@ def _wrap_read_tool(handler: Callable) -> Callable:
     return wrapped
 
 
+class _WriterGate:
+    """Per-(event-loop, service) async lock held before worker-thread offload.
+
+    Retains `service` only while callers hold or await this gate so `id(service)`
+    cannot be recycled underneath an active lock, while allowing unhashable or
+    non-weakrefable service doubles without pinning them once idle.
+    """
+
+    def __init__(self, service: object, held: set[_WriterGate]) -> None:
+        self._service = service
+        self._held = held
+        self._lock = anyio.Lock()
+
+    async def acquire(self) -> None:
+        await self._lock.acquire()
+        self._held.add(self)
+
+    def release(self) -> None:
+        self._lock.release()
+        self._held.discard(self)
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    async def __aenter__(self) -> _WriterGate:
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.release()
+
+
+_WRITER_GATES: anyio.lowlevel.RunVar[
+    tuple[weakref.WeakValueDictionary[int, _WriterGate], set[_WriterGate]]
+] = anyio.lowlevel.RunVar("_adaptive_planning_writer_gates")
+
+
+def writer_gate(service: object) -> _WriterGate:
+    """Return the per-(event-loop, service) async writer lock held before acquiring a worker thread."""
+    state = _WRITER_GATES.get(None)
+    if state is None:
+        state = (weakref.WeakValueDictionary(), set())
+        _WRITER_GATES.set(state)
+    gates, held = state
+    key = id(service)
+    gate = gates.get(key)
+    if gate is None:
+        gate = _WriterGate(service, held)
+        gates[key] = gate
+    return gate
+
+
+def _wrap_write_tool(handler: Callable, service: PlanningService) -> Callable:
+    """Serialize write tools per (event-loop, service) before acquiring a default AnyIO worker thread."""
+    async def wrapped(**kwargs: Any) -> Any:
+        async with writer_gate(service):
+            return await anyio.to_thread.run_sync(functools.partial(handler, **kwargs))
+
+    return wrapped
+
+
 def _tool_spec(name: str, handler: Callable, annotations: ToolAnnotations) -> _ToolSpec:
     spec = _TOOL_SPECS.get(name)
     if spec is not None:
@@ -1250,10 +1314,15 @@ def build_mcp(service: PlanningService) -> MCPServer:
         output_schema = json.loads(spec.output_schema_json) if spec.output_schema_json is not None else None
         metadata = FuncMetadata(arg_model=spec.arg_model, output_model=spec.output_model,
                                 output_schema=output_schema, wrap_output=spec.wrap_output)
-        tool_fn = _wrap_read_tool(handler) if name in _READ_NAMES else handler
+        if name in _READ_NAMES:
+            tool_fn = _wrap_read_tool(handler)
+            is_async = spec.is_async
+        else:
+            tool_fn = _wrap_write_tool(handler, service)
+            is_async = True
         tools.append(Tool(fn=tool_fn, name=name, description=handler.__doc__ or "",
                           annotations=annotations, parameters=json.loads(spec.parameters_json),
-                          fn_metadata=metadata, is_async=spec.is_async, context_kwarg=spec.context_kwarg))
+                          fn_metadata=metadata, is_async=is_async, context_kwarg=spec.context_kwarg))
     server = _PlanningMCPServer("adaptive-planning", tools=tools, middleware=[_safe_protocol_errors])
     if not any_x_mcp_header and hasattr(server._lowlevel_server, "get_tool_input_schema"):
         server._lowlevel_server.get_tool_input_schema = _no_x_mcp_header_schema

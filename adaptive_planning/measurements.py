@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import sqlite3
 import stat
 import threading
 import weakref
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -31,6 +32,8 @@ _INT64_MIN = -(1 << 63)
 _ROLLUP_VERSION = 2
 _CATCHUP_CHUNK = 1000
 _READ_POOL_MAX = 8
+_MAX_PENDING_CALLS = 4096
+_LOG = logging.getLogger("adaptive_planning.measurements")
 
 _LEDGERS_LOCK = threading.Lock()
 _LIVE_LEDGERS: weakref.WeakSet[Ledger] = weakref.WeakSet()
@@ -643,6 +646,13 @@ class Ledger:
         self._close_gen = 0
         self._permanently_closed = False
         self._fork_fenced = False
+        self._pending_lock = threading.Lock()
+        self._pending_calls: deque[tuple[str, str, float, str, str]] = deque()
+        self._flush_scheduled = False
+        self._flush_threads: list[threading.Thread] = []
+        self._closing_callers = 0
+        self._closing_permanent = False
+        self._dropped_calls = 0
         with _LEDGERS_LOCK:
             _LIVE_LEDGERS.add(self)
         with self._connect() as db:
@@ -789,13 +799,30 @@ class Ledger:
             return
         if self._write_lock.acquire(blocking=False):
             try:
-                if self._write_depth == 0 and self._write_conn is not None:
-                    writer = self._write_conn
-                    self._write_conn = None
-                    try:
-                        writer.close()
-                    except Exception:
-                        pass
+                if self._write_depth == 0:
+                    if not self._permanently_closed and not self._fork_fenced:
+                        if self._pending_lock.acquire(blocking=False):
+                            try:
+                                batch = list(self._pending_calls)
+                                self._pending_calls.clear()
+                            finally:
+                                self._pending_lock.release()
+                            if batch:
+                                try:
+                                    self._flush_batch_locked(batch)
+                                except Exception:
+                                    if self._pending_lock.acquire(blocking=False):
+                                        try:
+                                            self._dropped_calls += len(batch)
+                                        finally:
+                                            self._pending_lock.release()
+                    if self._write_conn is not None:
+                        writer = self._write_conn
+                        self._write_conn = None
+                        try:
+                            writer.close()
+                        except Exception:
+                            pass
             finally:
                 self._write_lock.release()
         if self._pool_lock.acquire(blocking=False):
@@ -836,6 +863,13 @@ class Ledger:
         self._opening_readers = 0
         self._write_lock = threading.RLock()
         self._pool_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending_calls = deque()
+        self._flush_scheduled = False
+        self._flush_threads = []
+        self._closing_callers = 0
+        self._closing_permanent = self._permanently_closed
+        self._dropped_calls = 0
         self._close_gen += 1
         if inherited_live:
             self._fork_fenced = True
@@ -863,15 +897,57 @@ class Ledger:
             if permanent:
                 self._permanently_closed = True
             return
-        with self._write_lock, self._pool_lock:
+        if not hasattr(self, "_pending_lock"):
+            return
+        with self._pending_lock:
+            if self._permanently_closed:
+                return
             if permanent:
-                self._permanently_closed = True
-            self._close_gen += 1
-            readers = self._read_pool
-            self._read_pool = []
-            writer = self._write_conn
-            self._write_conn = None
-            self._write_depth = 0
+                self._closing_permanent = True
+            self._closing_callers += 1
+        readers: list[sqlite3.Connection] = []
+        writer: sqlite3.Connection | None = None
+        try:
+            # Join active background flusher threads outside _write_lock so they can
+            # acquire _write_lock, finish committing, and exit cleanly.
+            while True:
+                with self._pending_lock:
+                    to_join = [
+                        t for t in self._flush_threads
+                        if t is not threading.current_thread() and t.is_alive()
+                    ]
+                    if not to_join:
+                        self._flush_threads = [t for t in self._flush_threads if t.is_alive()]
+                        break
+                for t in to_join:
+                    t.join()
+
+            with self._write_lock:
+                if not self._permanently_closed and not self._fork_fenced:
+                    self._flush_pending_calls_locked(suppress_errors=True)
+                with self._pool_lock, self._pending_lock:
+                    if permanent:
+                        self._permanently_closed = True
+                        if self._pending_calls:
+                            self._dropped_calls += len(self._pending_calls)
+                            self._pending_calls.clear()
+                    self._close_gen += 1
+                    readers = self._read_pool
+                    self._read_pool = []
+                    writer = self._write_conn
+                    self._write_conn = None
+                    self._write_depth = 0
+        finally:
+            with self._pending_lock:
+                self._closing_callers = max(0, self._closing_callers - 1)
+                if (
+                    not self._closing_permanent
+                    and not self._permanently_closed
+                    and self._closing_callers == 0
+                    and self._pending_calls
+                    and not self._flush_scheduled
+                ):
+                    self._start_flush_locked()
         for conn in readers:
             try:
                 conn.close()
@@ -1157,10 +1233,125 @@ class Ledger:
             raw_rows = db.execute("SELECT sequence,payload" + scope + " ORDER BY sequence", args).fetchall()
         return [{**json.loads(r[1]), "sequence": r[0]} for r in raw_rows]
 
-    def call(self, tool, duration_ms, outcome, service_code):
+    @property
+    def dropped_calls(self) -> int:
+        self._check_fork()
+        with self._pending_lock:
+            return self._dropped_calls
+
+    def _start_flush_locked(self) -> None:
+        """Start one coalesced background daemon flusher. Caller must hold _pending_lock."""
+        self._flush_threads = [t for t in self._flush_threads if t.is_alive()]
+        thread = threading.Thread(target=self._flush_worker, name="ledger-call-flush", daemon=True)
+        self._flush_scheduled = True
+        self._flush_threads.append(thread)
+        thread.start()
+
+    def _flush_batch_locked(self, batch: list[tuple[str, str, float, str, str]]) -> None:
+        """Commit one coalesced batch of call traces. Caller must hold _write_lock."""
         with self._connect() as db:
-            db.execute("INSERT INTO calls(observed_at,tool,duration_ms,outcome,service_code) VALUES(?,?,?,?,?)",
-                       (datetime.now(timezone.utc).isoformat(), tool, duration_ms, outcome, service_code))
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany(
+                "INSERT INTO calls(observed_at,tool,duration_ms,outcome,service_code) VALUES(?,?,?,?,?)",
+                batch,
+            )
+
+    def _flush_pending_calls_locked(self, *, suppress_errors: bool = False) -> None:
+        """Drain and commit all queued call traces. Caller must hold _write_lock."""
+        while True:
+            with self._pending_lock:
+                if not self._pending_calls:
+                    return
+                batch = list(self._pending_calls)
+                self._pending_calls.clear()
+            try:
+                self._flush_batch_locked(batch)
+            except Exception:
+                with self._pending_lock:
+                    self._dropped_calls += len(batch)
+                _LOG.warning("Measurement call trace batch could not be retained: count=%d", len(batch))
+                if not suppress_errors:
+                    raise
+                return
+
+    def _flush_worker(self) -> None:
+        """Background coalesced flusher: drains pending calls in batched SQLite transactions."""
+        try:
+            while True:
+                if self._pid != os.getpid() or self._fork_fenced:
+                    with self._pending_lock:
+                        self._flush_scheduled = False
+                    return
+                with self._write_lock:
+                    with self._pending_lock:
+                        if not self._pending_calls:
+                            self._flush_scheduled = False
+                            return
+                        batch = list(self._pending_calls)
+                        self._pending_calls.clear()
+                    try:
+                        self._flush_batch_locked(batch)
+                    except Exception:
+                        with self._pending_lock:
+                            self._dropped_calls += len(batch)
+                            self._flush_scheduled = False
+                        _LOG.warning("Measurement call trace batch could not be retained: count=%d", len(batch))
+                        return
+                    with self._pending_lock:
+                        if not self._pending_calls:
+                            self._flush_scheduled = False
+                            return
+        except BaseException:
+            with self._pending_lock:
+                self._flush_scheduled = False
+            raise
+
+    def _flush_pending_calls(self) -> None:
+        """Synchronously ensure all previously queued call() traces are committed."""
+        self._check_fork()
+        if self._fork_fenced:
+            raise DomainError(
+                "unsupported",
+                "Measurement ledger cannot be reused after forking during an active database operation",
+            )
+        if self._permanently_closed:
+            raise DomainError("closed", "Measurement ledger is closed")
+        with self._pending_lock:
+            if not self._pending_calls and not self._flush_scheduled:
+                return
+        with self._write_lock:
+            self._flush_pending_calls_locked(suppress_errors=False)
+
+    def call(self, tool, duration_ms, outcome, service_code):
+        self._check_fork()
+        if self._fork_fenced:
+            raise DomainError(
+                "unsupported",
+                "Measurement ledger cannot be reused after forking during an active database operation",
+            )
+        if (
+            not isinstance(tool, str)
+            or not isinstance(outcome, str)
+            or not isinstance(service_code, str)
+            or type(duration_ms) not in (int, float)
+            or not math.isfinite(duration_ms)
+        ):
+            raise DomainError("invalid", "Invalid call trace values")
+        row = (datetime.now(timezone.utc).isoformat(), tool, float(duration_ms), outcome, service_code)
+        with self._pending_lock:
+            if self._fork_fenced:
+                raise DomainError(
+                    "unsupported",
+                    "Measurement ledger cannot be reused after forking during an active database operation",
+                )
+            if self._permanently_closed or self._closing_permanent:
+                raise DomainError("closed", "Measurement ledger is closed")
+            if len(self._pending_calls) >= _MAX_PENDING_CALLS:
+                self._dropped_calls += 1
+                raise DomainError("busy", "Measurement call trace queue is full")
+            self._pending_calls.append(row)
+            if not self._flush_scheduled and self._closing_callers == 0:
+                self._start_flush_locked()
 
     def _refresh_call_stats(self) -> None:
         with self._connect() as db:
@@ -1183,6 +1374,7 @@ class Ledger:
         return {"count": total, "recent": rows, "scope": "MCP tool calls observed by this server only"}, was_dirty
 
     def calls(self, limit=20):
+        self._flush_pending_calls()
         with self._read_connect() as db:
             result, was_dirty = self._calls_on(db, limit)
         if was_dirty:
@@ -1533,6 +1725,7 @@ class Ledger:
     def aggregate_report(self, epoch: str, cases: list[dict], service_version,
                          plan_id: str | None = None, after: int = 0, limit: int = 100) -> tuple[dict, list[dict], int | None, dict]:
         """Compute report + paginated observations + calls in one consistent WAL snapshot."""
+        self._flush_pending_calls()
         for attempt in range(2):
             need_catchup = False
             calls_dirty = False
