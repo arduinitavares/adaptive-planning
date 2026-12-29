@@ -519,7 +519,7 @@ class TestRevisionsAndRetries(PlanServiceTestCase):
 
 
 class TestProjection(PlanServiceTestCase):
-    def test_public_reads_materialize_each_plan_and_reservation_set_only_once(self):
+    def test_public_reads_materialize_reservations_only_for_detailed_views(self):
         from adaptive_planning import resources
 
         for name, operation in (
@@ -532,7 +532,19 @@ class TestProjection(PlanServiceTestCase):
                     mock.patch.object(resources, "reservation_projections", wraps=resources.reservation_projections) as uses:
                 operation()
                 self.assertEqual(load.call_count, 1)
-                self.assertEqual(uses.call_count, 1)
+                self.assertEqual(uses.call_count, 0 if name == "index" else 1)
+
+    def test_compact_status_tracks_unreleased_resources_without_projecting_them(self):
+        insert_attempt(self.f.store, self.plan_id, "att-used", "a", "accepted")
+        self.f.store.write(lambda db: (
+            db.execute("INSERT INTO resources (resource_id, host_id, kind, created_at) "
+                       "VALUES ('res', 'synthetic-host', 'workspace', 'ts')"),
+            db.execute("INSERT INTO resource_uses (use_id, resource_id, plan_id, attempt_id, scope, status) "
+                       "VALUES ('use', 'res', ?, 'att-used', 'workspace', 'unresolved')", (self.plan_id,))))
+        for state, expected in (("unresolved", "blocked"), ("released", "planning")):
+            self.f.store.write(lambda db: db.execute("UPDATE resource_uses SET status=? WHERE use_id='use'", (state,)))
+            self.assertEqual(self.f.service.read_plan_index()["plans"][0]["status"], expected)
+            self.assertEqual(self.f.service.read_plan(self.plan_id).status, expected)
 
     def test_legacy_snapshot_projection_and_strict_publication(self):
         view = self.f.service.read_plan(self.plan_id)
@@ -839,6 +851,37 @@ class TestCoordinationPaging(PlanServiceTestCase):
         self.assertFalse(view.coordination.has_unresolved_uses)
         self.assertEqual(view.coordination.total_counts["reservations"], 0)
         self.assertTrue(self.f.service.read_plan(other).coordination.has_unresolved_uses)
+
+    def test_invalidation_page_groups_resolutions_once_and_keeps_first_seen_order(self):
+        other = self.f.create(creation_id="foreign").current_metadata.plan_id
+
+        def seed(db):
+            for key in ("done", "partial", "open"):
+                plans._insert_event(db, self.plan_id, None, "invalidate_result", "owner", "ts",
+                                    {"invalidation_id": key, "affected_steps": ["b", "c"]})
+            for key, sid in (("done", "c"), ("partial", "b"), ("done", "c"),
+                             ("partial", "b"), ("done", "b"), ("partial", None)):
+                plans._insert_event(db, self.plan_id, None, "resolve_invalidation", "owner", "ts",
+                                    {"invalidation_id": key, "affected_step_id": sid})
+            plans._insert_event(db, other, None, "resolve_invalidation", "owner", "ts",
+                                {"invalidation_id": "partial", "affected_step_id": "c"})
+
+        self.f.store.write(seed)
+
+        def read(db):
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                page = plans.read_coordination_page(db, self.plan_id, None, 10)
+            finally:
+                db.set_trace_callback(None)
+            self.assertLessEqual(sum("resolve_invalidation" in sql for sql in statements), 2)
+            return list(page.items)
+
+        items = self.pages(limit=1)
+        self.assertEqual([(i.value.invalidation_id, i.value.resolved_steps) for i in items],
+                         [("partial", ("b",)), ("open", ()), ("done", ("c", "b"))])
+        self.assertEqual(self.f.store.read(read), items)
 
     def test_reviews_reservations_and_invalidations_are_decoded(self):
         insert_attempt(self.f.store, self.plan_id, "att-a", "a", "submitted", {

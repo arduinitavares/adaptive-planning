@@ -300,9 +300,7 @@ def _eligibility_reasons(plan: _Plan, step: _Step, store_hold: bool, holds, clai
 
 
 @dataclasses.dataclass(frozen=True)
-class _Aggregates:
-    reservations: dict[int, ReservationView]
-    hidden_reservations: int
+class _StatusFacts:
     holds: tuple[HoldView, ...]
     ready_step_ids: tuple[str, ...]
     has_live_attempts: bool
@@ -315,9 +313,14 @@ class _Aggregates:
     counts: dict[str, int]
 
 
-def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
-    """Collect facts for the already loaded plan in this transaction only."""
-    from adaptive_planning.resources import reservation_projections
+@dataclasses.dataclass(frozen=True)
+class _Aggregates(_StatusFacts):
+    reservations: dict[int, ReservationView]
+    hidden_reservations: int
+
+
+def _status_facts(connection: sqlite3.Connection, plan: _Plan) -> _StatusFacts:
+    """Collect authoritative status inputs without decoding coordination history."""
     from adaptive_planning.store import store_is_held
     plan_id = plan.plan_id
     def one(sql: str, *args: Any) -> int:
@@ -329,16 +332,9 @@ def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
     nodes = {s.step_id: s for s in plan.steps}
     ready = tuple(s.step_id for s in plan.steps if s.state == "pending"
                   and not _eligibility_reasons(plan, s, store_hold, holds, claims, nodes))
-    reservations, hidden = reservation_projections(connection, plan_id)
     counts = {
         "attempts": one("SELECT COUNT(*) FROM attempts WHERE plan_id = ?", plan_id),
-        "reservations": sum(view.plan_id == plan_id for view in reservations.values()),
         "holds": len(holds),
-        "reviews": one("SELECT COUNT(*) FROM reviews WHERE plan_id = ?", plan_id),
-        "invalidations": one(
-            "SELECT COUNT(*) FROM events WHERE plan_id = ? AND kind = 'invalidate_result'", plan_id),
-        "orphan_uses": one(
-            "SELECT COUNT(*) FROM resource_uses WHERE plan_id IS NULL AND status != 'released'"),
         "recorded_nonstale_live_attempts": sum(state != "stale" for _, state in claims),
         "global_holds": sum(h.step_id is None for h in holds),
         "owned_nonreleased_uses": one("SELECT COUNT(*) FROM resource_uses WHERE plan_id=? AND status!='released'", plan_id),
@@ -346,8 +342,8 @@ def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
         "logical_executable_pending_steps": len(ready),
         "explicit_block_controls": int(bool(plan.draft_json.get("block_reason"))),
     }
-    return _Aggregates(
-        reservations=reservations, hidden_reservations=hidden, holds=holds, ready_step_ids=ready,
+    return _StatusFacts(
+        holds=holds, ready_step_ids=ready,
         has_live_attempts=bool(claims),
         has_stale_attempt=any(state == "stale" for _, state in claims),
         has_unresolved_uses=bool(one(
@@ -358,6 +354,23 @@ def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
         restore_cutoff=install[1],
         counts=counts,
     )
+
+
+def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
+    """Add coordination details only for callers that need the full projection."""
+    from adaptive_planning.resources import reservation_projections
+    facts = _status_facts(connection, plan)
+    plan_id = plan.plan_id
+    reservations, hidden = reservation_projections(connection, plan_id)
+    facts.counts.update(
+        reservations=sum(view.plan_id == plan_id for view in reservations.values()),
+        reviews=connection.execute("SELECT COUNT(*) FROM reviews WHERE plan_id=?", (plan_id,)).fetchone()[0],
+        invalidations=connection.execute(
+            "SELECT COUNT(*) FROM events WHERE plan_id=? AND kind='invalidate_result'", (plan_id,)).fetchone()[0],
+        orphan_uses=connection.execute(
+            "SELECT COUNT(*) FROM resource_uses WHERE plan_id IS NULL AND status!='released'").fetchone()[0],
+    )
+    return _Aggregates(**vars(facts), reservations=reservations, hidden_reservations=hidden)
 
 
 def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts, has_unresolved_uses,
@@ -401,7 +414,7 @@ def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts
     return "planning"
 
 
-def _derive_status(plan: _Plan, agg: _Aggregates) -> str:
+def _derive_status(plan: _Plan, agg: _StatusFacts) -> str:
     return _status_kernel([s.state for s in plan.steps], plan.draft_json.get("stop_reason"),
                           plan.draft_json.get("block_reason"), agg.counts, store_hold=agg.store_hold,
                           has_live_attempts=agg.has_live_attempts, has_unresolved_uses=agg.has_unresolved_uses,
@@ -485,6 +498,12 @@ def _publication(snapshot: dict[str, Any]) -> dict[str, Any] | None:
 # Coordination read model
 # --------------------------------------------------------------------------------------
 _PAGE_SQL = f"""
+WITH resolutions AS (
+    SELECT json_extract(payload, '$.invalidation_id') AS target,
+           COUNT(DISTINCT json_extract(payload, '$.affected_step_id')) AS resolved
+      FROM events WHERE plan_id = :p AND kind = 'resolve_invalidation'
+     GROUP BY json_extract(payload, '$.invalidation_id')
+)
 SELECT prio, kind_rank, rid, kind FROM (
     SELECT CASE WHEN state IN ({_LIVE_SQL}) THEN 0 ELSE 1 END AS prio, 0 AS kind_rank, rowid AS rid,
            'attempt' AS kind FROM attempts WHERE plan_id = :p
@@ -500,13 +519,10 @@ SELECT prio, kind_rank, rid, kind FROM (
     UNION ALL
     SELECT 1, 3, rowid, 'review' FROM reviews WHERE plan_id = :p
     UNION ALL
-    SELECT CASE WHEN (SELECT COUNT(DISTINCT json_extract(r.payload, '$.affected_step_id')) FROM events r
-                      WHERE r.plan_id = e.plan_id AND r.kind = 'resolve_invalidation'
-                        AND json_extract(r.payload, '$.invalidation_id')
-                            = json_extract(e.payload, '$.invalidation_id'))
-                     < json_array_length(json_extract(e.payload, '$.affected_steps'))
+    SELECT CASE WHEN COALESCE(r.resolved, 0) < json_array_length(json_extract(e.payload, '$.affected_steps'))
                 THEN 0 ELSE 1 END, 4, e.sequence, 'invalidation'
-      FROM events e WHERE e.plan_id = :p AND e.kind = 'invalidate_result'
+      FROM events e LEFT JOIN resolutions r ON r.target = json_extract(e.payload, '$.invalidation_id')
+     WHERE e.plan_id = :p AND e.kind = 'invalidate_result'
 )
 WHERE (prio, kind_rank, rid) > (:a, :b, :c)
 ORDER BY prio, kind_rank, rid
@@ -543,7 +559,28 @@ def _hold_view(hold_id: str, reason: str, step_ids=None) -> HoldView:
     return HoldView(hold_id=hold_id, kind="identity", step_id=None, source_id=hold_id, reason=reason)
 
 
-def _load_item(connection: sqlite3.Connection, plan_id: PlanId, kind: str, rid: int) -> CoordinationItem:
+def _page_resolutions(connection: sqlite3.Connection, plan_id: PlanId, rows) -> dict[str, dict[str, None]]:
+    """Keep first-seen step order for just the invalidations on this page."""
+    sequences = [rid for _, _, rid, kind in rows if kind == "invalidation"]
+    if not sequences:
+        return {}
+    resolved: dict[str, dict[str, None]] = {}
+    for target, step in connection.execute("""
+        SELECT json_extract(payload, '$.invalidation_id'), json_extract(payload, '$.affected_step_id')
+          FROM events
+         WHERE plan_id = ? AND kind = 'resolve_invalidation'
+           AND json_extract(payload, '$.invalidation_id') IN (
+               SELECT COALESCE(json_extract(payload, '$.invalidation_id'), CAST(sequence AS TEXT))
+                 FROM events WHERE sequence IN (SELECT value FROM json_each(?)))
+         ORDER BY sequence
+    """, (plan_id, json.dumps(sequences))):
+        if step is not None:
+            resolved.setdefault(target, {})[step] = None
+    return resolved
+
+
+def _load_item(connection: sqlite3.Connection, plan_id: PlanId, kind: str, rid: int,
+               resolutions: dict[str, dict[str, None]]) -> CoordinationItem:
     if kind == "attempt":
         row = connection.execute(
             "SELECT attempt_id, step_id, assignee, state, version, definition_version, started_at, payload "
@@ -575,17 +612,10 @@ def _load_item(connection: sqlite3.Connection, plan_id: PlanId, kind: str, rid: 
             recorded_sequence=rid, review=review))
     payload = json.loads(connection.execute("SELECT payload FROM events WHERE sequence = ?", (rid,)).fetchone()[0])
     invalidation_id = payload.get("invalidation_id", str(rid))
-    resolved = []
-    for (affected,) in connection.execute(
-            "SELECT json_extract(payload, '$.affected_step_id') FROM events WHERE plan_id = ? "
-            "AND kind = 'resolve_invalidation' AND json_extract(payload, '$.invalidation_id') = ? "
-            "ORDER BY sequence", (plan_id, invalidation_id)):
-        if affected is not None and affected not in resolved:
-            resolved.append(affected)
     return CoordinationItem("invalidation", InvalidationView(
         invalidation_id=invalidation_id, producer_step_id=payload.get("producer_step_id", payload.get("step_id", "")),
         result_version=payload.get("result_version", ""), affected_steps=tuple(payload.get("affected_steps", ())),
-        resolved_steps=tuple(resolved), recorded_sequence=rid))
+        resolved_steps=tuple(resolutions.get(invalidation_id, ())), recorded_sequence=rid))
 
 
 def encode_cursor(epoch: str, plan_id: str, revision: int, sequence: int, key: tuple[int, int, int]) -> str:
@@ -621,6 +651,7 @@ def _coordination_page(
     physical = connection.execute(_PAGE_SQL, {
         "p": plan.plan_id, "a": key[0], "b": key[1], "c": key[2], "n": limit + 1 + hidden}).fetchall()
     rows = [row for row in physical if row[3] != "reservation" or row[2] in reservations]
+    resolutions = _page_resolutions(connection, plan.plan_id, rows[:limit])
     epoch, sequence = _installation_epoch(connection), _store_sequence(connection)
 
     def cursor_for(position: tuple[int, int, int]) -> str:
@@ -633,7 +664,7 @@ def _coordination_page(
     fits = True
     for index, (prio, kind_rank, rid, kind) in enumerate(rows[:limit]):
         item = (CoordinationItem("reservation", reservations[rid]) if kind == "reservation"
-                else _load_item(connection, plan.plan_id, kind, rid))
+                else _load_item(connection, plan.plan_id, kind, rid, resolutions))
         array = kind if per_kind_arrays else None
         if per_kind_arrays and kind == "invalidation":
             delta = 0  # the plan view carries no invalidation array
@@ -789,7 +820,7 @@ def _decode_plan_index_cursor(cursor: str, direction: str) -> dict[str, Any]:
 def _plan_summary(connection: sqlite3.Connection, plan_id: PlanId) -> dict[str, Any]:
     """Compact public summary from the canonical authority kernel; never builds a snapshot, history or page."""
     plan = _load_plan(connection, plan_id)
-    status = _derive_status(plan, _aggregates(connection, plan))
+    status = _derive_status(plan, _status_facts(connection, plan))
     objective = plan.draft_json.get("objective")
     if not isinstance(objective, str) or type(plan.revision) is not int or not isinstance(plan.updated_at, str):
         raise DomainError("invalid", "A plan summary requires a text objective, integer revision and publication time")
