@@ -832,8 +832,8 @@ class TestService(unittest.TestCase):
         for entries in (environment, private):
             self.assertEqual(set(entries), {"adaptivePlanningLocal", "adaptivePlanningRemote"})
         for name, host, variable, token in (
-            ("adaptivePlanningLocal", "127.0.0.1", "ADAPTIVE_PLANNING_TOKEN", "SYNTHETIC_ONLY"),
-            ("adaptivePlanningRemote", "192.168.1.10", "ADAPTIVE_PLANNING_REMOTE_TOKEN", "SYNTHETIC_REMOTE_ONLY"),
+            ("adaptivePlanningLocal", "127.0.0.1", "ADAPTIVE_PLANNING_TOKEN", "<local-token>"),
+            ("adaptivePlanningRemote", "192.168.1.10", "ADAPTIVE_PLANNING_REMOTE_TOKEN", "<remote-token>"),
         ):
             self._endpoint(environment[name]["url"], host)
             self._endpoint(private[name]["url"], host)
@@ -852,8 +852,8 @@ class TestService(unittest.TestCase):
         self.assertEqual(len(snippets), 1)
         entries = json.loads(snippets[0])["mcpServers"]
         self.assertEqual(set(entries), {"adaptivePlanningLocal", "adaptivePlanningRemote"})
-        for name, host, token in (("adaptivePlanningLocal", "127.0.0.1", "SYNTHETIC_ONLY"),
-                                  ("adaptivePlanningRemote", "192.168.1.10", "SYNTHETIC_REMOTE_ONLY")):
+        for name, host, token in (("adaptivePlanningLocal", "127.0.0.1", "<local-token>"),
+                                  ("adaptivePlanningRemote", "192.168.1.10", "<remote-token>")):
             self.assertEqual(set(entries[name]), {"serverUrl", "headers"})
             self._endpoint(entries[name]["serverUrl"], host)
             self.assertEqual(entries[name]["headers"], {"Authorization": "Bearer " + token})

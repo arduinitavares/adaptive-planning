@@ -51,6 +51,9 @@ test('select project evidence and keep private or generated files out', t => {
     'SKILL.md',
     'README.md',
     'docs/operations.md',
+    'docs/clients/codex.md',
+    'docs/clients/antigravity.md',
+    'docs/clients/copilot.md',
     'adaptive_planning/core.py',
     'references/live-dashboard.md',
     'assets/dashboard/app.js',
@@ -59,6 +62,8 @@ test('select project evidence and keep private or generated files out', t => {
   const excluded = [
     '.env',
     'credentials.json',
+    'docs/clients/credentials.md',
+    'docs/clients/generated/example.md',
     'docs/release-verification.md',
     'tests/fixtures/case.py',
     'tests/service_fixtures.py',
