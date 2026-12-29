@@ -2,7 +2,7 @@
 name: adaptive-planning
 description: Use when a multi-step task has uncertain dependencies or outcomes, new observations could invalidate later steps, or the user requests iterative replanning, a rolling plan, or a receding planning horizon.
 metadata:
-  version: "2026-12-12-visible-roadmap"
+  version: "2026-12-29-human-progress"
 ---
 
 # Adaptive Planning
@@ -221,6 +221,32 @@ discard only the page. Follow the identity, outage and recovery rules
 before resuming. Advance the sequence only through events processed in
 order. An empty page cannot establish readiness. Keep all required fresh
 reads, activity reports, reviews and owner acceptance checks.
+
+## Human progress between turns
+
+Before announcing a milestone or giving an instruction that depends on a
+user's action, reconcile their evidence with the bound plan. Do this without
+waiting for a refresh request, including after resume, in `plan-only` mode
+and when no worker has an attempt.
+
+1. Use `read_plan` and the relevant events. Check what the user did, what
+   the evidence proves, and what remains uncertain. Keep an unresolved check
+   visible. If the saved plan already reflects the evidence, skip the write.
+2. When facts or the route change, the authorized owner uses `revise_plan`
+   with current metadata. In `draft.facts`, attribute the action to the user
+   and summarize the source without copying private evidence. Update
+   `draft.next_check` and affected dependencies together. Use `retire_steps`
+   with reasons only for superseded actions. Preserve history, holds and
+   execution scope. Retirement means the action is no longer needed.
+   Never invent an attempt, checkpoint or acceptance for human work. Follow
+   the existing worker and reassessment rules for coordinated work.
+3. Read the revision back with `read_plan` **before replying**. Check the
+   facts, dependencies, next check and visible next step together. If the
+   update or verification is blocked, say what is verified, which saved
+   information is stale or unconfirmed, and why. Withhold the dependent
+   instruction until the saved route agrees.
+
+See the [human progress example](references/live-dashboard.md#human-progress-between-turns).
 
 ## Execution loop
 
