@@ -115,7 +115,7 @@ class FileLock:
             if self.lock_path not in FileLock._path_locks:
                 FileLock._path_locks[self.lock_path] = threading.RLock()
             self._thread_lock = FileLock._path_locks[self.lock_path]
-        self._thread_acquired = False
+        self._owner_tid: int | None = None
 
     @staticmethod
     def _close_fd(fd: int, *, unlock: bool, is_win32: bool) -> None:
@@ -249,8 +249,14 @@ class FileLock:
             raise
 
     def __enter__(self) -> FileLock:
-        # Perform all fallible setup/imports before acquiring _thread_lock so
-        # no exception or interrupt between acquire() and try: can strand it.
+        # Reject same-instance re-entry and perform fallible setup before
+        # entering the protected acquisition block.
+        tid = threading.get_ident()
+        if self._owner_tid == tid:
+            raise RuntimeError(f"FileLock cannot be re-entered on the same instance: {self.lock_path}")
+        if self.timeout < 0 and self.timeout != -1:
+            raise ValueError("timeout value must be positive")
+
         is_win32 = sys.platform == "win32"
         if is_win32:
             import msvcrt as lock_mod
@@ -295,16 +301,16 @@ class FileLock:
                 cap = short_cap if (after - start_time) < self._BACKOFF_LONG_WAIT else long_cap
                 delay = min(cap, delay * self._BACKOFF_FACTOR)
 
-        acquired = (
-            self._thread_lock.acquire(blocking=False)
-            if self.timeout == 0
-            else self._thread_lock.acquire(timeout=self.timeout)
-        )
-        if not acquired:
-            raise TimeoutError(f"Could not acquire thread lock on {self.lock_path} within {self.timeout}s")
-
         try:
-            if self._fd is not None or self._thread_acquired:
+            acquired = (
+                self._thread_lock.acquire(blocking=False)
+                if self.timeout == 0
+                else self._thread_lock.acquire(timeout=self.timeout)
+            )
+            if not acquired:
+                raise TimeoutError(f"Could not acquire thread lock on {self.lock_path} within {self.timeout}s")
+
+            if self._owner_tid == tid or self._fd is not None:
                 raise RuntimeError(f"FileLock cannot be re-entered on the same instance: {self.lock_path}")
 
             if self.timeout != 0 and time.monotonic() >= deadline:
@@ -394,31 +400,39 @@ class FileLock:
                         pass
 
                 self._fd = fd
-                self._thread_acquired = True
-                fd = None
-                locked = False
+                self._owner_tid = tid
                 return self
         except BaseException:
             try:
                 if fd is not None:
+                    if self._fd is fd:
+                        self._fd = None
+                    if self._owner_tid == tid:
+                        self._owner_tid = None
                     self._close_fd(fd, unlock=locked, is_win32=is_win32)
             finally:
-                self._thread_lock.release()
+                if self._owner_tid != tid:
+                    try:
+                        self._thread_lock.release()
+                    except RuntimeError:
+                        pass
             raise
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         fd = self._fd
         self._fd = None
+        was_owner = self._owner_tid is not None
+        self._owner_tid = None
         is_win32 = sys.platform == "win32"
         try:
             if fd is not None:
                 self._close_fd(fd, unlock=True, is_win32=is_win32)
         finally:
-            if self._thread_acquired:
+            if was_owner:
                 try:
                     self._thread_lock.release()
-                finally:
-                    self._thread_acquired = False
+                except RuntimeError:
+                    pass
 
 
 def _reject_constant(val: str) -> None:

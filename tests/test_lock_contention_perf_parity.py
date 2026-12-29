@@ -8,6 +8,7 @@ import inspect
 import multiprocessing as mp
 import os
 import random
+import signal
 import stat
 import subprocess
 import sys
@@ -264,7 +265,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
             self.assertIn(f"Could not acquire lock on {os.path.abspath(str(lock_path))} within 0.2s", str(ctx.exception))
             self.assertIsInstance(ctx.exception.__cause__, BlockingIOError)
             self.assertIsNone(lock._fd)
-            self.assertFalse(lock._thread_acquired)
+            self.assertIsNone(lock._owner_tid)
             self.assertGreaterEqual(wall_elapsed, 0.19)
             self.assertLess(wall_elapsed, 0.26)
             cpu_pct = (cpu_elapsed / wall_elapsed) * 100.0
@@ -354,7 +355,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
                         pass
                 sleep_mock.assert_not_called()
                 self.assertIsNone(lock._fd)
-                self.assertFalse(lock._thread_acquired)
+                self.assertIsNone(lock._owner_tid)
         self.assertFalse(dangling_target.exists(), "Dangling symlink target must not be created")
         self.assertEqual(target.read_text(encoding="utf-8"), "untouched")
         fd_after = _open_fd_count()
@@ -374,7 +375,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
             with lock:
                 pass
         self.assertIsNone(lock._fd)
-        self.assertFalse(lock._thread_acquired)
+        self.assertIsNone(lock._owner_tid)
         fd_after = _open_fd_count()
         if fd_before >= 0 and fd_after >= 0:
             self.assertEqual(fd_after, fd_before)
@@ -449,7 +450,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
             self.assertTrue(triggered, "Parent never contended on original inode before symlink swap")
             self.assertTrue(replaced.wait(timeout=5.0))
             self.assertIsNone(lock._fd)
-            self.assertFalse(lock._thread_acquired)
+            self.assertIsNone(lock._owner_tid)
             fd_after = _open_fd_count()
             if fd_before >= 0 and fd_after >= 0:
                 self.assertEqual(fd_after, fd_before)
@@ -590,16 +591,16 @@ class TestFileLockParityAndSafety(unittest.TestCase):
                     self.assertIsNotNone(held_fd)
 
         self.assertIsNone(lock._fd)
-        self.assertFalse(lock._thread_acquired)
+        self.assertIsNone(lock._owner_tid)
         assert held_fd is not None
         with self.assertRaises(OSError) as fstat_ctx:
             os.fstat(held_fd)
         self.assertEqual(fstat_ctx.exception.errno, errno.EBADF)
-        self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
-        self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
         fd_after = _open_fd_count()
         if fd_before >= 0 and fd_after >= 0:
             self.assertEqual(fd_after, fd_before)
+        self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
+        self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
 
     def test_interrupted_post_acquire_setup_does_not_strand_thread_lock(self) -> None:
         lock_path = self.root / "interrupt_setup.lock"
@@ -620,8 +621,72 @@ class TestFileLockParityAndSafety(unittest.TestCase):
                     pass
 
         self.assertIsNone(lock._fd)
-        self.assertFalse(lock._thread_acquired)
+        self.assertIsNone(lock._owner_tid)
         self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
+        self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
+
+    def test_contended_handoff_sigint_never_strands_thread_lock(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("SIGINT handoff test must run on the main thread")
+        lock_path = self.root / "sigint_handoff.lock"
+        fd_before = _open_fd_count()
+        caught_interrupts = 0
+        iterations = 25
+
+        for i in range(iterations):
+            holder_ready = threading.Event()
+            signal_sent = threading.Event()
+
+            def holder_worker(delay_idx: int = i) -> None:
+                with FileLock(str(lock_path), timeout=2.0):
+                    holder_ready.set()
+                    time.sleep(0.001 + (delay_idx % 5) * 0.0005)
+                    # Queue SIGINT right as we release FileLock so main thread
+                    # receives KeyboardInterrupt at the C RLock.acquire() handoff.
+                    signal.raise_signal(signal.SIGINT)
+                    signal_sent.set()
+
+            holder = threading.Thread(target=holder_worker, daemon=True)
+            holder.start()
+            self.assertTrue(holder_ready.wait(timeout=5.0))
+            lock = FileLock(str(lock_path), timeout=2.0)
+            try:
+                with lock:
+                    signal_sent.wait(timeout=5.0)
+                    time.sleep(0.001)
+                if not signal_sent.is_set():
+                    signal_sent.wait(timeout=5.0)
+                    time.sleep(0.001)
+            except KeyboardInterrupt:
+                caught_interrupts += 1
+            finally:
+                holder.join(timeout=5.0)
+                self.assertFalse(holder.is_alive())
+
+            self.assertIsNone(lock._fd)
+            self.assertIsNone(lock._owner_tid)
+            # A fresh thread must immediately be able to acquire the same path lock.
+            acquired_in_fresh_thread = threading.Event()
+            errors: list[BaseException] = []
+
+            def probe_fresh_thread() -> None:
+                try:
+                    with FileLock(str(lock_path), timeout=0.2):
+                        acquired_in_fresh_thread.set()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            probe = threading.Thread(target=probe_fresh_thread, daemon=True)
+            probe.start()
+            probe.join(timeout=5.0)
+            self.assertFalse(probe.is_alive())
+            self.assertEqual(errors, [], f"Fresh thread failed after SIGINT handoff iteration {i}: {errors}")
+            self.assertTrue(acquired_in_fresh_thread.is_set(), f"Thread lock stranded on iteration {i}")
+
+        self.assertEqual(caught_interrupts, iterations)
+        fd_after = _open_fd_count()
+        if fd_before >= 0 and fd_after >= 0:
+            self.assertEqual(fd_after, fd_before)
         self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
 
     def test_reentering_same_instance_raises_without_leaking_outer_locks(self) -> None:
@@ -637,22 +702,22 @@ class TestFileLockParityAndSafety(unittest.TestCase):
                     pass
             # Outer FD, OS lock, and thread lock bookkeeping must remain completely intact.
             self.assertEqual(lock._fd, outer_fd)
-            self.assertTrue(lock._thread_acquired)
+            self.assertEqual(lock._owner_tid, threading.get_ident())
             assert outer_fd is not None
             os.fstat(outer_fd)
             self.assertEqual(self._probe_other_process_zero(lock_path), "timeout")
 
         self.assertIsNone(lock._fd)
-        self.assertFalse(lock._thread_acquired)
+        self.assertIsNone(lock._owner_tid)
         assert outer_fd is not None
         with self.assertRaises(OSError) as fstat_ctx:
             os.fstat(outer_fd)
         self.assertEqual(fstat_ctx.exception.errno, errno.EBADF)
-        self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
-        self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
         fd_after = _open_fd_count()
         if fd_before >= 0 and fd_after >= 0:
             self.assertEqual(fd_after, fd_before)
+        self.assertEqual(self._probe_other_process_zero(lock_path), "acquired")
+        self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
 
     def test_filelock_does_not_acquire_after_deadline_elapses_during_sleep(self) -> None:
         lock_path = self.root / "post_deadline.lock"
@@ -678,7 +743,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         self.assertEqual(sleep_mock.call_count, 1)
         self.assertIsInstance(ctx.exception.__cause__, BlockingIOError)
         self.assertIsNone(lock._fd)
-        self.assertFalse(lock._thread_acquired)
+        self.assertIsNone(lock._owner_tid)
         self.assertEqual(self._probe_other_thread_zero(lock_path), "acquired")
         fd_after = _open_fd_count()
         if fd_before >= 0 and fd_after >= 0:
@@ -795,7 +860,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         self.assertFalse(dangling_target.exists())
         self.assertEqual(existing_target.read_bytes(), b"")
         self.assertIsNone(lock._fd)
-        self.assertFalse(lock._thread_acquired)
+        self.assertIsNone(lock._owner_tid)
 
     def test_windows_post_lock_symlink_swap_refused_without_writing_target(self) -> None:
         lock_path = self.root / "win_swap.lock"
@@ -831,7 +896,7 @@ class TestFileLockParityAndSafety(unittest.TestCase):
         self.assertEqual(victim.read_bytes(), b"")
         self.assertEqual(locking_ops, [fake_msvcrt.LK_NBLCK, fake_msvcrt.LK_UNLCK])
         self.assertIsNone(lock._fd)
-        self.assertFalse(lock._thread_acquired)
+        self.assertIsNone(lock._owner_tid)
         fd_after = _open_fd_count()
         if fd_before >= 0 and fd_after >= 0:
             self.assertEqual(fd_after, fd_before)
