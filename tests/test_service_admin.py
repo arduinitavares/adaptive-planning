@@ -1509,15 +1509,30 @@ with Store(Path(sys.argv[1]),FakeClock()) as store:
 
     def test_read_and_write_refuse_a_busy_operation_gate(self):
         import fcntl
+
         with make_service() as f:
-            gate=f.directory/'.planning-operation.lock'
-            descriptor=os.open(gate,os.O_CREAT|os.O_RDWR,0o600)
+            gate = f.directory / ".planning-operation.lock"
+            descriptor = os.open(gate, os.O_CREAT | os.O_RDWR, 0o600)
             try:
-                fcntl.flock(descriptor,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                for call in (lambda:f.store.read(lambda db:1),lambda:f.store.write(lambda db:1)):
-                    with self.assertRaises(DomainError) as error:
-                        call()
-                    self.assertEqual(error.exception.code,'busy')
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for operation in (f.store.read, f.store.write):
+                    # Keep real kernel lock contention. Advance only the store's
+                    # retry clock and bound the loop even if it stops sleeping.
+                    with self.subTest(operation=operation.__name__), patch("adaptive_planning.store.time") as clock:
+                        elapsed = 0.0
+
+                        def advance(seconds):
+                            nonlocal elapsed
+                            self.assertGreater(seconds, 0)
+                            self.assertLessEqual(seconds, 0.01)
+                            elapsed += seconds
+
+                        clock.monotonic.side_effect = (elapsed for _ in range(1000))
+                        clock.sleep.side_effect = advance
+                        with self.assertRaises(DomainError) as error:
+                            operation(lambda db: self.fail("opened a busy store"))
+                        self.assertEqual(error.exception.code, "busy")
+                        self.assertAlmostEqual(elapsed, 2.0)
             finally:
                 os.close(descriptor)
 
