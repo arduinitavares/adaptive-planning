@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import random
 import re
+from statistics import median
 import time
 import unittest
 
@@ -233,15 +234,18 @@ class CavemanLinearPerformanceTests(unittest.TestCase):
             ("measurement_dashboard", measurement_dashboard._caveman_ultra),
         ):
             for name, payload in adversarial.items():
-                t0 = time.perf_counter()
-                out = fn(payload)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 with self.subTest(module=mod_name, case=name):
-                    self.assertIsInstance(out, str)
+                    self.assertIsInstance(fn(payload), str)  # warm up
+                    samples = []
+                    for _ in range(5):
+                        t0 = time.perf_counter()
+                        fn(payload)
+                        samples.append((time.perf_counter() - t0) * 1000.0)
+                    elapsed_ms = median(samples)
                     self.assertLess(
                         elapsed_ms,
                         10.0,
-                        f"{mod_name}._caveman_ultra({name}) took {elapsed_ms:.2f} ms (limit 10 ms)",
+                        f"{mod_name}._caveman_ultra({name}) median {elapsed_ms:.2f} ms (limit 10 ms)",
                     )
 
     def test_ssr_measurements_and_compact_index_do_not_stall(self):
