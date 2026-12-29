@@ -83,6 +83,20 @@ HOLDS_SOURCE_ID_EXPR: str = (
     "ELSE NULL END"
 )
 
+CAPABILITIES_ATTEMPT_CANCEL_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('capability_id')} "
+    f"AND {_safe_ascii_text('secret_hash')} "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'attempt_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    "THEN json_extract(payload, '$.attempt_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
 # Review-provenance partial expression index predicates. Placing each 0/1 CASE
 # expression as the second index key column lets SQLite seek directly without
 # ANALYZE or INDEXED BY while remaining portable to unindexed :memory: tables.
@@ -333,6 +347,9 @@ WHERE revoked = 0;""",
     json_extract(payload, '$.generation')
 )
 WHERE role = 'attempt' AND revoked = 0 AND valid_until IS NULL AND json_valid(payload);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_capabilities_attempt_cancel
+ON capabilities (epoch, plan_id, ({CAPABILITIES_ATTEMPT_CANCEL_EXPR}))
+WHERE role = 'attempt';""",
     # 6. resources
     """CREATE TABLE IF NOT EXISTS resources (
     resource_id TEXT PRIMARY KEY,
@@ -650,6 +667,9 @@ WHERE active = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan ON events (plan_id);""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_published ON events (plan_id, kind, published_at);""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
+    """CREATE INDEX IF NOT EXISTS idx_events_plan_has_rev_seq
+ON events (plan_id, (plan_revision IS NOT NULL), sequence DESC)
+WHERE (plan_revision IS NOT NULL) = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
     f"""CREATE INDEX IF NOT EXISTS idx_events_plan_use_audit ON events (plan_id, ({EVENTS_USE_AUDIT_EXPR}), sequence)
@@ -723,16 +743,50 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
 def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
     """Idempotently add missing non-unique indexes to an admitted v2 authority store without leaving partial state.
 
-    When all indexes already exist, executes zero DDL statements. When indexes are missing, runs inside the
-    caller's active transaction if present; otherwise wraps creation in an explicit transaction when in manual
-    transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls back cleanly.
+    When all indexes already exist and any existing `sqlite_stat1` entries are up to date, executes zero DDL,
+    zero `ANALYZE`, and zero write transactions. When indexes are missing (or a non-empty analyzed table is
+    missing `sqlite_stat1` entries for an expected non-partial index), runs inside the caller's active
+    transaction if present; otherwise wraps creation and deduplicated table-level `ANALYZE` in an explicit
+    transaction when in manual transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls
+    back cleanly.
     """
-    existing = {
-        row[0]
-        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
-    }
+    existing: dict[str, str] = {}
+    has_stat1 = False
+    for obj_type, name, tbl_name in connection.execute(
+        "SELECT type, name, tbl_name FROM sqlite_master "
+        "WHERE type = 'index' OR (type = 'table' AND name = 'sqlite_stat1')"
+    ):
+        if obj_type == "index":
+            existing[name] = tbl_name
+        else:
+            has_stat1 = True
     missing = tuple((name, statement) for name, statement in NONUNIQUE_INDEX_STATEMENTS if name not in existing)
-    if not missing:
+    stale_analyze_tables: list[str] = []
+    analyzed_tables: set[str] = set()
+    if has_stat1:
+        stat1_rows = connection.execute("SELECT tbl, idx FROM sqlite_stat1").fetchall()
+        analyzed_tables = {tbl for tbl, _ in stat1_rows if isinstance(tbl, str)}
+        stat1_pairs = {
+            (tbl, idx)
+            for tbl, idx in stat1_rows
+            if isinstance(tbl, str) and isinstance(idx, str)
+        }
+        missing_stat_by_table: dict[str, list[str]] = {}
+        for name, _ in NONUNIQUE_INDEX_STATEMENTS:
+            tbl = existing.get(name)
+            if tbl is not None and tbl in analyzed_tables and (tbl, name) not in stat1_pairs:
+                missing_stat_by_table.setdefault(tbl, []).append(name)
+        for tbl, idx_names in missing_stat_by_table.items():
+            quoted = '"' + tbl.replace('"', '""') + '"'
+            non_partial = {
+                row[1]
+                for row in connection.execute(f"PRAGMA index_list({quoted})")
+                if not row[4]
+            }
+            if any(name in non_partial for name in idx_names):
+                if connection.execute(f"SELECT 1 FROM {quoted} LIMIT 1").fetchone() is not None:
+                    stale_analyze_tables.append(tbl)
+    if not missing and not stale_analyze_tables:
         return ()
     manage_tx = not connection.in_transaction and connection.isolation_level is None
     if manage_tx:
@@ -740,6 +794,35 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
     try:
         for _, statement in missing:
             connection.execute(statement)
+        if has_stat1:
+            analyze_tables: list[str] = []
+            seen_tables: set[str] = set()
+            if missing:
+                missing_names = {name for name, _ in missing}
+                created_tables = {
+                    row[0]: row[1]
+                    for row in connection.execute(
+                        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"
+                    )
+                    if row[0] in missing_names
+                }
+                for name, _ in missing:
+                    tbl = created_tables.get(name)
+                    if tbl is not None and tbl not in seen_tables:
+                        quoted = '"' + tbl.replace('"', '""') + '"'
+                        if (
+                            tbl in analyzed_tables
+                            or connection.execute(f"SELECT 1 FROM {quoted} LIMIT 1").fetchone() is not None
+                        ):
+                            seen_tables.add(tbl)
+                            analyze_tables.append(tbl)
+            for tbl in stale_analyze_tables:
+                if tbl not in seen_tables:
+                    seen_tables.add(tbl)
+                    analyze_tables.append(tbl)
+            for tbl in analyze_tables:
+                quoted = '"' + tbl.replace('"', '""') + '"'
+                connection.execute(f"ANALYZE {quoted}")
         if manage_tx:
             connection.execute("COMMIT")
     except Exception:
