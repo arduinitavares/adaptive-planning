@@ -1,6 +1,7 @@
 """Explicit recorded stale ownership; logical recovery never implies a host stop."""
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 import hashlib
@@ -9,7 +10,7 @@ import re
 import sqlite3
 import uuid
 
-from adaptive_planning import attempts, checkpoints, plans, resources
+from adaptive_planning import attempts, checkpoints, plans, resources, schema
 from adaptive_planning.ownership import current_ownership, current_private
 from adaptive_planning.types import (
     AttemptId,
@@ -148,6 +149,158 @@ def _select_native_grant(attempt_caps, epoch: str, attempt_id: str, generation: 
     return grants[0]
 
 
+def _is_safe_ascii_key(value) -> bool:
+    return type(value) is str and value.isascii() and "\x00" not in value
+
+
+def _iter_assign_step_events(connection: sqlite3.Connection, plan_id: PlanId, attempt_id):
+    if type(attempt_id) is not str or checkpoints._int_str_digits_below_limit():
+        sql = (
+            "SELECT sequence, payload FROM events "
+            "WHERE plan_id=? AND kind='assign_step' ORDER BY sequence"
+        )
+        params: tuple = (plan_id,)
+    elif _is_safe_ascii_key(attempt_id):
+        sql = (
+            "SELECT sequence, payload FROM events "
+            f"WHERE plan_id=? AND kind='assign_step' AND ({schema.EVENTS_ASSIGN_ATTEMPT_EXPR})=? "
+            "UNION ALL "
+            "SELECT sequence, payload FROM events "
+            f"WHERE plan_id=? AND kind='assign_step' AND ({schema.EVENTS_ASSIGN_ATTEMPT_EXPR}) IS NULL "
+            "ORDER BY sequence"
+        )
+        params = (plan_id, attempt_id, plan_id)
+    else:
+        sql = (
+            "SELECT sequence, payload FROM events "
+            f"WHERE plan_id=? AND kind='assign_step' AND ({schema.EVENTS_ASSIGN_ATTEMPT_EXPR}) IS NULL "
+            "ORDER BY sequence"
+        )
+        params = (plan_id,)
+    with closing(connection.execute(sql, params)) as cursor:
+        yield from cursor
+
+
+def _iter_resolve_attempt_events(connection: sqlite3.Connection, plan_id: PlanId, attempt_id):
+    if type(attempt_id) is not str or checkpoints._int_str_digits_below_limit():
+        sql = (
+            "SELECT sequence, payload FROM events "
+            "WHERE plan_id=? AND kind='resolve_attempt' ORDER BY sequence"
+        )
+        params: tuple = (plan_id,)
+    elif _is_safe_ascii_key(attempt_id):
+        sql = (
+            "SELECT sequence, payload FROM events "
+            f"WHERE plan_id=? AND kind='resolve_attempt' AND ({schema.EVENTS_RESOLVE_ATTEMPT_EXPR})=? "
+            "UNION ALL "
+            "SELECT sequence, payload FROM events "
+            f"WHERE plan_id=? AND kind='resolve_attempt' AND ({schema.EVENTS_RESOLVE_ATTEMPT_EXPR}) IS NULL "
+            "ORDER BY sequence"
+        )
+        params = (plan_id, attempt_id, plan_id)
+    else:
+        sql = (
+            "SELECT sequence, payload FROM events "
+            f"WHERE plan_id=? AND kind='resolve_attempt' AND ({schema.EVENTS_RESOLVE_ATTEMPT_EXPR}) IS NULL "
+            "ORDER BY sequence"
+        )
+        params = (plan_id,)
+    with closing(connection.execute(sql, params)) as cursor:
+        yield from cursor
+
+
+def _iter_native_attempt_caps(connection: sqlite3.Connection, plan_id: PlanId, epoch, attempt_id):
+    if type(attempt_id) is not str or type(epoch) is not str or checkpoints._int_str_digits_below_limit():
+        sql = (
+            "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
+            "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
+            "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
+            "FROM capabilities WHERE plan_id=? AND json_valid(payload)"
+        )
+        params: tuple = (plan_id,)
+    elif _is_safe_ascii_key(attempt_id) and _is_safe_ascii_key(epoch):
+        sql = (
+            "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
+            "json_extract(payload, '$.attempt_id'), "
+            "json_extract(payload, '$.generation') "
+            "FROM capabilities "
+            "WHERE epoch=? AND plan_id=? AND role='attempt' AND revoked=0 AND valid_until IS NULL "
+            "AND json_valid(payload) AND json_extract(payload, '$.attempt_id')=? "
+            f"AND ({schema.CAPS_ATTEMPT_ID_EXPR}) IS NOT NULL "
+            "UNION ALL "
+            "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
+            "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
+            "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
+            "FROM capabilities "
+            f"WHERE plan_id=? AND ({schema.CAPS_ATTEMPT_ID_EXPR}) IS NULL AND json_valid(payload)"
+        )
+        params = (epoch, plan_id, attempt_id, plan_id)
+    else:
+        sql = (
+            "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
+            "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
+            "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
+            "FROM capabilities "
+            f"WHERE plan_id=? AND ({schema.CAPS_ATTEMPT_ID_EXPR}) IS NULL AND json_valid(payload)"
+        )
+        params = (plan_id,)
+    with closing(connection.execute(sql, params)) as cursor:
+        yield from cursor
+
+
+def _iter_attempt_cap_payloads(connection: sqlite3.Connection, plan_id: PlanId, attempt_id):
+    if type(attempt_id) is not str or checkpoints._int_str_digits_below_limit():
+        sql = (
+            "SELECT payload, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END "
+            "FROM capabilities WHERE plan_id=? AND json_valid(payload)"
+        )
+        params: tuple = (plan_id,)
+    elif _is_safe_ascii_key(attempt_id):
+        sql = (
+            "SELECT payload, json_extract(payload, '$.attempt_id') "
+            "FROM capabilities "
+            f"WHERE plan_id=? AND ({schema.CAPS_ATTEMPT_ID_EXPR})=? "
+            "UNION ALL "
+            "SELECT payload, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END "
+            "FROM capabilities "
+            f"WHERE plan_id=? AND ({schema.CAPS_ATTEMPT_ID_EXPR}) IS NULL AND json_valid(payload)"
+        )
+        params = (plan_id, attempt_id, plan_id)
+    else:
+        sql = (
+            "SELECT payload, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END "
+            "FROM capabilities "
+            f"WHERE plan_id=? AND ({schema.CAPS_ATTEMPT_ID_EXPR}) IS NULL AND json_valid(payload)"
+        )
+        params = (plan_id,)
+    with closing(connection.execute(sql, params)) as cursor:
+        yield from cursor
+
+
+def _fetch_plan_source_holds(connection: sqlite3.Connection, plan_id: PlanId, source_ids: tuple) -> list[tuple]:
+    unique_ids = tuple(dict.fromkeys(source_ids))
+    if any(type(sid) is not str for sid in unique_ids) or checkpoints._int_str_digits_below_limit():
+        return connection.execute(
+            "SELECT hold_id, reason, active FROM holds WHERE plan_id=?",
+            (plan_id,),
+        ).fetchall()
+    arms: list[str] = []
+    params: list = []
+    for sid in unique_ids:
+        if _is_safe_ascii_key(sid):
+            arms.append(
+                "SELECT hold_id, reason, active FROM holds "
+                f"WHERE plan_id=? AND ({schema.HOLDS_SOURCE_ID_EXPR})=?"
+            )
+            params.extend((plan_id, sid))
+    arms.append(
+        "SELECT hold_id, reason, active FROM holds "
+        f"WHERE plan_id=? AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL"
+    )
+    params.append(plan_id)
+    return connection.execute(" UNION ALL ".join(arms), tuple(params)).fetchall()
+
+
 def _native_origin(connection, plan, row, data, *, epoch=None, steps_by_id=None, caps_for_attempt=None,
                    grant_out=None, get_assign_constructors=None, get_registry=None, scanner=None, owned=resources._UNSET):
     """Only a proven current native producer can be restored; future origins stay unsupported."""
@@ -160,13 +313,7 @@ def _native_origin(connection, plan, row, data, *, epoch=None, steps_by_id=None,
     if caps_for_attempt is None:
         caps_for_attempt = [
             (row_cap[:8], row_cap[8], row_cap[9])
-            for row_cap in connection.execute(
-                "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
-                "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
-                "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
-                "FROM capabilities WHERE plan_id=? AND json_valid(payload)",
-                (plan.plan_id,),
-            )
+            for row_cap in _iter_native_attempt_caps(connection, plan.plan_id, epoch, row[0])
             if row[0] in _capability_attempt_ids(row_cap[7], row_cap[8])
         ]
     grant = _select_native_grant(caps_for_attempt, epoch, row[0], plan.generation)
@@ -175,10 +322,10 @@ def _native_origin(connection, plan, row, data, *, epoch=None, steps_by_id=None,
     if get_assign_constructors is not None:
         constructors = get_assign_constructors().get(row[0], [])
     else:
-        constructors=[]
-        for raw, in connection.execute("SELECT payload FROM events WHERE plan_id=? AND kind='assign_step'",(plan.plan_id,)):
-            event=attempts._object(raw,'native assignment constructor')
-            if event.get('attempt_id')==row[0]:
+        constructors = []
+        for _, raw in _iter_assign_step_events(connection, plan.plan_id, row[0]):
+            event = attempts._object(raw, 'native assignment constructor')
+            if event.get('attempt_id') == row[0]:
                 constructors.append(event)
     if (len(constructors)!=1 or any(constructors[0].get(key)!=value for key,value in
             dict(step_id=row[1],assignee=row[2],version=1,definition_version=row[5],definition=data['definition']).items())):
@@ -236,12 +383,15 @@ def swept_target(connection, plan, command):
         raise DomainError("stale", "Recovery requires ownership recorded stale by an explicit sweep")
     marker = data.get("stale_source")
     item = linked_sweep(connection, plan.plan_id, row, data, marker)
-    holds = connection.execute("SELECT hold_id,reason FROM holds WHERE plan_id=? AND active=1", (plan.plan_id,)).fetchall()
     expected = {"kind": "stale", "step_id": row[1], "source_id": marker["source_id"],
                 "reason": "Recorded inactivity requires an explicit ownership decision"}
-    source_holds = [identity for identity, raw in holds
-                    if plans._hold_view(identity, raw).source_id == marker["source_id"]]
-    exact = next((raw for identity, raw in holds if identity == marker["hold_id"]), None)
+    source_holds = []
+    exact = None
+    for identity, raw in checkpoints._iter_active_source_holds(connection, plan.plan_id, marker["source_id"]):
+        if plans._hold_view(identity, raw).source_id == marker["source_id"]:
+            source_holds.append(identity)
+        if identity == marker["hold_id"] and exact is None:
+            exact = raw
     if (data.get("recovery_required") is not True or data.get("prior_state") != item["prior_state"]
             or data.get("last_activity") != item["last_activity"] or data.get("context") != item["context"]
             or source_holds != [marker["hold_id"]] or exact is None or attempts._object(exact, "recovery hold") != expected):
@@ -319,11 +469,13 @@ def _bound_holds(connection, plan_id, attempt_id, step_id, state, data, origin, 
     """Exact source-owned stale hold and (for an initially unknown context) identity reason/hold rows."""
     source = data["import_source"]
     stale_source = f"{source['source']}:{attempt_id}:stale"
+    identity_source = f"{source['source']}:{attempt_id}"
     stale_expected = {"kind": "stale", "step_id": step_id, "source_id": stale_source, "reason": _STALE_HOLD_REASON}
     if holds_by_plan_source is not None:
         mine = holds_by_plan_source.get((plan_id, stale_source), ())
     else:
-        holds = connection.execute("SELECT hold_id, reason, active FROM holds WHERE plan_id=?", (plan_id,)).fetchall()
+        wanted = (stale_source,) if initial is not None else (stale_source, identity_source)
+        holds = _fetch_plan_source_holds(connection, plan_id, wanted)
         mine = [row for row in holds if (_hold_json(row[1]) or {}).get("source_id") == stale_source]
     if (len(mine) != 1 or mine[0][0] != source["stale_hold_id"] or _hold_json(mine[0][1]) != stale_expected
             or (mine[0][2] == 1) != (state == "stale") or mine[0][2] not in (0, 1)):
@@ -333,7 +485,6 @@ def _bound_holds(connection, plan_id, attempt_id, step_id, state, data, origin, 
         if identity_id is not None:
             raise DomainError("invalid", "A known-context obligation has no identity hold")
         return source["stale_hold_id"], None
-    identity_source = f"{source['source']}:{attempt_id}"
     if holds_by_plan_source is not None:
         owned = holds_by_plan_source.get((plan_id, identity_source), ())
     else:
@@ -360,16 +511,18 @@ def _imported_proof(connection, plan_id, attempt_id, *, plan=None, origin=None, 
         raise DomainError("not_found", "The attempt does not exist in this plan")
     step_id, assignee, state, version, definition_version, started_at, raw = row[1:]
     data = resources._json_object(raw, "imported attempt")
-    if origin is None:
-        origin = origin_link(connection, plan_id)
     source = data.get("import_source")
     if (assignee != f"legacy-unresolved:{step_id}" or state not in ("stale", "released", "rejected")
             or started_at is not None or data.get("started_at") is not None
             or data.get("recovery_required") is not True or data.get("prior_state") != "active"
             or "stale_source" in data or not isinstance(source, dict)
             or set(source) != {"source", "import_id", "step_id", "stale_hold_id"}
-            or source["import_id"] != origin["import_id"] or source["source"] != f"import:{origin['import_id']}"
-            or source["step_id"] != step_id or not isinstance(source["stale_hold_id"], str)):
+            or source["step_id"] != step_id or not isinstance(source["stale_hold_id"], str)
+            or not isinstance(source["import_id"], str) or source["source"] != f"import:{source['import_id']}"):
+        raise DomainError("invalid", "The attempt is not an unresolved imported obligation")
+    if origin is None:
+        origin = origin_link(connection, plan_id)
+    if source["import_id"] != origin["import_id"] or source["source"] != f"import:{origin['import_id']}":
         raise DomainError("invalid", "The attempt is not an unresolved imported obligation")
     if (origin["constructor_attempts"].get(step_id) != attempt_id or step_id not in origin["initial_contexts"]
             or data.get("epoch") != origin["request_epoch"] or data.get("generation") != origin["plan_generation"]):
@@ -389,11 +542,7 @@ def _imported_proof(connection, plan_id, attempt_id, *, plan=None, origin=None, 
         raise DomainError("invalid", "The attempt definition contradicts its mapped origin step")
     if caps_count is None:
         caps_count = sum(
-            1 for raw_cap, sql_aid in connection.execute(
-                "SELECT payload, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END "
-                "FROM capabilities WHERE plan_id=? AND json_valid(payload)",
-                (plan_id,),
-            )
+            1 for raw_cap, sql_aid in _iter_attempt_cap_payloads(connection, plan_id, attempt_id)
             if attempt_id in _capability_attempt_ids(raw_cap, sql_aid)
         )
     if caps_count != 0:
@@ -403,7 +552,7 @@ def _imported_proof(connection, plan_id, attempt_id, *, plan=None, origin=None, 
         attached = [ev for _, ev in get_resolve_attachments().get(attempt_id, ())]
     else:
         attached = []
-        for (event_raw,) in connection.execute("SELECT payload FROM events WHERE plan_id=? AND kind='resolve_attempt'", (plan_id,)):
+        for _, event_raw in _iter_resolve_attempt_events(connection, plan_id, attempt_id):
             event = resources._json_object(event_raw, "attachment event")
             if event.get("attempt_id") == attempt_id and event.get("resolution") == "attach-context":
                 attached.append(event)
@@ -667,11 +816,11 @@ def _restore_record(
             if get_resolve_attachments is not None:
                 attachment = list(get_resolve_attachments().get(attempt_id, ()))
             else:
-                attachment=[]
-                for sequence,raw in connection.execute("SELECT sequence,payload FROM events WHERE plan_id=? AND kind='resolve_attempt'",(plan_id,)):
-                    event=attempts._object(raw,'imported attachment lineage')
-                    if event.get('attempt_id')==attempt_id and event.get('resolution')=='attach-context':
-                        attachment.append((sequence,event))
+                attachment = []
+                for sequence, raw in _iter_resolve_attempt_events(connection, plan_id, attempt_id):
+                    event = attempts._object(raw, 'imported attachment lineage')
+                    if event.get('attempt_id') == attempt_id and event.get('resolution') == 'attach-context':
+                        attachment.append((sequence, event))
             same=(before[:5]==original[:5] and before[6:9]==original[6:9] and original[5]==before[5]+1 and
                   old_data.get('context') is None and new_data.get('context') is not None and immutable(old_data)==immutable(new_data) and
                   len(attachment)==1 and prior['transition']['event_id']<attachment[0][0]<transition['event_id'] and
@@ -803,11 +952,11 @@ def _restored_proof_inner(
         if (len(actual_uses)!=len(source_uses) or any(actual[:7]!=source[:7] or actual[8:]!=source[8:] for actual,source in zip(actual_uses,source_uses))):
             raise DomainError('invalid','Restored physical cohort differs from its retained source')
     if row[3] in ('released','rejected'):
-        matches=[]
-        for sequence,raw in connection.execute("SELECT sequence,payload FROM events WHERE plan_id=? AND kind='resolve_attempt'",(plan_id,)):
-            event=attempts._object(raw,'terminal restore decision')
-            if event.get('attempt_id')==attempt_id and event.get('resolution') in ('release','reject','replace'):
-                matches.append((sequence,event))
+        matches = []
+        for sequence, raw in _iter_resolve_attempt_events(connection, plan_id, attempt_id):
+            event = attempts._object(raw, 'terminal restore decision')
+            if event.get('attempt_id') == attempt_id and event.get('resolution') in ('release', 'reject', 'replace'):
+                matches.append((sequence, event))
         valid=(len(matches)==1 and matches[0][0]>record['transition']['event_id'] and
                 matches[0][1].get('before_version')==complete[5]-1 and matches[0][1].get('version')==complete[5] and
                 matches[0][1].get('definition')==data['definition'] and matches[0][1].get('reason')==data.get('cancellation_reason') and

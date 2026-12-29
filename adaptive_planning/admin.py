@@ -724,309 +724,501 @@ def _live_restore_origins(db, live_keys_json, current_restore_id):
 
 
 def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, source_binding: dict) -> str:
-    from adaptive_planning import recovery, attempts, plans, resources
+    from adaptive_planning import attempts, checkpoints, plans, recovery, resources, schema
     restore_id=uuid.uuid4().hex
     new_epoch='epoch-'+uuid.uuid4().hex
     now=datetime.now(timezone.utc).isoformat()
-    with closing(sqlite3.connect(stage)) as db,db:
-        generations={pid:[generation,'generation-'+uuid.uuid4().hex] for pid,generation in db.execute('SELECT plan_id,generation FROM plans')}
-        validated_origins: dict[str, tuple[dict, str, str]] = {}
-        producers_cache: list = []
-        previous=recovery.current_restore_origin(
-            db, source_metadata['epoch'], source_metadata['host_id'],
-            validated=validated_origins, producers_cache=producers_cache,
-        )
-        inherited=[]
-        lineage=[]
-        if previous is not None:
-            prior=previous[1]
-            lineage=[previous[0],*prior['lineage_restore_ids']]
-            if len(lineage)>128:
-                raise DomainError('invalid','Restore ancestry exceeds 128 ancestors')
-            inherited=['restore-inventory:'+identity for identity in lineage]
-        origin=dict(format=1,restore_id=restore_id,source_metadata=source_metadata,
-                    source_digest=source_digest,source_binding=source_binding,generations=generations,created_at=now,inherited_inventory=inherited,lineage_restore_ids=lineage)
-        explained=previous is not None and db.execute("SELECT 1 FROM store_hold_reasons WHERE reason_id=? AND epoch=? AND kind='restore-inventory' AND resolved=0",('restore-inventory:'+previous[0],source_metadata['epoch'])).fetchone()
-        if source_metadata['store_hold'] and not explained:
-            db.execute('INSERT INTO store_hold_reasons VALUES(?,?,?,?,0,?)',('inherited-flag:'+restore_id,source_metadata['epoch'],'restore-source',json.dumps(dict(restore_id=restore_id,source_epoch=source_metadata['epoch'],source_digest=source_digest,prior_flag=True),sort_keys=True),now))
-        db.execute('INSERT INTO restore_origins VALUES(?,?,?,?,?,?,?)',
-                   (restore_id,source_metadata['epoch'],new_epoch,source_metadata['host_id'],source_digest,source_metadata['restore_cutoff'],json.dumps(origin,sort_keys=True)))
-        live_attempts = db.execute("SELECT * FROM attempts WHERE state IN ('assigned','active','submitted','stale')").fetchall()
-        if live_attempts:
-            source_epoch = source_metadata['epoch']
-            current_inst_host = db.execute("SELECT host_id FROM installation").fetchone()[0]
-            # Share one lazy _Registry, cached plans, pre-indexed capabilities/uses/origins/holds/events
-            # across all live attempts. Holds caches are updated in lockstep on every INSERT INTO holds.
-            registry_box: list[resources._Registry] = []
-            def get_registry():
-                if not registry_box:
-                    registry_box.append(resources._Registry(db))
-                return registry_box[0]
-
-            plan_cache: dict[str, tuple[object, dict[str, object]]] = {}
-            def get_plan_and_steps(pid: str):
-                entry = plan_cache.get(pid)
-                if entry is None:
-                    pl = plans._load_plan(db, pid)
-                    entry = (pl, {node.step_id: node for node in pl.steps})
-                    plan_cache[pid] = entry
-                return entry
-
-            live_keys = {(row[0], row[1]) for row in live_attempts}
-            live_keys_json = json.dumps(sorted(live_keys))
-            live_plans_json = json.dumps(sorted({c[0] for c in live_attempts}))
-
-            restored_origins_by_attempt: dict[tuple[str, str], dict[str, list[str]]] = {}
-            needed_event_seqs: set[int] = set()
+    with closing(sqlite3.connect(stage, isolation_level=None)) as db:
+        try:
+            db.execute("PRAGMA synchronous = OFF")
+            db.execute("PRAGMA journal_mode = MEMORY")
+            db.execute("PRAGMA temp_store = MEMORY")
+            db.execute("PRAGMA cache_size = -65536")
+            db.execute("BEGIN IMMEDIATE")
+            generations={pid:[generation,'generation-'+uuid.uuid4().hex] for pid,generation in db.execute('SELECT plan_id,generation FROM plans')}
+            validated_origins: dict[str, tuple[dict, str, str]] = {}
+            producers_cache: list = []
+            previous=recovery.current_restore_origin(
+                db, source_metadata['epoch'], source_metadata['host_id'],
+                validated=validated_origins, producers_cache=producers_cache,
+            )
+            inherited=[]
+            lineage=[]
             if previous is not None:
-                for rid, pid, aid, payload in _live_restore_origins(db, live_keys_json, previous[0]):
-                    saved = restored_origins_by_attempt.setdefault((pid, aid), {})
-                    saved.setdefault(rid, []).append(payload)
-                    transition = attempts._object(payload, "restore attempt origin").get("transition")
-                    if isinstance(transition, dict) and type(transition.get("event_id")) is int:
-                        needed_event_seqs.add(transition["event_id"])
+                prior=previous[1]
+                lineage=[previous[0],*prior['lineage_restore_ids']]
+                if len(lineage)>128:
+                    raise DomainError('invalid','Restore ancestry exceeds 128 ancestors')
+                inherited=['restore-inventory:'+identity for identity in lineage]
+            origin=dict(format=1,restore_id=restore_id,source_metadata=source_metadata,
+                        source_digest=source_digest,source_binding=source_binding,generations=generations,created_at=now,inherited_inventory=inherited,lineage_restore_ids=lineage)
+            explained=previous is not None and db.execute("SELECT 1 FROM store_hold_reasons WHERE reason_id=? AND epoch=? AND kind='restore-inventory' AND resolved=0",('restore-inventory:'+previous[0],source_metadata['epoch'])).fetchone()
+            if source_metadata['store_hold'] and not explained:
+                db.execute('INSERT INTO store_hold_reasons VALUES(?,?,?,?,0,?)',('inherited-flag:'+restore_id,source_metadata['epoch'],'restore-source',json.dumps(dict(restore_id=restore_id,source_epoch=source_metadata['epoch'],source_digest=source_digest,prior_flag=True),sort_keys=True),now))
+            db.execute('INSERT INTO restore_origins VALUES(?,?,?,?,?,?,?)',
+                       (restore_id,source_metadata['epoch'],new_epoch,source_metadata['host_id'],source_digest,source_metadata['restore_cutoff'],json.dumps(origin,sort_keys=True)))
+            live_attempts = db.execute("SELECT * FROM attempts WHERE state IN ('assigned','active','submitted','stale')").fetchall()
+            if live_attempts:
+                source_epoch = source_metadata['epoch']
+                current_inst_host = db.execute("SELECT host_id FROM installation").fetchone()[0]
+                int_digits_low = checkpoints._int_str_digits_below_limit()
+                # Share one lazy _Registry, cached plans, pre-indexed capabilities/uses/origins/holds/events
+                # across all live attempts. Holds caches are updated in lockstep on every INSERT INTO holds.
+                registry_box: list[resources._Registry] = []
+                def get_registry():
+                    if not registry_box:
+                        registry_box.append(resources._Registry(db))
+                    return registry_box[0]
 
-            restore_events_by_plan: dict[str, dict[int, tuple[str, str, str]]] = {}
-            if needed_event_seqs:
-                for ev_pid, seq, ev_kind, ev_actor, ev_raw in db.execute(
-                    "SELECT plan_id, sequence, kind, actor, payload FROM events "
-                    "WHERE sequence IN (SELECT value FROM json_each(?))",
-                    (json.dumps(sorted(needed_event_seqs)),),
+                plan_cache: dict[str, tuple[object, dict[str, object]]] = {}
+                def get_plan_and_steps(pid: str):
+                    entry = plan_cache.get(pid)
+                    if entry is None:
+                        pl = plans._load_plan(db, pid)
+                        entry = (pl, {node.step_id: node for node in pl.steps})
+                        plan_cache[pid] = entry
+                    return entry
+
+                live_keys = {(row[0], row[1]) for row in live_attempts}
+                live_aids_by_plan: dict[str, set[str]] = {}
+                for row_pid, row_aid in live_keys:
+                    live_aids_by_plan.setdefault(row_pid, set()).add(row_aid)
+                live_keys_json = json.dumps(sorted(live_keys))
+                live_plans_json = json.dumps(sorted(live_aids_by_plan))
+
+                needed_hold_ids: set[str] = set()
+                needed_plan_sources: set[tuple[str, str]] = set()
+                for complete_row in live_attempts:
+                    c_pid, c_aid = complete_row[0], complete_row[1]
+                    try:
+                        c_data = json.loads(complete_row[9])
+                    except Exception:
+                        c_data = None
+                    if isinstance(c_data, dict):
+                        c_stale = c_data.get("stale_source")
+                        if isinstance(c_stale, dict) and isinstance(c_stale.get("hold_id"), str):
+                            needed_hold_ids.add(c_stale["hold_id"])
+                        c_imp = c_data.get("import_source")
+                        if isinstance(c_imp, dict):
+                            if isinstance(c_imp.get("stale_hold_id"), str):
+                                needed_hold_ids.add(c_imp["stale_hold_id"])
+                            if isinstance(c_imp.get("source"), str):
+                                needed_plan_sources.add((c_pid, f"{c_imp['source']}:{c_aid}:stale"))
+                                needed_plan_sources.add((c_pid, f"{c_imp['source']}:{c_aid}"))
+                        if isinstance(c_data.get("identity_hold_id"), str):
+                            needed_hold_ids.add(c_data["identity_hold_id"])
+
+                restored_origins_by_attempt: dict[tuple[str, str], dict[str, list[str]]] = {}
+                needed_event_seqs: set[int] = set()
+                if previous is not None:
+                    for rid, pid, aid, payload in _live_restore_origins(db, live_keys_json, previous[0]):
+                        saved = restored_origins_by_attempt.setdefault((pid, aid), {})
+                        saved.setdefault(rid, []).append(payload)
+                        rec_obj = attempts._object(payload, "restore attempt origin")
+                        transition = rec_obj.get("transition")
+                        if isinstance(transition, dict) and type(transition.get("event_id")) is int:
+                            needed_event_seqs.add(transition["event_id"])
+                        rec_hold = rec_obj.get("hold")
+                        if isinstance(rec_hold, list) and rec_hold and isinstance(rec_hold[0], str):
+                            needed_hold_ids.add(rec_hold[0])
+                        rec_source = rec_obj.get("source")
+                        if isinstance(rec_source, dict) and isinstance(rec_source.get("owned_holds"), list):
+                            for owned_hold in rec_source["owned_holds"]:
+                                if isinstance(owned_hold, list) and owned_hold and isinstance(owned_hold[0], str):
+                                    needed_hold_ids.add(owned_hold[0])
+
+                restore_events_by_plan: dict[str, dict[int, tuple[str, str, str]]] = {}
+                if needed_event_seqs:
+                    for ev_pid, seq, ev_kind, ev_actor, ev_raw in db.execute(
+                        "SELECT plan_id, sequence, kind, actor, payload FROM events "
+                        "WHERE sequence IN (SELECT value FROM json_each(?))",
+                        (json.dumps(sorted(needed_event_seqs)),),
+                    ):
+                        if ev_pid is not None:
+                            restore_events_by_plan.setdefault(ev_pid, {})[seq] = (ev_kind, ev_actor, ev_raw)
+
+                holds_by_id: dict[str, tuple[str, str, int]] = {}
+                holds_by_plan_source: dict[tuple[str, str], list[tuple[str, str, int]]] = {}
+                if int_digits_low:
+                    hold_rows = db.execute(
+                        "SELECT rowid, hold_id, plan_id, reason, active FROM holds "
+                        "WHERE plan_id IN (SELECT value FROM json_each(?))",
+                        (live_plans_json,),
+                    )
+                else:
+                    safe_hold_ids_json = json.dumps(
+                        sorted(hid for hid in needed_hold_ids if recovery._is_safe_ascii_key(hid))
+                    )
+                    if len(live_aids_by_plan) == 1:
+                        only_pid = next(iter(live_aids_by_plan))
+                        safe_sources_json = json.dumps(
+                            sorted(
+                                h_sid
+                                for h_pid, h_sid in needed_plan_sources
+                                if h_pid == only_pid and recovery._is_safe_ascii_key(h_sid)
+                            )
+                        )
+                        hold_rows = db.execute(
+                            "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                            "FROM (SELECT value AS k_hid FROM json_each(?)) kh "
+                            "CROSS JOIN holds h "
+                            "WHERE h.hold_id = kh.k_hid AND h.plan_id = ? "
+                            "UNION ALL "
+                            "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                            "FROM (SELECT value AS k_sid FROM json_each(?)) s "
+                            "CROSS JOIN holds h "
+                            f"WHERE h.plan_id = ? AND ({schema.HOLDS_SOURCE_ID_EXPR}) = s.k_sid "
+                            "UNION ALL "
+                            "SELECT rowid, hold_id, plan_id, reason, active FROM holds "
+                            f"WHERE plan_id = ? AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL",
+                            (safe_hold_ids_json, only_pid, safe_sources_json, only_pid, only_pid),
+                        )
+                    else:
+                        safe_plan_sources_json = json.dumps(
+                            sorted(
+                                [h_pid, h_sid]
+                                for h_pid, h_sid in needed_plan_sources
+                                if recovery._is_safe_ascii_key(h_sid)
+                            )
+                        )
+                        hold_rows = db.execute(
+                            "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                            "FROM (SELECT value AS k_hid FROM json_each(?)) kh "
+                            "CROSS JOIN holds h "
+                            "WHERE h.hold_id = kh.k_hid "
+                            "AND h.plan_id IN (SELECT value FROM json_each(?)) "
+                            "UNION ALL "
+                            "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                            "FROM (SELECT json_extract(value, '$[0]') AS k_pid, json_extract(value, '$[1]') AS k_sid "
+                            "      FROM json_each(?)) s "
+                            "CROSS JOIN holds h "
+                            f"WHERE h.plan_id = s.k_pid AND ({schema.HOLDS_SOURCE_ID_EXPR}) = s.k_sid "
+                            "UNION ALL "
+                            "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                            "FROM (SELECT value AS k_pid FROM json_each(?)) lp "
+                            "CROSS JOIN holds h "
+                            f"WHERE h.plan_id = lp.k_pid AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL",
+                            (safe_hold_ids_json, live_plans_json, safe_plan_sources_json, live_plans_json),
+                        )
+                seen_hold_rowids: set[int] = set()
+                for h_rowid, hid, h_pid, h_reason, h_active in hold_rows:
+                    if h_rowid in seen_hold_rowids:
+                        continue
+                    seen_hold_rowids.add(h_rowid)
+                    holds_by_id[hid] = (h_pid, h_reason, h_active)
+                    h_obj = recovery._hold_json(h_reason)
+                    if h_obj is not None:
+                        h_sid = h_obj.get("source_id")
+                        if isinstance(h_sid, str):
+                            holds_by_plan_source.setdefault((h_pid, h_sid), []).append((hid, h_reason, h_active))
+
+                cap_rows_by_plan_attempt: dict[tuple[str, str], list[tuple[tuple, object, object]]] = {}
+                cap_by_id: dict[str, tuple] = {}
+                if int_digits_low:
+                    cap_rows = db.execute(
+                        "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
+                        "json_valid(payload), "
+                        "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
+                        "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
+                        "FROM capabilities "
+                        "WHERE plan_id IN (SELECT value FROM json_each(?))",
+                        (live_plans_json,),
+                    )
+                else:
+                    safe_live_keys_json = json.dumps(
+                        sorted([k_pid, k_aid] for k_pid, k_aid in live_keys if recovery._is_safe_ascii_key(k_aid))
+                    )
+                    cap_rows = db.execute(
+                        "SELECT c.capability_id, c.epoch, c.plan_id, c.role, c.secret_hash, c.valid_until, "
+                        "c.revoked, c.payload, 1, "
+                        "json_extract(c.payload, '$.attempt_id'), "
+                        "json_extract(c.payload, '$.generation') "
+                        "FROM (SELECT json_extract(value, '$[0]') AS k_pid, json_extract(value, '$[1]') AS k_aid "
+                        "      FROM json_each(?)) la "
+                        "CROSS JOIN capabilities c "
+                        f"WHERE c.plan_id = la.k_pid AND ({schema.CAPS_ATTEMPT_ID_EXPR}) = la.k_aid "
+                        "UNION ALL "
+                        "SELECT c.capability_id, c.epoch, c.plan_id, c.role, c.secret_hash, c.valid_until, "
+                        "c.revoked, c.payload, json_valid(c.payload), "
+                        "CASE WHEN json_valid(c.payload) THEN json_extract(c.payload, '$.attempt_id') END, "
+                        "CASE WHEN json_valid(c.payload) THEN json_extract(c.payload, '$.generation') END "
+                        "FROM (SELECT value AS k_pid FROM json_each(?)) lp "
+                        "CROSS JOIN capabilities c "
+                        f"WHERE c.plan_id = lp.k_pid AND ({schema.CAPS_ATTEMPT_ID_EXPR}) IS NULL",
+                        (safe_live_keys_json, live_plans_json),
+                    )
+                for row_cap in cap_rows:
+                    cap = row_cap[:8]
+                    if cap[2] is not None and row_cap[8]:
+                        sql_aid, sql_gen = row_cap[9], row_cap[10]
+                        for bound_aid in recovery._capability_attempt_ids(cap[7], sql_aid):
+                            key = (cap[2], bound_aid)
+                            if key in live_keys:
+                                cap_by_id[cap[0]] = cap
+                                cap_rows_by_plan_attempt.setdefault(key, []).append((cap, sql_aid, sql_gen))
+
+                uses_by_plan_attempt: dict[tuple[str, str], list[tuple]] = {}
+                owned_by_plan_attempt: dict[tuple[str, str], dict[str, tuple]] = {}
+                for urow in db.execute(
+                    "SELECT u.rowid, u.* "
+                    "FROM (SELECT json_extract(value, '$[0]') AS plan_id, json_extract(value, '$[1]') AS attempt_id "
+                    "      FROM json_each(?)) la "
+                    "CROSS JOIN resource_uses u "
+                    "WHERE u.plan_id = la.plan_id AND u.attempt_id = la.attempt_id "
+                    "ORDER BY u.rowid",
+                    (live_keys_json,),
                 ):
-                    if ev_pid is not None:
-                        restore_events_by_plan.setdefault(ev_pid, {})[seq] = (ev_kind, ev_actor, ev_raw)
+                    key = (urow[3], urow[4])
+                    uses_by_plan_attempt.setdefault(key, []).append(urow)
+                    owned_by_plan_attempt.setdefault(key, {})[urow[1]] = urow[1:] + (urow[0],)
 
-            holds_by_id: dict[str, tuple[str, str, int]] = {}
-            holds_by_plan_source: dict[tuple[str, str], list[tuple[str, str, int]]] = {}
-            for hid, h_pid, h_reason, h_active in db.execute(
-                "SELECT hold_id, plan_id, reason, active FROM holds "
-                "WHERE plan_id IN (SELECT value FROM json_each(?))",
-                (live_plans_json,),
-            ):
-                holds_by_id[hid] = (h_pid, h_reason, h_active)
-                h_obj = recovery._hold_json(h_reason)
-                if h_obj is not None:
-                    h_sid = h_obj.get("source_id")
-                    if isinstance(h_sid, str):
-                        holds_by_plan_source.setdefault((h_pid, h_sid), []).append((hid, h_reason, h_active))
-
-            cap_rows_by_plan_attempt: dict[tuple[str, str], list[tuple[tuple, object, object]]] = {}
-            cap_by_id: dict[str, tuple] = {}
-            for row_cap in db.execute(
-                "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
-                "json_valid(payload), "
-                "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
-                "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
-                "FROM capabilities "
-                "WHERE plan_id IN (SELECT value FROM json_each(?))",
-                (live_plans_json,),
-            ):
-                cap = row_cap[:8]
-                if cap[2] is not None and row_cap[8]:
-                    sql_aid, sql_gen = row_cap[9], row_cap[10]
-                    for bound_aid in recovery._capability_attempt_ids(cap[7], sql_aid):
-                        key = (cap[2], bound_aid)
-                        if key in live_keys:
-                            cap_by_id[cap[0]] = cap
-                            cap_rows_by_plan_attempt.setdefault(key, []).append((cap, sql_aid, sql_gen))
-
-            uses_by_plan_attempt: dict[tuple[str, str], list[tuple]] = {}
-            owned_by_plan_attempt: dict[tuple[str, str], dict[str, tuple]] = {}
-            for urow in db.execute(
-                "SELECT u.rowid, u.* "
-                "FROM (SELECT json_extract(value, '$[0]') AS plan_id, json_extract(value, '$[1]') AS attempt_id "
-                "      FROM json_each(?)) la "
-                "CROSS JOIN resource_uses u "
-                "WHERE u.plan_id = la.plan_id AND u.attempt_id = la.attempt_id "
-                "ORDER BY u.rowid",
-                (live_keys_json,),
-            ):
-                key = (urow[3], urow[4])
-                uses_by_plan_attempt.setdefault(key, []).append(urow)
-                owned_by_plan_attempt.setdefault(key, {})[urow[1]] = urow[1:] + (urow[0],)
-
-            assign_events_by_plan: dict[str, tuple[dict[str, list[dict]] | None, DomainError | None]] = {}
-            def get_assign_constructors(pid: str) -> dict[str, list[dict]]:
-                entry = assign_events_by_plan.get(pid)
-                if entry is None:
-                    by_aid: dict[str, list[dict]] = {}
-                    try:
-                        for (ev_raw,) in db.execute("SELECT payload FROM events WHERE plan_id=? AND kind='assign_step'", (pid,)):
-                            ev = attempts._object(ev_raw, "native assignment constructor")
-                            ev_aid = ev.get("attempt_id")
-                            if isinstance(ev_aid, str):
-                                by_aid.setdefault(ev_aid, []).append(ev)
-                    except DomainError as err:
-                        assign_events_by_plan[pid] = (None, err)
-                        raise
-                    assign_events_by_plan[pid] = (by_aid, None)
-                    return by_aid
-                by_aid, err = entry
-                if err is not None:
-                    raise err
-                return by_aid
-
-            resolve_events_by_plan: dict[str, tuple[dict[str, list[tuple[int, dict]]] | None, DomainError | None]] = {}
-            def get_resolve_attachments(pid: str) -> dict[str, list[tuple[int, dict]]]:
-                entry = resolve_events_by_plan.get(pid)
-                if entry is None:
-                    by_aid: dict[str, list[tuple[int, dict]]] = {}
-                    try:
-                        for seq, ev_raw in db.execute(
-                            "SELECT sequence, payload FROM events WHERE plan_id=? AND kind='resolve_attempt'",
-                            (pid,),
-                        ):
-                            ev = resources._json_object(ev_raw, "attachment event")
-                            if ev.get("resolution") == "attach-context":
+                assign_events_by_plan: dict[str, tuple[dict[str, list[dict]] | None, DomainError | None]] = {}
+                def get_assign_constructors(pid: str) -> dict[str, list[dict]]:
+                    entry = assign_events_by_plan.get(pid)
+                    if entry is None:
+                        by_aid: dict[str, list[dict]] = {}
+                        try:
+                            if int_digits_low:
+                                assign_rows = db.execute(
+                                    "SELECT payload FROM events WHERE plan_id=? AND kind='assign_step'",
+                                    (pid,),
+                                )
+                            else:
+                                safe_aids = sorted(
+                                    aid for aid in live_aids_by_plan.get(pid, ()) if recovery._is_safe_ascii_key(aid)
+                                )
+                                if safe_aids:
+                                    assign_rows = db.execute(
+                                        "SELECT e.payload "
+                                        "FROM (SELECT value AS k_aid FROM json_each(?)) la "
+                                        "CROSS JOIN events e "
+                                        "WHERE e.plan_id = ? AND e.kind = 'assign_step' "
+                                        f"AND ({schema.EVENTS_ASSIGN_ATTEMPT_EXPR}) = la.k_aid "
+                                        "UNION ALL "
+                                        "SELECT e.payload FROM events e "
+                                        "WHERE e.plan_id = ? AND e.kind = 'assign_step' "
+                                        f"AND ({schema.EVENTS_ASSIGN_ATTEMPT_EXPR}) IS NULL",
+                                        (json.dumps(safe_aids), pid, pid),
+                                    )
+                                else:
+                                    assign_rows = db.execute(
+                                        "SELECT e.payload FROM events e "
+                                        "WHERE e.plan_id = ? AND e.kind = 'assign_step' "
+                                        f"AND ({schema.EVENTS_ASSIGN_ATTEMPT_EXPR}) IS NULL",
+                                        (pid,),
+                                    )
+                            for (ev_raw,) in assign_rows:
+                                ev = attempts._object(ev_raw, "native assignment constructor")
                                 ev_aid = ev.get("attempt_id")
                                 if isinstance(ev_aid, str):
-                                    by_aid.setdefault(ev_aid, []).append((seq, ev))
-                    except DomainError as err:
-                        resolve_events_by_plan[pid] = (None, err)
-                        raise
-                    resolve_events_by_plan[pid] = (by_aid, None)
+                                    by_aid.setdefault(ev_aid, []).append(ev)
+                        except DomainError as err:
+                            assign_events_by_plan[pid] = (None, err)
+                            raise
+                        assign_events_by_plan[pid] = (by_aid, None)
+                        return by_aid
+                    by_aid, err = entry
+                    if err is not None:
+                        raise err
                     return by_aid
-                by_aid, err = entry
-                if err is not None:
-                    raise err
-                return by_aid
 
-            origin_link_cache: dict[str, dict] = {}
-            scanners: dict[str, resources._PlanUseEventScanner] = {}
-            def get_scanner(pid: str) -> resources._PlanUseEventScanner:
-                sc = scanners.get(pid)
-                if sc is None:
-                    sc = resources._PlanUseEventScanner(db, pid)
-                    scanners[pid] = sc
-                return sc
-
-            try:
-                for complete in live_attempts:
-                    pid,aid,sid,actor,state,version,definition,started,stopped,raw=complete
-                    data=json.loads(raw)
-                    row=complete[1:8]+(complete[9],)
-                    plan,steps_by_id=get_plan_and_steps(pid)
-                    owned=owned_by_plan_attempt.get((pid,aid),{})
-                    attempt_rows=cap_rows_by_plan_attempt.get((pid,aid),())
-                    attempt_imported_caps=len(attempt_rows)
-                    scanner=get_scanner(pid)
-                    saved = restored_origins_by_attempt.get((pid, aid))
-                    validated_grant: list[tuple] = []
-                    if saved and previous is not None:
-                        _,_,prior_record,prior_holds,kind=recovery.restored_proof(
-                            db, pid, aid,
-                            validated_origins=validated_origins,
-                            producers_cache=producers_cache,
-                            cap_cache=cap_by_id,
-                            get_registry=get_registry,
-                            scanner=scanner,
-                            owned=owned,
-                            plan=plan,
-                            origin_link_cache=origin_link_cache,
-                            caps_count=attempt_imported_caps,
-                            complete_row=complete,
-                            current_saved=[(previous[0], source_metadata["host_id"])],
-                            saved_by_rid=saved,
-                            restore_events_by_seq=restore_events_by_plan.get(pid, {}),
-                            holds_by_id=holds_by_id,
-                            holds_by_plan_source=holds_by_plan_source,
-                            get_resolve_attachments=lambda pid=pid: get_resolve_attachments(pid),
-                            host_id=current_inst_host,
-                        )
-                        prior_restore_id=prior_record['transition']['restore_id']
-                    else:
-                        prior_restore_id=None
-                        prior_holds=[]
+                resolve_events_by_plan: dict[str, tuple[dict[str, list[tuple[int, dict]]] | None, DomainError | None]] = {}
+                def get_resolve_attachments(pid: str) -> dict[str, list[tuple[int, dict]]]:
+                    entry = resolve_events_by_plan.get(pid)
+                    if entry is None:
+                        by_aid: dict[str, list[tuple[int, dict]]] = {}
                         try:
-                            recovery._native_origin(
-                                db, plan, row, data,
-                                epoch=source_epoch,
-                                steps_by_id=steps_by_id,
-                                caps_for_attempt=attempt_rows,
-                                grant_out=validated_grant,
-                                get_assign_constructors=lambda pid=pid: get_assign_constructors(pid),
+                            if int_digits_low:
+                                resolve_rows = db.execute(
+                                    "SELECT sequence, payload FROM events WHERE plan_id=? AND kind='resolve_attempt'",
+                                    (pid,),
+                                )
+                            else:
+                                safe_aids = sorted(
+                                    aid for aid in live_aids_by_plan.get(pid, ()) if recovery._is_safe_ascii_key(aid)
+                                )
+                                if safe_aids:
+                                    resolve_rows = db.execute(
+                                        "SELECT e.sequence, e.payload "
+                                        "FROM (SELECT value AS k_aid FROM json_each(?)) la "
+                                        "CROSS JOIN events e "
+                                        "WHERE e.plan_id = ? AND e.kind = 'resolve_attempt' "
+                                        f"AND ({schema.EVENTS_RESOLVE_ATTEMPT_EXPR}) = la.k_aid "
+                                        "UNION ALL "
+                                        "SELECT e.sequence, e.payload FROM events e "
+                                        "WHERE e.plan_id = ? AND e.kind = 'resolve_attempt' "
+                                        f"AND ({schema.EVENTS_RESOLVE_ATTEMPT_EXPR}) IS NULL",
+                                        (json.dumps(safe_aids), pid, pid),
+                                    )
+                                else:
+                                    resolve_rows = db.execute(
+                                        "SELECT e.sequence, e.payload FROM events e "
+                                        "WHERE e.plan_id = ? AND e.kind = 'resolve_attempt' "
+                                        f"AND ({schema.EVENTS_RESOLVE_ATTEMPT_EXPR}) IS NULL",
+                                        (pid,),
+                                    )
+                            for seq, ev_raw in resolve_rows:
+                                ev = resources._json_object(ev_raw, "attachment event")
+                                if ev.get("resolution") == "attach-context":
+                                    ev_aid = ev.get("attempt_id")
+                                    if isinstance(ev_aid, str):
+                                        by_aid.setdefault(ev_aid, []).append((seq, ev))
+                        except DomainError as err:
+                            resolve_events_by_plan[pid] = (None, err)
+                            raise
+                        resolve_events_by_plan[pid] = (by_aid, None)
+                        return by_aid
+                    by_aid, err = entry
+                    if err is not None:
+                        raise err
+                    return by_aid
+
+                origin_link_cache: dict[str, dict] = {}
+                scanners: dict[str, resources._PlanUseEventScanner] = {}
+                def get_scanner(pid: str) -> resources._PlanUseEventScanner:
+                    sc = scanners.get(pid)
+                    if sc is None:
+                        sc = resources._PlanUseEventScanner(db, pid)
+                        scanners[pid] = sc
+                    return sc
+
+                try:
+                    for complete in live_attempts:
+                        pid,aid,sid,actor,state,version,definition,started,stopped,raw=complete
+                        data=json.loads(raw)
+                        row=complete[1:8]+(complete[9],)
+                        plan,steps_by_id=get_plan_and_steps(pid)
+                        owned=owned_by_plan_attempt.get((pid,aid),{})
+                        attempt_rows=cap_rows_by_plan_attempt.get((pid,aid),())
+                        attempt_imported_caps=len(attempt_rows)
+                        scanner=get_scanner(pid)
+                        saved = restored_origins_by_attempt.get((pid, aid))
+                        validated_grant: list[tuple] = []
+                        if saved and previous is not None:
+                            _,_,prior_record,prior_holds,kind=recovery.restored_proof(
+                                db, pid, aid,
+                                validated_origins=validated_origins,
+                                producers_cache=producers_cache,
+                                cap_cache=cap_by_id,
                                 get_registry=get_registry,
                                 scanner=scanner,
                                 owned=owned,
-                            )
-                            kind='native'
-                            if state=='stale':
-                                marker=data.get('stale_source')
-                                recovery.linked_sweep(db,pid,row,data,marker)
-                                expected=dict(kind='stale',step_id=sid,source_id=marker['source_id'],reason='Recorded inactivity requires an explicit ownership decision')
-                                held=holds_by_id.get(marker['hold_id']) if isinstance(marker['hold_id'], str) else None
-                                if held is None or held[0]!=pid or held[2]!=1 or json.loads(held[1])!=expected:
-                                    raise DomainError('invalid','Native sweep has no exact source-owned hold')
-                                prior_holds=[[marker['hold_id'],held[1]]]
-                        except DomainError:
-                            imp_origin = origin_link_cache.get(pid)
-                            if imp_origin is None:
-                                imp_origin = recovery.origin_link(db, pid)
-                                origin_link_cache[pid] = imp_origin
-                            recovery._imported_proof(
-                                db, pid, aid,
                                 plan=plan,
-                                origin=imp_origin,
+                                origin_link_cache=origin_link_cache,
                                 caps_count=attempt_imported_caps,
-                                get_registry=get_registry,
-                                owned=owned,
-                                attempt_row=row,
+                                complete_row=complete,
+                                current_saved=[(previous[0], source_metadata["host_id"])],
+                                saved_by_rid=saved,
+                                restore_events_by_seq=restore_events_by_plan.get(pid, {}),
+                                holds_by_id=holds_by_id,
                                 holds_by_plan_source=holds_by_plan_source,
                                 get_resolve_attachments=lambda pid=pid: get_resolve_attachments(pid),
+                                host_id=current_inst_host,
                             )
-                            kind='imported'
-                    if kind=='native':
-                        if len(attempt_rows) != 1 or attempt_rows[0][1] != aid:
-                            raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
-                        retained_cap = attempt_rows[0][0]
-                        if saved and previous is not None:
-                            expected_grant = list(prior_record['source']['capabilities'][0])
-                            expected_grant[6] = 1
-                            if list(retained_cap) != expected_grant:
+                            prior_restore_id=prior_record['transition']['restore_id']
+                        else:
+                            prior_restore_id=None
+                            prior_holds=[]
+                            try:
+                                recovery._native_origin(
+                                    db, plan, row, data,
+                                    epoch=source_epoch,
+                                    steps_by_id=steps_by_id,
+                                    caps_for_attempt=attempt_rows,
+                                    grant_out=validated_grant,
+                                    get_assign_constructors=lambda pid=pid: get_assign_constructors(pid),
+                                    get_registry=get_registry,
+                                    scanner=scanner,
+                                    owned=owned,
+                                )
+                                kind='native'
+                                if state=='stale':
+                                    marker=data.get('stale_source')
+                                    recovery.linked_sweep(db,pid,row,data,marker)
+                                    expected=dict(kind='stale',step_id=sid,source_id=marker['source_id'],reason='Recorded inactivity requires an explicit ownership decision')
+                                    held=holds_by_id.get(marker['hold_id']) if isinstance(marker['hold_id'], str) else None
+                                    if held is None or held[0]!=pid or held[2]!=1 or json.loads(held[1])!=expected:
+                                        raise DomainError('invalid','Native sweep has no exact source-owned hold')
+                                    prior_holds=[[marker['hold_id'],held[1]]]
+                            except DomainError:
+                                imp_origin = origin_link_cache.get(pid)
+                                if imp_origin is None:
+                                    imp_origin = recovery.origin_link(db, pid)
+                                    origin_link_cache[pid] = imp_origin
+                                recovery._imported_proof(
+                                    db, pid, aid,
+                                    plan=plan,
+                                    origin=imp_origin,
+                                    caps_count=attempt_imported_caps,
+                                    get_registry=get_registry,
+                                    owned=owned,
+                                    attempt_row=row,
+                                    holds_by_plan_source=holds_by_plan_source,
+                                    get_resolve_attachments=lambda pid=pid: get_resolve_attachments(pid),
+                                )
+                                kind='imported'
+                        if kind=='native':
+                            if len(attempt_rows) != 1 or attempt_rows[0][1] != aid:
                                 raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
-                        elif retained_cap != validated_grant[0]:
-                            raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
-                        retained_caps = [retained_cap]
-                    else:
-                        retained_caps = []
-                    record=dict(format=1,source=dict(attempt_row=list(complete),
-                                capabilities=retained_caps,
-                                uses=list(uses_by_plan_attempt.get((pid,aid),[])),
-                                owned_holds=prior_holds if kind=='native' else []),kind=kind,prior_restore_id=prior_restore_id)
-                    if state!='stale':
-                        data.update(prior_state=state,recovery_required=True)
-                        version+=1
-                    if kind=='imported':
-                        hold=data['import_source']['stale_hold_id']
-                        reason=holds_by_id[hold][1]
-                        source_id=json.loads(reason)['source_id']
-                    else:
-                        hold=uuid.uuid4().hex
-                        source_id=f'restore:{restore_id}:{pid}:{aid}'
-                        reason=json.dumps(dict(kind='stale',step_id=sid,source_id=source_id,reason='Restored ownership requires reconciliation.'),sort_keys=True)
-                        db.execute('INSERT INTO holds VALUES(?,?,?,1,?)',(hold,pid,reason,now))
-                        holds_by_id[hold]=(pid,reason,1)
-                        holds_by_plan_source.setdefault((pid,source_id),[]).append((hold,reason,1))
-                    updated_payload=json.dumps(data,sort_keys=True)
-                    db.execute("UPDATE attempts SET state='stale',version=?,payload=? WHERE plan_id=? AND attempt_id=?",(version,updated_payload,pid,aid))
-                    transition=dict(restore_id=restore_id,attempt_id=aid,step_id=sid,from_state=state,from_version=complete[5],to_state='stale',to_version=version,hold_id=hold,source_id=source_id)
-                    record['restored_row']=[pid,aid,sid,actor,'stale',version,definition,started,stopped,updated_payload]
-                    record['hold']=[hold,reason]
-                    transition['record_digest']=hashlib.sha256(json.dumps(record,sort_keys=True).encode()).hexdigest()
-                    event=db.execute("INSERT INTO events(plan_id,kind,actor,published_at,payload) VALUES(?,'restore_attempt','local-administrator',?,?)",(pid,now,json.dumps(transition,sort_keys=True))).lastrowid
-                    record['transition']=dict(transition,event_id=event)
-                    db.execute('INSERT INTO restore_attempt_origins VALUES(?,?,?,?)',(restore_id,pid,aid,json.dumps(record,sort_keys=True)))
-            finally:
-                for sc in scanners.values():
-                    sc.close()
-        for pid,(_,generation) in generations.items():
-            db.execute('UPDATE plans SET generation=? WHERE plan_id=?',(generation,pid))
-        db.execute('UPDATE capabilities SET revoked=1')
-        db.execute("UPDATE resource_uses SET status='unresolved' WHERE status='active'")
-        db.execute("UPDATE installation SET epoch=?,authority_kind='authority',store_hold=1,restore_cutoff=?",(new_epoch,source_metadata['restore_cutoff']))
-        reason='restore-inventory:'+restore_id
-        db.execute('INSERT INTO store_hold_reasons VALUES(?,?,?,?,0,?)',(reason,new_epoch,'restore-inventory',json.dumps(dict(restore_id=restore_id,backup_cutoff=source_metadata['restore_cutoff']),sort_keys=True),now))
-        db.execute("INSERT INTO events(kind,actor,published_at,payload) VALUES('database_restored','local-administrator',?,?)",(now,json.dumps(dict(restore_id=restore_id,epoch=new_epoch,backup_cutoff=source_metadata['restore_cutoff'],origin_digest=hashlib.sha256(json.dumps(origin,sort_keys=True).encode()).hexdigest()),sort_keys=True)))
+                            retained_cap = attempt_rows[0][0]
+                            if saved and previous is not None:
+                                expected_grant = list(prior_record['source']['capabilities'][0])
+                                expected_grant[6] = 1
+                                if list(retained_cap) != expected_grant:
+                                    raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
+                            elif retained_cap != validated_grant[0]:
+                                raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
+                            retained_caps = [retained_cap]
+                        else:
+                            retained_caps = []
+                        record=dict(format=1,source=dict(attempt_row=list(complete),
+                                    capabilities=retained_caps,
+                                    uses=list(uses_by_plan_attempt.get((pid,aid),[])),
+                                    owned_holds=prior_holds if kind=='native' else []),kind=kind,prior_restore_id=prior_restore_id)
+                        if state!='stale':
+                            data.update(prior_state=state,recovery_required=True)
+                            version+=1
+                        if kind=='imported':
+                            hold=data['import_source']['stale_hold_id']
+                            reason=holds_by_id[hold][1]
+                            source_id=json.loads(reason)['source_id']
+                        else:
+                            hold=uuid.uuid4().hex
+                            source_id=f'restore:{restore_id}:{pid}:{aid}'
+                            reason=json.dumps(dict(kind='stale',step_id=sid,source_id=source_id,reason='Restored ownership requires reconciliation.'),sort_keys=True)
+                            db.execute('INSERT INTO holds VALUES(?,?,?,1,?)',(hold,pid,reason,now))
+                            holds_by_id[hold]=(pid,reason,1)
+                            holds_by_plan_source.setdefault((pid,source_id),[]).append((hold,reason,1))
+                        updated_payload=json.dumps(data,sort_keys=True)
+                        db.execute("UPDATE attempts SET state='stale',version=?,payload=? WHERE plan_id=? AND attempt_id=?",(version,updated_payload,pid,aid))
+                        transition=dict(restore_id=restore_id,attempt_id=aid,step_id=sid,from_state=state,from_version=complete[5],to_state='stale',to_version=version,hold_id=hold,source_id=source_id)
+                        record['restored_row']=[pid,aid,sid,actor,'stale',version,definition,started,stopped,updated_payload]
+                        record['hold']=[hold,reason]
+                        transition['record_digest']=hashlib.sha256(json.dumps(record,sort_keys=True).encode()).hexdigest()
+                        event=db.execute("INSERT INTO events(plan_id,kind,actor,published_at,payload) VALUES(?,'restore_attempt','local-administrator',?,?)",(pid,now,json.dumps(transition,sort_keys=True))).lastrowid
+                        record['transition']=dict(transition,event_id=event)
+                        db.execute('INSERT INTO restore_attempt_origins VALUES(?,?,?,?)',(restore_id,pid,aid,json.dumps(record,sort_keys=True)))
+                finally:
+                    for sc in scanners.values():
+                        sc.close()
+            for pid,(_,generation) in generations.items():
+                db.execute('UPDATE plans SET generation=? WHERE plan_id=?',(generation,pid))
+            db.execute('UPDATE capabilities SET revoked=1 WHERE revoked=0')
+            db.execute("UPDATE resource_uses SET status='unresolved' WHERE status='active'")
+            db.execute("UPDATE installation SET epoch=?,authority_kind='authority',store_hold=1,restore_cutoff=?",(new_epoch,source_metadata['restore_cutoff']))
+            reason='restore-inventory:'+restore_id
+            db.execute('INSERT INTO store_hold_reasons VALUES(?,?,?,?,0,?)',(reason,new_epoch,'restore-inventory',json.dumps(dict(restore_id=restore_id,backup_cutoff=source_metadata['restore_cutoff']),sort_keys=True),now))
+            db.execute("INSERT INTO events(kind,actor,published_at,payload) VALUES('database_restored','local-administrator',?,?)",(now,json.dumps(dict(restore_id=restore_id,epoch=new_epoch,backup_cutoff=source_metadata['restore_cutoff'],origin_digest=hashlib.sha256(json.dumps(origin,sort_keys=True).encode()).hexdigest()),sort_keys=True)))
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        finally:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            db.execute("PRAGMA journal_mode = DELETE")
+            db.execute("PRAGMA synchronous = FULL")
     return restore_id
 
 

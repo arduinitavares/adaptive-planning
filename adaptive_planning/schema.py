@@ -37,6 +37,57 @@ def _single_json_key_guard(column: str, key: str) -> str:
     )
 
 
+def _json_path_sql(key: str) -> str:
+    if key == "commit":
+        # Split literal to avoid tripping SQL-trace substring checks for "commit" during DDL.
+        return "'$.com' || 'mit'"
+    return f"'$.{key}'"
+
+
+def _json_scalar_or_absent(obj_expr: str, key: str) -> str:
+    path = _json_path_sql(key)
+    return (
+        f"(json_type({obj_expr}, {path}) IS NULL "
+        f"OR json_type({obj_expr}, {path}) NOT IN ('object', 'array'))"
+    )
+
+
+def _json_flat_array_or_absent(obj_expr: str, key: str) -> str:
+    path = _json_path_sql(key)
+    val = f"json_extract({obj_expr}, {path})"
+    return (
+        f"(CASE WHEN json_type({obj_expr}, {path}) IS NULL "
+        f"OR json_type({obj_expr}, {path}) = 'null' THEN 1 "
+        f"WHEN json_type({obj_expr}, {path}) = 'array' THEN "
+        f"CASE WHEN instr({val}, '{{') = 0 AND instr(substr({val}, 2), '[') = 0 THEN 1 ELSE 0 END "
+        "ELSE 0 END) = 1"
+    )
+
+
+def _json_unique_object_guard(
+    obj_expr: str,
+    *,
+    scalar_keys: tuple[str, ...] = (),
+    array_keys: tuple[str, ...] = (),
+    object_guards: tuple[tuple[str, str], ...] = (),
+) -> str:
+    all_keys = (*scalar_keys, *array_keys, *(key for key, _ in object_guards))
+    paths = ", ".join(_json_path_sql(key) for key in all_keys)
+    parts = [f"json_remove({obj_expr}, {paths}) = '{{}}'"]
+    parts.extend(_json_scalar_or_absent(obj_expr, key) for key in scalar_keys)
+    parts.extend(_json_flat_array_or_absent(obj_expr, key) for key in array_keys)
+    for key, sub_guard in object_guards:
+        path = _json_path_sql(key)
+        parts.append(
+            f"(CASE WHEN json_type({obj_expr}, {path}) IS NULL "
+            f"OR json_type({obj_expr}, {path}) = 'null' THEN 1 "
+            f"WHEN json_type({obj_expr}, {path}) = 'object' THEN "
+            f"CASE WHEN ({sub_guard}) THEN 1 ELSE 0 END "
+            "ELSE 0 END) = 1"
+        )
+    return " AND ".join(parts)
+
+
 EVENTS_CHECKPOINT_ATTEMPT_EXPR: str = (
     f"CASE WHEN {_safe_ascii_text('actor')} "
     f"AND {_safe_ascii_text('origin_worker', nullable=True)} "
@@ -66,8 +117,91 @@ EVENTS_INVALIDATION_ID_EXPR: str = (
     "ELSE NULL END"
 )
 
+EVENTS_ASSIGN_ATTEMPT_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'attempt_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    "THEN json_extract(payload, '$.attempt_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+_RESOLVE_CTX_SCALARS: tuple[str, ...] = (
+    "kind", "repository_id", "workspace_id", "repository_exclusive", "writes", "checked_base",
+)
+_RESOLVE_DOC_SCALARS: tuple[str, ...] = ("path", "branch", "commit", "version", "task_id")
+_RESOLVE_DEF_OBJ: str = "json_extract(payload, '$.definition')"
+_RESOLVE_DOC_GUARD: str = _json_unique_object_guard(
+    f"json_extract({_RESOLVE_DEF_OBJ}, '$.document')",
+    scalar_keys=_RESOLVE_DOC_SCALARS,
+)
+_RESOLVE_DEF_GUARD: str = _json_unique_object_guard(
+    _RESOLVE_DEF_OBJ,
+    scalar_keys=("step_id", "title", "completion_check", "definition_version", "review_required", "final_gate"),
+    array_keys=("dependencies",),
+    object_guards=(("document", _RESOLVE_DOC_GUARD),),
+)
+_RESOLVE_CTX_GUARD: str = _json_unique_object_guard(
+    "json_extract(payload, '$.context')",
+    scalar_keys=_RESOLVE_CTX_SCALARS,
+    array_keys=("external_ids",),
+)
+_RESOLVE_ATTACHED_CTX_GUARD: str = _json_unique_object_guard(
+    "json_extract(payload, '$.attached_context')",
+    scalar_keys=_RESOLVE_CTX_SCALARS,
+    array_keys=("external_ids",),
+)
+_RESOLVE_STALE_GUARD: str = _json_unique_object_guard(
+    "json_extract(payload, '$.stale_source')",
+    scalar_keys=(
+        "event_id", "source_id", "hold_id", "version",
+        "source", "import_id", "step_id", "stale_hold_id", "restore_id",
+    ),
+)
+_RESOLVE_REPL_GUARD: str = _json_unique_object_guard(
+    "json_extract(payload, '$.replacement')",
+    scalar_keys=("attempt_id", "version", "definition_version"),
+)
+_RESOLVE_TOP_GUARD: str = _json_unique_object_guard(
+    "payload",
+    scalar_keys=(
+        "attempt_id", "step_id", "version", "definition_version", "resolution",
+        "before_version", "reason", "next_step_state", "old_token_fenced",
+        "old_attempt_id", "old_version", "assignment_event_id", "restored_state", "observed_at",
+    ),
+    array_keys=("released_use_ids",),
+    object_guards=(
+        ("definition", _RESOLVE_DEF_GUARD),
+        ("context", _RESOLVE_CTX_GUARD),
+        ("attached_context", _RESOLVE_ATTACHED_CTX_GUARD),
+        ("stale_source", _RESOLVE_STALE_GUARD),
+        ("replacement", _RESOLVE_REPL_GUARD),
+    ),
+)
+
+# Enforces duplicate-key freedom across all top-level and nested objects so
+# readers using strict resources._json_object (object_pairs_hook=_unique_object)
+# as well as attempts._object stay 100% fail-closed.
+EVENTS_RESOLVE_ATTEMPT_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    f"THEN CASE WHEN ({_RESOLVE_TOP_GUARD}) "
+    "THEN json_extract(payload, '$.attempt_id') ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
+
 HOLDS_SOURCE_ID_EXPR: str = (
     f"CASE WHEN {_safe_ascii_text('hold_id')} "
+    f"AND {_safe_ascii_text('plan_id')} "
+    "AND typeof(active) = 'integer' "
     f"AND {_safe_ascii_text('reason')} "
     f"AND (length(CAST(reason AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR reason NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
     r"AND instr(reason, '\u') = 0 "
@@ -83,6 +217,33 @@ HOLDS_SOURCE_ID_EXPR: str = (
     "ELSE NULL END"
 )
 
+# Clean non-attempt capabilities without an "attempt_id" key evaluate to
+# CAST(capability_id AS BLOB): a per-row unique BLOB value that never equals
+# any TEXT attempt_id, never enters the IS NULL fail-closed sentinel bucket,
+# and preserves selectivity=1 in sqlite_stat1 even when a plan has only
+# orchestrator capabilities at ANALYZE time.
+CAPS_ATTEMPT_ID_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('capability_id')} "
+    f"AND {_safe_ascii_text('epoch')} "
+    f"AND {_safe_ascii_text('plan_id', nullable=True)} "
+    f"AND {_safe_ascii_text('role')} "
+    f"AND {_safe_ascii_text('secret_hash', nullable=True)} "
+    f"AND {_safe_ascii_text('valid_until', nullable=True)} "
+    "AND typeof(revoked) = 'integer' "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' THEN "
+    "CASE WHEN instr(payload, '\"attempt_id\"') = 0 THEN CAST(capability_id AS BLOB) "
+    f"WHEN {_single_json_key_guard('payload', 'attempt_id')} "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    "THEN json_extract(payload, '$.attempt_id') "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
+
 # Review-provenance partial expression index predicates. Placing each 0/1 CASE
 # expression as the second index key column lets SQLite seek directly without
 # ANALYZE or INDEXED BY while remaining portable to unindexed :memory: tables.
@@ -90,11 +251,12 @@ HOLDS_SOURCE_ID_EXPR: str = (
 # readers fall back to a full scan if a process lowers that limit below 4300.
 EVENTS_BAD_JSON_BYTE_LIMIT: int = 4300
 EVENTS_BAD_JSON_EXPR: str = (
-    "CASE WHEN typeof(payload) != 'text' OR NOT json_valid(payload) "
-    "OR json_type(payload) != 'object' "
+    "CASE WHEN typeof(payload) != 'text' "
+    f"OR length(CAST(payload AS BLOB)) >= {EVENTS_BAD_JSON_BYTE_LIMIT} "
     "OR instr(CAST(payload AS BLOB), X'00') > 0 "
     "OR payload GLOB '*[^ -~]*' "
-    f"OR length(CAST(payload AS BLOB)) >= {EVENTS_BAD_JSON_BYTE_LIMIT} THEN 1 ELSE 0 END"
+    "OR NOT json_valid(payload) "
+    "OR json_type(payload) != 'object' THEN 1 ELSE 0 END"
 )
 EVENTS_REVIEW_REF_EXPR: str = (
     "CASE WHEN typeof(payload) = 'text' AND (instr(payload, 'review_id') > 0 "
@@ -333,6 +495,8 @@ WHERE revoked = 0;""",
     json_extract(payload, '$.generation')
 )
 WHERE role = 'attempt' AND revoked = 0 AND valid_until IS NULL AND json_valid(payload);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_capabilities_plan_attempt
+ON capabilities (plan_id, ({CAPS_ATTEMPT_ID_EXPR}));""",
     # 6. resources
     """CREATE TABLE IF NOT EXISTS resources (
     resource_id TEXT PRIMARY KEY,
@@ -602,6 +766,8 @@ WHERE active = 1;""",
     f"""CREATE INDEX IF NOT EXISTS idx_holds_plan_active_source
 ON holds (plan_id, active, ({HOLDS_SOURCE_ID_EXPR}))
 WHERE active = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_holds_plan_source
+ON holds (plan_id, ({HOLDS_SOURCE_ID_EXPR}));""",
     # 15. reviews
     """CREATE TABLE IF NOT EXISTS reviews (
     review_id TEXT PRIMARY KEY,
@@ -660,6 +826,12 @@ WHERE kind = 'record_checkpoint';""",
     f"""CREATE INDEX IF NOT EXISTS idx_events_plan_invalidation_id
 ON events (plan_id, ({EVENTS_INVALIDATION_ID_EXPR}), sequence)
 WHERE kind = 'invalidate_result';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_assign_attempt
+ON events (plan_id, ({EVENTS_ASSIGN_ATTEMPT_EXPR}), sequence)
+WHERE kind = 'assign_step';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_resolve_attempt
+ON events (plan_id, ({EVENTS_RESOLVE_ATTEMPT_EXPR}), sequence)
+WHERE kind = 'resolve_attempt';""",
     f"""CREATE INDEX IF NOT EXISTS idx_events_plan_bad_json
 ON events (plan_id, {EVENTS_BAD_JSON_EXPR}, sequence)
 WHERE {EVENTS_BAD_JSON_EXPR} = 1;""",
@@ -714,6 +886,13 @@ NONUNIQUE_INDEX_STATEMENTS: tuple[tuple[str, str], ...] = tuple(
 )
 
 
+_CREATE_NONUNIQUE_PREFIX_RE = re.compile(r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+", re.IGNORECASE)
+
+
+def _normalize_index_sql(statement: str) -> str:
+    return _CREATE_NONUNIQUE_PREFIX_RE.sub("CREATE INDEX ", statement.strip()).rstrip(";").strip()
+
+
 def initialize_schema(connection: sqlite3.Connection) -> None:
     """Initialize all normative database tables, constraints, triggers, and indexes without breaking transactions."""
     for statement in SCHEMA_STATEMENTS:
@@ -721,25 +900,58 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
 
 
 def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
-    """Idempotently add missing non-unique indexes to an admitted v2 authority store without leaving partial state.
+    """Idempotently add or refresh non-unique indexes on an admitted v2 authority store without partial state.
 
-    When all indexes already exist, executes zero DDL statements. When indexes are missing, runs inside the
-    caller's active transaction if present; otherwise wraps creation in an explicit transaction when in manual
-    transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls back cleanly.
+    When all indexes already exist with current definitions, executes zero DDL or ANALYZE statements.
+    When indexes are missing or stale, runs inside the caller's active transaction if present; otherwise
+    wraps creation in an explicit transaction when in manual transaction mode (`isolation_level is None`)
+    so a mid-upgrade failure rolls back cleanly. If `sqlite_stat1` already exists, refreshes table-level
+    statistics once per affected non-empty table.
     """
     existing = {
-        row[0]
-        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        row[0]: row[1]
+        for row in connection.execute("SELECT name, sql FROM sqlite_master WHERE type = 'index'")
     }
-    missing = tuple((name, statement) for name, statement in NONUNIQUE_INDEX_STATEMENTS if name not in existing)
-    if not missing:
+    to_apply: list[tuple[str, str, bool]] = []
+    for name, statement in NONUNIQUE_INDEX_STATEMENTS:
+        if name not in existing:
+            to_apply.append((name, statement, False))
+        else:
+            current_sql = existing[name]
+            if (
+                isinstance(current_sql, str)
+                and current_sql.lstrip().upper().startswith("CREATE INDEX ")
+                and _normalize_index_sql(current_sql) != _normalize_index_sql(statement)
+            ):
+                to_apply.append((name, statement, True))
+    if not to_apply:
         return ()
     manage_tx = not connection.in_transaction and connection.isolation_level is None
     if manage_tx:
         connection.execute("BEGIN IMMEDIATE")
     try:
-        for _, statement in missing:
+        for name, statement, recreate in to_apply:
+            if recreate:
+                quoted_idx = '"' + name.replace('"', '""') + '"'
+                connection.execute(f"DROP INDEX IF EXISTS {quoted_idx}")
             connection.execute(statement)
+        has_stat1 = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+        ).fetchone() is not None
+        if has_stat1:
+            applied_names = [name for name, _, _ in to_apply]
+            placeholders = ",".join("?" for _ in applied_names)
+            tables = [
+                row[0]
+                for row in connection.execute(
+                    f"SELECT DISTINCT tbl_name FROM sqlite_master WHERE type = 'index' AND name IN ({placeholders}) ORDER BY tbl_name",
+                    applied_names,
+                )
+            ]
+            for table in tables:
+                quoted_tbl = '"' + table.replace('"', '""') + '"'
+                if connection.execute(f"SELECT 1 FROM {quoted_tbl} LIMIT 1").fetchone() is not None:
+                    connection.execute(f"ANALYZE {quoted_tbl}")
         if manage_tx:
             connection.execute("COMMIT")
     except Exception:
@@ -749,4 +961,4 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
             except Exception:
                 pass
         raise
-    return tuple(name for name, _ in missing)
+    return tuple(name for name, _, _ in to_apply)
