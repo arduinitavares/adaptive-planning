@@ -36,7 +36,7 @@ def entry_set(directory):
 
 class TestService(unittest.TestCase):
     def test_same_host_backup_rotation_cannot_supply_the_wrong_original(self):
-        for when in ("before-manifest", "legacy-mismatch"):
+        for when in ("before-manifest", "legacy-finish", "legacy-rollback"):
             with self.subTest(when=when), TemporaryDirectory() as name:
                 directory = Path(name).resolve()
                 source, preserved = directory / "old.sqlite", directory / "before.sqlite"
@@ -62,13 +62,18 @@ class TestService(unittest.TestCase):
                             admin.restore_database(config, source, preserve_current=preserved)
                     # An old writer could record the digest of a rotated backup.
                     manifest = json.loads(pending.read_text())
+                    (directory / f".planning-preserved-{manifest['preserved_sha256']}.sqlite").unlink()
                     shutil.copyfile(source, preserved)
                     manifest["preserved_sha256"] = admin._digest(preserved)
                     manifest["preserved_metadata"] = inspect_image(preserved, authority_kind="backup")
                     admin._manifest_write(directory, manifest)
+                    before = file_set(directory)
                     with self.assertRaises(DomainError):
-                        admin.recover_maintenance(config, operation_id=manifest["operation_id"], decision="finish")
+                        admin.recover_maintenance(config, operation_id=manifest["operation_id"],
+                                                  decision=when.removeprefix("legacy-"))
                     self.assertTrue(pending.exists())
+                    self.assertFalse(list(directory.glob(".planning-preserved-*.sqlite")))
+                    self.assertEqual(file_set(directory), before)
                 with closing(sqlite3.connect(directory / "planning.sqlite")) as db:
                     self.assertIn((latest,), db.execute("SELECT plan_id FROM plans").fetchall())
 

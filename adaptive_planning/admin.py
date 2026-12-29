@@ -240,38 +240,48 @@ def _complete_manifest(directory: Path, manifest: dict) -> None:
         raise
 
 
-def _retain_backup(directory: Path, source: Path, expected: str) -> Path:
-    """Keep an independent, durable image even after the serving fence is removed."""
+def _retain_backup(directory: Path, manifest: dict) -> tuple[Path, dict]:
+    """Only publish a private copy after proving it contains the original history."""
+    from adaptive_planning.store import inspect_image
+    expected = manifest["preserved_sha256"]
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise DomainError("invalid", "Invalid preservation digest")
     retained = directory / f".planning-preserved-{expected}.sqlite"
-    if not retained.exists():
-        if source.is_symlink() or not source.is_file():
-            raise DomainError("invalid", "Missing or unsafe preservation image")
-        stage = _stage(directory, ".planning-retain-")
-        try:
-            shutil.copyfile(source, stage)
-            if _digest(stage) != expected:
-                raise DomainError("invalid", "Preserved backup changed before publication")
-            _publish(stage, retained)
-        finally:
-            stage.unlink(missing_ok=True)
-    elif retained.is_symlink() or not retained.is_file() or _digest(retained) != expected:
-        raise DomainError("invalid", "Retained backup does not match the maintenance record")
-    return retained
+
+    def verify(image: Path) -> dict:
+        if image.is_symlink() or not image.is_file() or _digest(image) != expected:
+            raise DomainError("invalid", "Preserved backup does not match the maintenance record")
+        metadata = inspect_image(image, versions=(1, 2), authority_kind="backup", host_id=manifest["host_id"])
+        # A legacy writer could record the digest of an already rotated backup.
+        if _logical_identity(image, original_metadata=manifest["original_metadata"]) != manifest["original_identity"]:
+            raise DomainError("invalid", "Preserved image is not the recorded original")
+        return metadata
+
+    if retained.exists() or retained.is_symlink():
+        return retained, verify(retained)
+    source = Path(manifest["preserved"])
+    if source.is_symlink() or not source.is_file():
+        raise DomainError("invalid", "Missing or unsafe preservation image")
+    stage = _stage(directory, ".planning-retain-")
+    try:
+        shutil.copyfile(source, stage)
+        metadata = verify(stage)
+        _publish(stage, retained)
+        return retained, metadata
+    finally:
+        stage.unlink(missing_ok=True)
 
 
 def _replace_authority(authority: Path, stage: Path, preserved: Path, metadata: dict, kind: str,
                        preserved_digest: str) -> dict:
     from adaptive_planning.store import inspect_image
-    original_identity = _logical_identity(authority)
-    retained = _retain_backup(authority.parent, preserved, preserved_digest)
     manifest=dict(format=1,operation_id=uuid.uuid4().hex,kind=kind,host_id=metadata['host_id'],
                   target=str(authority),stage=str(stage),preserved=str(preserved),phase='prepared',
-                  original_metadata=metadata,original_identity=original_identity,
+                  original_metadata=metadata,original_identity=_logical_identity(authority),
                   original_file_identity=[authority.stat().st_dev,authority.stat().st_ino],
                   preserved_sha256=preserved_digest,stage_sha256=_digest(stage),
-                  stage_metadata=inspect_image(stage),preserved_metadata=inspect_image(retained,versions=(1,2),authority_kind='backup'))
+                  stage_metadata=inspect_image(stage))
+    _, manifest["preserved_metadata"] = _retain_backup(authority.parent, manifest)
     _fsync_file(stage)
     _manifest_write(authority.parent,manifest)
     _normalize_target(authority)
@@ -300,13 +310,7 @@ def recover_maintenance(config: Config, *, operation_id: str, decision: str) -> 
             stage=Path(manifest['stage'])
             if stage.parent!=authority.parent:
                 raise ValueError('Image mismatch')
-            # Older format-1 operations only recorded an operator-owned file.
-            # Pin its bytes before inspecting or replacing the authority. Earlier
-            # versions could have recorded an already rotated same-host backup.
-            preserved = _retain_backup(authority.parent, Path(manifest['preserved']), manifest['preserved_sha256'])
-            inspect_image(preserved,versions=(1,2),authority_kind='backup',host_id=manifest['host_id'])
-            if _logical_identity(preserved, original_metadata=manifest['original_metadata']) != manifest['original_identity']:
-                raise ValueError('Preserved image is not the recorded original')
+            preserved, _ = _retain_backup(authority.parent, manifest)
             inspect_image(authority,versions=(1,2),host_id=manifest['host_id'])
             current=_logical_identity(authority)
             is_original=current==manifest['original_identity']
