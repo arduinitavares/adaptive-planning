@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from datetime import datetime
 from html import escape
 from importlib import resources
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlencode
@@ -474,14 +475,23 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             plan_id = values.get("plan_id")
             try:
                 data = service.read_measurements(plan_id, _integer(values, "after", 0), _integer(values, "limit", 100))
-                response = _bounded_json(data)  # Bound the full report before cohort filtering.
+                try:
+                    encoded = json.dumps(
+                        data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                    ).encode("utf-8")
+                except TypeError:
+                    encoded = json.dumps(
+                        projections.to_jsonable(data), ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                    ).encode("utf-8")
+                if len(encoded) > projections.MAX_PAGE_BYTES:
+                    raise DomainError("limit_exceeded", "The public result exceeds the response limit")
             except DomainError as error:
                 if is_api or error.code != "limit_exceeded":
                     raise
                 return HTMLResponse(render_measurement_limit(bool(plan_id), TABS),
                                     status_code=413 if plan_id else 200, headers=HEADERS)
             if is_api:
-                return response
+                return Response(content=encoded, media_type="application/json", headers=HEADERS)
             return HTMLResponse(render_measurements(data, cohort, values), headers=HEADERS)
         return _public_read(read)
 
