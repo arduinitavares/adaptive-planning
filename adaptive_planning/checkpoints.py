@@ -1,8 +1,10 @@
 """Attributed safe-boundary checkpoints and provisional reassessment holds."""
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
+from itertools import zip_longest
 import json
 import re
 import sqlite3
@@ -23,34 +25,72 @@ def affected_closure(snapshot: dict[str, JSONValue], steps: tuple[StepId, ...]) 
     nodes = snapshot.get("steps") if isinstance(snapshot, dict) else None
     if not isinstance(nodes, list) or not isinstance(steps, tuple):
         raise DomainError("invalid", "Reassessment requires a valid graph and identified step scope")
-    dependencies = {}
+    dependencies: dict[StepId, list[StepId]] = {}
     for node in nodes:
         if not isinstance(node, dict):
             raise DomainError("invalid", "Reassessment graph contains a malformed step")
         sid, deps = node.get("id"), node.get("dependsOn")
-        if (not attempts._nonblank(sid) or sid in dependencies or not isinstance(deps, list)
-                or any(not attempts._nonblank(dep) for dep in deps) or len(set(deps)) != len(deps)):
+        if not isinstance(sid, str) or not sid.strip() or sid in dependencies or not isinstance(deps, list):
             raise DomainError("invalid", "Reassessment graph contains a malformed step or dependencies")
-        dependencies[sid] = tuple(deps)
-    if (any(not attempts._nonblank(sid) or sid not in dependencies for sid in steps)
-            or len(set(steps)) != len(steps)
-            or any(dep not in dependencies for deps in dependencies.values() for dep in deps)):
+        if len(deps) == 1:
+            dep = deps[0]
+            if not isinstance(dep, str) or not dep.strip():
+                raise DomainError("invalid", "Reassessment graph contains a malformed step or dependencies")
+        elif deps:
+            try:
+                unique_count = len(set(deps))
+            except TypeError:
+                raise DomainError("invalid", "Reassessment graph contains a malformed step or dependencies") from None
+            if unique_count != len(deps):
+                raise DomainError("invalid", "Reassessment graph contains a malformed step or dependencies")
+        dependencies[sid] = deps
+    dependents: dict[StepId, list[StepId]] = {sid: [] for sid in dependencies}
+    in_degree: dict[StepId, int] = {}
+    unknown_dep = False
+    for sid, deps in dependencies.items():
+        in_degree[sid] = len(deps)
+        for dep in deps:
+            consumers = dependents.get(dep)
+            if consumers is None:
+                if not isinstance(dep, str) or not dep.strip():
+                    raise DomainError("invalid", "Reassessment graph contains a malformed step or dependencies")
+                unknown_dep = True
+            else:
+                consumers.append(sid)
+    if unknown_dep:
         raise DomainError("invalid", "Reassessment scope must identify distinct known steps")
+    seen_steps: set[str] = set()
+    for sid in steps:
+        if not isinstance(sid, str) or not sid.strip() or sid not in dependencies or sid in seen_steps:
+            raise DomainError("invalid", "Reassessment scope must identify distinct known steps")
+        seen_steps.add(sid)
     # A malformed cycle cannot become an apparently valid consumer closure.
-    visited = set()
-    remaining = set(dependencies)
-    while remaining:
-        ready = {sid for sid in remaining if set(dependencies[sid]) <= visited}
-        if not ready:
-            raise DomainError("invalid", "Reassessment graph contains a dependency cycle")
-        visited.update(ready)
-        remaining.difference_update(ready)
+    ready = [sid for sid, deg in in_degree.items() if deg == 0]
+    visited = 0
+    while ready:
+        current = ready.pop()
+        visited += 1
+        for consumer in dependents[current]:
+            deg = in_degree[consumer] - 1
+            in_degree[consumer] = deg
+            if deg == 0:
+                ready.append(consumer)
+    if visited != len(dependencies):
+        raise DomainError("invalid", "Reassessment graph contains a dependency cycle")
+    if not steps:
+        return ()
+    total = len(dependencies)
     affected = set(steps)
-    while True:
-        consumers = {sid for sid, deps in dependencies.items() if affected.intersection(deps)}
-        if consumers <= affected:
-            return tuple(sid for sid in dependencies if sid in affected)
-        affected.update(consumers)
+    frontier = list(steps)
+    while frontier and len(affected) < total:
+        current = frontier.pop()
+        for consumer in dependents[current]:
+            if consumer not in affected:
+                affected.add(consumer)
+                frontier.append(consumer)
+    if len(affected) == total:
+        return tuple(dependencies)
+    return tuple(sid for sid in dependencies if sid in affected)
 
 
 def _text(value: str, description: str) -> None:
@@ -174,6 +214,18 @@ def _linked_checkpoint(connection: sqlite3.Connection, plan_id: PlanId, checkpoi
     if event is None or event[0] != "record_checkpoint" or len(rows) != 1:
         raise DomainError("invalid", "Checkpoint ID has no coherent scoped checkpoint event and row")
     row = rows[0]
+    payload = attempts._object(event[5], "checkpoint event")
+    target = _checkpoint_target(row[9:])
+    return _validated_checkpoint(checkpoint_id, row, event[1:5], payload, target), event[4]
+
+
+def _checkpoint_target(row):
+    step_id, assignee, version, raw = row
+    return step_id, assignee, version, attempts._object(raw, "checkpoint attempt").get("definition")
+
+
+def _validated_checkpoint(checkpoint_id, row, attribution, payload, target) -> Checkpoint:
+    """Check the same durable contents and audit links for direct and sequential reads."""
     try:
         value = _to_checkpoint({"outcome": row[1], "check": row[2], "evidence": json.loads(row[3]),
                                 "origin_worker": row[4], "relay": row[5],
@@ -181,17 +233,14 @@ def _linked_checkpoint(connection: sqlite3.Connection, plan_id: PlanId, checkpoi
                                 "reassessment": json.loads(row[7])})
     except (ValueError, TypeError):
         raise DomainError("invalid", "The durable checkpoint is malformed") from None
-    payload = attempts._object(event[5], "checkpoint event")
-    attempt = attempts._object(row[12], "checkpoint attempt")
-    links = {"checkpoint_id": checkpoint_id, "attempt_id": row[0], "step_id": row[9],
-             "definition_version": row[11], "definition": attempt.get("definition"),
-             "checkpoint": plans.to_jsonable(value)}
+    step_id, assignee, version, definition = target
+    links = {"checkpoint_id": checkpoint_id, "attempt_id": row[0], "step_id": step_id,
+             "definition_version": version, "definition": definition, "checkpoint": plans.to_jsonable(value)}
     if (any(payload.get(key) != expected for key, expected in links.items())
-            or (event[1], event[2], event[3], event[4]) != (value.relay or value.origin_worker,
-                                                              value.origin_worker, value.relay, row[8])
-            or value.origin_worker != row[10]):
+            or attribution != (value.relay or value.origin_worker, value.origin_worker, value.relay, row[8])
+            or value.origin_worker != assignee):
         raise DomainError("invalid", "Checkpoint audit links or attribution contradict durable history")
-    return value, event[4]
+    return value
 
 
 def install_holds(connection: sqlite3.Connection, plan_id: PlanId, checkpoint_id: str,
@@ -211,10 +260,23 @@ def install_holds(connection: sqlite3.Connection, plan_id: PlanId, checkpoint_id
         return
     closure = _validate_reassessment(_graph(plans._load_plan(connection, plan_id)), reassessment)
     targets = (None,) if reassessment.unbounded else closure
-    for sid in targets:
-        reason = {"kind": "reassessment", "step_id": sid, "source_id": checkpoint_id, "reason": reassessment.reason}
-        connection.execute("INSERT INTO holds(hold_id,plan_id,reason,active,created_at) VALUES(?,?,?,1,?)",
-                           (str(uuid.uuid4()), plan_id, json.dumps(reason, sort_keys=True, ensure_ascii=False), ts))
+    rows = [
+        (
+            str(uuid.uuid4()),
+            plan_id,
+            json.dumps(
+                {"kind": "reassessment", "step_id": sid, "source_id": checkpoint_id, "reason": reassessment.reason},
+                sort_keys=True,
+                ensure_ascii=False,
+            ),
+            ts,
+        )
+        for sid in targets
+    ]
+    connection.executemany(
+        "INSERT INTO holds(hold_id,plan_id,reason,active,created_at) VALUES(?,?,?,1,?)",
+        rows,
+    )
 
 
 def _classification_only(previous: Checkpoint, current: Checkpoint, *, material_classified: bool = False) -> bool:
@@ -303,26 +365,76 @@ def _exact_reopen(connection, plan_id, sequence, active_target) -> bool:
             and 0 < versions[0] <= versions[1] < versions[2] <= versions[3])
 
 
+def _attempt_publications(events, attempt_id):
+    # Use the same JSON decoder as _linked_checkpoint, including for escaped keys.
+    for event in events:
+        payload = attempts._object(event[5], "checkpoint publication")
+        if payload.get("attempt_id") == attempt_id:
+            yield event, payload
+
+
+def _previous_artifact(connection, plan_id, attempt_id):
+    """Walk both sides of the audit link newest first, stopping at the first explicit artifact."""
+    # An inner join would silently skip a missing event or checkpoint. Both cursors
+    # are ordered by existing indexes. Only one pair and the attempt need to be kept.
+    events_sql = (
+        "SELECT sequence,actor,origin_worker,relay,published_at,payload FROM events "
+        "WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence DESC"
+    )
+    rows_sql = (
+        "SELECT c.sequence,c.attempt_id,c.outcome,c.check_name,c.evidence,c.origin_worker,c.relay,"
+        "c.artifact,c.reassessment,c.created_at,"
+        "EXISTS (SELECT 1 FROM checkpoints other WHERE other.plan_id=c.plan_id "
+        "AND other.sequence=c.sequence AND other.rowid<>c.rowid) "
+        "FROM checkpoints c WHERE c.plan_id=? AND c.attempt_id=? ORDER BY c.sequence DESC"
+    )
+    with (
+        closing(connection.execute(events_sql, (plan_id,))) as events,
+        closing(connection.execute(rows_sql, (plan_id, attempt_id))) as rows,
+    ):
+        target = None
+        pairs = zip_longest(_attempt_publications(events, attempt_id), rows)
+        for index, (publication, row) in enumerate(pairs):
+            if publication is None or row is None:
+                raise DomainError("invalid", "Checkpoint ID has no coherent scoped checkpoint event and row")
+            event, payload = publication
+            sequence = event[0]
+            if row[0] != sequence or row[-1]:
+                raise DomainError("invalid", "Checkpoint ID has no coherent scoped checkpoint event and row")
+            if sequence < 1:
+                raise DomainError("invalid", "Checkpoint ID must be a canonical positive event sequence")
+            if target is None:
+                attempt = connection.execute(
+                    "SELECT step_id,assignee,definition_version,payload FROM attempts WHERE plan_id=? AND attempt_id=?",
+                    (plan_id, attempt_id)).fetchone()
+                if attempt is None:
+                    raise DomainError("invalid", "Checkpoint ID has no coherent scoped checkpoint event and row")
+                target = _checkpoint_target(attempt)
+            value = _validated_checkpoint(str(sequence), row[1:-1], event[1:5], payload, target)
+            if value.artifact is not None:
+                return sequence, value, index == 0
+    return None
+
+
 def _require_new_artifact_version(connection, plan_id, attempt_id, artifact, *, checkpoint=None, active_target=None):
     """Change explicit versions, except an exact reopened evidence classification correction."""
     if artifact is None:
         return
-    from adaptive_planning.reviews import _checkpoint_sequences
-    sequences = _checkpoint_sequences(connection, plan_id, attempt_id)
-    for sequence in reversed(sequences):
-        previous, _ = _linked_checkpoint(connection, plan_id, str(sequence))
-        if previous.artifact is not None:
-            if attempts._artifact(previous.artifact).version == artifact.version:
-                if (checkpoint is not None and active_target is not None and sequence == sequences[-1]
-                        and _classification_only(previous, checkpoint, material_classified=(
-                            previous.reassessment.disposition == "material"
-                            and _material_correction_classified(connection, plan_id, sequence)))
-                        and _exact_reopen(connection, plan_id, sequence, active_target)):
-                    attempts._require_execution_resources(connection, plan_id, attempt_id,
-                                                         _to_execution_context(active_target[1]["context"]))
-                    return
-                raise DomainError("invalid", "A new explicit checkpoint artifact must change its previous explicit version")
-            return
+    prior = _previous_artifact(connection, plan_id, attempt_id)
+    if prior is None:
+        return
+    sequence, previous, latest = prior
+    if attempts._artifact(previous.artifact).version != artifact.version:
+        return
+    if (latest and checkpoint is not None and active_target is not None
+            and _classification_only(previous, checkpoint, material_classified=(
+                previous.reassessment.disposition == "material"
+                and _material_correction_classified(connection, plan_id, sequence)))
+            and _exact_reopen(connection, plan_id, sequence, active_target)):
+        attempts._require_execution_resources(connection, plan_id, attempt_id,
+                                             _to_execution_context(active_target[1]["context"]))
+        return
+    raise DomainError("invalid", "A new explicit checkpoint artifact must change its previous explicit version")
 
 
 def record_checkpoint(connection: sqlite3.Connection, command: Command) -> MutationReceipt:

@@ -486,17 +486,72 @@ def _implementation_release_ids(connection, namespace, owned, canonical_ids, *, 
     """Validate stopped original rows without publishing or stopping another actor."""
     if registry is None:
         registry = resources._Registry(connection)
-    selected = [item["use_id"] for item in namespace["implementation"]["members"]
-                if registry.resolve(owned[item["use_id"]][1]) in canonical_ids]
-    if {registry.resolve(owned[uid][1]) for uid in selected} != canonical_ids:
+    selected = []
+    selected_identities = []
+    covered = set()
+    for item in namespace["implementation"]["members"]:
+        uid = item["use_id"]
+        identity = registry.resolve(owned[uid][1])
+        if identity in canonical_ids:
+            selected.append(uid)
+            selected_identities.append((uid, identity))
+            covered.add(identity)
+    if covered != canonical_ids:
         raise DomainError("invalid", "Stopped resources must belong to the exact original implementation cohort")
-    for uid in selected:
-        row = owned[uid]
-        identity = registry.resolve(row[1])
-        conflicts = set(resources.conflicting_uses(connection, (identity,), row[5] == "repository", registry=registry))
-        if any(uid in group["source_use_ids"] and any(item["use_id"] in conflicts for item in group["members"])
-               for group in namespace["groups"].values()):
-            raise DomainError("resource_conflict", "Linked verifier obligations must be stopped and released before the parent guard")
+    if not selected:
+        return selected
+    for (rid,) in connection.execute(
+            "SELECT DISTINCT resource_id FROM resource_uses WHERE status IN ('active', 'unresolved')"):
+        registry.resolve(rid)
+    groups = namespace["groups"]
+    if not groups:
+        return selected
+    selected_set = set(selected)
+    linked_groups = [
+        (set(group["source_use_ids"]), [item["use_id"] for item in group["members"]])
+        for group in groups.values()
+        if any(uid in selected_set for uid in group["source_use_ids"])
+    ]
+    if not linked_groups:
+        return selected
+    member_uids = list(dict.fromkeys(muid for _, members in linked_groups for muid in members))
+    if not member_uids:
+        return selected
+    live_members = {
+        muid: (registry.resolve(mrid), mscope)
+        for muid, mrid, mscope in connection.execute(
+            "SELECT use_id, resource_id, scope FROM resource_uses "
+            "WHERE status IN ('active', 'unresolved') "
+            "AND use_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(member_uids),),
+        )
+    }
+    if not live_members:
+        return selected
+    groups_by_source: dict[str, list[tuple[str, str]]] = {}
+    for source_ids, members in linked_groups:
+        live_targets = [live_members[muid] for muid in members if muid in live_members]
+        if not live_targets:
+            continue
+        for uid in source_ids:
+            if uid in selected_set:
+                groups_by_source.setdefault(uid, []).extend(live_targets)
+    if not groups_by_source:
+        return selected
+    overlap_cache: dict[tuple[str, bool, str, str], bool] = {}
+    for uid, identity in selected_identities:
+        targets = groups_by_source.get(uid)
+        if not targets:
+            continue
+        is_repo = owned[uid][5] == "repository"
+        for m_identity, m_scope in targets:
+            key = (identity, is_repo, m_identity, m_scope)
+            hit = overlap_cache.get(key)
+            if hit is None:
+                hit = resources._resource_overlap(registry, identity, m_identity, is_repo, m_scope)
+                overlap_cache[key] = hit
+            if hit:
+                raise DomainError("resource_conflict", "Linked verifier obligations must be stopped and released before the parent guard")
     return selected
 
 
