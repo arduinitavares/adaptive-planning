@@ -12,22 +12,52 @@ copied single live_plan.py without sibling core is unsupported.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import errno
 import os
 import stat
 import sys
 import threading
 import time
+from typing import Any, Callable
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     import http.server
     import selectors
     import socket
     import socketserver
-    from typing import Any, Callable
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "VALID_TASK_STATUSES",
+    "VALID_EXECUTION_MODES",
+    "VALID_STEP_STATUSES",
+    "MAX_STEPS",
+    "MAX_HISTORY",
+    "MAX_TEXT_LEN",
+    "MAX_EVIDENCE_ITEMS",
+    "MAX_FILE_BYTES",
+    "PUBLISHER_OWNED_FIELDS",
+    "PlanValidationError",
+    "RetryableStorageError",
+    "FileLock",
+    "validate_proposal_schema",
+    "validate_plan_steps_and_graph",
+    "validate_plan",
+    "validate_published_snapshot",
+    "read_published_snapshot",
+    "prepare_publication",
+    "publish",
+    "recover",
+    "ThreadedHTTPServer",
+    "LivePlanRequestHandler",
+    "serve",
+    "build_cli",
+    "main",
+]
 
 # Ensure package root is in sys.path when invoked directly or from outside checkout
 _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -55,8 +85,6 @@ _SERVER_EXPORTS = frozenset({
 })
 
 _LAZY_STDLIB_EXPORTS = frozenset({
-    "datetime",
-    "timezone",
     "gzip",
     "hashlib",
     "http",
@@ -84,11 +112,7 @@ def _ensure_stdlib(*names: str) -> None:
         for name in missing:
             if name in g:
                 continue
-            if name in ("datetime", "timezone"):
-                from datetime import datetime as _dt, timezone as _tz
-                g.setdefault("datetime", _dt)
-                g.setdefault("timezone", _tz)
-            elif name == "http":
+            if name == "http":
                 import http.server
                 g.setdefault("http", sys.modules["http"])
             elif name == "urllib":
@@ -558,7 +582,6 @@ def _decode_json(content: bytes) -> Any:
 
 def _utc_timestamp(value: Any) -> datetime:
     _load_core()
-    _ensure_stdlib("datetime", "timezone")
     if not isinstance(value, str) or len(value) > 128:
         raise PlanValidationError("Published timestamps must be UTC ISO strings")
     try:
@@ -669,7 +692,7 @@ def publish(
 ) -> dict[str, Any]:
     """Publish a validated plan update under an exclusive lock with atomic replacement."""
     _load_core()
-    _ensure_stdlib("datetime", "timezone", "uuid")
+    _ensure_stdlib("uuid")
     if type(expected_revision) is not int or expected_revision < 0:
         raise PlanValidationError("Field 'expected-revision' must be a non-negative integer (>= 0)")
 
@@ -744,7 +767,7 @@ def recover(
 ) -> dict[str, Any]:
     """Recover from a corrupt or unreadable canonical plan under lock."""
     _load_core()
-    _ensure_stdlib("datetime", "timezone", "json", "secrets", "shutil", "uuid")
+    _ensure_stdlib("json", "secrets", "shutil", "uuid")
     if not isinstance(recovery_note, str) or not recovery_note.strip() or len(recovery_note) > MAX_TEXT_LEN:
         raise PlanValidationError("Recovery requires a non-empty recoveryNote (<= 10000 characters)")
 
@@ -1268,6 +1291,9 @@ class _SseNotifier:
                     pass
 
 
+_DIR_IDENTITY_CHECK_INTERVAL_S = 0.5
+
+
 class _BaseDirWatcher:
     """Common wake-pipe + daemon-thread lifecycle for platform directory watchers."""
 
@@ -1286,6 +1312,7 @@ class _BaseDirWatcher:
         self._wake_lock = threading.Lock()
         self._wake_r: int | None = None
         self._wake_w: int | None = None
+        self._dir_identity: tuple[int, int] | None = None
         self._thread: threading.Thread | None = None
 
     def _init_wake_pipe(self) -> None:
@@ -1295,13 +1322,27 @@ class _BaseDirWatcher:
         os.set_blocking(wake_r, False)
         os.set_blocking(wake_w, False)
 
+    def _state_dir_matches(self) -> bool:
+        if self._dir_identity is None:
+            return False
+        try:
+            cur = os.stat(self._state_dir)
+        except OSError:
+            return False
+        return (cur.st_dev, cur.st_ino) == self._dir_identity
+
     def start(self) -> None:
-        self._thread = threading.Thread(
+        thread = threading.Thread(
             target=self._run,
             name=self._thread_name,
             daemon=True,
         )
-        self._thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            self._close_all_fds()
+            raise
+        self._thread = thread
 
     def _close_wake_w(self, *, write_byte: bool) -> None:
         with self._wake_lock:
@@ -1339,7 +1380,7 @@ class _BaseDirWatcher:
         self._stop_event.set()
         self._close_wake_w(write_byte=True)
         thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
+        if thread is not None and thread is not threading.current_thread() and thread.ident is not None:
             thread.join(timeout=timeout)
         if thread is None or not thread.is_alive():
             self._close_all_fds()
@@ -1387,8 +1428,12 @@ class _KqueueDirWatcher(_BaseDirWatcher):
             )
             dir_fd = os.open(state_dir, dir_flags)
             self._dir_fd = dir_fd
-            if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            dir_st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(dir_st.st_mode):
                 raise OSError(errno.ENOTDIR, "State path is not a directory", state_dir)
+            self._dir_identity = (dir_st.st_dev, dir_st.st_ino)
+            if not self._state_dir_matches():
+                raise OSError(errno.ENOENT, "State directory changed during watch setup", state_dir)
 
             kq = select.kqueue()
             self._kq = kq
@@ -1440,13 +1485,15 @@ class _KqueueDirWatcher(_BaseDirWatcher):
     def _sync_file_watch(self) -> _FileKey | None:
         try:
             st = os.lstat(self._canonical_path)
-        except OSError:
-            st = None
-
-        if st is None or stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        except FileNotFoundError:
             self._close_file_fd()
-            if st is None:
-                return None
+            return None
+        except OSError:
+            self._close_file_fd()
+            raise
+
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            self._close_file_fd()
             return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_mode)
 
         identity = (st.st_dev, st.st_ino)
@@ -1462,13 +1509,18 @@ class _KqueueDirWatcher(_BaseDirWatcher):
         )
         try:
             fd = os.open(self._canonical_path, file_flags)
-        except OSError:
-            return _lstat_target_sig(self._canonical_path)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in FileLock._SYMLINK_ERRNOS or os.path.islink(self._canonical_path):
+                return _lstat_target_sig(self._canonical_path)
+            raise
+
         try:
             fst = os.fstat(fd)
             if not stat.S_ISREG(fst.st_mode):
                 os.close(fd)
-                return _lstat_target_sig(self._canonical_path)
+                return (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size, fst.st_ctime_ns, fst.st_mode)
             self._kq.control(
                 [
                     select.kevent(
@@ -1481,30 +1533,32 @@ class _KqueueDirWatcher(_BaseDirWatcher):
                 0,
                 0,
             )
-            self._file_fd = fd
-            self._file_identity = (fst.st_dev, fst.st_ino)
             fst_after = os.fstat(fd)
-            return (
-                fst_after.st_dev,
-                fst_after.st_ino,
-                fst_after.st_mtime_ns,
-                fst_after.st_size,
-                fst_after.st_ctime_ns,
-                fst_after.st_mode,
-            )
-        except OSError:
+        except BaseException:
             try:
                 os.close(fd)
             except OSError:
                 pass
-            return _lstat_target_sig(self._canonical_path)
+            raise
+
+        # Commit fd ownership only after open, fstat, kqueue registration, and post-check all succeed.
+        self._file_fd = fd
+        self._file_identity = (fst.st_dev, fst.st_ino)
+        return (
+            fst_after.st_dev,
+            fst_after.st_ino,
+            fst_after.st_mtime_ns,
+            fst_after.st_size,
+            fst_after.st_ctime_ns,
+            fst_after.st_mode,
+        )
 
     def _run(self) -> None:
         try:
             kq_ev_error = getattr(select, "KQ_EV_ERROR", 0)
             while not self._stop_event.is_set():
                 try:
-                    events = self._kq.control(None, 32, None)
+                    events = self._kq.control(None, 32, _DIR_IDENTITY_CHECK_INTERVAL_S)
                 except InterruptedError:
                     continue
                 except OSError:
@@ -1514,6 +1568,12 @@ class _KqueueDirWatcher(_BaseDirWatcher):
 
                 if self._stop_event.is_set():
                     break
+
+                if not events:
+                    if not self._state_dir_matches():
+                        self._on_degraded(self)
+                        break
+                    continue
 
                 stop_hit = False
                 dir_invalidated = False
@@ -1534,13 +1594,19 @@ class _KqueueDirWatcher(_BaseDirWatcher):
 
                 if stop_hit or self._stop_event.is_set():
                     break
-                if dir_invalidated:
+                if dir_invalidated or not self._state_dir_matches():
                     self._on_degraded(self)
                     break
                 if file_detached:
                     self._close_file_fd()
 
-                new_sig = self._sync_file_watch()
+                try:
+                    new_sig = self._sync_file_watch()
+                except OSError:
+                    if not self._stop_event.is_set():
+                        self._on_degraded(self)
+                    break
+
                 # Briefly coalesce the gap between O_CREAT/O_TRUNC (size 0) and write()
                 # for non-atomic in-place overwrites; atomic os.replace commits with size > 0 (0 ms).
                 if (
@@ -1559,6 +1625,7 @@ class _KqueueDirWatcher(_BaseDirWatcher):
                         except InterruptedError:
                             continue
                         except OSError:
+                            dir_invalidated = True
                             break
                         if not follow:
                             break
@@ -1569,7 +1636,7 @@ class _KqueueDirWatcher(_BaseDirWatcher):
                             fe.ident == self._dir_fd
                             and ((fe.fflags & self._dir_invalidation_flags) or (fe.flags & kq_ev_error))
                             for fe in follow
-                        ):
+                        ) or not self._state_dir_matches():
                             dir_invalidated = True
                             break
                         if any(
@@ -1579,7 +1646,11 @@ class _KqueueDirWatcher(_BaseDirWatcher):
                             for fe in follow
                         ):
                             self._close_file_fd()
-                        new_sig = self._sync_file_watch()
+                        try:
+                            new_sig = self._sync_file_watch()
+                        except OSError:
+                            dir_invalidated = True
+                            break
                         if new_sig is None or new_sig[3] > 0:
                             break
                     if stop_hit or self._stop_event.is_set():
@@ -1614,6 +1685,11 @@ class _InotifyDirWatcher(_BaseDirWatcher):
         self._inotify_fd: int | None = None
 
         try:
+            dir_st = os.stat(state_dir)
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise OSError(errno.ENOTDIR, "State path is not a directory", state_dir)
+            self._dir_identity = (dir_st.st_dev, dir_st.st_ino)
+
             libc = ctypes.CDLL(None, use_errno=True)
             inotify_init1 = getattr(libc, "inotify_init1", None)
             if inotify_init1 is not None:
@@ -1644,6 +1720,9 @@ class _InotifyDirWatcher(_BaseDirWatcher):
             if wd < 0:
                 err = ctypes.get_errno()
                 raise OSError(err, os.strerror(err), state_dir)
+
+            if not self._state_dir_matches():
+                raise OSError(errno.ENOENT, "State directory changed during watch setup", state_dir)
 
             self._init_wake_pipe()
         except BaseException:
@@ -1684,10 +1763,11 @@ class _InotifyDirWatcher(_BaseDirWatcher):
             poller.register(self._wake_r, select.POLLIN)
             poller.register(self._inotify_fd, select.POLLIN)
             err_mask = select.POLLERR | select.POLLHUP | select.POLLNVAL
+            poll_timeout_ms = int(_DIR_IDENTITY_CHECK_INTERVAL_S * 1000)
 
             while not self._stop_event.is_set():
                 try:
-                    ready = poller.poll()
+                    ready = poller.poll(poll_timeout_ms)
                 except InterruptedError:
                     continue
                 except OSError:
@@ -1697,6 +1777,12 @@ class _InotifyDirWatcher(_BaseDirWatcher):
 
                 if self._stop_event.is_set():
                     break
+
+                if not ready:
+                    if not self._state_dir_matches():
+                        self._on_degraded(self)
+                        break
+                    continue
 
                 stop_hit = False
                 ino_ready = False
@@ -1720,7 +1806,7 @@ class _InotifyDirWatcher(_BaseDirWatcher):
                     continue
 
                 dir_invalidated, notify_immediate, notify_coalesce = self._drain_inotify()
-                if dir_invalidated:
+                if dir_invalidated or not self._state_dir_matches():
                     self._on_degraded(self)
                     break
                 if notify_immediate:
@@ -1736,6 +1822,7 @@ class _InotifyDirWatcher(_BaseDirWatcher):
                         except InterruptedError:
                             continue
                         except OSError:
+                            dir_invalidated = True
                             break
                         if not follow:
                             break
@@ -1743,7 +1830,7 @@ class _InotifyDirWatcher(_BaseDirWatcher):
                             stop_hit = True
                             break
                         d2, imm2, _ = self._drain_inotify()
-                        if d2:
+                        if d2 or not self._state_dir_matches():
                             dir_invalidated = True
                             break
                         if imm2:
@@ -1813,10 +1900,17 @@ class _DirWatcherManager:
 
     def subscribe(self, notifier: _SseNotifier) -> bool:
         """Register an SSE notifier and start the server watcher synchronously if needed."""
+        existing_to_wake: tuple[_SseNotifier, ...] = ()
         with self._lock:
             if self._closed:
                 return False
-            self._subscribers.add(notifier)
+            if self._retired_watchers:
+                self._retired_watchers = [
+                    w
+                    for w in self._retired_watchers
+                    if getattr(w, "_thread", None) is not None and w._thread.is_alive()
+                ]
+            installed_replacement = False
             if self._active_watcher is None:
                 try:
                     watcher = _create_dir_watcher(
@@ -1824,12 +1918,28 @@ class _DirWatcherManager:
                         self._notify_all,
                         self._on_watcher_degraded,
                     )
-                except OSError:
+                except Exception:
                     watcher = None
                 if watcher is not None:
-                    watcher.start()
+                    try:
+                        watcher.start()
+                    except Exception:
+                        try:
+                            watcher.stop()
+                        except Exception:
+                            pass
+                        watcher = None
+                if watcher is not None:
                     self._active_watcher = watcher
-            return self._active_watcher is not None
+                    installed_replacement = True
+            if self._active_watcher is None:
+                return False
+            if installed_replacement and self._subscribers:
+                existing_to_wake = tuple(self._subscribers)
+            self._subscribers.add(notifier)
+        for sub in existing_to_wake:
+            sub.notify()
+        return True
 
     def unsubscribe(self, notifier: _SseNotifier) -> None:
         """Unregister an SSE notifier and stop the server watcher once no subscribers remain."""
@@ -2844,8 +2954,11 @@ class _LivePlanRequestHandlerMixin:
                     notifier = None
                 if notifier is not None:
                     fs_notifier = notifier
-                    if self.server._subscribe_sse(notifier):
-                        subscribed_fs = True
+                    try:
+                        subscribed_fs = self.server._subscribe_sse(notifier)
+                    except Exception:
+                        subscribed_fs = False
+                    if subscribed_fs:
                         read_fd = notifier.fileno_read
                         if read_fd is not None:
                             try:
@@ -2853,11 +2966,10 @@ class _LivePlanRequestHandlerMixin:
                                 has_fs_watch = True
                             except (OSError, ValueError):
                                 has_fs_watch = False
-                    else:
-                        subscribed_fs = True
                     if not has_fs_watch:
-                        self.server._unsubscribe_sse(notifier)
-                        subscribed_fs = False
+                        if subscribed_fs:
+                            self.server._unsubscribe_sse(notifier)
+                            subscribed_fs = False
                         notifier.close()
                         fs_notifier = None
 

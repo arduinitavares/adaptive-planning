@@ -3,11 +3,13 @@
 fd/shutdown hygiene, watcher fallbacks, Linux inotify parsing, and lazy CLI imports."""
 from __future__ import annotations
 
+import errno
 import gc
 import http.client
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import socket
 import struct
@@ -491,6 +493,330 @@ class TestWatcherFallbacksAndLinuxInotify(_ServerTestBase):
         with self.assertRaises(OSError):
             os.fstat(r_dummy)
 
+    @unittest.skipIf(sys.platform == "win32", "Native directory watcher is POSIX-only")
+    def test_watcher_thread_start_failure_keeps_sse_alive_and_leaks_zero_fds(self) -> None:
+        res1 = self._publish_initial("Thread start failure init")
+        gc.collect()
+        baseline_fds = _count_open_fds()
+
+        orig_start = threading.Thread.start
+
+        def failing_watcher_start(thread_self: threading.Thread) -> None:
+            if thread_self.name.startswith("live-plan-"):
+                raise RuntimeError("simulated thread limit")
+            return orig_start(thread_self)
+
+        with patch.object(threading.Thread, "start", failing_watcher_start):
+            conn, resp = self._open_sse()
+            try:
+                ev1 = _read_sse_event(resp, timeout=3.0)
+                self.assertEqual(ev1["event"], "plan")
+                self.assertEqual(json.loads(ev1["data"] or ""), res1)
+                self.assertFalse(self.server._is_sse_watcher_active())
+                self.assertEqual(len(self.server._sse_watcher._subscribers), 0)
+
+                # Client stays connected and receives updates via polling fallback
+                res2 = self._publish_update(res1, "Update after watcher start failure")
+                ev2 = _read_sse_event(resp, timeout=3.0)
+                self.assertEqual(ev2["event"], "plan")
+                self.assertEqual(json.loads(ev2["data"] or ""), res2)
+            finally:
+                resp.close()
+                conn.close()
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and self.server._sse_waiters > 0:
+            time.sleep(0.01)
+        self.assertEqual(self.server._sse_waiters, 0)
+        self.assertEqual(len(self.server._sse_watcher._subscribers), 0)
+        gc.collect()
+        after_fds = _count_open_fds()
+        if baseline_fds is not None and after_fds is not None:
+            self.assertLessEqual(
+                after_fds,
+                baseline_fds,
+                f"FD leak after watcher.start() failure: baseline={baseline_fds}, after={after_fds}",
+            )
+
+    @unittest.skipIf(sys.platform == "win32", "Directory deletion while open is POSIX-specific")
+    def test_state_dir_deleted_and_recreated_with_open_fd_recovers_promptly(self) -> None:
+        self._publish_initial("Before open-fd rmtree")
+        conn, resp = self._open_sse()
+        held_fd: int | None = None
+        try:
+            ev1 = _read_sse_event(resp, timeout=3.0)
+            self.assertEqual(ev1["event"], "plan")
+            self.assertTrue(self.server._is_sse_watcher_active())
+
+            # Hold an open FD on old state_dir (suppresses IN_DELETE_SELF on Linux) while
+            # deleting & immediately recreating state_dir with a fresh plan.
+            held_fd = os.open(self.state_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            shutil.rmtree(self.state_dir)
+            os.makedirs(self.state_dir, exist_ok=True)
+            res_new = self._publish_initial("Recreated while old dir FD open")
+
+            t0 = time.perf_counter()
+            deadline = t0 + 2.0
+            got_new = False
+            while time.perf_counter() < deadline:
+                ev = _read_sse_event(resp, timeout=max(0.1, deadline - time.perf_counter()))
+                if ev["event"] == "plan" and json.loads(ev["data"] or "") == res_new:
+                    got_new = True
+                    break
+            elapsed = time.perf_counter() - t0
+            self.assertTrue(got_new, "Active SSE client failed to recover after open-fd state_dir replacement")
+            self.assertLess(elapsed, 2.0, f"Recovery stalled for {elapsed:.2f}s instead of <= 2s")
+        finally:
+            if held_fd is not None:
+                os.close(held_fd)
+            resp.close()
+            conn.close()
+
+    @unittest.skipIf(sys.platform == "win32", "Symlinked directory swap test is POSIX-specific")
+    def test_symlinked_state_dir_and_ancestor_swap_recover_promptly(self) -> None:
+        for mode in ("direct_symlink", "ancestor_symlink"):
+            with self.subTest(mode=mode):
+                base = Path(self._tmp.name) / f"sym_{mode}"
+                base.mkdir()
+                if mode == "direct_symlink":
+                    dir_a = base / "dir_a"
+                    dir_b = base / "dir_b"
+                    dir_a.mkdir()
+                    dir_b.mkdir()
+                    link_path = base / "state_link"
+                    os.symlink(dir_a, link_path)
+                    watched_state_dir = str(link_path)
+                    swap_target = dir_b
+                    plan_b_dir = str(dir_b)
+                    plan_a_dir = str(dir_a)
+                else:
+                    root_a = base / "root_a"
+                    root_b = base / "root_b"
+                    (root_a / "state").mkdir(parents=True)
+                    (root_b / "state").mkdir(parents=True)
+                    link_path = base / "parent_link"
+                    os.symlink(root_a, link_path)
+                    watched_state_dir = str(link_path / "state")
+                    swap_target = root_b
+                    plan_a_dir = str(root_a / "state")
+                    plan_b_dir = str(root_b / "state")
+
+                inp_a = str(base / "prop_a.json")
+                inp_b = str(base / "prop_b.json")
+                with open(inp_a, "w", encoding="utf-8") as f:
+                    json.dump(_sample_proposal("Plan A before symlink swap"), f)
+                with open(inp_b, "w", encoding="utf-8") as f:
+                    json.dump(_sample_proposal("Plan B after symlink swap"), f)
+                res_a = publish(plan_a_dir, inp_a, expected_revision=0, authorization_note="Init A")
+                res_b = publish(plan_b_dir, inp_b, expected_revision=0, authorization_note="Init B")
+
+                srv = ThreadedHTTPServer(
+                    ("127.0.0.1", 0),
+                    LivePlanRequestHandler,
+                    watched_state_dir,
+                    ASSETS_DIR,
+                )
+                srv_port = srv.server_address[1]
+                srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+                srv_thread.start()
+                conn = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5.0)
+                resp = None
+                try:
+                    conn.request("GET", "/events", headers={"Host": f"127.0.0.1:{srv_port}"})
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    ev1 = _read_sse_event(resp, timeout=3.0)
+                    self.assertEqual(ev1["event"], "plan")
+                    self.assertEqual(json.loads(ev1["data"] or ""), res_a)
+
+                    tmp_link = str(base / "tmp_link")
+                    os.symlink(swap_target, tmp_link)
+                    os.replace(tmp_link, str(link_path))
+
+                    t0 = time.perf_counter()
+                    ev2 = _read_sse_event(resp, timeout=2.5)
+                    elapsed = time.perf_counter() - t0
+                    self.assertEqual(ev2["event"], "plan")
+                    self.assertEqual(json.loads(ev2["data"] or ""), res_b)
+                    self.assertLess(elapsed, 2.0, f"Symlink swap recovery stalled for {elapsed:.2f}s")
+                finally:
+                    if resp is not None:
+                        resp.close()
+                    conn.close()
+                    srv.stop_event.set()
+                    srv.shutdown()
+                    srv.server_close()
+                    srv_thread.join(timeout=5.0)
+
+    @unittest.skipIf(sys.platform == "win32", "Native watcher reactivation test is POSIX-only")
+    def test_existing_and_new_subscriber_reactivation_race(self) -> None:
+        self._publish_initial("Initial before reactivation race")
+        conn_a, resp_a = self._open_sse()
+        conn_b = None
+        resp_b = None
+        try:
+            ev_a1 = _read_sse_event(resp_a, timeout=3.0)
+            self.assertEqual(ev_a1["event"], "plan")
+            self.assertTrue(self.server._is_sse_watcher_active())
+
+            # Delete state_dir so existing watcher degrades while Client A stays connected.
+            shutil.rmtree(self.state_dir)
+            ev_a_err = _read_sse_event(resp_a, timeout=2.0)
+            self.assertEqual(ev_a_err["event"], "state-error")
+
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and self.server._is_sse_watcher_active():
+                time.sleep(0.01)
+            self.assertFalse(self.server._is_sse_watcher_active())
+
+            # Recreate state_dir + publish plan_new, then IMMEDIATELY connect Client B so
+            # subscribe() installs a replacement watcher BEFORE Client A's poll expires.
+            os.makedirs(self.state_dir, exist_ok=True)
+            res_new = self._publish_initial("Recreated before Client B joins")
+
+            t0 = time.perf_counter()
+            conn_b, resp_b = self._open_sse()
+            ev_b1 = _read_sse_event(resp_b, timeout=2.0)
+            self.assertEqual(ev_b1["event"], "plan")
+            self.assertEqual(json.loads(ev_b1["data"] or ""), res_new)
+            self.assertTrue(self.server._is_sse_watcher_active())
+
+            # Client A MUST be woken immediately by replacement watcher install (never stalled 15s!)
+            ev_a2 = _read_sse_event(resp_a, timeout=2.0)
+            elapsed_a = time.perf_counter() - t0
+            self.assertEqual(ev_a2["event"], "plan")
+            self.assertEqual(json.loads(ev_a2["data"] or ""), res_new)
+            self.assertLess(elapsed_a, 1.5, f"Existing client stalled {elapsed_a:.2f}s on watcher reactivation")
+
+            # Subsequent update pushes promptly to BOTH Client A and Client B
+            res_next = self._publish_update(res_new, "Post-reactivation instant push")
+            t_pub = time.perf_counter()
+            ev_a3 = _read_sse_event(resp_a, timeout=2.0)
+            ev_b2 = _read_sse_event(resp_b, timeout=2.0)
+            self.assertEqual(json.loads(ev_a3["data"] or ""), res_next)
+            self.assertEqual(json.loads(ev_b2["data"] or ""), res_next)
+            self.assertLess((time.perf_counter() - t_pub) * 1000.0, 200.0)
+        finally:
+            if resp_b is not None:
+                resp_b.close()
+            if conn_b is not None:
+                conn_b.close()
+            resp_a.close()
+            conn_a.close()
+
+    @unittest.skipUnless(
+        hasattr(select, "kqueue") and hasattr(select, "KQ_FILTER_VNODE"),
+        "kqueue-specific file-watch regression test",
+    )
+    def test_kqueue_file_watch_emfile_and_second_fstat_failure_no_double_close(self) -> None:
+        res1 = self._publish_initial("kqueue file watch error handling")
+        gc.collect()
+        baseline_fds = _count_open_fds()
+
+        # 1. EMFILE when opening live_plan.json during init must fail watcher setup cleanly
+        #    (never leaving dir watcher active without a file watch) and leak 0 FDs.
+        real_open = os.open
+
+        def emfile_on_plan(path, flags, *args, **kwargs):
+            if os.path.abspath(str(path)) == os.path.abspath(self.canonical_path) and (
+                flags & getattr(os, "O_NOFOLLOW", 0)
+            ):
+                raise OSError(errno.EMFILE, "Too many open files", path)
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch.object(lp.os, "open", side_effect=emfile_on_plan):
+            watcher = lp._create_dir_watcher(self.state_dir, lambda: None, lambda _: None)
+            self.assertIsNone(watcher)
+
+        gc.collect()
+        after_emfile_fds = _count_open_fds()
+        if baseline_fds is not None and after_emfile_fds is not None:
+            self.assertLessEqual(after_emfile_fds, baseline_fds)
+
+        # 2. Failure in the second os.fstat(fd) inside _sync_file_watch() must NOT leave
+        #    self._file_fd dangling or double-close any FD.
+        real_fstat = os.fstat
+        real_close = os.close
+        fstat_calls = 0
+        closed_fds: list[int] = []
+
+        def fail_third_fstat(fd: int):
+            nonlocal fstat_calls
+            fstat_calls += 1
+            # 1: dir_fd fstat, 2: file_fd first fstat, 3: file_fd post-kqueue fstat
+            if fstat_calls == 3:
+                raise OSError(errno.EIO, "simulated post-registration fstat failure")
+            return real_fstat(fd)
+
+        def record_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        with (
+            patch.object(lp.os, "fstat", side_effect=fail_third_fstat),
+            patch.object(lp.os, "close", side_effect=record_close),
+        ):
+            with self.assertRaises(OSError):
+                lp._KqueueDirWatcher(self.state_dir, lambda: None, lambda _: None)
+
+        self.assertEqual(
+            len(closed_fds),
+            len(set(closed_fds)),
+            f"Double-close detected in _KqueueDirWatcher cleanup: {closed_fds}",
+        )
+        gc.collect()
+        after_fstat_fds = _count_open_fds()
+        if baseline_fds is not None and after_fstat_fds is not None:
+            self.assertLessEqual(after_fstat_fds, baseline_fds)
+
+        # 3. Runtime EMFILE on file-watch re-attach degrades watcher cleanly so subsequent
+        #    in-place overwrites still deliver via 0.5s polling fallback (never silently dropped).
+        conn, resp = self._open_sse()
+        try:
+            ev1 = _read_sse_event(resp, timeout=3.0)
+            self.assertEqual(ev1["event"], "plan")
+            self.assertTrue(self.server._is_sse_watcher_active())
+
+            evtonly_bit = getattr(os, "O_EVTONLY", 0)
+            nonblock_bit = getattr(os, "O_NONBLOCK", 0)
+
+            def emfile_on_watcher_reopen(path, flags, *args, **kwargs):
+                is_watcher_file_open = (
+                    os.path.abspath(str(path)) == os.path.abspath(self.canonical_path)
+                    and ((evtonly_bit and (flags & evtonly_bit)) or (nonblock_bit and (flags & nonblock_bit)))
+                )
+                if is_watcher_file_open:
+                    raise OSError(errno.EMFILE, "Too many open files", path)
+                return real_open(path, flags, *args, **kwargs)
+
+            with patch.object(lp.os, "open", side_effect=emfile_on_watcher_reopen):
+                res2 = self._publish_update(res1, "Triggers kqueue file-watch EMFILE")
+                ev2 = _read_sse_event(resp, timeout=2.5)
+                self.assertEqual(ev2["event"], "plan")
+                self.assertEqual(json.loads(ev2["data"] or ""), res2)
+
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and self.server._is_sse_watcher_active():
+                    time.sleep(0.01)
+                self.assertFalse(
+                    self.server._is_sse_watcher_active(),
+                    "kqueue watcher must degrade to polling when file-watch re-attach hits EMFILE",
+                )
+
+                # In-place overwrite after degradation must still arrive via polling fallback (< 2s)
+                res2_in_place = dict(res2)
+                res2_in_place["objective"] = "In-place update after EMFILE degradation"
+                with open(self.canonical_path, "w", encoding="utf-8") as f:
+                    json.dump(res2_in_place, f)
+                t0 = time.perf_counter()
+                ev3 = _read_sse_event(resp, timeout=2.5)
+                self.assertEqual(ev3["event"], "plan")
+                self.assertEqual(json.loads(ev3["data"] or ""), res2_in_place)
+                self.assertLess(time.perf_counter() - t0, 2.0)
+        finally:
+            resp.close()
+            conn.close()
+
 
 class TestFdHygieneAndInstantShutdown(unittest.TestCase):
     """Verify zero fd/socketpair leaks and <50ms shutdown with active SSE clients."""
@@ -812,7 +1138,8 @@ class TestLazyCliImportsAndCompatibility(unittest.TestCase):
         self.assertIn("recover", res.stdout)
         self.assertIn("serve", res.stdout)
 
-        # 2. Verify heavy modules are NOT imported during --help
+        # 2. Verify deferred heavy modules are NOT imported during --help
+        # (Python 3.15+ stdlib argparse -> _colorize may import dataclasses itself.)
         probe = (
             "import json, runpy, sys\n"
             f"sys.argv = [{LIVE_PLAN_SCRIPT!r}, '--help']\n"
@@ -820,7 +1147,7 @@ class TestLazyCliImportsAndCompatibility(unittest.TestCase):
             f"    runpy.run_path({LIVE_PLAN_SCRIPT!r}, run_name='__main__')\n"
             "except SystemExit as exc:\n"
             "    assert exc.code == 0, exc.code\n"
-            "heavy = ['http.server', 'socketserver', 'adaptive_planning.core', 'adaptive_planning.types', 'dataclasses']\n"
+            "heavy = ['http.server', 'socketserver', 'adaptive_planning.core', 'adaptive_planning.types']\n"
             "loaded = [m for m in heavy if m in sys.modules]\n"
             "sys.stderr.write(json.dumps(loaded))\n"
         )
@@ -886,6 +1213,90 @@ class TestLazyCliImportsAndCompatibility(unittest.TestCase):
             {"http.server": False, "socketserver": False, "adaptive_planning.core": True},
         )
         self.assertEqual(result["err"], "PlanValidationError")
+
+    def test_cold_star_import_and_get_type_hints_compatibility(self) -> None:
+        # 1. Cold typing.get_type_hints() succeeds on public functions/classes without loading server/core
+        hints_probe = (
+            "import json, sys, typing\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "import scripts.live_plan as lp\n"
+            "cold_targets = [\n"
+            "    lp.publish, lp.recover, lp.serve, lp.build_cli, lp.main,\n"
+            "    lp.validate_published_snapshot, lp.read_published_snapshot,\n"
+            "    lp.FileLock.__init__, lp.FileLock.__enter__, lp.FileLock.__exit__,\n"
+            "    lp.RetryableStorageError.__init__,\n"
+            "]\n"
+            "for target in cold_targets:\n"
+            "    typing.get_type_hints(target)\n"
+            "still_lazy = {m: (m in sys.modules) for m in ('http.server', 'socketserver', 'adaptive_planning.core')}\n"
+            "# Server & core symbols also resolve type hints cleanly once accessed\n"
+            "for target in (\n"
+            "    lp.ThreadedHTTPServer.__init__,\n"
+            "    lp.ThreadedHTTPServer.get_published_snapshot,\n"
+            "    lp.LivePlanRequestHandler._wait_for_poll_or_disconnect,\n"
+            "    lp.validate_plan,\n"
+            "    lp.prepare_publication,\n"
+            "):\n"
+            "    typing.get_type_hints(target)\n"
+            "print(json.dumps(still_lazy))\n"
+        )
+        proc_hints = subprocess.run(
+            [sys.executable, "-B", "-c", hints_probe],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=True,
+        )
+        self.assertEqual(
+            json.loads(proc_hints.stdout),
+            {"http.server": False, "socketserver": False, "adaptive_planning.core": False},
+        )
+
+        # 2. Cold `from scripts.live_plan import *` exports server classes, PlanValidationError, and core API
+        star_probe = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "ns = {}\n"
+            "exec('from scripts.live_plan import *', ns)\n"
+            "names = sorted(k for k in ns if k != '__builtins__')\n"
+            "print(json.dumps(names))\n"
+        )
+        proc_star = subprocess.run(
+            [sys.executable, "-B", "-c", star_probe],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=True,
+        )
+        imported = set(json.loads(proc_star.stdout))
+        expected_public = {
+            "ThreadedHTTPServer",
+            "LivePlanRequestHandler",
+            "PlanValidationError",
+            "RetryableStorageError",
+            "FileLock",
+            "validate_proposal_schema",
+            "validate_plan_steps_and_graph",
+            "validate_plan",
+            "validate_published_snapshot",
+            "read_published_snapshot",
+            "prepare_publication",
+            "publish",
+            "recover",
+            "serve",
+            "build_cli",
+            "main",
+            "SCHEMA_VERSION",
+            "MAX_FILE_BYTES",
+            "MAX_HISTORY",
+            "MAX_STEPS",
+        }
+        self.assertTrue(
+            expected_public.issubset(imported),
+            f"Missing from `from scripts.live_plan import *`: {sorted(expected_public - imported)}",
+        )
 
 
 if __name__ == "__main__":
