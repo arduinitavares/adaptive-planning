@@ -857,7 +857,7 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                 holds_by_id: dict[str, tuple[str, str, int]] = {}
                 holds_by_plan_source: dict[tuple[str, str], list[tuple[str, str, int]]] = {}
                 holds_fallback_sql = (
-                    "SELECT rowid, hold_id, plan_id, reason, active FROM holds "
+                    "SELECT hold_id, plan_id, reason, active FROM holds "
                     "WHERE plan_id IN (SELECT value FROM json_each(?))"
                 )
                 holds_sql = holds_fallback_sql
@@ -876,17 +876,17 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                             )
                         )
                         cand_holds_sql = (
-                            "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                            "SELECT h.hold_id, h.plan_id, h.reason, h.active "
                             "FROM (SELECT value AS k_hid FROM json_each(?)) kh "
                             "CROSS JOIN holds h "
                             "WHERE h.hold_id = kh.k_hid AND h.plan_id = ? "
                             "UNION ALL "
-                            "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                            "SELECT h.hold_id, h.plan_id, h.reason, h.active "
                             "FROM (SELECT value AS k_sid FROM json_each(?)) s "
                             "CROSS JOIN holds h "
                             f"WHERE h.plan_id = ? AND ({schema.HOLDS_SOURCE_ID_EXPR}) = s.k_sid "
                             "UNION ALL "
-                            "SELECT rowid, hold_id, plan_id, reason, active FROM holds "
+                            "SELECT hold_id, plan_id, reason, active FROM holds "
                             f"WHERE plan_id = ? AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL"
                         )
                         cand_holds_params: tuple = (safe_hold_ids_json, only_pid, safe_sources_json, only_pid, only_pid)
@@ -899,19 +899,19 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                             )
                         )
                         cand_holds_sql = (
-                            "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                            "SELECT h.hold_id, h.plan_id, h.reason, h.active "
                             "FROM (SELECT value AS k_hid FROM json_each(?)) kh "
                             "CROSS JOIN holds h "
                             "WHERE h.hold_id = kh.k_hid "
                             "AND h.plan_id IN (SELECT value FROM json_each(?)) "
                             "UNION ALL "
-                            "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                            "SELECT h.hold_id, h.plan_id, h.reason, h.active "
                             "FROM (SELECT json_extract(value, '$[0]') AS k_pid, json_extract(value, '$[1]') AS k_sid "
                             "      FROM json_each(?)) s "
                             "CROSS JOIN holds h "
                             f"WHERE h.plan_id = s.k_pid AND ({schema.HOLDS_SOURCE_ID_EXPR}) = s.k_sid "
                             "UNION ALL "
-                            "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                            "SELECT h.hold_id, h.plan_id, h.reason, h.active "
                             "FROM (SELECT value AS k_pid FROM json_each(?)) lp "
                             "CROSS JOIN holds h "
                             f"WHERE h.plan_id = lp.k_pid AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL"
@@ -919,12 +919,12 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                         cand_holds_params = (safe_hold_ids_json, live_plans_json, safe_plan_sources_json, live_plans_json)
                     if not _preload_uses_table_scan(db, cand_holds_sql, cand_holds_params):
                         holds_sql, holds_params = cand_holds_sql, cand_holds_params
-                hold_rows = db.execute(holds_sql, holds_params)
-                seen_hold_rowids: set[int] = set()
-                for h_rowid, hid, h_pid, h_reason, h_active in hold_rows:
-                    if h_rowid in seen_hold_rowids:
+                for hid, h_pid, h_reason, h_active in db.execute(holds_sql, holds_params):
+                    # The UNION can find the same hold by both ID and source.
+                    # Reuse its primary-key map. NULL IDs only reach the fallback
+                    # or sentinel branch and must remain separate physical rows.
+                    if hid is not None and hid in holds_by_id:
                         continue
-                    seen_hold_rowids.add(h_rowid)
                     holds_by_id[hid] = (h_pid, h_reason, h_active)
                     h_obj = recovery._hold_json(h_reason)
                     if h_obj is not None:
