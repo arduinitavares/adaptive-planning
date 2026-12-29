@@ -59,6 +59,7 @@ test('select project evidence and keep private or generated files out', t => {
   const excluded = [
     '.env',
     'credentials.json',
+    'docs/release-verification.md',
     'tests/fixtures/case.py',
     'tests/service_fixtures.py',
     'adaptive_planning/state/plan.py',

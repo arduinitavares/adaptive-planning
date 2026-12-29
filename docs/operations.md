@@ -1042,9 +1042,9 @@ result was a `ListToolsResult`, requiring `.tools`. Each corrected producer was
 fully inspected and approved separately before a single execution. No product
 change, automatic retry or prior-attempt PASS was manufactured.
 
-Accepted Task23 Linux admin evidence
-`task-23-linux-exercise-c230c48992ee.json` and its root validation are reused only
-for directly exercised unchanged core/admin backup/export/restore,
+The accepted [Task 23 Linux admin record](release-verification.md#historical-source-and-platform-checks)
+and its root validation are reused only for directly exercised,
+unchanged core/admin backup/export/restore,
 newer-schema refusal, absent-work inventory hold and normal-restart behavior.
 Exactly27 of its30 source bindings still match; transport, operations and import
 tests differ, so the old image establishes neither the new transport nor a
