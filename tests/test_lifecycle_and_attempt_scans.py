@@ -597,6 +597,25 @@ class TestEnsureIndexesAnalyzedSafety(unittest.TestCase):
                 existing = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'")}
                 self.assertNotIn("idx_events_plan_has_rev_seq", existing)
 
+            # A default sqlite3 connection doesn't implicitly begin on DDL.
+            # Refuse ANALYZE *after* both CREATEs and verify the retry from a new connection.
+            expected = {"idx_events_plan_has_rev_seq", "idx_capabilities_attempt_cancel"}
+            with closing(sqlite3.connect(db_path)) as raw:
+                stats = raw.execute("SELECT * FROM sqlite_stat1 ORDER BY tbl, idx").fetchall()
+                raw.set_authorizer(lambda action, *_: (
+                    sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_ANALYZE else sqlite3.SQLITE_OK
+                ))
+                with self.assertRaises(sqlite3.DatabaseError):
+                    schema.ensure_indexes(raw)
+                self.assertFalse(raw.in_transaction)
+            with closing(sqlite3.connect(db_path)) as raw:
+                existing = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                self.assertFalse(expected & existing)
+                self.assertEqual(raw.execute("SELECT * FROM sqlite_stat1 ORDER BY tbl, idx").fetchall(), stats)
+                self.assertEqual(set(schema.ensure_indexes(raw)), expected)
+                self.assertFalse(raw.in_transaction)
+                self.assertTrue(expected <= {r[0] for r in raw.execute("SELECT idx FROM sqlite_stat1")})
+
             # Successful upgrade over hostile rows + subsequent DML preserves integrity_check == ok.
             with Store(db_path, clock, host_id="h1") as upgraded:
                 def verify_dml(db: sqlite3.Connection):

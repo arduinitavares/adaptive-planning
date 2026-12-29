@@ -7,7 +7,7 @@ import json
 import sqlite3
 import uuid
 
-from adaptive_planning import plans, recovery, resources
+from adaptive_planning import core, plans, recovery, resources
 from adaptive_planning.core import validate_published_snapshot, PlanValidationError
 from adaptive_planning.ownership import current_private, issue_orchestrator
 from adaptive_planning.types import (
@@ -332,13 +332,22 @@ def resolve_context_claims(
     if not isinstance(context, ExecutionContextClaims):
         raise DomainError("invalid", "Context must be ExecutionContext or ExecutionContextClaims")
 
-    register = resources.register_claim if _batch is None else (lambda _conn, claim: _batch.register_claim(claim))
+    local_batch: _BatchImportState | None = None
+    batch = _batch
+
+    def register(claim: ResourceClaim) -> ResourceId:
+        nonlocal local_batch, batch, registry
+        if batch is None:
+            local_batch = _BatchImportState(connection, resources._Registry(connection))
+            batch = local_batch
+            registry = local_batch.registry
+        return batch.register_claim(claim)
 
     repo_id: ResourceId | None = None
     if context.repository_claim is not None:
         if context.repository_claim.kind != "repository":
             raise DomainError("invalid", "repository_claim must be repository kind")
-        repo_id = register(connection, context.repository_claim)
+        repo_id = register(context.repository_claim)
 
     ws_id: ResourceId | None = None
     if context.workspace_claim is not None:
@@ -349,13 +358,16 @@ def resolve_context_claims(
             raise DomainError("invalid", "Contradictory repository parent in workspace claim")
         if repo_id is not None and ws_claim.repository_id is None:
             ws_claim = replace(ws_claim, repository_id=repo_id)
-        ws_id = register(connection, ws_claim)
+        ws_id = register(ws_claim)
 
     ext_ids: list[ResourceId] = []
     for ext_claim in context.external_claims:
         if ext_claim.kind != "external":
             raise DomainError("invalid", "external_claim must be external kind")
-        ext_ids.append(register(connection, ext_claim))
+        ext_ids.append(register(ext_claim))
+
+    if local_batch is not None:
+        local_batch.flush_resources()
 
     return resources.canonical_context(
         connection,
@@ -516,15 +528,20 @@ def import_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
         raise DomainError("invalid", "original_task_id does not match snapshot taskId")
 
     try:
-        validate_published_snapshot(original_snapshot)
+        core._validate_published_snapshot_no_wire(original_snapshot, max_file_bytes=core.MAX_FILE_BYTES)
+        try:
+            canonical_snapshot_bytes = json.dumps(
+                original_snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+            ).encode("utf-8")
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise PlanValidationError("Snapshot cannot be serialized as valid UTF-8 JSON") from exc
+        if len(canonical_snapshot_bytes) > core.MAX_FILE_BYTES:
+            raise PlanValidationError("Serialized snapshot exceeds maximum allowed size")
     except PlanValidationError as error:
         raise DomainError("invalid", f"Invalid legacy snapshot: {error}") from error
     except Exception as error:
         raise DomainError("invalid", f"Malformed snapshot: {error}") from error
 
-    canonical_snapshot_bytes = json.dumps(
-        original_snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
-    ).encode("utf-8")
     if len(canonical_snapshot_bytes) > plans.MAX_FILE_BYTES:
         raise DomainError("limit_exceeded", "Snapshot exceeds the 10MB limit")
     content_digest = hashlib.sha256(canonical_snapshot_bytes).hexdigest()
