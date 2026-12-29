@@ -142,16 +142,17 @@ def assign_step(connection: sqlite3.Connection, command: Command) -> MutationRec
         raise DomainError("invalid", str(error)) from error
 
     execution = command.payload["context"]
-    resource_ids = resources.resolve_context(connection, execution)
-    if execution.writes and resources.conflicting_uses(connection, resource_ids, execution.repository_exclusive):
+    registry = resources._Registry(connection)
+    resource_ids = resources.resolve_context(connection, execution, registry=registry)
+    if execution.writes and resources.conflicting_uses(connection, resource_ids, execution.repository_exclusive, registry=registry):
         raise DomainError("resource_conflict", "Writable execution context overlaps unresolved resource use")
     execution = replace(
         execution,
         repository_id=(None if execution.repository_id is None else
-                       resources.resolve_resource_id(connection, execution.repository_id)),
+                       registry.resolve(execution.repository_id)),
         workspace_id=(None if execution.workspace_id is None else
-                      resources.resolve_resource_id(connection, execution.workspace_id)),
-        external_ids=tuple(dict.fromkeys(resources.resolve_resource_id(connection, rid)
+                      registry.resolve(execution.workspace_id)),
+        external_ids=tuple(dict.fromkeys(registry.resolve(rid)
                                         for rid in execution.external_ids)))
     attempt_id, token = str(uuid.uuid4()), secrets.token_urlsafe(32)
     revision, ts = plan.revision + 1, plans._timestamp(plan.updated_at)
@@ -170,7 +171,7 @@ def assign_step(connection: sqlite3.Connection, command: Command) -> MutationRec
          json.dumps({"attempt_id": attempt_id, "generation": plan.generation}, sort_keys=True)))
     if execution.writes:
         for resource_id in resource_ids:
-            scope = connection.execute("SELECT kind FROM resources WHERE resource_id=?", (resource_id,)).fetchone()[0]
+            scope = registry.rows[resource_id].kind
             connection.execute(
                 "INSERT INTO resource_uses(use_id,resource_id,plan_id,attempt_id,scope,status,created_at) "
                 "VALUES(?,?,?,?,?,'active',?)",
@@ -184,7 +185,7 @@ def assign_step(connection: sqlite3.Connection, command: Command) -> MutationRec
     plans._insert_event(connection, plan.plan_id, revision, "assign_step", command.actor, ts,
                         {**committed, "step_id": step_id, "assignee": command.payload["assignee"]})
     sequence = plans._store_sequence(connection)
-    namespace, _ = resources.execution_uses(connection, plan.plan_id, attempt_id)
+    namespace, _ = resources.execution_uses(connection, plan.plan_id, attempt_id, registry=registry)
     transition = resources.writer_transition(namespace, "implementation", None, "active", command, plan, sequence,
                                              "Declared implementation assignment")
     connection.execute("UPDATE events SET payload=? WHERE plan_id=? AND sequence=?",
@@ -522,9 +523,10 @@ def _require_start_scope(connection, plan, step):
 
 
 def _require_execution_resources(connection, plan_id, attempt_id, execution, *, reacquire=False):
-    resource_ids = resources.resolve_context(connection, execution)
+    registry = resources._Registry(connection)
+    resource_ids = resources.resolve_context(connection, execution, registry=registry)
     try:
-        namespace, owned = resources.execution_uses(connection, plan_id, attempt_id)
+        namespace, owned = resources.execution_uses(connection, plan_id, attempt_id, registry=registry)
     except DomainError as error:
         if error.code == "invalid" and execution.writes and not reacquire:
             raise DomainError("resource_conflict", "Writable execution lacks coherent retained resource obligations") from error
@@ -540,7 +542,7 @@ def _require_execution_resources(connection, plan_id, attempt_id, execution, *, 
             or writer["epoch"] != plans._installation_epoch(connection)
             or writer["generation"] != plans._load_plan(connection, plan_id).generation):
         raise DomainError("resource_conflict", "The implementation writer requires explicit reacquisition")
-    if set(resources.conflicting_uses(connection, resource_ids, execution.repository_exclusive)) - retained:
+    if set(resources.conflicting_uses(connection, resource_ids, execution.repository_exclusive, registry=registry)) - retained:
         raise DomainError("resource_conflict", "Writable execution overlaps another unresolved resource use")
     return namespace, owned
 
@@ -771,7 +773,8 @@ def reopen_attempt(connection: sqlite3.Connection, command: Command) -> Mutation
                            view.metadata, view.metadata, False, None)
 
 
-def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: AttemptId, reason: str) -> None:
+def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: AttemptId, reason: str, *,
+                   restored_proof_value=None, imported_proof_value=None) -> None:
     """Logically cancel an exact claim; unresolved writer use and scope are never released by cancellation."""
     if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > MAX_TEXT_LEN:
         raise DomainError("invalid", "Cancellation requires a bounded non-empty reason")
@@ -788,9 +791,14 @@ def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: 
         raise DomainError("invalid", "The attempt has no coherent frozen definition") from None
     epoch = plans._installation_epoch(connection)
     from adaptive_planning import recovery
-    restored=recovery.has_restored_origin(connection,plan_id,attempt_id)
+    restored = True if restored_proof_value is not None else recovery.has_restored_origin(connection, plan_id, attempt_id)
+    restored_proof_pair = None
     if restored:
-        _,_,_,_,kind=recovery.restored_proof(connection,plan_id,attempt_id)
+        if restored_proof_value is not None:
+            restored_proof_pair = restored_proof_value
+        else:
+            r_row, r_data, r_rec, r_holds, r_kind, r_imp = recovery._restored_proof_inner(connection, plan_id, attempt_id)
+            restored_proof_pair = ((r_row, r_data, r_rec, r_holds, r_kind), r_imp)
         if data.get('context') is None:
             raise DomainError('held','Restored unknown identity must be attached before cancellation')
     if (not isinstance(data, dict) or data.get("definition") != step.definition
@@ -810,13 +818,18 @@ def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: 
                 and len(secret_hash) == 64):
             capability_ids.append(cid)
     if restored:
-        recovery.clear_restored_stale(connection,plan_id,attempt_id)
+        recovery.clear_restored_stale(
+            connection, plan_id, attempt_id,
+            proof=restored_proof_pair[0], imported_proof=restored_proof_pair[1],
+        )
     elif not capability_ids:
         from adaptive_planning import recovery
-        if recovery.is_imported_attempt(connection, plan_id, attempt_id):
+        imp_proof = (imported_proof_value if imported_proof_value is not None
+                     else recovery._try_imported_proof(connection, plan_id, attempt_id))
+        if imp_proof is not None:
             if data.get("context") is None:
                 raise DomainError("held", "Imported attempts with unknown context cannot be cancelled until context is attached")
-            recovery.clear_imported_stale(connection, plan_id, attempt_id)
+            recovery.clear_imported_stale(connection, plan_id, attempt_id, proof=imp_proof)
         else:
             raise DomainError("invalid", "The claimed attempt has no bound worker capability")
     data.update(cancellation_reason=reason.strip(), cancelled_from=row[3], cancelled_at=plans._timestamp())

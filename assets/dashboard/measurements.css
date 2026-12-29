@@ -630,6 +630,7 @@ progress::-moz-progress-bar { background: var(--teal-bright); border-radius: 999
   border: 1px solid var(--line);
   border-radius: 12px;
   box-shadow: var(--shadow-sm);
+  contain: layout style;
 }
 .group-heading {
   display: flex;
@@ -977,6 +978,14 @@ progress::-moz-progress-bar { background: var(--teal-bright); border-radius: 999
   background: var(--surface-subtle);
   border: 1px solid var(--line);
   border-radius: 8px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 52px;
+}
+
+@supports not (content-visibility: auto) {
+  .activity li {
+    contain: layout style paint;
+  }
 }
 .activity li:last-child {
   margin-bottom: 0;
@@ -1201,4 +1210,5 @@ footer {
   :root, .workspace, .coverage { background: white; }
   .workspace { padding: 0; }
   .overview, .kpi-group, tr { break-inside: avoid; }
+  .activity li { content-visibility: visible; }
 }

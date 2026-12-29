@@ -195,6 +195,7 @@ class Store:
         self.clock = clock
         self._requested_host_id = host_id
         self._listeners: list[Callable[[int], None]] = []
+        self._measurement_ledgers: list = []
         self._lock = threading.Lock()
         self._closed = False
         self._closing = False
@@ -304,6 +305,32 @@ class Store:
                 self._operation_local.depth -= 1
                 self._lifecycle.notify_all()
 
+    @contextmanager
+    def measurement_operation(self):
+        with self._lifecycle:
+            self._check_open()
+            self._active += 1
+            self._operation_local.depth = getattr(self._operation_local, "depth", 0) + 1
+        try:
+            yield
+        finally:
+            with self._lifecycle:
+                self._active -= 1
+                self._operation_local.depth -= 1
+                self._lifecycle.notify_all()
+
+    def register_measurement_ledger(self, ledger) -> None:
+        with self._lifecycle:
+            if self._closed or (self._closing and not getattr(self._operation_local, "depth", 0)):
+                try:
+                    ledger.close(permanent=True)
+                except Exception:
+                    pass
+                raise DomainError("closed", "Store is closed")
+            with self._lock:
+                if ledger not in self._measurement_ledgers:
+                    self._measurement_ledgers.append(ledger)
+
     def close(self) -> None:
         if os.getpid() != self._birth_pid:
             raise DomainError("fenced", "Store belongs to another process")
@@ -317,6 +344,14 @@ class Store:
                 self._lifecycle.wait()
             if self._closed:
                 return
+            with self._lock:
+                ledgers = list(self._measurement_ledgers)
+                self._measurement_ledgers.clear()
+            for ledger in ledgers:
+                try:
+                    ledger.close(permanent=True)
+                except Exception:
+                    pass
             self._closed = True
             os.close(self._lease_fd)
             self._lease_fd = None

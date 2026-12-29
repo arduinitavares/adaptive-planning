@@ -1,26 +1,29 @@
 """Typed semantic tools over the official MCP server and the shared service authority."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import deepcopy
 from dataclasses import is_dataclass
 import json
 import logging
 import math
+import os
 import time
-from threading import RLock
+from threading import Lock, RLock
 from types import FunctionType
-from typing import Annotated, Any, Literal, TYPE_CHECKING
+from typing import Annotated, Any, Literal, NamedTuple, TYPE_CHECKING
 import weakref
 
+import anyio
 from mcp import MCPError
 from mcp.server import MCPServer, ServerRequestContext
 from mcp.server.context import CallNext, HandlerResult
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.server.mcpserver.tools import Tool
-from mcp.server.mcpserver.utilities.func_metadata import func_metadata
+from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 from mcp.types import CallToolResult, ErrorData, JSONRPCError, TextContent, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -580,6 +583,32 @@ class ResolveStoreHoldInput(_Envelope):
     payload: _ResolveStoreHoldPayload
 
 
+_MUTATION_INPUT_MODELS: dict[str, type[_Envelope]] = {
+    "create_plan": CreatePlanInput,
+    "import_plan": ImportPlanInput,
+    "revise_plan": RevisePlanInput,
+    "takeover": TakeoverInput,
+    "register_resource": RegisterResourceInput,
+    "reconcile_resources": ReconcileResourcesInput,
+    "assign_step": AssignStepInput,
+    "bind_availability": BindAvailabilityInput,
+    "start_step": StartStepInput,
+    "report_activity": ReportActivityInput,
+    "record_checkpoint": RecordCheckpointInput,
+    "resolve_reassessment": ResolveReassessmentInput,
+    "invalidate_result": InvalidateResultInput,
+    "resolve_invalidation": ResolveInvalidationInput,
+    "record_review": RecordReviewInput,
+    "accept_step": AcceptStepInput,
+    "reserve_verification": ReserveVerificationInput,
+    "release_resource_use": ReleaseResourceUseInput,
+    "reopen_attempt": ReopenAttemptInput,
+    "sweep_stale": SweepStaleInput,
+    "resolve_attempt": ResolveAttemptInput,
+    "append_late_evidence": AppendLateEvidenceInput,
+    "resolve_store_hold": ResolveStoreHoldInput,
+}
+
 CommandInput = Annotated[CreatePlanInput | ImportPlanInput | RevisePlanInput | TakeoverInput | RegisterResourceInput | ReconcileResourcesInput | AssignStepInput
                          | BindAvailabilityInput | StartStepInput | ReportActivityInput | RecordCheckpointInput
                          | ResolveReassessmentInput | InvalidateResultInput | ResolveInvalidationInput
@@ -718,19 +747,121 @@ class _ServiceToolError(ToolError):
         super().__init__(self.payload["error"]["message"])
 
 
+_TRACE_LOCK = Lock()
+_TRACE_EXECUTOR: ThreadPoolExecutor | None = None
+_TRACE_EXECUTOR_PID = os.getpid()
+_TRACE_PENDING = 0
+_MAX_TRACE_WORKERS = 4
+_MAX_PENDING_TRACES = 1024
+
+
+def _reset_trace_executor_after_fork() -> None:
+    global _TRACE_LOCK, _TRACE_EXECUTOR, _TRACE_EXECUTOR_PID, _TRACE_PENDING
+    _TRACE_LOCK = Lock()
+    _TRACE_EXECUTOR = None
+    _TRACE_EXECUTOR_PID = os.getpid()
+    _TRACE_PENDING = 0
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_trace_executor_after_fork)
+
+
+def _note_trace_drop(sink: Callable) -> None:
+    owner = getattr(sink, "__self__", None)
+    if owner is not None and hasattr(owner, "trace_measurement_call"):
+        from adaptive_planning.measurement_service import record_drop
+        record_drop(owner)
+    else:
+        _LOG.warning("MCP measurement trace could not be retained")
+
+
+def _get_trace_executor() -> ThreadPoolExecutor:
+    global _TRACE_EXECUTOR, _TRACE_EXECUTOR_PID, _TRACE_PENDING
+    pid = os.getpid()
+    if _TRACE_EXECUTOR is None or _TRACE_EXECUTOR_PID != pid:
+        _TRACE_EXECUTOR = ThreadPoolExecutor(max_workers=_MAX_TRACE_WORKERS, thread_name_prefix="mcp-trace")
+        _TRACE_EXECUTOR_PID = pid
+        _TRACE_PENDING = 0
+    return _TRACE_EXECUTOR
+
+
+def _run_trace_task(sink: Callable, public_name: str, elapsed_ms: float, outcome: str) -> None:
+    global _TRACE_PENDING
+    try:
+        sink(public_name, elapsed_ms, outcome)
+    except Exception:
+        _note_trace_drop(sink)
+    finally:
+        with _TRACE_LOCK:
+            if _TRACE_PENDING > 0:
+                _TRACE_PENDING -= 1
+
+
+def _submit_trace(sink: Callable, public_name: str, elapsed_ms: float, outcome: str) -> Future | None:
+    """Submit a trace to a bounded request-independent worker; count failed/overflow submissions as drops."""
+    global _TRACE_PENDING
+    dropped = False
+    fut: Future | None = None
+    with _TRACE_LOCK:
+        if _TRACE_PENDING >= _MAX_PENDING_TRACES:
+            dropped = True
+        else:
+            try:
+                executor = _get_trace_executor()
+                _TRACE_PENDING += 1
+                try:
+                    fut = executor.submit(_run_trace_task, sink, public_name, elapsed_ms, outcome)
+                except Exception:
+                    _TRACE_PENDING -= 1
+                    dropped = True
+            except Exception:
+                dropped = True
+    if dropped:
+        _note_trace_drop(sink)
+    return fut
+
+
+def _resolve_waiter(waiter: asyncio.Future) -> None:
+    if not waiter.done():
+        waiter.set_result(None)
+
+
 class _PlanningMCPServer(MCPServer):
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> CallToolResult:
         started = time.perf_counter()
         outcome = "internal_error"
+        cancelled = False
         try:
             result = await self._dispatch_tool(name, arguments, context)
             outcome = "tool_error" if result.is_error else "ok"
             return result
+        except anyio.get_cancelled_exc_class():
+            cancelled = True
+            raise
         finally:
             sink = getattr(self, "measurement_sink", None)
             if sink is not None:
-                sink(name if isinstance(name, str) and name in _ARGUMENTS else "unknown",
-                     (time.perf_counter() - started) * 1000, outcome)
+                public_name = name if isinstance(name, str) and name in _ARGUMENTS else "unknown"
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                # Submit synchronously before awaiting so native asyncio or AnyIO cancellation
+                # propagates immediately without cancelling the queued trace.
+                fut = _submit_trace(sink, public_name, elapsed_ms, outcome)
+                if not cancelled and fut is not None and not fut.done():
+                    loop = asyncio.get_running_loop()
+                    waiter = loop.create_future()
+
+                    def _on_done(_f: Future) -> None:
+                        if not loop.is_closed():
+                            try:
+                                loop.call_soon_threadsafe(_resolve_waiter, waiter)
+                            except RuntimeError:
+                                pass
+
+                    fut.add_done_callback(_on_done)
+                    await waiter
+                if not cancelled:
+                    await anyio.lowlevel.checkpoint_if_cancelled()
 
     async def _dispatch_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> CallToolResult:
         # The SDK's public dispatch method owns schema validation. Returning an official
@@ -803,6 +934,7 @@ def _validate_registered_handlers(tool_handlers: Mapping[str, Callable]) -> dict
     expected = mutations | _READ_NAMES | _OBSERVATION_WRITES
     if (set(handlers) != expected or set(_ARGUMENTS) != expected
             or set(_MUTATION_DESCRIPTIONS) != mutations
+            or set(_MUTATION_INPUT_MODELS) != mutations
             or any(_ARGUMENTS[name] != frozenset({"command"}) for name in mutations)):
         reject()
     batch = None
@@ -863,9 +995,11 @@ _MUTATION_DESCRIPTIONS = {
 
 
 def _mutation_handler(service: PlanningService, kind: str) -> Callable:
-    def handler(command: CommandInput) -> dict[str, Any]:
+    input_model = _MUTATION_INPUT_MODELS[kind]
+
+    def handler(command: Any) -> dict[str, Any]:
         try:
-            if command.kind != kind:
+            if not isinstance(command, input_model) or command.kind != kind:
                 raise DomainError("invalid", "The command kind must match its semantic tool.")
             parsed = parse_command(command.model_dump(mode="python"))
             # Resolve live authority at invocation, after registration and fixture setup.
@@ -876,6 +1010,7 @@ def _mutation_handler(service: PlanningService, kind: str) -> Callable:
     handler.__name__ = kind
     handler.__qualname__ = f"registered_handlers.<locals>.{kind}"
     handler.__doc__ = _MUTATION_DESCRIPTIONS[kind]
+    handler.__annotations__ = {"command": input_model, "return": dict[str, Any]}
     return handler
 
 
@@ -954,27 +1089,59 @@ def registered_handlers(service: PlanningService) -> Mapping[str, Callable]:
     return handlers
 
 
+class _ToolSpec(NamedTuple):
+    arg_model: Any
+    output_model: Any
+    wrap_output: bool
+    parameters_json: str
+    output_schema_json: str | None
+    is_async: bool
+    context_kwarg: str | None
+
+
+_TOOL_SPEC_LOCK = RLock()
+_TOOL_SPECS: dict[str, _ToolSpec] = {}
+
+
+def _tool_spec(name: str, handler: Callable, annotations: ToolAnnotations) -> _ToolSpec:
+    spec = _TOOL_SPECS.get(name)
+    if spec is not None:
+        return spec
+    with _TOOL_SPEC_LOCK:
+        spec = _TOOL_SPECS.get(name)
+        if spec is not None:
+            return spec
+        template = Tool.from_function(handler, name=name, annotations=annotations)
+        if template.resolved_params or template.resolver_plans:
+            raise DomainError("internal_error", "Tool resolvers are not supported by cached tool specs.")
+        meta = template.fn_metadata
+        spec = _ToolSpec(
+            arg_model=meta.arg_model,
+            output_model=meta.output_model,
+            wrap_output=meta.wrap_output,
+            parameters_json=json.dumps(template.parameters),
+            output_schema_json=json.dumps(meta.output_schema) if meta.output_schema is not None else None,
+            is_async=template.is_async,
+            context_kwarg=template.context_kwarg,
+        )
+        _TOOL_SPECS[name] = spec
+        return spec
+
+
 def build_mcp(service: PlanningService) -> MCPServer:
     handlers = _validate_registered_handlers(registered_handlers(service))
-    read = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
-    write = ToolAnnotations(read_only_hint=False, idempotent_hint=True, open_world_hint=False)
     tools = []
-    command_schema = None
     for name, handler in handlers.items():
-        if name in _MUTATION_DESCRIPTIONS and command_schema is not None:
-            # _mutation_handler always takes the same CommandInput union. Only
-            # the schema title varies. Keep validators and bindings per handler,
-            # and give every tool its own mutable copy of the published schema.
-            metadata = func_metadata(handler)
-            parameters = deepcopy(command_schema)
-            parameters["title"] = metadata.arg_model.__name__
-            tool = Tool(fn=handler, name=name, description=handler.__doc__, annotations=write,
-                        parameters=parameters, fn_metadata=metadata, is_async=False, context_kwarg=None)
-        else:
-            tool = Tool.from_function(handler, name=name, annotations=read if name in _READ_NAMES else write)
-            if name in _MUTATION_DESCRIPTIONS:
-                command_schema = tool.parameters
-        tools.append(tool)
+        annotations = (ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
+                       if name in _READ_NAMES
+                       else ToolAnnotations(read_only_hint=False, idempotent_hint=True, open_world_hint=False))
+        spec = _tool_spec(name, handler, annotations)
+        output_schema = json.loads(spec.output_schema_json) if spec.output_schema_json is not None else None
+        metadata = FuncMetadata(arg_model=spec.arg_model, output_model=spec.output_model,
+                                output_schema=output_schema, wrap_output=spec.wrap_output)
+        tools.append(Tool(fn=handler, name=name, description=handler.__doc__ or "",
+                          annotations=annotations, parameters=json.loads(spec.parameters_json),
+                          fn_metadata=metadata, is_async=spec.is_async, context_kwarg=spec.context_kwarg))
     server = _PlanningMCPServer("adaptive-planning", tools=tools, middleware=[_safe_protocol_errors])
     server.measurement_sink = service.trace_measurement_call
     return server
