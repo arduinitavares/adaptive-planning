@@ -55,9 +55,10 @@ def _canonical_path(path: object) -> bool:
         return True
     if not path.startswith("/") or path.endswith("/") or "//" in path:
         return False
-    for part in path.split("/"):
-        if part == "." or part == "..":
-            return False
+    if "/." in path:
+        for part in path.split("/"):
+            if part == "." or part == "..":
+                return False
     return True
 
 
@@ -80,10 +81,35 @@ def _unique_object(pairs):
     return result
 
 
+_CANONICAL_PHYSICAL_RE = re.compile(
+    r'\A\{"case_insensitive":(true|false),"device":"(0|[1-9][0-9]{0,1023})",'
+    r'"external_identity":null,"inode":"(0|[1-9][0-9]{0,1023})","v":1\}\Z',
+    re.ASCII,
+)
+_CANONICAL_PATH_ONLY_RE = re.compile(
+    r'\A\{"case_insensitive":(true|false),"device":null,"external_identity":null,"inode":null,"v":1\}\Z',
+    re.ASCII,
+)
+_CANONICAL_EXTERNAL_RE = re.compile(
+    r'\A\{"case_insensitive":(true|false),"device":null,'
+    r'"external_identity":"([^\x00-\x1f"\\]{1,' + str(MAX_TEXT_LEN) + r'})","inode":null,"v":1\}\Z',
+)
+
+
 def _decode(raw: str | None) -> _Attestation | None:
     """Unknown/legacy evidence is never positively decoded or overwritten by reads."""
     if raw is None:
         return None
+    if isinstance(raw, str):
+        match = _CANONICAL_PHYSICAL_RE.match(raw)
+        if match is not None:
+            return _Attestation(match.group(2), match.group(3), match.group(1) == "true", None)
+        match = _CANONICAL_PATH_ONLY_RE.match(raw)
+        if match is not None:
+            return _Attestation(None, None, match.group(1) == "true", None)
+        match = _CANONICAL_EXTERNAL_RE.match(raw)
+        if match is not None:
+            return _Attestation(None, None, match.group(1) == "true", match.group(2))
     try:
         value = json.loads(raw, object_pairs_hook=_unique_object)
     except (ValueError, TypeError, RecursionError):
@@ -149,22 +175,61 @@ def resolve_resource_id(connection: sqlite3.Connection, resource_id: ResourceId)
     return _resolve_identity(resource_id, host, lookup, {})
 
 
+_COMPONENT_CTE_SQL = (
+    "WITH RECURSIVE comp(rid) AS ("
+    "  SELECT value FROM json_each(?)"
+    "  UNION"
+    "  SELECT d.survivor_id FROM resource_redirects d JOIN comp c ON d.retired_id = c.rid"
+    "  UNION"
+    "  SELECT d.retired_id FROM resource_redirects d JOIN comp c ON d.survivor_id = c.rid"
+    "  UNION"
+    "  SELECT r.repository_id FROM resources r JOIN comp c ON r.resource_id = c.rid"
+    "  WHERE r.repository_id IS NOT NULL"
+    ") "
+    "SELECT c.rid, r.host_id, r.kind, r.repository_id, r.physical_identity, r.canonical_path, r.status "
+    "FROM comp c LEFT JOIN resources r ON r.resource_id = c.rid"
+)
+
+
+def _is_empty_readonly_context(context: object) -> bool:
+    return (
+        isinstance(context, ExecutionContext)
+        and context.kind == "read-only"
+        and context.writes is False
+        and context.repository_exclusive is False
+        and context.repository_id is None
+        and context.workspace_id is None
+        and isinstance(context.external_ids, (tuple, list))
+        and not context.external_ids
+    )
+
+
+def _context_seed_ids(context: object) -> tuple[str, ...]:
+    if not isinstance(context, ExecutionContext):
+        return ()
+    seeds: list[str] = []
+    if isinstance(context.repository_id, str) and context.repository_id:
+        seeds.append(context.repository_id)
+    if isinstance(context.workspace_id, str) and context.workspace_id:
+        seeds.append(context.workspace_id)
+    if isinstance(context.external_ids, (tuple, list)):
+        for rid in context.external_ids:
+            if isinstance(rid, str) and rid:
+                seeds.append(rid)
+    return tuple(dict.fromkeys(seeds))
+
+
 class _Registry:
-    def __init__(self, db: sqlite3.Connection):
+    def __init__(self, db: sqlite3.Connection, *, seed_ids=None):
         self.db = db
         self.host = db.execute("SELECT host_id FROM installation WHERE id=1").fetchone()[0]
-        self.rows = {row[0]: _Resource(*row) for row in db.execute(
-            "SELECT resource_id, host_id, kind, repository_id, physical_identity, canonical_path, status FROM resources")}
-        self.redirects = dict(db.execute("SELECT retired_id, survivor_id FROM resource_redirects"))
-        self.attestations = {rid: _decode(row.raw) for rid, row in self.rows.items()}
+        self.rows: dict[str, _Resource] = {}
+        self.redirects: dict[str, str] = {}
+        self.attestations: dict[str, _Attestation | None] = {}
         self.roots: dict[str, str] = {}
-        self.aliases = tuple(db.execute("SELECT canonical_path, resource_id FROM aliases WHERE host_id=?", (self.host,)))
+        self.aliases: tuple[tuple[str, str], ...] = ()
         self._aliases_by_rid: dict[str, list[str]] = {}
-        for path, rid in self.aliases:
-            row = self.rows.get(rid)
-            if row is None or row.host_id != self.host:
-                raise DomainError("held", "Resource aliases are not consistent with the host namespace")
-            self._aliases_by_rid.setdefault(rid, []).append(path)
+        self.groups: dict[str, tuple[_Resource, ...]] = {}
         self._known_cache: dict[str, bool] = {}
         self._supported_cache: dict[str, bool] = {}
         self._parent_cache: dict[str, str | None] = {}
@@ -172,41 +237,228 @@ class _Registry:
         self._norm_paths_cache: dict[str, tuple[tuple[str, str, str, str, bool | None], ...]] = {}
         self._match_index = None
         self._match_calls = 0
-        if not self.redirects:
-            groups: dict[str, tuple[_Resource, ...]] = {}
-            for rid, row in self.rows.items():
-                if row.host_id == self.host:
-                    if row.status == "active":
-                        self.roots[rid] = rid
-                        groups[rid] = (row,)
-                    else:
-                        self.resolve(rid)
-                        groups[self.roots[rid]] = (row,)
-            self.groups = groups
-            for root, members in groups.items():
-                if members[0].repository_id is None:
-                    self._parent_cache[root] = None
-                else:
-                    self.parent(root)
+        self._scoped = seed_ids is not None
+        self._missing_ids: set[str] = set()
+        if seed_ids is None:
+            self._load_all()
         else:
-            for rid, row in self.rows.items():
+            self._load_components(seed_ids)
+
+    @classmethod
+    def for_resources(cls, db: sqlite3.Connection, seed_ids) -> _Registry:
+        """Load only the connected redirect components, parent repositories, and aliases of seed_ids."""
+        return cls(db, seed_ids=seed_ids)
+
+    def _load_all(self) -> None:
+        self.rows = {row[0]: _Resource(*row) for row in self.db.execute(
+            "SELECT resource_id, host_id, kind, repository_id, physical_identity, canonical_path, status FROM resources")}
+        self.redirects = dict(self.db.execute("SELECT retired_id, survivor_id FROM resource_redirects"))
+        self.attestations = {rid: _decode(row.raw) for rid, row in self.rows.items()}
+        self.aliases = tuple(self.db.execute(
+            "SELECT canonical_path, resource_id FROM aliases WHERE host_id=?", (self.host,)))
+        for path, rid in self.aliases:
+            row = self.rows.get(rid)
+            if row is None or row.host_id != self.host:
+                raise DomainError("held", "Resource aliases are not consistent with the host namespace")
+            self._aliases_by_rid.setdefault(rid, []).append(path)
+        self._validate_loaded(self.rows, has_redirects=bool(self.redirects))
+
+    def _load_components(self, seed_ids) -> None:
+        seeds = tuple(dict.fromkeys(
+            rid for rid in seed_ids
+            if isinstance(rid, str) and rid and rid not in self.rows and rid not in self._missing_ids
+        ))
+        if not seeds:
+            return
+        comp_rows = self.db.execute(_COMPONENT_CTE_SQL, (json.dumps(seeds),)).fetchall()
+        new_ids: list[str] = []
+        new_rows: dict[str, _Resource] = {}
+        added_missing: list[str] = []
+        added_redirects: list[str] = []
+        added_alias_rids: dict[str, int] = {}
+        prev_aliases_len = len(self.aliases)
+        added_roots: list[str] = []
+        added_groups: list[str] = []
+        added_parents: list[str] = []
+        try:
+            for rid, host_id, kind, repository_id, physical_identity, canonical_path, status in comp_rows:
+                if rid in self.rows or rid in self._missing_ids:
+                    continue
+                new_ids.append(rid)
+                if host_id is None:
+                    self._missing_ids.add(rid)
+                    added_missing.append(rid)
+                else:
+                    row_obj = _Resource(rid, host_id, kind, repository_id, physical_identity, canonical_path, status)
+                    self.rows[rid] = row_obj
+                    self.attestations[rid] = _decode(physical_identity)
+                    new_rows[rid] = row_obj
+            if not new_ids:
+                return
+            new_ids_json = json.dumps(new_ids)
+            new_redirects = self.db.execute(
+                "SELECT retired_id, survivor_id FROM resource_redirects "
+                "WHERE retired_id IN (SELECT value FROM json_each(?))",
+                (new_ids_json,),
+            ).fetchall()
+            for retired_id, survivor_id in new_redirects:
+                if retired_id not in self.redirects:
+                    added_redirects.append(retired_id)
+                self.redirects[retired_id] = survivor_id
+            new_aliases = self.db.execute(
+                "SELECT canonical_path, resource_id FROM aliases "
+                "WHERE host_id=? AND resource_id IN (SELECT value FROM json_each(?))",
+                (self.host, new_ids_json),
+            ).fetchall()
+            if new_aliases:
+                self.aliases = (*self.aliases, *new_aliases)
+                for path, rid in new_aliases:
+                    row = self.rows.get(rid)
+                    if row is None or row.host_id != self.host:
+                        raise DomainError("held", "Resource aliases are not consistent with the host namespace")
+                    existing = self._aliases_by_rid.get(rid)
+                    if rid not in added_alias_rids:
+                        added_alias_rids[rid] = 0 if existing is None else len(existing)
+                    if existing is None:
+                        self._aliases_by_rid[rid] = [path]
+                    else:
+                        existing.append(path)
+            self._validate_loaded(
+                new_rows,
+                has_redirects=bool(new_redirects),
+                added_roots=added_roots,
+                added_groups=added_groups,
+                added_parents=added_parents,
+            )
+        except BaseException:
+            for rid in new_rows:
+                self.rows.pop(rid, None)
+                self.attestations.pop(rid, None)
+            for rid in added_missing:
+                self._missing_ids.discard(rid)
+            for rid in added_redirects:
+                self.redirects.pop(rid, None)
+            self.aliases = self.aliases[:prev_aliases_len]
+            for rid, prev_len in added_alias_rids.items():
+                if prev_len == 0:
+                    self._aliases_by_rid.pop(rid, None)
+                else:
+                    lst = self._aliases_by_rid.get(rid)
+                    if lst is not None:
+                        del lst[prev_len:]
+            for rid in added_roots:
+                self.roots.pop(rid, None)
+            for root in added_groups:
+                self.groups.pop(root, None)
+            for rid in added_parents:
+                self._parent_cache.pop(rid, None)
+            raise
+
+    def _promote_to_full(self) -> None:
+        if not self._scoped:
+            return
+        self._scoped = False
+        self._missing_ids.clear()
+        self.rows.clear()
+        self.redirects.clear()
+        self.attestations.clear()
+        self.roots.clear()
+        self.aliases = ()
+        self._aliases_by_rid.clear()
+        self.groups.clear()
+        self._known_cache.clear()
+        self._supported_cache.clear()
+        self._parent_cache.clear()
+        self._paths_cache.clear()
+        self._norm_paths_cache.clear()
+        self._match_index = None
+        self._load_all()
+
+    def _validate_loaded(
+        self,
+        new_rows: dict[str, _Resource],
+        *,
+        has_redirects: bool,
+        added_roots: list[str] | None = None,
+        added_groups: list[str] | None = None,
+        added_parents: list[str] | None = None,
+    ) -> None:
+        def _record_root(rid: str, root: str) -> None:
+            if added_roots is not None and rid not in self.roots:
+                added_roots.append(rid)
+            self.roots[rid] = root
+
+        def _resolve_tracking(rid: str) -> str:
+            if added_roots is None:
+                return self.resolve(rid)
+            before = len(self.roots)
+            if rid in self.roots:
+                return self.roots[rid]
+            existing_keys = set(self.roots) if has_redirects else None
+            root = self.resolve(rid)
+            if len(self.roots) > before:
+                if existing_keys is not None:
+                    for key in self.roots:
+                        if key not in existing_keys:
+                            added_roots.append(key)
+                else:
+                    added_roots.append(rid)
+            return root
+
+        def _parent_tracking(rid: str) -> str | None:
+            existed = rid in self._parent_cache
+            parent = self.parent(rid)
+            if added_parents is not None and not existed:
+                added_parents.append(rid)
+            return parent
+
+        if not has_redirects:
+            new_groups: dict[str, tuple[_Resource, ...]] = {}
+            for rid, row in new_rows.items():
                 if row.host_id == self.host:
                     if row.status == "active" and rid not in self.redirects:
-                        self.roots[rid] = rid
+                        _record_root(rid, rid)
+                        new_groups[rid] = (row,)
                     else:
-                        self.resolve(rid)
+                        root = _resolve_tracking(rid)
+                        new_groups[root] = (row,)
+            for root, members in new_groups.items():
+                if added_groups is not None and root not in self.groups:
+                    added_groups.append(root)
+                self.groups[root] = members
+            for root, members in new_groups.items():
+                if members[0].repository_id is None:
+                    if added_parents is not None and root not in self._parent_cache:
+                        added_parents.append(root)
+                    self._parent_cache[root] = None
+                else:
+                    _parent_tracking(root)
+        else:
+            new_host_rids: list[str] = []
+            for rid, row in new_rows.items():
+                if row.host_id == self.host:
+                    new_host_rids.append(rid)
+                    if row.status == "active" and rid not in self.redirects:
+                        _record_root(rid, rid)
+                    else:
+                        _resolve_tracking(rid)
             grouped: dict[str, list[_Resource]] = {}
-            for rid, root in self.roots.items():
-                grouped.setdefault(root, []).append(self.rows[rid])
-            self.groups = {root: tuple(rows) for root, rows in grouped.items()}
+            for rid in new_host_rids:
+                grouped.setdefault(self.roots[rid], []).append(self.rows[rid])
             # Validate complete inbound histories and repository FKs, not only the
             # starting ID. Contradictory redirects must not hide an unresolved use.
-            for root, members in self.groups.items():
+            for root, rows in grouped.items():
+                members = tuple(rows)
+                if added_groups is not None and root not in self.groups:
+                    added_groups.append(root)
+                self.groups[root] = members
                 if len(members) == 1:
                     if members[0].repository_id is None:
+                        if added_parents is not None and root not in self._parent_cache:
+                            added_parents.append(root)
                         self._parent_cache[root] = None
                     else:
-                        self.parent(root)
+                        _parent_tracking(root)
                     continue
                 physicals = set()
                 externals = set()
@@ -221,7 +473,7 @@ class _Registry:
                         cases.add(att.case_insensitive)
                 if len(physicals) > 1 or len(externals) > 1 or len(cases) > 1:
                     raise DomainError("held", "Resource identity history is contradictory")
-                parents = {self.parent(row.resource_id) for row in members}
+                parents = {_parent_tracking(row.resource_id) for row in members}
                 if len(parents) > 1:
                     raise DomainError("held", "Resource repository history is contradictory")
 
@@ -229,6 +481,11 @@ class _Registry:
         root = self.roots.get(rid)
         if root is not None:
             return root
+        if self._scoped and isinstance(rid, str) and rid and rid not in self.rows and rid not in self._missing_ids:
+            self._load_components((rid,))
+            root = self.roots.get(rid)
+            if root is not None:
+                return root
         def lookup(current):
             row = self.rows.get(current)
             return None if row is None else (row.host_id, row.kind, row.status, self.redirects.get(current))
@@ -421,6 +678,8 @@ class _Registry:
         return aliases, keys, unknown
 
     def matches(self, claim: ResourceClaim, attestation: _Attestation) -> tuple[set[str], set[str], set[str]]:
+        if self._scoped:
+            self._promote_to_full()
         self._match_calls += 1
         if self._match_index is None and self._match_calls == 1:
             return self._matches_direct(claim, attestation)
@@ -543,7 +802,7 @@ def register_claim(connection: sqlite3.Connection, claim: ResourceClaim) -> Reso
                            (rid, registry.host, claim.kind, claim.repository_id, attestation.encode(),
                             claim.canonical_path, plans._timestamp()))
     _add_alias(connection, registry.host, claim.canonical_path, rid)
-    _Registry(connection)
+    _Registry(connection, seed_ids=(rid,))
     return rid
 
 
@@ -609,7 +868,7 @@ def reconcile_resources(connection: sqlite3.Connection, command: Command) -> Mut
     # Losers leave the active indexes first; their original keys and FKs remain.
     connection.execute("UPDATE resources SET physical_identity=? WHERE resource_id=?", (accepted.encode(), survivor))
     _add_alias(connection, registry.host, claim.canonical_path, survivor)
-    _Registry(connection)
+    _Registry(connection, seed_ids=tuple(roots))
     committed = {"resource_id": survivor, "retired_resource_ids": sorted(roots - {survivor}),
                  "identity_was_attested": previous_attestation is not None,
                  "physical_key_was_known": previous_attestation is not None and previous_attestation.physical is not None,
@@ -660,14 +919,18 @@ def _correct_device(connection, command, plan, previous, registry, claim, attest
     if conflicting_uses(connection, (rid,), repository_exclusive=True, registry=registry):
         raise DomainError("held", "Device correction requires stopped overlapping resource uses")
     connection.execute("UPDATE resources SET physical_identity=? WHERE resource_id=?", (attestation.encode(), rid))
-    _Registry(connection)
+    _Registry(connection, seed_ids=(rid,))
     return _publish(connection, command, plan, previous,
                     {"resource_id": rid, "device_corrected": True, "evidence_artifact_digest": artifact.digest})
 
 
 def resolve_context(connection: sqlite3.Connection, context: ExecutionContext, *,
                     registry: _Registry | None = None) -> tuple[ResourceId, ...]:
-    return _resolve_context(_Registry(connection) if registry is None else registry, context)
+    if registry is None:
+        if _is_empty_readonly_context(context):
+            return ()
+        registry = _Registry(connection, seed_ids=_context_seed_ids(context))
+    return _resolve_context(registry, context)
 
 
 def _resolve_context(registry: _Registry, context: ExecutionContext) -> tuple[ResourceId, ...]:
@@ -769,9 +1032,17 @@ def _any_request_overlaps(registry, req_info, canonical, repository_exclusive, s
 
 
 def conflicting_uses(connection: sqlite3.Connection, resource_ids: tuple[ResourceId, ...],
-                     repository_exclusive: bool, *, registry: _Registry | None = None) -> tuple[str, ...]:
+                     repository_exclusive: bool, *, registry: _Registry | None = None,
+                     _live_uses: list[tuple[str, str, str]] | None = None) -> tuple[str, ...]:
+    live_uses = (
+        connection.execute(
+            "SELECT use_id, resource_id, scope FROM resource_uses WHERE status IN ('active', 'unresolved')"
+        ).fetchall()
+        if _live_uses is None else _live_uses
+    )
     if registry is None:
-        registry = _Registry(connection)
+        seeds = tuple(dict.fromkeys((*resource_ids, *(rid for _, rid, _ in live_uses))))
+        registry = _Registry(connection, seed_ids=seeds)
     requested = tuple(dict.fromkeys(registry.resolve(rid) for rid in resource_ids))
     req_info = []
     for request in requested:
@@ -782,8 +1053,7 @@ def conflicting_uses(connection: sqlite3.Connection, resource_ids: tuple[Resourc
         req_info.append((request, supported, row.kind, repo, npaths))
     conflicts = []
     overlap_cache: dict[tuple[str, str], bool] = {}
-    for use_id, rid, scope in connection.execute(
-            "SELECT use_id, resource_id, scope FROM resource_uses WHERE status IN ('active', 'unresolved')"):
+    for use_id, rid, scope in live_uses:
         canonical = registry.resolve(rid)
         if not req_info:
             continue
@@ -804,7 +1074,9 @@ _USE_NAMESPACE = "execution_uses"
 
 def canonical_context(connection, execution, *, registry: _Registry | None = None):
     if registry is None:
-        registry = _Registry(connection)
+        if _is_empty_readonly_context(execution):
+            return execution if isinstance(execution.external_ids, tuple) else replace(execution, external_ids=())
+        registry = _Registry(connection, seed_ids=_context_seed_ids(execution))
     _resolve_context(registry, execution)
     return replace(execution,
                    repository_id=None if execution.repository_id is None else registry.resolve(execution.repository_id),
@@ -888,6 +1160,9 @@ class _PlanUseEventScanner:
         self.events_by_seq: dict[int, tuple[str, str, dict]] = {}
         self._exhausted = False
         self._error: DomainError | None = None
+        self._legacy_scanned = False
+        self._legacy_blocked: set[str] = set()
+        self._legacy_error: DomainError | None = None
 
     def _start(self):
         if self._cursor is None:
@@ -900,6 +1175,34 @@ class _PlanUseEventScanner:
         if self._cursor is not None:
             self._cursor.close()
             self._cursor = None
+
+    def legacy_metadata_blocked(self, attempt_id: str) -> bool:
+        """Lazily scan reserve_verification/assign_step events once per plan for legacy inference checks."""
+        if not self._legacy_scanned:
+            self._legacy_scanned = True
+            blocked: set[str] = set()
+            try:
+                for (raw,) in self._connection.execute(
+                    "SELECT payload FROM events WHERE plan_id=? AND kind IN ('reserve_verification','assign_step')",
+                    (self._plan_id,),
+                ):
+                    event = _json_object(raw, "verification history")
+                    if "use_id" in event or "execution_transitions" in event:
+                        aid = event.get("attempt_id")
+                        if isinstance(aid, str):
+                            blocked.add(aid)
+            except DomainError as error:
+                self._legacy_blocked = blocked
+                self._legacy_error = error
+                if attempt_id in blocked:
+                    return True
+                raise
+            self._legacy_blocked = blocked
+        if attempt_id in self._legacy_blocked:
+            return True
+        if self._legacy_error is not None:
+            raise self._legacy_error
+        return False
 
     def first_group_events(self, groups):
         remaining = set(groups)
@@ -1089,11 +1392,37 @@ def _group_proof(connection, source, anchor, group, owned, original_ids, first, 
     return ids
 
 
+def _execution_use_seeds(execution: ExecutionContext, owned: dict[str, tuple], data: dict) -> tuple[str, ...]:
+    seeds: list[str] = list(_context_seed_ids(execution))
+    for row in owned.values():
+        rid = row[1]
+        if isinstance(rid, str) and rid:
+            seeds.append(rid)
+    ns = data.get(_USE_NAMESPACE)
+    if isinstance(ns, dict):
+        groups = ns.get("groups")
+        if isinstance(groups, dict):
+            for group in groups.values():
+                if isinstance(group, dict):
+                    ctx = group.get("context")
+                    if isinstance(ctx, dict):
+                        for key in ("repository_id", "workspace_id"):
+                            val = ctx.get(key)
+                            if isinstance(val, str) and val:
+                                seeds.append(val)
+                        ext = ctx.get("external_ids")
+                        if isinstance(ext, (list, tuple)):
+                            for val in ext:
+                                if isinstance(val, str) and val:
+                                    seeds.append(val)
+    return tuple(dict.fromkeys(seeds))
+
+
 def execution_uses(connection, plan_id, attempt_id, *, registry: _Registry | None = None,
                    get_registry=None, scanner: _PlanUseEventScanner | None = None, attempt_row=_UNSET, owned=_UNSET):
     """Decode every owned physical row exactly once; absent legacy metadata requires full proof."""
-    if get_registry is None:
-        get_registry = (lambda: registry) if registry is not None else cache(lambda: _Registry(connection))
+    if get_registry is None and registry is not None:
+        get_registry = lambda: registry
     return _execution_uses(connection, plan_id, attempt_id, get_registry,
                            scanner=scanner, attempt_row=attempt_row, owned=owned)
 
@@ -1116,11 +1445,17 @@ def _execution_uses(connection, plan_id, attempt_id, get_registry, *,
     execution = _to_execution_context(data.get("context"))
     if owned is _UNSET:
         owned = _owned_uses(connection, plan_id, attempt_id)
+    if get_registry is None:
+        get_registry = cache(lambda: _Registry(connection, seed_ids=_execution_use_seeds(execution, owned, data)))
     if _USE_NAMESPACE not in data:
-        for (raw,) in connection.execute("SELECT payload FROM events WHERE plan_id=? AND kind IN ('reserve_verification','assign_step')", (plan_id,)):
-            event = _json_object(raw, "verification history")
-            if event.get("attempt_id") == attempt_id and ("use_id" in event or "execution_transitions" in event):
+        if scanner is not None:
+            if scanner.legacy_metadata_blocked(attempt_id):
                 raise DomainError("invalid", "Missing explicit execution metadata cannot be inferred as legacy implementation")
+        else:
+            for (raw,) in connection.execute("SELECT payload FROM events WHERE plan_id=? AND kind IN ('reserve_verification','assign_step')", (plan_id,)):
+                event = _json_object(raw, "verification history")
+                if event.get("attempt_id") == attempt_id and ("use_id" in event or "execution_transitions" in event):
+                    raise DomainError("invalid", "Missing explicit execution metadata cannot be inferred as legacy implementation")
         members = [_member(item) for item in owned.values()]
         _members(connection, members, owned, get_registry)
         if len({item["resource_id"] for item in members}) != len(members):
@@ -1532,11 +1867,12 @@ def reservation_projections(connection, plan_id, *, get_registry=None):
     # Keep this lazy and local. Legacy rows may not need a registry, and even
     # the same transaction can change identities between projections.
     registry_box: list[_Registry] = []
+    seed_ids = tuple(dict.fromkeys(row[1] for row in rows))
 
     def projection_registry():
         if registry_box:
             return registry_box[0]
-        reg = get_registry() if get_registry is not None else _Registry(connection)
+        reg = get_registry() if get_registry is not None else _Registry(connection, seed_ids=seed_ids)
         registry_box.append(reg)
         projection_registry._loaded = True
         return reg

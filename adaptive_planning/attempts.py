@@ -193,18 +193,35 @@ def assign_step(connection: sqlite3.Connection, command: Command) -> MutationRec
         raise DomainError("invalid", str(error)) from error
 
     execution = command.payload["context"]
-    registry = resources._Registry(connection)
-    resource_ids = resources.resolve_context(connection, execution, registry=registry)
-    if execution.writes and resources.conflicting_uses(connection, resource_ids, execution.repository_exclusive, registry=registry):
-        raise DomainError("resource_conflict", "Writable execution context overlaps unresolved resource use")
-    execution = replace(
-        execution,
-        repository_id=(None if execution.repository_id is None else
-                       registry.resolve(execution.repository_id)),
-        workspace_id=(None if execution.workspace_id is None else
-                      registry.resolve(execution.workspace_id)),
-        external_ids=tuple(dict.fromkeys(registry.resolve(rid)
-                                        for rid in execution.external_ids)))
+    if resources._is_empty_readonly_context(execution):
+        resource_ids = ()
+        if not isinstance(execution.external_ids, tuple):
+            execution = replace(execution, external_ids=())
+        registry = None
+    else:
+        writes = isinstance(execution, resources.ExecutionContext) and execution.writes is True
+        seeds = resources._context_seed_ids(execution)
+        if writes:
+            live_uses = connection.execute(
+                "SELECT use_id, resource_id, scope FROM resource_uses WHERE status IN ('active', 'unresolved')"
+            ).fetchall()
+            seeds = tuple(dict.fromkeys((*seeds, *(rid for _, rid, _ in live_uses))))
+        else:
+            live_uses = None
+        registry = resources._Registry(connection, seed_ids=seeds)
+        resource_ids = resources.resolve_context(connection, execution, registry=registry)
+        if execution.writes and resources.conflicting_uses(
+            connection, resource_ids, execution.repository_exclusive, registry=registry, _live_uses=live_uses,
+        ):
+            raise DomainError("resource_conflict", "Writable execution context overlaps unresolved resource use")
+        execution = replace(
+            execution,
+            repository_id=(None if execution.repository_id is None else
+                           registry.resolve(execution.repository_id)),
+            workspace_id=(None if execution.workspace_id is None else
+                          registry.resolve(execution.workspace_id)),
+            external_ids=tuple(dict.fromkeys(registry.resolve(rid)
+                                            for rid in execution.external_ids)))
     attempt_id, token = str(uuid.uuid4()), secrets.token_urlsafe(32)
     revision, ts = plan.revision + 1, plans._timestamp(plan.updated_at)
     definition_version = definition.definition["definition_version"]
@@ -588,10 +605,27 @@ def _require_start_scope(connection, plan, step):
 
 
 def _require_execution_resources(connection, plan_id, attempt_id, execution, *, reacquire=False):
-    registry = resources._Registry(connection)
+    if resources._is_empty_readonly_context(execution):
+        return resources.execution_uses(connection, plan_id, attempt_id)
+    writes = isinstance(execution, resources.ExecutionContext) and execution.writes is True
+    owned = resources._owned_uses(connection, plan_id, attempt_id)
+    seeds = list(resources._context_seed_ids(execution))
+    for row in owned.values():
+        if isinstance(row[1], str) and row[1]:
+            seeds.append(row[1])
+    if writes:
+        live_uses = connection.execute(
+            "SELECT use_id, resource_id, scope FROM resource_uses WHERE status IN ('active', 'unresolved')"
+        ).fetchall()
+        seeds.extend(rid for _, rid, _ in live_uses)
+    else:
+        live_uses = None
+    registry = resources._Registry(connection, seed_ids=tuple(dict.fromkeys(seeds)))
     resource_ids = resources.resolve_context(connection, execution, registry=registry)
     try:
-        namespace, owned = resources.execution_uses(connection, plan_id, attempt_id, registry=registry)
+        namespace, owned = resources.execution_uses(
+            connection, plan_id, attempt_id, registry=registry, owned=owned,
+        )
     except DomainError as error:
         if error.code == "invalid" and execution.writes and not reacquire:
             raise DomainError("resource_conflict", "Writable execution lacks coherent retained resource obligations") from error
@@ -607,7 +641,9 @@ def _require_execution_resources(connection, plan_id, attempt_id, execution, *, 
             or writer["epoch"] != plans._installation_epoch(connection)
             or writer["generation"] != plans._load_plan(connection, plan_id).generation):
         raise DomainError("resource_conflict", "The implementation writer requires explicit reacquisition")
-    if set(resources.conflicting_uses(connection, resource_ids, execution.repository_exclusive, registry=registry)) - retained:
+    if set(resources.conflicting_uses(
+            connection, resource_ids, execution.repository_exclusive, registry=registry, _live_uses=live_uses,
+    )) - retained:
         raise DomainError("resource_conflict", "Writable execution overlaps another unresolved resource use")
     return namespace, owned
 
