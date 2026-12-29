@@ -165,6 +165,26 @@ class TestService(unittest.TestCase):
         self.assertFalse(added["record_measurement"].annotations.read_only_hint)
         self.assertTrue(added["record_measurement"].annotations.idempotent_hint)
 
+    def test_command_schema_is_generated_once_per_server_without_sharing_mutable_catalogs(self):
+        from pydantic import BaseModel
+        generated = []
+        original = BaseModel.model_json_schema.__func__
+
+        def counted(cls, *args, **kwargs):
+            if set(cls.model_fields) == {"command"}:
+                generated.append(cls.__name__)
+            return original(cls, *args, **kwargs)
+
+        with patch.object(BaseModel, "model_json_schema", classmethod(counted)):
+            first = transport.build_mcp(self.f.service)
+            second = transport.build_mcp(self.f.service)
+        self.assertEqual(len(generated), 2)
+        tools = {t.name: t for t in asyncio.run(first.list_tools())}
+        others = {t.name: t for t in asyncio.run(second.list_tools())}
+        tools["create_plan"].input_schema["properties"]["command"].clear()
+        self.assertTrue(tools["revise_plan"].input_schema["properties"]["command"])
+        self.assertTrue(others["create_plan"].input_schema["properties"]["command"])
+
     def mutation_commands(self, attempt):
         cp = checkpoint()
         claim = ResourceClaim("synthetic-host", "external", None, None, None, False, None, "matrix-external")
