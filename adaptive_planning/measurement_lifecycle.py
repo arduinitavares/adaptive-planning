@@ -105,65 +105,60 @@ def _validate_plan_chunk(
     rv_meta: dict[tuple[str, str, str], tuple[str, str, str, str | None]],
     review_counts: dict[str, tuple[int, int]],
 ) -> None:
-    in_acc = _in_clause(len(chunk_pids))
-    checkpoints_by_attempt: dict[tuple[str, str], list[tuple]] = defaultdict(list)
-    for row in db.execute(
-        "SELECT plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
-        f"FROM checkpoints WHERE plan_id IN ({in_acc}) AND outcome='passed'",
-        chunk_pids,
-    ):
-        checkpoints_by_attempt[(row[0], row[1])].append(row[2:])
-
-    reviews_by_key: dict[tuple[str, str, str], list[tuple]] = defaultdict(list)
-    for row in db.execute(
-        "SELECT plan_id,attempt_id,step_id,review_id,reviewer,verdict,evidence,artifact "
-        f"FROM reviews WHERE plan_id IN ({in_acc}) AND verdict='passed'",
-        chunk_pids,
-    ):
-        reviews_by_key[(row[0], row[1], row[2])].append(row[3:])
-
-    # Parse accepted attempts for ONLY this chunk of plans and collect needed event sequences
-    parsed_accepted: dict[tuple[str, str], list[tuple[str, str, str, dict[str, Any]]]] = defaultdict(list)
-    bad_accepted_steps: set[tuple[str, str]] = set()
+    # Resolve the unique producer before fetching evidence. Older attempts can have
+    # large passing records even though they no longer prove a current result.
+    producers: dict[tuple[str, str], tuple[str, str, str, dict[str, Any]]] = {}
     needed_seqs: set[int] = set()
     accepted_seq_candidates: list[tuple[str, int]] = []
-
     for pid in chunk_pids:
         for step in accepted_by_plan[pid]:
-            sid = step["step_id"]
-            key = (pid, sid)
-            raw_list = accepted_attempt_raw.pop(key, None)
-            if raw_list is not None:
-                parsed_list = []
-                for aid, assignee, def_ver, raw in raw_list:
-                    try:
-                        obj = json.loads(raw)
-                        if type(obj) is not dict:
-                            bad_accepted_steps.add(key)
-                            continue
-                    except (ValueError, TypeError):
-                        bad_accepted_steps.add(key)
-                        continue
-                    parsed_list.append((aid, assignee, def_ver, obj))
-                parsed_accepted[key] = parsed_list
-
+            key = (pid, step["step_id"])
             rv = step.get("result_version")
-            if not rv or key in bad_accepted_steps:
+            candidates = accepted_attempt_raw.pop(key, ())
+            if not rv or key in live_steps:
                 continue
-            producers = [p for p in parsed_accepted.get(key, ()) if p[3].get("result_version") == rv]
-            if len(producers) != 1:
+            producer = None
+            for aid, assignee, def_ver, raw in candidates:
+                try:
+                    obj = json.loads(raw)
+                except (ValueError, TypeError):
+                    obj = None
+                if type(obj) is not dict:
+                    producer = None
+                    break
+                if obj.get("result_version") == rv:
+                    if producer is not None:
+                        producer = None
+                        break
+                    producer = (aid, assignee, def_ver, obj)
+            if producer is None:
                 continue
-            aid, _, _, data = producers[0]
+            producers[key] = producer
             for ptr in ("checkpoint_sequence", "review_sequence", "accepted_sequence"):
-                val = data.get(ptr)
+                val = producer[3].get(ptr)
                 if type(val) is int and val >= 1:
                     needed_seqs.add(val)
                     if ptr == "accepted_sequence":
                         accepted_seq_candidates.append((pid, val))
-            for cp_row in checkpoints_by_attempt.get((pid, aid), ()):
-                cp_seq = cp_row[0]
-                if type(cp_seq) is int and cp_seq >= 1:
-                    needed_seqs.add(cp_seq)
+
+    checkpoints_by_attempt: dict[tuple[str, str], list[tuple]] = defaultdict(list)
+    reviews_by_key: dict[tuple[str, str, str], list[tuple]] = defaultdict(list)
+    if producers:
+        pairs = json.dumps([(pid, item[0]) for (pid, _), item in producers.items()])
+        bound = "(plan_id, attempt_id) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))"
+        for row in db.execute(
+            "SELECT plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
+            f"FROM checkpoints WHERE outcome='passed' AND {bound}", (pairs,),
+        ):
+            checkpoints_by_attempt[(row[0], row[1])].append(row[2:])
+            if type(row[2]) is int and row[2] >= 1:
+                needed_seqs.add(row[2])
+
+        for row in db.execute(
+            "SELECT plan_id,attempt_id,step_id,review_id,reviewer,verdict,evidence,artifact "
+            f"FROM reviews WHERE verdict='passed' AND {bound}", (pairs,),
+        ):
+            reviews_by_key[(row[0], row[1], row[2])].append(row[3:])
 
     events_by_key: dict[tuple[str, int], tuple[str, str]] = {}
     _fetch_events_by_seq(db, needed_seqs, events_by_key)
@@ -232,13 +227,11 @@ def _validate_plan_chunk(
                 st_evidence = st_data.get("evidence", [])
                 if not st_evidence or not all(_nonblank(item) for item in st_evidence):
                     raise DomainError("invalid", "Incomplete prerequisite evidence")
-                if key in live_steps or key in bad_accepted_steps:
-                    raise DomainError("invalid", "Live claim or malformed accepted attempt")
                 res_meta = rv_meta.get((pid, sid, rv))
-                producers = [p for p in parsed_accepted.get(key, ()) if p[3].get("result_version") == rv]
-                if res_meta is None or len(producers) != 1:
+                producer = producers.get(key)
+                if res_meta is None or producer is None:
                     raise DomainError("invalid", "No unique coherent producer")
-                aid, assignee, def_ver, data = producers[0]
+                aid, assignee, def_ver, data = producer
                 if data.get("definition") != definition or def_ver != definition["definition_version"]:
                     raise DomainError("invalid", "Definition mismatch")
                 artifact = _validate_artifact_dict(data.get("artifact"))

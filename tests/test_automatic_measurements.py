@@ -179,6 +179,50 @@ class AutomaticMeasurements(unittest.TestCase):
                 return derive(db, {"plan_id": pid, "title": row[0], "status": row[1], "created_at": row[2], "steps": steps})
             self.assertEqual(life, self.f.store.read(run_single))
 
+    def test_overview_loads_proofs_only_for_the_accepted_producer(self):
+        from unittest.mock import patch
+        from adaptive_planning import measurement_lifecycle
+
+        pid = self.complete(reviewed=True)
+
+        def seed(db):
+            producer = db.execute("SELECT attempt_id FROM attempts WHERE plan_id=?", (pid,)).fetchone()[0]
+            for i in range(20):
+                old = f"superseded-{i}"
+                # The latest row for the step must remain the accepted producer.
+                db.execute("INSERT INTO attempts (rowid, plan_id, attempt_id, step_id, state) "
+                           "VALUES (?, ?, ?, 'a', 'cancelled')", (-i - 1, pid, old))
+                db.execute(
+                    "INSERT INTO checkpoints SELECT plan_id, ?, sequence, outcome, check_name, evidence, "
+                    "origin_worker, relay, artifact, reassessment, created_at FROM checkpoints "
+                    "WHERE plan_id=? AND attempt_id=?", (old, pid, producer))
+                db.execute(
+                    "INSERT INTO reviews SELECT ?, plan_id, ?, step_id, reviewer, verdict, findings, evidence, "
+                    "artifact, verification_use_id, created_at FROM reviews WHERE plan_id=? AND attempt_id=?",
+                    ("review-" + old, old, pid, producer))
+            return producer
+
+        producer = self.f.store.write(seed)
+        seen = {"checkpoints": [], "reviews": []}
+        validate = measurement_lifecycle._validate_plan_chunk
+
+        def observe(db, *args, **kwargs):
+            class Reader:
+                def execute(self, sql, params):
+                    rows = db.execute(sql, params)
+                    for table in seen:
+                        if f"FROM {table}" in sql:
+                            rows = list(rows)
+                            seen[table].extend(row[1] for row in rows)
+                    return rows
+            return validate(Reader(), *args, **kwargs)
+
+        with patch.object(measurement_lifecycle, "_validate_plan_chunk", observe):
+            life = self.f.service.read_measurements(None)["plans"][0]["lifecycle"]
+        self.assertEqual(life["accepted_with_linked_review"], 1)
+        self.assertEqual(life["unresolved_review_bindings"], 0)
+        self.assertEqual(seen, {"checkpoints": [producer], "reviews": [producer]})
+
     def test_overview_trace_fetches_only_newest_40_payloads_per_plan(self):
         from unittest.mock import patch
         from adaptive_planning import measurement_lifecycle
