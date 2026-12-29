@@ -14,7 +14,7 @@ import tracemalloc
 import unittest
 from unittest.mock import patch
 
-from adaptive_planning import measurement_lifecycle, measurements, schema
+from adaptive_planning import measurement_lifecycle, measurements, plans, schema
 from adaptive_planning.store import Store
 from adaptive_planning.types import Review
 from tests.service_fixtures import FakeClock, checkpoint, make_service, step
@@ -79,9 +79,9 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
     def test_pre_and_post_analyze_eqp_for_all_hot_paths(self):
         with make_service() as f:
             pids = []
-            accepted_triples = []
+            accepted_pairs = []
             for idx in range(12):
-                p = f.create(steps=(step("a", review_required=True),), creation_id=f"eqp-{idx}")
+                p = f.create(steps=(step("a", review_required=True), step("b")), creation_id=f"eqp-{idx}")
                 pid = p.current_metadata.plan_id
                 pids.append(pid)
                 att = f.start(p, f.assign(p))
@@ -96,9 +96,20 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                 big_reass = json.dumps({"disposition": "material", "proposed_draft": {"blob": "x" * 10_000}})
                 big_att = json.dumps({"epoch": f.epoch, "blob": "y" * 10_000})
                 for pid in pids:
-                    aid, raw = db.execute("SELECT attempt_id, payload FROM attempts WHERE plan_id=?", (pid,)).fetchone()
-                    cp_seq = json.loads(raw)["checkpoint_sequence"]
-                    accepted_triples.append((pid, aid, cp_seq))
+                    aid = db.execute("SELECT attempt_id FROM attempts WHERE plan_id=?", (pid,)).fetchone()[0]
+                    accepted_pairs.append((pid, aid))
+                    # Add a second step with an accepted attempt so plan_id has multiple accepted attempts
+                    # (realistic stat1 cardinality for idx_checkpoints_passed).
+                    db.execute(
+                        "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,started_at,stopped_at,payload) "
+                        "VALUES(?,'att-b','b','w','accepted',1,'v1',?,?,?)",
+                        (pid, now, now, big_att),
+                    )
+                    db.execute(
+                        "INSERT INTO checkpoints(plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,reassessment,created_at) "
+                        "VALUES(?,'att-b',9999,'passed','chk','[]','w',?,?)",
+                        (pid, big_reass, now),
+                    )
                     db.executemany(
                         "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) VALUES(?,1,'report_activity','w',?,'{}')",
                         [(pid, now)] * 60,
@@ -160,7 +171,7 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                     att_sql = (
                         "SELECT rowid,plan_id,attempt_id,step_id,assignee,state,definition_version,"
                         f"started_at,stopped_at,{rv_expr} "
-                        f"FROM attempts WHERE plan_id IN ({in_c})"
+                        f"FROM attempts WHERE plan_id IN ({in_c}) AND typeof(plan_id) <> 'null'"
                     )
                     qp = _eqp_lines(db, att_sql, sub)
                     self.assertTrue(
@@ -169,17 +180,53 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                     )
                     self.assertEqual(_cursor0_column_ops(db, att_sql, sub), [], f"{phase} att(n={n}) read table cursor 0")
 
-                # 4. 3-column PK checkpoint lookup in _validate_plan_chunk
-                pk_sql = (
-                    "SELECT plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
-                    "FROM checkpoints WHERE outcome='passed' AND (plan_id, attempt_id, sequence) IN ("
-                    "  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') "
-                    "  FROM json_each(?))"
+                # 3b. Planning queries on attempts MUST keep original planning indexes (never displaced by idx_attempts_meas_summary)
+                live_state_qp = _eqp_lines(
+                    db,
+                    f"SELECT step_id, state FROM attempts WHERE plan_id=? AND state IN ({plans._LIVE_SQL})",
+                    (pids[0],),
                 )
-                qp_pk = _eqp_lines(db, pk_sql, (json.dumps(accepted_triples),))
+                self.assertTrue(any("idx_attempts_live_plan" in line for line in live_state_qp), f"{phase} live_state: {live_state_qp}")
+                self.assertFalse(any("idx_attempts_meas_summary" in line for line in live_state_qp), f"{phase} live_state: {live_state_qp}")
+
+                live_unclaimed_qp = _eqp_lines(
+                    db,
+                    f"SELECT 1 FROM attempts WHERE plan_id=? AND step_id=? AND state IN ({plans._LIVE_SQL})",
+                    (pids[0], "b"),
+                )
                 self.assertTrue(
-                    any("sqlite_autoindex_checkpoints_1 (plan_id=? AND attempt_id=? AND sequence=?)" in line for line in qp_pk),
-                    f"{phase} pk3: {qp_pk}",
+                    any("idx_attempts_live_plan" in line or "idx_attempts_step_history" in line for line in live_unclaimed_qp),
+                    f"{phase} live_unclaimed: {live_unclaimed_qp}",
+                )
+                self.assertFalse(any("idx_attempts_meas_summary" in line for line in live_unclaimed_qp), f"{phase} live_unclaimed: {live_unclaimed_qp}")
+
+                accepted_exists_qp = _eqp_lines(
+                    db,
+                    "SELECT EXISTS(SELECT 1 FROM attempts WHERE plan_id=?1 AND step_id=?2 AND state='accepted')",
+                    (pids[0], "b"),
+                )
+                self.assertTrue(any("idx_attempts_step_history" in line for line in accepted_exists_qp), f"{phase} accepted_exists: {accepted_exists_qp}")
+                self.assertFalse(any("idx_attempts_meas_summary" in line for line in accepted_exists_qp), f"{phase} accepted_exists: {accepted_exists_qp}")
+
+                # 4. Partial covering index idx_checkpoints_passed lookup in _validate_plan_chunk
+                passed_sql = (
+                    "SELECT plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
+                    "FROM checkpoints WHERE rowid IN ("
+                    "  SELECT c.rowid FROM json_each(?) j "
+                    "  CROSS JOIN checkpoints c "
+                    "    ON c.plan_id = json_extract(j.value, '$[0]') "
+                    "   AND c.attempt_id = json_extract(j.value, '$[1]') "
+                    "  WHERE c.outcome = 'passed'"
+                    ")"
+                )
+                qp_passed = _eqp_lines(db, passed_sql, (json.dumps(accepted_pairs),))
+                self.assertTrue(
+                    any("COVERING INDEX idx_checkpoints_passed (plan_id=? AND attempt_id=?)" in line for line in qp_passed),
+                    f"{phase} idx_checkpoints_passed: {qp_passed}",
+                )
+                self.assertTrue(
+                    any("INTEGER PRIMARY KEY (rowid=?)" in line for line in qp_passed),
+                    f"{phase} idx_checkpoints_passed pk: {qp_passed}",
                 )
 
             f.store.read(lambda db: assert_all_plans(db, "pre-ANALYZE"))
@@ -547,8 +594,43 @@ class TestAttemptSummaryRowidOrderSingleParseAndCorruption(unittest.TestCase):
             finally:
                 sys.set_int_max_str_digits(prev_limit)
 
+    def test_blob_attempt_id_with_fallback_payloads_preserves_base_parity(self):
+        # BLOB attempt_id (X'6131' = b'a1') with fallback payloads must fetch by integer rowid
+        # instead of failing json.dumps() with TypeError: Object of type bytes is not JSON serializable.
+        now = "2026-10-18T00:00:00+00:00"
+        blob_aid = b"a1"
+        for raw_payload, expected_rv in (("[]", None), ('{"note":"\u00e9"}', None), ('{"note":"\u00e9","result_version":"rv-uni"}', "rv-uni")):
+            with self.subTest(raw_payload=raw_payload), closing(sqlite3.connect(":memory:")) as db:
+                schema.initialize_schema(db)
+                db.execute("INSERT INTO plans VALUES('p1','g1',1,'running','P1',1,?,?,?)", (now, now, "{}"))
+                db.execute("INSERT INTO steps VALUES('p1','a','A','in-progress','v1','{}')")
+                db.execute(
+                    "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
+                    "VALUES('p1',?,'a','w','rejected',1,'v1',?)",
+                    (blob_aid, raw_payload),
+                )
+                latest, cnt, _, _, _ = measurement_lifecycle._load_attempt_summary(db, ["p1"], {}, {})
+                self.assertEqual(cnt["p1"], 1)
+                self.assertEqual(latest[("p1", "a")], (blob_aid, expected_rv))
+                # Full derive_batch must also succeed cleanly.
+                case = {"plan_id": "p1", "title": "P1", "status": "running", "created_at": now, "steps": []}
+                life = measurement_lifecycle.derive_batch(db, [case])["p1"]
+                self.assertEqual(life["attempts"], 1)
 
-class TestValidatePlanChunkPkLookupAndFallbacks(unittest.TestCase):
+        with closing(sqlite3.connect(":memory:")) as db:
+            schema.initialize_schema(db)
+            db.execute("INSERT INTO plans VALUES('p1','g1',1,'running','P1',1,?,?,?)", (now, now, "{}"))
+            db.execute("INSERT INTO steps VALUES('p1','a','A','in-progress','v1','{}')")
+            db.execute(
+                "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
+                "VALUES('p1',?,'a','w','rejected',1,'v1','{')",
+                (blob_aid,),
+            )
+            with self.assertRaises(json.JSONDecodeError):
+                measurement_lifecycle._load_attempt_summary(db, ["p1"], {}, {})
+
+
+class TestValidatePlanChunkPassedIndexAndParity(unittest.TestCase):
     def _complete_reviewed(self, f, creation_id: str):
         p = f.create(steps=(step("a", review_required=True),), creation_id=creation_id)
         pid = p.current_metadata.plan_id
@@ -560,15 +642,16 @@ class TestValidatePlanChunkPkLookupAndFallbacks(unittest.TestCase):
         f.accept(p, att, cp)
         return pid, att.committed["attempt_id"]
 
-    def test_pk_lookup_skips_failed_checkpoints_and_handles_missing_malformed_and_mismatched(self):
+    def test_passed_index_skips_failed_validates_all_passing_checkpoints_and_handles_edge_cases(self):
         with make_service() as f:
             p_ok, a_ok = self._complete_reviewed(f, "pk-ok")
             p_missing, a_missing = self._complete_reviewed(f, "pk-missing-ptr")
             p_malformed, a_malformed = self._complete_reviewed(f, "pk-malformed-ptr")
             p_bool, a_bool = self._complete_reviewed(f, "pk-bool-ptr")
-            p_huge, a_huge = self._complete_reviewed(f, "pk-huge-ptr")
             p_mismatch, a_mismatch = self._complete_reviewed(f, "pk-mismatch-ev")
             p_points_failed, a_points_failed = self._complete_reviewed(f, "pk-points-failed")
+            p_dup_missing_ev, a_dup_missing_ev = self._complete_reviewed(f, "pk-dup-missing-ev")
+            p_dup_bad_aid, a_dup_bad_aid = self._complete_reviewed(f, "pk-dup-bad-aid")
 
             def mutate(db: sqlite3.Connection):
                 now = f.clock().isoformat()
@@ -578,16 +661,14 @@ class TestValidatePlanChunkPkLookupAndFallbacks(unittest.TestCase):
                     "VALUES(?,?,?,'failed','chk','[]','worker-a','{}',?)",
                     [(p_ok, a_ok, 50_000 + k, now) for k in range(80)],
                 )
-                # p_missing: remove checkpoint_sequence from attempts.payload (2-col fallback still finds passing cp;
-                # note accepted_event still carries checkpoint_sequence, so review linkage fails ONLY if cycle mismatches).
+                # p_missing: remove checkpoint_sequence from attempts.payload (still finds passing cp cleanly)
                 raw = json.loads(db.execute("SELECT payload FROM attempts WHERE plan_id=? AND attempt_id=?", (p_missing, a_missing)).fetchone()[0])
                 orig_cp = raw.pop("checkpoint_sequence")
-                # Also clear review_id/review_sequence so unreviewed-style fallback passes proof check cleanly
                 raw.pop("review_id", None)
                 raw.pop("review_sequence", None)
                 db.execute("UPDATE attempts SET payload=? WHERE plan_id=? AND attempt_id=?", (json.dumps(raw), p_missing, a_missing))
-                # p_malformed: checkpoint_sequence = "bad"
-                for pid, aid, bad_val in ((p_malformed, a_malformed, "bad"), (p_bool, a_bool, True), (p_huge, a_huge, 1 << 80)):
+                # p_malformed / p_bool: non-int checkpoint_sequence fails closed
+                for pid, aid, bad_val in ((p_malformed, a_malformed, "bad"), (p_bool, a_bool, True)):
                     d = json.loads(db.execute("SELECT payload FROM attempts WHERE plan_id=? AND attempt_id=?", (pid, aid)).fetchone()[0])
                     d["checkpoint_sequence"] = bad_val
                     db.execute("UPDATE attempts SET payload=? WHERE plan_id=? AND attempt_id=?", (json.dumps(d), pid, aid))
@@ -596,7 +677,7 @@ class TestValidatePlanChunkPkLookupAndFallbacks(unittest.TestCase):
                 ev = json.loads(ev_raw)
                 ev["checkpoint_sequence"] = ev["checkpoint_sequence"] + 999
                 db.execute("UPDATE events SET payload=? WHERE sequence=?", (json.dumps(ev), seq))
-                # p_points_failed: point attempt + accept_step at a failed checkpoint while real passing cp still exists
+                # p_points_failed: point attempt at a failed checkpoint while real passing cp still exists
                 db.execute(
                     "INSERT INTO checkpoints(plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,reassessment,created_at) "
                     "VALUES(?,?,99999,'failed','chk','[]','worker-a','{}',?)",
@@ -605,6 +686,25 @@ class TestValidatePlanChunkPkLookupAndFallbacks(unittest.TestCase):
                 d = json.loads(db.execute("SELECT payload FROM attempts WHERE plan_id=? AND attempt_id=?", (p_points_failed, a_points_failed)).fetchone()[0])
                 d["checkpoint_sequence"] = 99999
                 db.execute("UPDATE attempts SET payload=? WHERE plan_id=? AND attempt_id=?", (json.dumps(d), p_points_failed, a_points_failed))
+                # p_dup_missing_ev: second passing checkpoint on accepted producer has NO audit event -> MUST fail closed (0, 1)
+                db.execute(
+                    "INSERT INTO checkpoints(plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,relay,artifact,reassessment,created_at) "
+                    "SELECT plan_id,attempt_id,88888,outcome,check_name,evidence,origin_worker,relay,artifact,reassessment,created_at "
+                    "FROM checkpoints WHERE plan_id=? AND attempt_id=? AND outcome='passed' LIMIT 1",
+                    (p_dup_missing_ev, a_dup_missing_ev),
+                )
+                # p_dup_bad_aid: second passing checkpoint on accepted producer has audit event with contradictory attempt_id -> MUST fail closed (0, 1)
+                cur = db.execute(
+                    "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) VALUES(?,1,'record_checkpoint','worker-a',?,?)",
+                    (p_dup_bad_aid, now, json.dumps({"attempt_id": "foreign-attempt", "step_id": "a"})),
+                )
+                bad_seq = cur.lastrowid
+                db.execute(
+                    "INSERT INTO checkpoints(plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,relay,artifact,reassessment,created_at) "
+                    "SELECT plan_id,attempt_id,?,outcome,check_name,evidence,origin_worker,relay,artifact,reassessment,created_at "
+                    "FROM checkpoints WHERE plan_id=? AND attempt_id=? AND outcome='passed' LIMIT 1",
+                    (bad_seq, p_dup_bad_aid, a_dup_bad_aid),
+                )
                 assert orig_cp >= 1
 
             f.store.write(mutate)
@@ -612,13 +712,26 @@ class TestValidatePlanChunkPkLookupAndFallbacks(unittest.TestCase):
             overview = {item["plan_id"]: item["lifecycle"] for item in f.service.read_measurements(None)["plans"]}
             self.assertEqual(overview[p_ok]["accepted_with_linked_review"], 1)
             self.assertEqual(overview[p_ok]["unresolved_review_bindings"], 0)
-            # p_missing passes all proof checks via 2-column fallback!
             self.assertEqual(overview[p_missing]["accepted_with_linked_review"], 0)
             self.assertEqual(overview[p_missing]["unresolved_review_bindings"], 0)
-            for bad_pid in (p_malformed, p_bool, p_huge, p_mismatch, p_points_failed):
+            for bad_pid in (p_malformed, p_bool, p_mismatch, p_points_failed, p_dup_missing_ev, p_dup_bad_aid):
                 with self.subTest(bad_pid=bad_pid):
                     self.assertEqual(overview[bad_pid]["accepted_with_linked_review"], 0)
                     self.assertEqual(overview[bad_pid]["unresolved_review_bindings"], 1)
+
+    def test_int64_overflow_audit_pointers_preserve_base_overflow_error(self):
+        for ptr_name in ("checkpoint_sequence", "review_sequence"):
+            with self.subTest(ptr_name=ptr_name), make_service() as f:
+                pid, aid = self._complete_reviewed(f, f"overflow-{ptr_name}")
+
+                def set_huge(db: sqlite3.Connection):
+                    d = json.loads(db.execute("SELECT payload FROM attempts WHERE plan_id=? AND attempt_id=?", (pid, aid)).fetchone()[0])
+                    d[ptr_name] = 1 << 63
+                    db.execute("UPDATE attempts SET payload=? WHERE plan_id=? AND attempt_id=?", (json.dumps(d), pid, aid))
+
+                f.store.write(set_huge)
+                with self.assertRaises(OverflowError):
+                    f.service.read_measurements(pid)
 
 
 class TestNormalizedRollupIntervalSpans(unittest.TestCase):
@@ -826,6 +939,103 @@ class TestNormalizedRollupIntervalSpans(unittest.TestCase):
                 )
                 rep2, _, _, _ = led.aggregate_report(epoch, [case], {"code": "v3"}, plan_id=pid)
                 self.assertEqual(rep2["plans"][0]["time"]["measured_wall_seconds"]["active"], 120.0)
+                self._assert_spans_invariant(led, epoch, pid, "active")
+
+    def test_v2_to_v3_interrupted_migration_rolls_back_atomically(self):
+        with TemporaryDirectory() as td:
+            db_path = Path(td) / "measurements.sqlite"
+            base = datetime(2026, 10, 18, 0, 0, 0, tzinfo=timezone.utc)
+            end = base + timedelta(seconds=3, microseconds=1)
+            epoch, pid = "ep-abort", "p1"
+            case = {"plan_id": pid, "title": "Atomic", "status": "running", "created_at": base.isoformat(), "steps": []}
+
+            obs1 = {
+                **_make_interval_obs("a1", base, end, epoch=epoch, plan_id=pid),
+                "provenance": {"role": "orchestrator"},
+                "recorded_at": end.isoformat(),
+                "service_version": {"code": "v2"},
+            }
+            with closing(sqlite3.connect(db_path)) as raw:
+                raw.execute(
+                    "CREATE TABLE observations(sequence INTEGER PRIMARY KEY AUTOINCREMENT, epoch TEXT NOT NULL, "
+                    "plan_id TEXT NOT NULL, source_record_id TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL, "
+                    "UNIQUE(epoch,source_record_id))"
+                )
+                raw.execute("CREATE INDEX observation_plan ON observations(epoch,plan_id,sequence)")
+                raw.execute("CREATE INDEX observation_epoch_seq ON observations(epoch,sequence)")
+                raw.execute(
+                    "CREATE TABLE calls(sequence INTEGER PRIMARY KEY AUTOINCREMENT, observed_at TEXT NOT NULL, "
+                    "tool TEXT NOT NULL, duration_ms REAL NOT NULL, outcome TEXT NOT NULL, service_code TEXT NOT NULL)"
+                )
+                raw.execute("CREATE TABLE call_stats(id INTEGER PRIMARY KEY CHECK(id=1), total_count INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)")
+                raw.execute("CREATE TABLE rollup_state(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0)")
+                raw.execute("CREATE TABLE rollup_epoch(epoch TEXT PRIMARY KEY, last_sequence INTEGER NOT NULL DEFAULT 0)")
+                raw.execute(
+                    "CREATE TABLE rollup_plan(epoch TEXT NOT NULL, plan_id TEXT NOT NULL, last_sequence INTEGER NOT NULL DEFAULT 0, "
+                    "observation_count INTEGER NOT NULL DEFAULT 0, case_kind TEXT NOT NULL DEFAULT 'unknown', "
+                    "defect_max_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(epoch,plan_id))"
+                )
+                raw.execute(
+                    "CREATE TABLE rollup_intervals(epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, "
+                    "spans_json TEXT NOT NULL, total_seconds REAL NOT NULL, PRIMARY KEY(epoch,plan_id,time_kind))"
+                )
+                raw.execute("INSERT INTO call_stats(id,total_count,dirty) VALUES(1,0,0)")
+                raw.execute("INSERT INTO rollup_state(id,version,dirty) VALUES(1,2,0)")
+                raw.execute("INSERT INTO rollup_epoch(epoch,last_sequence) VALUES(?,1)", (epoch,))
+                raw.execute("INSERT INTO rollup_plan(epoch,plan_id,last_sequence,observation_count) VALUES(?,?,1,1)", (epoch, pid))
+                raw.execute(
+                    "INSERT INTO rollup_intervals(epoch,plan_id,time_kind,spans_json,total_seconds) VALUES(?,?,'active','[[0,3000001]]',3.000001)",
+                    (epoch, pid),
+                )
+                raw.execute(
+                    "INSERT INTO observations(epoch,plan_id,source_record_id,digest,payload) VALUES(?,?,?,?,?)",
+                    (epoch, pid, obs1["source_record_id"], "dig-1", json.dumps(obs1)),
+                )
+                raw.execute("PRAGMA user_version=1")
+                raw.commit()
+
+            # Simulate interruption right before DELETE FROM rollup_interval_spans (after DROP/CREATE rollup_intervals DDL).
+            orig_open = measurements.Ledger._open_raw_connection
+
+            class _InterruptingConn:
+                def __init__(self, inner: sqlite3.Connection):
+                    self._inner = inner
+
+                def execute(self, sql, *args, **kwargs):
+                    if "DELETE FROM rollup_interval_spans" in sql:
+                        raise RuntimeError("simulated interruption after DDL")
+                    return self._inner.execute(sql, *args, **kwargs)
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            with patch.object(
+                measurements.Ledger,
+                "_open_raw_connection",
+                side_effect=lambda self_led, *, readonly=False: _InterruptingConn(orig_open(self_led, readonly=readonly)),
+                autospec=True,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated interruption"):
+                    measurements.Ledger(db_path)
+
+            # After rolled-back interruption, v2 schema + (version=2, dirty=0) + 3.000001s interval row MUST remain intact!
+            with closing(sqlite3.connect(db_path)) as raw:
+                self.assertEqual(raw.execute("SELECT version, dirty FROM rollup_state WHERE id=1").fetchone(), (2, 0))
+                cols = [r[1] for r in raw.execute("PRAGMA table_info(rollup_intervals)").fetchall()]
+                self.assertIn("spans_json", cols)
+                self.assertNotIn("total_us", cols)
+                self.assertEqual(
+                    raw.execute("SELECT spans_json, total_seconds FROM rollup_intervals WHERE epoch=? AND plan_id=? AND time_kind='active'", (epoch, pid)).fetchone(),
+                    ("[[0,3000001]]", 3.000001),
+                )
+                self.assertIsNone(
+                    raw.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='rollup_interval_spans'").fetchone()
+                )
+
+            # Subsequent uninterrupted open migrates cleanly to v3 and preserves the exact 3.000001s total.
+            with measurements.Ledger(db_path) as led:
+                rep, _, _, _ = led.aggregate_report(epoch, [case], {"code": "v3"}, plan_id=pid)
+                self.assertEqual(rep["plans"][0]["time"]["measured_wall_seconds"]["active"], 3.000001)
                 self._assert_spans_invariant(led, epoch, pid, "active")
 
     def test_incremental_interval_catchup_uses_bounded_memory_and_pk_seek(self):

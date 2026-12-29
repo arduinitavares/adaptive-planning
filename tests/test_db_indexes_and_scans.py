@@ -50,6 +50,7 @@ class TestCoreSqliteIndexes(unittest.TestCase):
         "idx_resource_uses_nonreleased_plan",
         "idx_checkpoints_plan_seq",
         "idx_checkpoints_plan_outcome_disp",
+        "idx_checkpoints_passed",
         "idx_imports_plan",
         "idx_result_versions_plan_step",
     )

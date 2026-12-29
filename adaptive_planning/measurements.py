@@ -649,38 +649,43 @@ class Ledger:
         self._fork_fenced = False
         with _LEDGERS_LOCK:
             _LIVE_LEDGERS.add(self)
-        with self._connect() as db:
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
-                raise DomainError("schema_newer", "Measurement schema is newer")
-            for stmt in _SCHEMA_TABLES:
-                db.execute(stmt)
-            call_cols = {r[1] for r in db.execute("PRAGMA table_info(call_stats)").fetchall()}
-            if "dirty" not in call_cols:
-                db.execute("ALTER TABLE call_stats ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0")
-            interval_cols = {r[1] for r in db.execute("PRAGMA table_info(rollup_intervals)").fetchall()}
-            migrated_intervals = "spans_json" in interval_cols or "total_us" not in interval_cols
-            if migrated_intervals:
-                db.execute("DROP TABLE IF EXISTS rollup_intervals")
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS rollup_intervals("
-                    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, "
-                    "total_us INTEGER NOT NULL, total_seconds REAL NOT NULL, PRIMARY KEY(epoch,plan_id,time_kind))"
-                )
-                db.execute("DELETE FROM rollup_interval_spans")
-            for stmt in _SCHEMA_TRIGGERS:
-                db.execute(stmt)
-            if db.execute("SELECT 1 FROM call_stats WHERE id=1").fetchone() is None:
-                db.execute("INSERT OR IGNORE INTO call_stats(id,total_count,dirty) SELECT 1, COUNT(*), 0 FROM calls")
-            state = db.execute("SELECT version FROM rollup_state WHERE id=1").fetchone()
-            if state is None:
-                db.execute(
-                    "INSERT OR IGNORE INTO rollup_state(id,version,dirty) VALUES(1,?,?)",
-                    (_ROLLUP_VERSION, 1 if migrated_intervals else 0),
-                )
-            elif state[0] != _ROLLUP_VERSION or migrated_intervals:
-                db.execute("UPDATE rollup_state SET version=?, dirty=1 WHERE id=1", (_ROLLUP_VERSION,))
-            db.execute("PRAGMA user_version=1")
+        try:
+            with self._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (0, 1):
+                    raise DomainError("schema_newer", "Measurement schema is newer")
+                for stmt in _SCHEMA_TABLES:
+                    db.execute(stmt)
+                call_cols = {r[1] for r in db.execute("PRAGMA table_info(call_stats)").fetchall()}
+                if "dirty" not in call_cols:
+                    db.execute("ALTER TABLE call_stats ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0")
+                interval_cols = {r[1] for r in db.execute("PRAGMA table_info(rollup_intervals)").fetchall()}
+                migrated_intervals = "spans_json" in interval_cols or "total_us" not in interval_cols
+                if migrated_intervals:
+                    db.execute("DROP TABLE IF EXISTS rollup_intervals")
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS rollup_intervals("
+                        "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, "
+                        "total_us INTEGER NOT NULL, total_seconds REAL NOT NULL, PRIMARY KEY(epoch,plan_id,time_kind))"
+                    )
+                    db.execute("DELETE FROM rollup_interval_spans")
+                for stmt in _SCHEMA_TRIGGERS:
+                    db.execute(stmt)
+                if db.execute("SELECT 1 FROM call_stats WHERE id=1").fetchone() is None:
+                    db.execute("INSERT OR IGNORE INTO call_stats(id,total_count,dirty) SELECT 1, COUNT(*), 0 FROM calls")
+                state = db.execute("SELECT version FROM rollup_state WHERE id=1").fetchone()
+                if state is None:
+                    db.execute(
+                        "INSERT OR IGNORE INTO rollup_state(id,version,dirty) VALUES(1,?,?)",
+                        (_ROLLUP_VERSION, 1 if migrated_intervals else 0),
+                    )
+                elif state[0] != _ROLLUP_VERSION or migrated_intervals:
+                    db.execute("UPDATE rollup_state SET version=?, dirty=1 WHERE id=1", (_ROLLUP_VERSION,))
+                db.execute("PRAGMA user_version=1")
+        except BaseException:
+            self.close(permanent=True)
+            raise
         self._enforce_sidecar_permissions()
 
     def _sidecar_only_paths(self):

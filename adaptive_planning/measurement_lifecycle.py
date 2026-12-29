@@ -14,7 +14,6 @@ from adaptive_planning.types import DomainError
 _LIVE_STATES = frozenset(plans.LIVE_ATTEMPT_STATES)
 _EVENT_CHUNK = 500
 _PROOF_PLAN_CHUNK = 10
-_INT64_MAX = (1 << 63) - 1
 _INDEX_INT_STR_DIGITS_FLOOR = 4300
 _ARTIFACT_KEYS = frozenset({"kind", "identity", "version", "digest", "summary"})
 _ARTIFACT_KINDS = frozenset({"code", "document", "data", "observation"})
@@ -89,24 +88,21 @@ def _can_use_json_index_expr() -> bool:
     return limit == 0 or limit >= _INDEX_INT_STR_DIGITS_FLOOR
 
 
-def _fetch_attempt_payloads(
+def _fetch_attempt_payloads_by_rowid(
     db: sqlite3.Connection,
-    keys: list[tuple[str, str]],
-    target: dict[tuple[str, str], Any],
+    rowids: list[int],
+    target: dict[int, Any],
 ) -> None:
-    if not keys:
+    if not rowids:
         return
-    unique = list(dict.fromkeys(keys))
+    unique = list(dict.fromkeys(rowids))
     for idx in range(0, len(unique), _EVENT_CHUNK):
         chunk = unique[idx:idx + _EVENT_CHUNK]
-        for pid, aid, raw in db.execute(
-            "SELECT plan_id,attempt_id,payload FROM attempts "
-            "WHERE (plan_id, attempt_id) IN ("
-            "  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)"
-            ")",
+        for rid, raw in db.execute(
+            "SELECT rowid,payload FROM attempts WHERE rowid IN (SELECT value FROM json_each(?))",
             (json.dumps(chunk),),
         ):
-            target[(pid, aid)] = raw
+            target[rid] = raw
 
 
 def _load_attempt_summary(
@@ -155,24 +151,24 @@ def _load_attempt_summary(
     rows = db.execute(
         "SELECT rowid,plan_id,attempt_id,step_id,assignee,state,definition_version,"
         f"started_at,stopped_at,{schema.ATTEMPT_RESULT_VERSION_EXPR} "
-        f"FROM attempts WHERE plan_id IN ({in_plans})",
+        f"FROM attempts WHERE plan_id IN ({in_plans}) AND typeof(plan_id) <> 'null'",
         plan_ids,
     ).fetchall()
     # Preserve exact SQLite `ORDER BY plan_id, rowid` semantics while keeping a 100% covering index scan.
     rows.sort(key=lambda r: (r[1], r[0]))
 
-    fallback_keys = [(r[1], r[2]) for r in rows if r[9] is None]
-    raw_by_key: dict[tuple[str, str], Any] = {}
-    if fallback_keys:
-        _fetch_attempt_payloads(db, fallback_keys, raw_by_key)
+    fallback_rowids = [r[0] for r in rows if r[9] is None]
+    raw_by_rowid: dict[int, Any] = {}
+    if fallback_rowids:
+        _fetch_attempt_payloads_by_rowid(db, fallback_rowids, raw_by_rowid)
 
-    parsed_payloads: dict[tuple[str, str], Any] = {}
-    accepted_meta: dict[tuple[str, str], list[tuple[str, str, str, Any, bool]]] = defaultdict(list)
+    parsed_by_rowid: dict[int, Any] = {}
+    accepted_meta: dict[tuple[str, str], list[tuple[int, str, str, str, Any, bool]]] = defaultdict(list)
 
-    for _, pid, aid, sid, assignee, state, def_ver, start, stop, rv_enc in rows:
+    for rid, pid, aid, sid, assignee, state, def_ver, start, stop, rv_enc in rows:
         if rv_enc is None:
-            obj = json.loads(raw_by_key[(pid, aid)])
-            parsed_payloads[(pid, aid)] = obj
+            obj = json.loads(raw_by_rowid[rid])
+            parsed_by_rowid[rid] = obj
             rv = obj.get("result_version") if isinstance(obj, dict) else None
             was_fallback = True
         else:
@@ -188,14 +184,13 @@ def _load_attempt_summary(
         if state in _LIVE_STATES:
             live_steps.add((pid, sid))
         elif state == "accepted" and (pid, sid) in complete_step_raw:
-            accepted_meta[(pid, sid)].append((aid, assignee, def_ver, rv, was_fallback))
+            accepted_meta[(pid, sid)].append((rid, aid, assignee, def_ver, rv, was_fallback))
 
-    to_fetch: list[tuple[str, str]] = []
-    pending_winners: list[tuple[tuple[str, str], tuple[str, str, str]]] = []
+    to_fetch_rowids: list[int] = []
+    pending_winners: list[tuple[tuple[str, str], tuple[int, str, str, str]]] = []
     for key, cands in accepted_meta.items():
         if key in live_steps:
             continue
-        pid, _ = key
         if step_rv_override is not None:
             target_rv = step_rv_override.get(key)
         else:
@@ -204,27 +199,27 @@ def _load_attempt_summary(
         if not target_rv:
             continue
         poisoned = False
-        matches: list[tuple[str, str, str, bool]] = []
-        for aid, assignee, def_ver, cand_rv, was_fallback in cands:
-            if was_fallback and type(parsed_payloads[(pid, aid)]) is not dict:
+        matches: list[tuple[int, str, str, str, bool]] = []
+        for rid, aid, assignee, def_ver, cand_rv, was_fallback in cands:
+            if was_fallback and type(parsed_by_rowid[rid]) is not dict:
                 poisoned = True
                 break
             if cand_rv == target_rv:
-                matches.append((aid, assignee, def_ver, was_fallback))
+                matches.append((rid, aid, assignee, def_ver, was_fallback))
         if poisoned or len(matches) != 1:
             continue
-        aid, assignee, def_ver, was_fallback = matches[0]
+        rid, aid, assignee, def_ver, was_fallback = matches[0]
         if was_fallback:
-            accepted_attempt_parsed[key].append((aid, assignee, def_ver, parsed_payloads[(pid, aid)]))
+            accepted_attempt_parsed[key].append((aid, assignee, def_ver, parsed_by_rowid[rid]))
         else:
-            to_fetch.append((pid, aid))
-            pending_winners.append((key, (aid, assignee, def_ver)))
+            to_fetch_rowids.append(rid)
+            pending_winners.append((key, (rid, aid, assignee, def_ver)))
 
-    if to_fetch:
-        winner_raw: dict[tuple[str, str], Any] = {}
-        _fetch_attempt_payloads(db, to_fetch, winner_raw)
-        for key, (aid, assignee, def_ver) in pending_winners:
-            raw = winner_raw.get((key[0], aid))
+    if to_fetch_rowids:
+        winner_raw: dict[int, Any] = {}
+        _fetch_attempt_payloads_by_rowid(db, to_fetch_rowids, winner_raw)
+        for key, (rid, aid, assignee, def_ver) in pending_winners:
+            raw = winner_raw.get(rid)
             try:
                 obj = json.loads(raw)
             except (ValueError, TypeError):
@@ -237,7 +232,7 @@ def _load_attempt_summary(
 def _fetch_events_by_seq(db: sqlite3.Connection, seqs: set[int], target: dict[tuple[str, int], tuple[str, str]]) -> None:
     if not seqs:
         return
-    ordered = sorted(seq for seq in seqs if 1 <= seq <= _INT64_MAX)
+    ordered = sorted(seqs)
     for idx in range(0, len(ordered), _EVENT_CHUNK):
         chunk = ordered[idx:idx + _EVENT_CHUNK]
         for ev_pid, ev_seq, ev_kind, ev_raw in db.execute(
@@ -293,50 +288,25 @@ def _validate_plan_chunk(
     checkpoints_by_attempt: dict[tuple[str, str], list[tuple]] = defaultdict(list)
     reviews_by_key: dict[tuple[str, str, str], list[tuple]] = defaultdict(list)
     if producers:
-        pk_triples: list[tuple[str, str, int]] = []
-        fallback_pairs: list[tuple[str, str]] = []
-        for (pid, _), item in producers.items():
-            aid, _, _, data = item
-            cp_seq = data.get("checkpoint_sequence") if "checkpoint_sequence" in data else None
-            if type(cp_seq) is int and 1 <= cp_seq <= _INT64_MAX:
-                pk_triples.append((pid, aid, cp_seq))
-            else:
-                fallback_pairs.append((pid, aid))
-
-        if pk_triples:
-            triples_json = json.dumps(list(dict.fromkeys(pk_triples)))
-            bound3 = (
-                "(plan_id, attempt_id, sequence) IN ("
-                "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') "
-                "FROM json_each(?))"
-            )
-            for row in db.execute(
-                "SELECT plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
-                f"FROM checkpoints WHERE outcome='passed' AND {bound3}",
-                (triples_json,),
-            ):
-                checkpoints_by_attempt[(row[0], row[1])].append(row[2:])
-                if type(row[2]) is int and row[2] >= 1:
-                    needed_seqs.add(row[2])
-
-        if fallback_pairs:
-            fb_json = json.dumps(list(dict.fromkeys(fallback_pairs)))
-            bound2 = (
-                "(plan_id, attempt_id) IN ("
-                "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') "
-                "FROM json_each(?))"
-            )
-            for row in db.execute(
-                "SELECT plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
-                f"FROM checkpoints WHERE outcome='passed' AND {bound2}",
-                (fb_json,),
-            ):
-                checkpoints_by_attempt[(row[0], row[1])].append(row[2:])
-                if type(row[2]) is int and row[2] >= 1:
-                    needed_seqs.add(row[2])
-
         pairs = json.dumps(list(dict.fromkeys((pid, item[0]) for (pid, _), item in producers.items())))
         bound = "(plan_id, attempt_id) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))"
+        # Resolve matching rowids via partial covering index idx_checkpoints_passed first so SQLite
+        # skips failed/blocked checkpoints both pre- and post-ANALYZE while validating every passed checkpoint.
+        for row in db.execute(
+            "SELECT plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
+            "FROM checkpoints WHERE rowid IN ("
+            "  SELECT c.rowid FROM json_each(?) j "
+            "  CROSS JOIN checkpoints c "
+            "    ON c.plan_id = json_extract(j.value, '$[0]') "
+            "   AND c.attempt_id = json_extract(j.value, '$[1]') "
+            "  WHERE c.outcome = 'passed'"
+            ")",
+            (pairs,),
+        ):
+            checkpoints_by_attempt[(row[0], row[1])].append(row[2:])
+            if type(row[2]) is int and row[2] >= 1:
+                needed_seqs.add(row[2])
+
         for row in db.execute(
             "SELECT plan_id,attempt_id,step_id,review_id,reviewer,verdict,evidence,artifact "
             f"FROM reviews WHERE verdict='passed' AND {bound}", (pairs,),

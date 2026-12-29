@@ -166,7 +166,8 @@ WHERE state NOT IN ('complete', 'retired');""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_live_plan ON attempts (plan_id, state)
 WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
     f"""CREATE INDEX IF NOT EXISTS idx_attempts_meas_summary
-ON attempts (plan_id, attempt_id, step_id, assignee, state, definition_version, started_at, stopped_at, {ATTEMPT_RESULT_VERSION_EXPR});""",
+ON attempts (plan_id, attempt_id, step_id, assignee, state, definition_version, started_at, stopped_at, {ATTEMPT_RESULT_VERSION_EXPR})
+WHERE typeof(plan_id) <> 'null';""",
     # 5. capabilities
     """CREATE TABLE IF NOT EXISTS capabilities (
     capability_id TEXT PRIMARY KEY,
@@ -434,6 +435,9 @@ END;""",
     """CREATE INDEX IF NOT EXISTS idx_checkpoints_plan_seq ON checkpoints (plan_id, sequence);""",
     f"""CREATE INDEX IF NOT EXISTS idx_checkpoints_plan_outcome_disp
 ON checkpoints (plan_id, outcome, {CHECKPOINT_DISPOSITION_EXPR});""",
+    """CREATE INDEX IF NOT EXISTS idx_checkpoints_passed
+ON checkpoints (plan_id, attempt_id, sequence)
+WHERE outcome = 'passed';""",
     # 14. holds
     """CREATE TABLE IF NOT EXISTS holds (
     hold_id TEXT PRIMARY KEY,
