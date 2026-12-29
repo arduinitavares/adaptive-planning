@@ -491,12 +491,33 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
-def ensure_indexes(connection: sqlite3.Connection) -> None:
-    """Idempotently add missing non-unique indexes to an already-admitted v2 authority store."""
+def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
+    """Idempotently add missing non-unique indexes to an admitted v2 authority store without leaving partial state.
+
+    When all indexes already exist, executes zero DDL statements. When indexes are missing, runs inside the
+    caller's active transaction if present; otherwise wraps creation in an explicit transaction when in manual
+    transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls back cleanly.
+    """
     existing = {
         row[0]
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
     }
-    for name, statement in NONUNIQUE_INDEX_STATEMENTS:
-        if name not in existing:
+    missing = tuple((name, statement) for name, statement in NONUNIQUE_INDEX_STATEMENTS if name not in existing)
+    if not missing:
+        return ()
+    manage_tx = not connection.in_transaction and connection.isolation_level is None
+    if manage_tx:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        for _, statement in missing:
             connection.execute(statement)
+        if manage_tx:
+            connection.execute("COMMIT")
+    except Exception:
+        if manage_tx and connection.in_transaction:
+            try:
+                connection.execute("ROLLBACK")
+            except Exception:
+                pass
+        raise
+    return tuple(name for name, _ in missing)

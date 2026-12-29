@@ -28,7 +28,11 @@ def _members(db: sqlite3.Connection):
                     WHEN NOT ?
                          AND json_extract(p.payload, '$.draft.stop_reason') IS NULL
                          AND json_extract(p.payload, '$.draft.block_reason') IS NULL
-                         AND COALESCE(json_array_length(p.payload, '$.draft.roadmap'), 0) = 0
+                         AND (
+                             json_type(p.payload, '$.draft.roadmap') IS NULL
+                             OR (json_type(p.payload, '$.draft.roadmap') = 'array'
+                                 AND json_array_length(p.payload, '$.draft.roadmap') = 0)
+                         )
                          AND EXISTS (SELECT 1 FROM steps s WHERE s.plan_id = p.plan_id)
                          AND NOT EXISTS (
                              SELECT 1 FROM steps s

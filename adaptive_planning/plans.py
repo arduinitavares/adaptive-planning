@@ -389,6 +389,19 @@ def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
     return _aggregates_from_facts(connection, plan, _status_facts(connection, plan))
 
 
+_VALID_STEP_STATES = frozenset({"pending", "in-progress", "blocked", "complete", "retired"})
+
+
+def _has_roadmap(draft_json: Mapping[str, Any]) -> bool:
+    """Return whether draft_json carries provisional roadmap stages, failing closed on malformed types."""
+    if "roadmap" not in draft_json:
+        return False
+    roadmap = draft_json["roadmap"]
+    if not isinstance(roadmap, (list, tuple)):
+        raise DomainError("invalid", "PlanDraft roadmap must be an array when present")
+    return bool(roadmap)
+
+
 def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts, has_unresolved_uses,
                    has_plan_holds, has_roadmap):
     """One pure reduction over full graph/control facts and authoritative scalar inputs."""
@@ -399,8 +412,21 @@ def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts
         raise DomainError("invalid", "Derived status flags must be authoritative booleans")
     if any(reason is not None and (not isinstance(reason, str) or not reason.strip()) for reason in (stop, block)):
         raise DomainError("invalid", "Derived status controls must be meaningful strings or null")
-    if any(state not in ("pending", "in-progress", "blocked", "complete", "retired") for state in states):
-        raise DomainError("invalid", "Derived status requires valid full graph states")
+    if isinstance(states, Mapping):
+        if any(state not in _VALID_STEP_STATES or type(count) is not int or count < 0
+               for state, count in states.items()):
+            raise DomainError("invalid", "Derived status requires valid full graph states")
+        total_steps = sum(states.values())
+        pending_steps = states.get("pending", 0)
+        all_terminal = total_steps > 0 and (states.get("complete", 0) + states.get("retired", 0) == total_steps)
+        has_started_step = states.get("in-progress", 0) > 0 or states.get("complete", 0) > 0
+    else:
+        if any(state not in _VALID_STEP_STATES for state in states):
+            raise DomainError("invalid", "Derived status requires valid full graph states")
+        total_steps = len(states)
+        pending_steps = states.count("pending")
+        all_terminal = total_steps > 0 and all(state in ("complete", "retired") for state in states)
+        has_started_step = any(state in ("in-progress", "complete") for state in states)
     if (counts["explicit_block_controls"] != int(block is not None)
             or counts["recorded_nonstale_live_attempts"] > counts["attempts"]
             or counts["recorded_started_attempts"] > counts["attempts"]
@@ -409,7 +435,7 @@ def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts
             or (counts["recorded_nonstale_live_attempts"] and not has_live_attempts)
             or (has_live_attempts and not counts["attempts"])
             or (has_unresolved_uses and not counts["owned_nonreleased_uses"])
-            or counts["logical_executable_pending_steps"] > states.count("pending")
+            or counts["logical_executable_pending_steps"] > pending_steps
             or (counts["logical_executable_pending_steps"] and has_live_attempts
                 and not counts["recorded_nonstale_live_attempts"])
             or (counts["logical_executable_pending_steps"] and (stop or block or store_hold or counts["global_holds"]))):
@@ -418,11 +444,11 @@ def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts
         return "stopped"
     if block or store_hold or counts["global_holds"]:
         return "blocked"
-    if states and all(state in ("complete", "retired") for state in states):
+    if all_terminal:
         if has_roadmap or has_live_attempts or has_unresolved_uses or has_plan_holds or counts["owned_nonreleased_uses"]:
             return "blocked"
         return "complete"
-    started = counts["recorded_started_attempts"] > 0 or any(state in ("in-progress", "complete") for state in states)
+    started = counts["recorded_started_attempts"] > 0 or has_started_step
     if counts["recorded_nonstale_live_attempts"] or (started and counts["logical_executable_pending_steps"]):
         return "running"
     if started or has_live_attempts or has_unresolved_uses or has_plan_holds or counts["owned_nonreleased_uses"]:
@@ -434,7 +460,7 @@ def _derive_status(plan: _Plan, agg: _StatusFacts) -> str:
     return _status_kernel([s.state for s in plan.steps], plan.draft_json.get("stop_reason"),
                           plan.draft_json.get("block_reason"), agg.counts, store_hold=agg.store_hold,
                           has_live_attempts=agg.has_live_attempts, has_unresolved_uses=agg.has_unresolved_uses,
-                          has_plan_holds=agg.has_plan_holds, has_roadmap=bool(plan.draft_json.get("roadmap")))
+                          has_plan_holds=agg.has_plan_holds, has_roadmap=_has_roadmap(plan.draft_json))
 
 
 def derive_plan_status(view: PlanView) -> Literal["planning", "running", "stopped", "blocked", "complete"]:
@@ -977,10 +1003,11 @@ def list_plans(
         if not include_terminal and plan_id in sql_terminal_ids:
             raw_payload = connection.execute("SELECT payload FROM plans WHERE plan_id = ?", (plan_id,)).fetchone()[0]
             draft_json = json.loads(raw_payload)["draft"]
+            has_roadmap = _has_roadmap(draft_json)
             is_unblocked_terminal = (
                 draft_json.get("stop_reason") is None
                 and draft_json.get("block_reason") is None
-                and not draft_json.get("roadmap")
+                and not has_roadmap
             )
             del raw_payload, draft_json
             if is_unblocked_terminal:
@@ -1032,11 +1059,8 @@ def _decode_plan_index_cursor(cursor: str, direction: str) -> dict[str, Any]:
     return data
 
 
-_VALID_STEP_STATES = frozenset({"pending", "in-progress", "blocked", "complete", "retired"})
-
-
 def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> list[dict[str, Any]]:
-    """Batch-hydrate compact summaries with 100% parity against _status_kernel and O(1) draft retention."""
+    """Batch-hydrate compact summaries through _status_kernel with O(1) draft retention."""
     if not plan_ids:
         return []
     from adaptive_planning.store import store_is_held
@@ -1059,7 +1083,7 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
             draft_json.get("objective"),
             draft_json.get("stop_reason"),
             draft_json.get("block_reason"),
-            bool(draft_json.get("roadmap")),
+            _has_roadmap(draft_json),
             draft_json.get("authorization"),
         )
         del raw_payload, draft_json
@@ -1069,50 +1093,48 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
         f"SELECT plan_id, state, COUNT(*) FROM steps WHERE plan_id IN ({placeholders}) GROUP BY plan_id, state",
         unique_ids,
     ):
-        if state not in _VALID_STEP_STATES:
-            raise DomainError("invalid", "Derived status requires valid full graph states")
         step_counts.setdefault(pid, {})[state] = count
 
-    attempt_stats: dict[str, tuple[int, int, int]] = {}
-    for pid, live, nonstale_live, started in connection.execute(
+    attempt_stats: dict[str, tuple[int, int, int, int]] = {}
+    for pid, total_attempts, live, nonstale_live, started in connection.execute(
         f"SELECT plan_id, "
+        f"       COUNT(*), "
         f"       SUM(CASE WHEN state IN ({_LIVE_SQL}) THEN 1 ELSE 0 END), "
         f"       SUM(CASE WHEN state IN ('assigned', 'active', 'submitted') THEN 1 ELSE 0 END), "
         f"       SUM(CASE WHEN started_at IS NOT NULL THEN 1 ELSE 0 END) "
         f"FROM attempts WHERE plan_id IN ({placeholders}) GROUP BY plan_id",
         unique_ids,
     ):
-        attempt_stats[pid] = (live or 0, nonstale_live or 0, started or 0)
+        attempt_stats[pid] = (total_attempts or 0, live or 0, nonstale_live or 0, started or 0)
 
     hold_counts = dict(connection.execute(
         f"SELECT plan_id, COUNT(*) FROM holds WHERE plan_id IN ({placeholders}) AND active = 1 GROUP BY plan_id",
         unique_ids,
     ))
-    use_counts = dict(connection.execute(
-        f"SELECT plan_id, COUNT(*) FROM resource_uses WHERE plan_id IN ({placeholders}) AND status != 'released' "
+    use_stats: dict[str, tuple[int, int]] = {}
+    for pid, nonreleased, unresolved in connection.execute(
+        f"SELECT plan_id, COUNT(*), SUM(CASE WHEN status = 'unresolved' THEN 1 ELSE 0 END) "
+        f"FROM resource_uses WHERE plan_id IN ({placeholders}) AND status != 'released' "
         f"GROUP BY plan_id",
         unique_ids,
-    ))
+    ):
+        use_stats[pid] = (nonreleased or 0, unresolved or 0)
 
-    # Validate summaries in page order and collect plans needing global-hold resolution.
-    validated_plans: list[tuple[str, int, str, str, Any, Any, bool, Any]] = []
+    # Collect plans in page order and identify only those whose status depends on global holds.
+    ordered_plans: list[tuple[str, int, str, Any, Any, Any, bool, Any]] = []
     needs_hold_check: list[str] = []
     for plan_id in plan_ids:
         meta = plan_meta.get(plan_id)
         if meta is None:
             raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
         revision, updated_at, objective, stop, block, has_roadmap, auth_data = meta
-        if any(reason is not None and (not isinstance(reason, str) or not reason.strip()) for reason in (stop, block)):
-            raise DomainError("invalid", "Derived status controls must be meaningful strings or null")
-        if not isinstance(objective, str) or type(revision) is not int or not isinstance(updated_at, str):
-            raise DomainError("invalid", "A plan summary requires a text objective, integer revision and publication time")
-        validated_plans.append((plan_id, revision, updated_at, objective, stop, block, has_roadmap, auth_data))
+        ordered_plans.append((plan_id, revision, updated_at, objective, stop, block, has_roadmap, auth_data))
         sc = step_counts.get(plan_id, {})
         total_steps = sum(sc.values())
         all_terminal = total_steps > 0 and (sc.get("complete", 0) + sc.get("retired", 0) == total_steps)
-        live, nonstale_live, started_attempts = attempt_stats.get(plan_id, (0, 0, 0))
+        _, live, nonstale_live, started_attempts = attempt_stats.get(plan_id, (0, 0, 0, 0))
         started = started_attempts > 0 or sc.get("in-progress", 0) > 0 or sc.get("complete", 0) > 0
-        if (not stop and not block and not store_hold and not all_terminal
+        if (stop is None and block is None and not store_hold and not all_terminal
                 and hold_counts.get(plan_id, 0) > 0
                 and (nonstale_live > 0 or (live == 0 and started and sc.get("pending", 0) > 0))):
             needs_hold_check.append(plan_id)
@@ -1158,13 +1180,13 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
 
     # Batch-check logical_executable_pending_steps > 0 in one streamed steps query for started plans.
     needs_ready_check: list[str] = []
-    for plan_id, _, _, _, stop, block, _, _ in validated_plans:
+    for plan_id, _, _, _, stop, block, _, _ in ordered_plans:
         sc = step_counts.get(plan_id, {})
         total_steps = sum(sc.values())
         all_terminal = total_steps > 0 and (sc.get("complete", 0) + sc.get("retired", 0) == total_steps)
-        live, nonstale_live, started_attempts = attempt_stats.get(plan_id, (0, 0, 0))
+        _, live, nonstale_live, started_attempts = attempt_stats.get(plan_id, (0, 0, 0, 0))
         started = started_attempts > 0 or sc.get("in-progress", 0) > 0 or sc.get("complete", 0) > 0
-        if (not stop and not block and not store_hold and plan_id not in has_global_hold
+        if (stop is None and block is None and not store_hold and plan_id not in has_global_hold
                 and not all_terminal and nonstale_live == 0 and live == 0
                 and started and sc.get("pending", 0) > 0):
             needs_ready_check.append(plan_id)
@@ -1217,35 +1239,28 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
             _evaluate_plan_ready(current_pid, current_steps)
 
     summaries: list[dict[str, Any]] = []
-    for plan_id, revision, updated_at, objective, stop, block, has_roadmap, _ in validated_plans:
+    for plan_id, revision, updated_at, objective, stop, block, has_roadmap, _ in ordered_plans:
         sc = step_counts.get(plan_id, {})
-        total_steps = sum(sc.values())
-        pending_steps = sc.get("pending", 0)
-        in_progress_steps = sc.get("in-progress", 0)
-        complete_steps = sc.get("complete", 0)
-        retired_steps = sc.get("retired", 0)
-        all_terminal = total_steps > 0 and (complete_steps + retired_steps == total_steps)
-        live, nonstale_live, started_attempts = attempt_stats.get(plan_id, (0, 0, 0))
+        total_attempts, live, nonstale_live, started_attempts = attempt_stats.get(plan_id, (0, 0, 0, 0))
         holds_count = hold_counts.get(plan_id, 0)
-        nonreleased_uses = use_counts.get(plan_id, 0)
-        has_obligations = bool(live or nonreleased_uses or holds_count)
-        started = started_attempts > 0 or in_progress_steps > 0 or complete_steps > 0
-
-        if stop:
-            status = "stopped"
-        elif block or store_hold or plan_id in has_global_hold:
-            status = "blocked"
-        elif all_terminal:
-            status = "blocked" if (has_roadmap or has_obligations) else "complete"
-        elif nonstale_live > 0:
-            status = "running"
-        elif live == 0 and started and pending_steps > 0:
-            status = "running" if plan_id in has_executable_pending else "blocked"
-        elif started or has_obligations:
-            status = "blocked"
-        else:
-            status = "planning"
-
+        nonreleased_uses, unresolved_uses = use_stats.get(plan_id, (0, 0))
+        counts = {
+            "attempts": total_attempts,
+            "holds": holds_count,
+            "recorded_nonstale_live_attempts": nonstale_live,
+            "global_holds": 1 if plan_id in has_global_hold else 0,
+            "owned_nonreleased_uses": nonreleased_uses,
+            "recorded_started_attempts": started_attempts,
+            "logical_executable_pending_steps": 1 if plan_id in has_executable_pending else 0,
+            "explicit_block_controls": int(bool(block)),
+        }
+        status = _status_kernel(
+            sc, stop, block, counts, store_hold=store_hold,
+            has_live_attempts=bool(live), has_unresolved_uses=bool(unresolved_uses),
+            has_plan_holds=bool(holds_count), has_roadmap=has_roadmap,
+        )
+        if not isinstance(objective, str) or type(revision) is not int or not isinstance(updated_at, str):
+            raise DomainError("invalid", "A plan summary requires a text objective, integer revision and publication time")
         summaries.append({
             "plan_id": plan_id, "objective": objective, "status": status, "revision": revision,
             "published_at": updated_at, "dashboard_url": f"{base_url}/plans/{quote(plan_id, safe='')}",
@@ -1458,6 +1473,9 @@ _ASCII_WS_SQL = "char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32)"
 _PLAN_OBJ_SQL = "json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.draft.objective')"
 _PLAN_REFS_SQL = "json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.draft.workspace_refs')"
 _PLAN_OBJ_TRIM_SQL = f"trim({_PLAN_OBJ_SQL}, {_ASCII_WS_SQL})"
+# Remove escaped backslash pairs before checking for a JSON NUL escape so literal \\u0000 does not trigger fallback,
+# while genuine \u0000 in objective or workspace_refs always decodes in Python even on NUL-truncating SQLite builds.
+_ESCAPED_NUL_SQL = "instr(replace(payload, char(92) || char(92), ''), char(92) || 'u0000') > 0"
 
 
 def _duplicate_candidates(connection: sqlite3.Connection, draft: PlanDraft) -> list[str]:
@@ -1465,12 +1483,14 @@ def _duplicate_candidates(connection: sqlite3.Connection, draft: PlanDraft) -> l
     refs = set(draft.workspace_refs)
     found = []
     # Pre-filter in SQL without touching steps: exact match after ASCII whitespace trim,
-    # plus a sound fallback whenever embedded NUL or leading/trailing non-ASCII characters could strip in Python.
+    # plus a sound fallback whenever embedded/escaped NUL or leading/trailing non-ASCII characters could strip in Python.
     rows = connection.execute(
-        f"SELECT plan_id, {_PLAN_OBJ_SQL}, {_PLAN_REFS_SQL} "
+        f"SELECT plan_id, {_PLAN_OBJ_SQL}, {_PLAN_REFS_SQL}, "
+        f"       (NOT json_valid(payload) OR instr(payload, char(0)) > 0 OR {_ESCAPED_NUL_SQL}) "
         f"FROM plans "
         f"WHERE NOT json_valid(payload) "
         f"   OR instr(payload, char(0)) > 0 "
+        f"   OR {_ESCAPED_NUL_SQL} "
         f"   OR instr({_PLAN_OBJ_SQL}, char(0)) > 0 "
         f"   OR {_PLAN_OBJ_TRIM_SQL} = ?1 "
         f"   OR (instr({_PLAN_OBJ_SQL}, ?1) > 0 "
@@ -1479,8 +1499,9 @@ def _duplicate_candidates(connection: sqlite3.Connection, draft: PlanDraft) -> l
         f"ORDER BY created_at, rowid",
         (objective,),
     ).fetchall()
-    for plan_id, raw_objective, raw_refs in rows:
-        if not isinstance(raw_objective, str) or not isinstance(raw_refs, str) or "\x00" in raw_objective:
+    for plan_id, raw_objective, raw_refs, needs_full_decode in rows:
+        if (needs_full_decode or not isinstance(raw_objective, str) or not isinstance(raw_refs, str)
+                or "\x00" in raw_objective):
             plan = _load_plan(connection, plan_id)
             raw_objective = plan.draft_json["objective"]
             existing = set(plan.draft_json["workspace_refs"])

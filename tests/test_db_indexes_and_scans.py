@@ -6,6 +6,7 @@ import dataclasses
 import gc
 import json
 import sqlite3
+import threading
 import tracemalloc
 import unittest
 from contextlib import closing
@@ -16,7 +17,7 @@ from unittest import mock
 from adaptive_planning import admin, attempts, checkpoints, ownership, plan_tabs, plans, reviews, schema
 from adaptive_planning.app import build_app
 from adaptive_planning.config import Config
-from adaptive_planning.store import Store, inspect_image
+from adaptive_planning.store import GATE_FILENAME, Store, inspect_image
 from adaptive_planning.transport import build_mcp
 from adaptive_planning.types import (
     ArtifactRef, Checkpoint, DomainError, Evidence, Reassessment, Review, RoadmapStage,
@@ -146,6 +147,75 @@ class TestCoreSqliteIndexes(unittest.TestCase):
                 for name in self.EXPECTED_INDEXES:
                     self.assertIn(name, existing_after)
 
+    def test_ensure_indexes_concurrent_cold_startup_and_atomic_rollback(self):
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "planning.sqlite"
+            clock = FakeClock()
+            with Store(db_path, clock, host_id="h1") as store:
+                expected_epoch = store.installation_epoch()
+
+            # Simulate a pre-existing v2 DB without the new indexes and without a gate file (cold startup).
+            with closing(sqlite3.connect(db_path)) as raw:
+                for name in self.EXPECTED_INDEXES:
+                    raw.execute(f"DROP INDEX IF EXISTS {name}")
+                raw.commit()
+                raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            gate = db_path.parent / GATE_FILENAME
+            if gate.exists():
+                gate.unlink()
+
+            # Mid-upgrade failure inside ensure_indexes must roll back atomically leaving zero partial indexes.
+            broken_list = schema.NONUNIQUE_INDEX_STATEMENTS[:3] + (
+                ("idx_broken_test", "CREATE INDEX idx_broken_test ON nonexistent_table (col)"),
+            )
+            with closing(sqlite3.connect(db_path, isolation_level=None)) as raw:
+                with mock.patch.object(schema, "NONUNIQUE_INDEX_STATEMENTS", broken_list):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        schema.ensure_indexes(raw)
+                remaining = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                for name in self.EXPECTED_INDEXES:
+                    self.assertNotIn(name, remaining)
+
+            # Four concurrent cold startups racing on the same unindexed v2 authority must all succeed cleanly.
+            workers = 4
+            barrier = threading.Barrier(workers)
+            epochs: list[str] = []
+            errors: list[BaseException] = []
+            lock = threading.Lock()
+
+            def open_store():
+                try:
+                    barrier.wait(timeout=5)
+                    with Store(db_path, clock, host_id="h1") as s:
+                        ep = s.installation_epoch()
+                        present = s.read(
+                            lambda db: {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                        )
+                        for name in self.EXPECTED_INDEXES:
+                            self.assertIn(name, present)
+                        with lock:
+                            epochs.append(ep)
+                except BaseException as exc:
+                    with lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=open_store) for _ in range(workers)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+            self.assertEqual(errors, [])
+            self.assertEqual(epochs, [expected_epoch] * workers)
+
+            # Once indexed, ensure_indexes executes zero DDL statements.
+            ddl_log: list[str] = []
+            with closing(sqlite3.connect(db_path, isolation_level=None)) as raw:
+                raw.set_trace_callback(ddl_log.append)
+                created = schema.ensure_indexes(raw)
+                raw.set_trace_callback(None)
+            self.assertEqual(created, ())
+            self.assertFalse(any("CREATE INDEX" in sql for sql in ddl_log))
+
 
 class TestDuplicateCandidatesUnicode(unittest.TestCase):
     def test_unicode_and_ascii_whitespace_preserve_exact_strip_semantics_and_order(self):
@@ -194,6 +264,64 @@ class TestDuplicateCandidatesUnicode(unittest.TestCase):
             probe = dataclasses.replace(draft(), objective="ok\x00ok", workspace_refs=("ws-nul",))
             candidates = f.store.read(lambda db: plans._duplicate_candidates(db, probe))
             self.assertEqual(candidates, [p_trailing.current_metadata.plan_id, p_leading.current_metadata.plan_id])
+
+    def test_escaped_nul_in_objective_and_workspace_refs_on_nul_truncating_sqlite(self):
+        class _NulTruncatingCursor:
+            def __init__(self, cursor):
+                self._cursor = cursor
+
+            def fetchall(self):
+                return [
+                    tuple(val.split("\x00", 1)[0] if isinstance(val, str) else val for val in row)
+                    for row in self._cursor.fetchall()
+                ]
+
+        class _NulTruncatingConn:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, params=()):
+                cur = self._conn.execute(sql, params)
+                if "json_extract(" in sql:
+                    return _NulTruncatingCursor(cur)
+                return cur
+
+        with make_service() as f:
+            def create_with(creation_id: str, objective: str, workspace_refs: tuple[str, ...], intent: str | None = None):
+                return f.service.execute(f.command("create_plan", {
+                    "creation_id": creation_id,
+                    "draft": dataclasses.replace(draft(), objective=objective, workspace_refs=workspace_refs),
+                    "new_plan_intent": intent,
+                }))
+
+            p_nul = create_with("esc-nul", "left\x00right", ("ws\x00a",))
+            p_lit = create_with("lit-bs", r"literal\u0000text", ("ws-lit",))
+            pid_nul = p_nul.current_metadata.plan_id
+            pid_lit = p_lit.current_metadata.plan_id
+
+            full_probe = dataclasses.replace(draft(), objective="left\x00right", workspace_refs=("ws\x00a",))
+            prefix_obj_probe = dataclasses.replace(draft(), objective="left", workspace_refs=("ws\x00a",))
+            prefix_ws_probe = dataclasses.replace(draft(), objective="left\x00right", workspace_refs=("ws",))
+            lit_probe = dataclasses.replace(draft(), objective=r"literal\u0000text", workspace_refs=("ws-lit",))
+
+            for mode, wrap in (("real", lambda db: db), ("nul_truncating", _NulTruncatingConn)):
+                with self.subTest(mode=mode):
+                    self.assertEqual(
+                        f.store.read(lambda db, w=wrap: plans._duplicate_candidates(w(db), full_probe)),
+                        [pid_nul],
+                    )
+                    self.assertEqual(
+                        f.store.read(lambda db, w=wrap: plans._duplicate_candidates(w(db), prefix_obj_probe)),
+                        [],
+                    )
+                    self.assertEqual(
+                        f.store.read(lambda db, w=wrap: plans._duplicate_candidates(w(db), prefix_ws_probe)),
+                        [],
+                    )
+                    self.assertEqual(
+                        f.store.read(lambda db, w=wrap: plans._duplicate_candidates(w(db), lit_probe)),
+                        [pid_lit],
+                    )
 
 
 class TestPlanIndexAndTabStatusParity(unittest.TestCase):
@@ -266,11 +394,14 @@ class TestPlanIndexAndTabStatusParity(unittest.TestCase):
 
             def assert_parity():
                 expected = {pid: f.service.read_plan(pid).status for pid in all_ids}
-                index_statuses = {
-                    item["plan_id"]: item["status"]
-                    for item in f.service.read_plan_index(limit=100)["plans"]
-                }
+                with mock.patch.object(plans, "_status_kernel", wraps=plans._status_kernel) as kernel_spy:
+                    index_statuses = {
+                        item["plan_id"]: item["status"]
+                        for item in f.service.read_plan_index(limit=100)["plans"]
+                    }
                 self.assertEqual(index_statuses, expected)
+                # Every batch summary routes directly through the single canonical _status_kernel.
+                self.assertEqual(kernel_spy.call_count, len(all_ids))
 
                 open_tab = f.service._run_read(lambda db: plan_tabs.read_tab(db, "open", None, None, 100))
                 done_tab = f.service._run_read(lambda db: plan_tabs.read_tab(db, "completed", None, None, 100))
@@ -286,6 +417,51 @@ class TestPlanIndexAndTabStatusParity(unittest.TestCase):
             assert_parity()
             insert_store_hold(f.store, f.epoch)
             assert_parity()
+
+    def test_malformed_roadmap_fails_closed_uniformly_across_summary_tab_and_list_paths(self):
+        with make_service() as f:
+            p = f.create(creation_id="bad-rm")
+            pid = p.current_metadata.plan_id
+            complete_all_steps(f.store, pid)
+
+            for bad_roadmap in ("oops", {"stage_id": "r1"}, 123, True, False, 0, "", None):
+                with self.subTest(bad_roadmap=bad_roadmap):
+                    def mutate(db: sqlite3.Connection, val=bad_roadmap):
+                        raw = json.loads(db.execute("SELECT payload FROM plans WHERE plan_id=?", (pid,)).fetchone()[0])
+                        raw["draft"]["roadmap"] = val
+                        db.execute("UPDATE plans SET payload=? WHERE plan_id=?", (json.dumps(raw), pid))
+
+                    f.store.write(mutate)
+                    # Tab membership must never misclassify a malformed roadmap as completed.
+                    membership = f.store.read(lambda db: list(plan_tabs._members(db)))
+                    self.assertEqual(membership[0][-1], "open")
+
+                    for label, fn in (
+                        ("read_plan", lambda: f.service.read_plan(pid)),
+                        ("read_plan_index", lambda: f.service.read_plan_index(limit=10)),
+                        ("read_tab", lambda: f.service._run_read(lambda db: plan_tabs.read_tab(db, "open", None, None, 10))),
+                        ("list_plans", lambda: f.service.list_plans(include_terminal=False)),
+                    ):
+                        with self.assertRaises(DomainError, msg=f"{label} accepted roadmap={bad_roadmap!r}") as ctx:
+                            fn()
+                        self.assertEqual(ctx.exception.code, "invalid")
+
+            # Valid empty array and omitted roadmap both succeed uniformly as complete/completed.
+            for valid_case in ("empty_list", "omitted"):
+                with self.subTest(valid_case=valid_case):
+                    def restore(db: sqlite3.Connection, mode=valid_case):
+                        raw = json.loads(db.execute("SELECT payload FROM plans WHERE plan_id=?", (pid,)).fetchone()[0])
+                        if mode == "empty_list":
+                            raw["draft"]["roadmap"] = []
+                        else:
+                            raw["draft"].pop("roadmap", None)
+                        db.execute("UPDATE plans SET payload=? WHERE plan_id=?", (json.dumps(raw), pid))
+
+                    f.store.write(restore)
+                    self.assertEqual(f.service.read_plan(pid).status, "complete")
+                    self.assertEqual(f.service.read_plan_index(limit=10)["plans"][0]["status"], "complete")
+                    self.assertEqual(f.store.read(lambda db: list(plan_tabs._members(db)))[0][-1], "completed")
+                    self.assertEqual(f.service.list_plans(include_terminal=False), ())
 
     def test_plan_summaries_stream_large_drafts_without_retaining_full_payloads(self):
         with make_service() as f:
@@ -775,6 +951,74 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
                     attempts._accepted_history(db, plans._load_plan(db, pid), "a", rv)[2],
                     rv,
                 ))
+            self.assertEqual(ctx.exception.code, "invalid")
+
+    def test_accepted_cycle_streams_future_large_invalidations_with_bounded_memory_and_full_uniqueness(self):
+        with make_service() as f:
+            p = f.create(steps=(step("a", review_required=True), step("b", ("a",))))
+            pid = p.current_metadata.plan_id
+            a = f.assign(p, "a")
+            active = f.start(p, a)
+            cp = checkpoint()
+            f.submit(p, active, cp)
+            f.service.execute(f.command("record_review", {"step_id": "a", "review": Review(
+                "reviewer-1", cp.artifact, "passed", (), cp.evidence, None)}, receipt=p))
+            acc = f.accept(p, active, cp)
+            rv = acc.committed["result_version"]
+            inv1 = f.service.execute(f.command("invalidate_result", {
+                "step_id": "a", "result_version": rv, "reason": "old cycle", "evidence": cp.evidence,
+            }, receipt=p)).committed["invalidation_id"]
+            inv1_seq = f.store.read(lambda db: db.execute(
+                "SELECT MAX(sequence) FROM events WHERE plan_id=? AND kind='invalidate_result'", (pid,)
+            ).fetchone()[0])
+
+            def resolve_old_cycle(db: sqlite3.Connection):
+                plan = plans._load_plan(db, pid)
+                hist = attempts._accepted_history(db, plan, "a", rv)
+                return reviews._accepted_cycle(db, plan, "a", hist[1], hist[2], rv, boundary=inv1_seq)
+
+            baseline_cycle, baseline_open = f.store.read(resolve_old_cycle)
+
+            # Append 25 unrelated future invalidations with ~512 KiB payloads (~12.8 MiB total) beyond boundary.
+            big_reason = "x" * (512 * 1024)
+            now = f.clock().isoformat()
+            f.store.write(lambda db: db.executemany(
+                "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) "
+                "VALUES(?,NULL,'invalidate_result','owner',?,?)",
+                [(pid, now, json.dumps({
+                    "invalidation_id": f"future-unrelated-{idx}",
+                    "producer_step_id": "unrelated",
+                    "result_version": "rv-unrelated",
+                    "affected_steps": ["unrelated"],
+                    "reason": big_reason,
+                })) for idx in range(25)],
+            ))
+
+            gc.collect()
+            tracemalloc.start()
+            try:
+                streamed_cycle, streamed_open = f.store.read(resolve_old_cycle)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            self.assertEqual(streamed_cycle, baseline_cycle)
+            self.assertEqual(streamed_open, baseline_open)
+            # Peak Python memory stays well below the 12.8 MiB of unrelated future payloads (was ~25 MiB).
+            self.assertLess(peak, 4 * 1024 * 1024, f"peak={peak / 1048576:.2f} MiB")
+
+            # A duplicate invalidation_id appended AFTER the boundary must still fail closed.
+            f.store.write(lambda db: plans._insert_event(
+                db, pid, None, "invalidate_result", "owner", now, {
+                    "invalidation_id": inv1,
+                    "producer_step_id": "unrelated",
+                    "result_version": "rv-unrelated",
+                    "affected_steps": ["unrelated"],
+                    "reason": "duplicate after boundary",
+                },
+            ))
+            with self.assertRaises(DomainError) as ctx:
+                f.store.read(resolve_old_cycle)
             self.assertEqual(ctx.exception.code, "invalid")
 
     def test_read_coordination_batch_hydration_preserves_order_and_kinds(self):

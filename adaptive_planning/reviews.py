@@ -1,6 +1,7 @@
 """Immutable artifact observations and transaction-local writable verification dispatch."""
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import json
 import sqlite3
@@ -101,80 +102,88 @@ def _submitted_row(connection, plan, step_id):
 
 def _accepted_cycle(connection, plan, step_id, attempt_id, definition, result_version, *, boundary=None,
                     accepted_cache=None):
-    all_rows = connection.execute(
+    history_cache = {} if accepted_cache is None else dict(accepted_cache)
+    id_counts: dict[str, int] = {}
+    applicable: list[dict] = []
+    applicable_ids: set[str] = set()
+    open_inv_holds: dict[str, set[str | None]] | None = None
+    open_ids: list[str] = []
+
+    # Stream invalidation events one row at a time so unrelated or post-boundary payloads are never retained,
+    # while still enforcing same-plan uniqueness and valid-object JSON across the full invalidation history.
+    with contextlib.closing(connection.execute(
         "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='invalidate_result' ORDER BY sequence",
         (plan.plan_id,),
-    ).fetchall()
-    inv_by_id: dict | None = None
-    history_cache = {} if accepted_cache is None else dict(accepted_cache)
-    open_inv_holds: dict[str, set[str | None]] | None = None
-
-    def ensure_indexed():
-        nonlocal inv_by_id, open_inv_holds
-        if inv_by_id is not None:
-            return
-        inv_by_id = {}
-        for seq, raw in all_rows:
-            parsed = attempts._object(raw, "invalidation history")
-            iid = parsed.get("invalidation_id")
+    )) as cursor:
+        for sequence, raw in cursor:
+            if boundary is not None and sequence > boundary:
+                if not applicable:
+                    break
+                data = attempts._object(raw, "invalidation history")
+                iid = data.get("invalidation_id")
+                if isinstance(iid, str) and iid in applicable_ids:
+                    id_counts[iid] = id_counts.get(iid, 0) + 1
+                del raw, data
+                continue
+            data = attempts._object(raw, "invalidation history")
+            del raw
+            iid = data.get("invalidation_id")
             if isinstance(iid, str):
-                inv_by_id.setdefault(iid, []).append((seq, parsed))
-        open_inv_holds = {}
-        for hold_id, raw_reason in connection.execute(
-                "SELECT hold_id,reason FROM holds WHERE plan_id=? AND active=1 ORDER BY rowid", (plan.plan_id,)):
-            hold = plans._hold_view(hold_id, raw_reason)
-            if hold.kind == "invalidation":
-                open_inv_holds.setdefault(hold.source_id, set()).add(hold.step_id)
+                id_counts[iid] = id_counts.get(iid, 0) + 1
+            producer = data.get("producer_step_id", data.get("step_id"))
+            affected = data.get("affected_steps")
+            if producer == step_id:
+                relevant = data.get("result_version") == result_version
+            else:
+                relevant = isinstance(affected, list) and step_id in affected
+            if not relevant:
+                del data
+                continue
+            if not isinstance(iid, str) or id_counts.get(iid, 0) != 1:
+                raise DomainError("invalid", "The invalidation has no unique same-plan audit record")
+            linked_producer = producer
+            linked_version, linked_affected = data.get("result_version"), affected
+            if (not attempts._nonblank(linked_producer) or not attempts._nonblank(linked_version)
+                    or not isinstance(linked_affected, list) or linked_producer not in linked_affected
+                    or any(not attempts._nonblank(sid) for sid in linked_affected)
+                    or len(set(linked_affected)) != len(linked_affected)):
+                raise DomainError("invalid", "The invalidation has malformed producer or affected scope")
+            cache_key = (linked_producer, linked_version)
+            hist = history_cache.get(cache_key)
+            if hist is None:
+                hist = attempts._accepted_history(connection, plan, linked_producer, linked_version)
+                history_cache[cache_key] = hist
+            hist_artifact, hist_attempt_id, hist_definition, _ = hist
+            if not attempts._audit_links(data, step_id=linked_producer, attempt_id=hist_attempt_id,
+                                         result_version=linked_version, artifact=hist_artifact, definition=hist_definition):
+                raise DomainError("invalid", "The invalidation contradicts its exact accepted historical output")
+            if producer != step_id:
+                definitions = data.get("affected_definitions")
+                if (not isinstance(definitions, dict) or definitions.get(step_id) != definition
+                        or not checkpoints._invalid_path(definitions, step_id, producer)):
+                    raise DomainError("invalid", "Consumer invalidation contradicts its frozen accepted scope")
+            if open_inv_holds is None:
+                open_inv_holds = {}
+                for hold_id, raw_reason in connection.execute(
+                        "SELECT hold_id,reason FROM holds WHERE plan_id=? AND active=1 ORDER BY rowid", (plan.plan_id,)):
+                    hold = plans._hold_view(hold_id, raw_reason)
+                    if hold.kind == "invalidation":
+                        open_inv_holds.setdefault(hold.source_id, set()).add(hold.step_id)
+            applicable_ids.add(iid)
+            applicable.append({"sequence": sequence, "invalidation_id": iid, "producer_step_id": producer,
+                               "result_version": data["result_version"], "affected_step_id": step_id,
+                               "affected_definition": definition})
+            held_steps = open_inv_holds.get(iid)
+            if held_steps and (producer == step_id or step_id in held_steps):
+                open_ids.append(iid)
+            del data
 
-    applicable, open_ids = [], []
-    for sequence, raw in all_rows:
-        if boundary is not None and sequence > boundary:
-            continue
-        data = attempts._object(raw, "invalidation history")
-        producer = data.get("producer_step_id", data.get("step_id"))
-        affected = data.get("affected_steps")
-        if producer == step_id:
-            relevant = data.get("result_version") == result_version
-        else:
-            relevant = isinstance(affected, list) and step_id in affected
-        if not relevant:
-            continue
-        ensure_indexed()
-        identity = data.get("invalidation_id")
-        matches = inv_by_id.get(identity) if isinstance(identity, str) else None
-        if not matches or len(matches) != 1:
+    if not applicable:
+        raise DomainError("invalid", "Accepted artifact has no exact applicable invalidation boundary")
+    for item in applicable:
+        if id_counts.get(item["invalidation_id"], 0) != 1:
             raise DomainError("invalid", "The invalidation has no unique same-plan audit record")
-        linked_sequence, linked = matches[0]
-        if linked_sequence != sequence:
-            raise DomainError("invalid", "Applicable invalidation history is ambiguous")
-        linked_producer = linked.get("producer_step_id", linked.get("step_id"))
-        linked_version, linked_affected = linked.get("result_version"), linked.get("affected_steps")
-        if (not attempts._nonblank(linked_producer) or not attempts._nonblank(linked_version)
-                or not isinstance(linked_affected, list) or linked_producer not in linked_affected
-                or any(not attempts._nonblank(sid) for sid in linked_affected)
-                or len(set(linked_affected)) != len(linked_affected)):
-            raise DomainError("invalid", "The invalidation has malformed producer or affected scope")
-        cache_key = (linked_producer, linked_version)
-        hist = history_cache.get(cache_key)
-        if hist is None:
-            hist = attempts._accepted_history(connection, plan, linked_producer, linked_version)
-            history_cache[cache_key] = hist
-        hist_artifact, hist_attempt_id, hist_definition, _ = hist
-        if not attempts._audit_links(linked, step_id=linked_producer, attempt_id=hist_attempt_id,
-                                     result_version=linked_version, artifact=hist_artifact, definition=hist_definition):
-            raise DomainError("invalid", "The invalidation contradicts its exact accepted historical output")
-        if producer != step_id:
-            definitions = linked.get("affected_definitions")
-            if (not isinstance(definitions, dict) or definitions.get(step_id) != definition
-                    or not checkpoints._invalid_path(definitions, step_id, producer)):
-                raise DomainError("invalid", "Consumer invalidation contradicts its frozen accepted scope")
-        applicable.append({"sequence": sequence, "invalidation_id": identity, "producer_step_id": producer,
-                           "result_version": linked["result_version"], "affected_step_id": step_id,
-                           "affected_definition": definition})
-        held_steps = open_inv_holds.get(identity)
-        if held_steps and (producer == step_id or step_id in held_steps):
-            open_ids.append(identity)
-    if not applicable or (boundary is not None and applicable[-1]["sequence"] != boundary):
+    if boundary is not None and applicable[-1]["sequence"] != boundary:
         raise DomainError("invalid", "Accepted artifact has no exact applicable invalidation boundary")
     cycle = {"kind": "accepted-invalidation", "plan_id": plan.plan_id, "step_id": step_id,
              "attempt_id": attempt_id, "definition_version": definition["definition_version"],

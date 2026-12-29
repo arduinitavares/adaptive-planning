@@ -450,7 +450,12 @@ class Store:
                         f"Host ID mismatch: stored {stored_host_id!r} != requested {self._requested_host_id!r}",
                     )
                 if schema_ver == SCHEMA_VERSION and authority_kind == "authority":
-                    ensure_indexes(conn)
+                    try:
+                        ensure_indexes(conn)
+                    except sqlite3.OperationalError as e:
+                        if "locked" in str(e).lower() or "busy" in str(e).lower():
+                            raise DomainError("busy", f"Database is busy during index initialization: {e}") from e
+                        raise
                 self._enforce_file_permissions()
                 conn.execute("COMMIT")
                 committed = True
