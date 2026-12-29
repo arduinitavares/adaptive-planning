@@ -654,10 +654,10 @@ def _snapshot(connection: sqlite3.Connection, plan: _Plan, status: str) -> dict[
 
 def _publication(snapshot: dict[str, Any]) -> dict[str, Any] | None:
     try:
-        validate_published_snapshot(snapshot)
+        _, wire = validate_published_snapshot(snapshot)
     except PlanValidationError:
         return None
-    return snapshot
+    return json.loads(wire)
 
 
 # --------------------------------------------------------------------------------------
@@ -1253,10 +1253,15 @@ def _updated_draft_json(plan: _Plan, authorization: Authorization) -> dict[str, 
 
 
 def _check_draft_limits(draft: PlanDraft) -> None:
+    if not isinstance(draft, PlanDraft):
+        raise DomainError("invalid", f"Expected PlanDraft, got {type(draft).__name__}")
+    if not isinstance(draft.steps, (tuple, list)):
+        raise DomainError("invalid", "PlanDraft steps must be a sequence")
     if len(draft.steps) > MAX_STEPS:
         raise DomainError("limit_exceeded", f"A plan may have at most {MAX_STEPS} steps")
     if len(canonical_bytes(draft)) > MAX_FILE_BYTES:
         raise DomainError("limit_exceeded", "Plan content exceeds the 10MB limit")
+    _to_plan_draft(draft)
     for name in ("stop_reason", "block_reason"):
         value = getattr(draft, name)
         if value is not None and (not value.strip() or len(value) > MAX_TEXT_LEN):
@@ -1357,6 +1362,7 @@ def create_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
         "INSERT INTO creation_ids (epoch, creation_id, plan_id, content_digest, created_at) VALUES (?, ?, ?, ?, ?)",
         (epoch, creation_id, plan_id, content_digest, ts))
     view = _commit_projection(connection, plan_id, None)
+    view.draft
     committed = {"plan_id": plan_id, "generation": generation, "revision": 1, "creation_id": creation_id}
     return MutationReceipt(committed, view.metadata, view.metadata, False, grant)
 
@@ -1571,6 +1577,7 @@ def revise_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
     _insert_event(connection, plan.plan_id, revision, "revise_plan", command.actor, ts, event)
 
     view = _commit_projection(connection, plan.plan_id, previous)
+    view.draft
     committed = {"plan_id": plan.plan_id, "revision": revision,
                  "authorization_renewed": change is not None, "retired_steps": retired_ids}
     return MutationReceipt(committed, view.metadata, view.metadata, False, None)

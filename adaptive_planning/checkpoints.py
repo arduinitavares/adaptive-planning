@@ -546,6 +546,8 @@ def resolve_reassessment(connection: sqlite3.Connection, command: Command) -> Mu
     _event_limits(event)
     plans._insert_event(connection, plan.plan_id, revision, command.kind, command.actor, ts, event)
     view = plans._commit_projection(connection, plan.plan_id, previous)
+    if draft is not None:
+        view.draft
     committed = {"checkpoint_id": payload["checkpoint_id"], "decision": decision,
                  "affected_steps": list(closure), "unbounded": payload["unbounded"]}
     return MutationReceipt(committed, view.metadata, view.metadata, False, None)

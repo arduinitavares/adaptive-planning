@@ -601,6 +601,401 @@ class TestLeanWriteProjectionsAndInvariants(unittest.TestCase):
             after = f.service.read_plan(pid)
             self.assertEqual(after.legacy_snapshot["steps"][0]["status"], "retired")
 
+    def test_direct_invalid_draft_mutations_roll_back_atomically_and_stay_readable(self):
+        with make_service() as f:
+            def table_counts():
+                return f.store.read(lambda db: {
+                    table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    for table in ("plans", "steps", "events", "requests", "creation_ids", "holds")
+                })
+
+            # (a) Direct create_plan with horizon=-1 fails atomically and leaves no unreadable plan
+            before_create = table_counts()
+            bad_create_draft = dataclasses.replace(draft(), objective="Bad horizon plan", horizon=-1)
+            bad_create_cmd = CommandEnvelope(
+                kind="create_plan",
+                epoch=f.epoch,
+                key="direct-bad-create",
+                actor="orchestrator",
+                plan_id=None,
+                generation=None,
+                expected_revision=None,
+                ownership_version=None,
+                orchestrator_token=None,
+                attempt_id=None,
+                attempt_token=None,
+                attempt_version=None,
+                definition_version=None,
+                payload=FrozenDict({
+                    "creation_id": "bad-create-horizon",
+                    "draft": bad_create_draft,
+                    "new_plan_intent": "test",
+                }),
+            )
+            with self.assertRaises(DomainError) as ctx:
+                f.service.execute(bad_create_cmd)
+            self.assertEqual(ctx.exception.code, "invalid")
+            self.assertEqual(table_counts(), before_create)
+            self.assertEqual(f.service.list_plans(include_terminal=True), ())
+
+            # Create a valid plan to exercise revise_plan and reassessment paths
+            p = f.create(steps=(step("a"), step("b", dependencies=("a",))))
+            pid = p.current_metadata.plan_id
+            prior_view = f.service.read_plan(pid)
+            before_revise = table_counts()
+
+            # (b) Direct revise_plan with nonexistent roadmap dependency fails atomically
+            bad_roadmap = (RoadmapStage("stage-x", "Invalid stage", ("nonexistent-step",), "Never"),)
+            bad_revise_draft = dataclasses.replace(prior_view.draft, roadmap=bad_roadmap)
+            bad_revise_cmd = CommandEnvelope(
+                kind="revise_plan",
+                epoch=prior_view.metadata.epoch,
+                key="direct-bad-revise-roadmap",
+                actor="orchestrator",
+                plan_id=pid,
+                generation=prior_view.metadata.generation,
+                expected_revision=prior_view.metadata.revision,
+                ownership_version=prior_view.metadata.ownership_version,
+                orchestrator_token=p.private.orchestrator_token,
+                attempt_id=None,
+                attempt_token=None,
+                attempt_version=None,
+                definition_version=None,
+                payload=FrozenDict({
+                    "draft": bad_revise_draft,
+                    "reason": "Direct invalid roadmap",
+                    "authorization_change": None,
+                    "retire_steps": (),
+                }),
+            )
+            with self.assertRaises(DomainError) as ctx:
+                f.service.execute(bad_revise_cmd)
+            self.assertEqual(ctx.exception.code, "invalid")
+            self.assertEqual(table_counts(), before_revise)
+            self.assertEqual(f.service.read_plan(pid), prior_view)
+            self.assertEqual(len(f.service.list_plans()), 1)
+
+            # (c) Reassessment with invalid proposed_draft (on checkpoint publication AND on resolve_reassessment apply)
+            ws = f.register(workspace("/synthetic/bad-draft-reassess/a", 7020), p)
+            a_rec = f.service.execute(
+                f.command("assign_step", {"step_id": "a", "assignee": "worker-a", "context": context(ws)}, receipt=p)
+            )
+            meta = a_rec.current_metadata
+            s_rec = f.service.execute(
+                CommandEnvelope(
+                    kind="start_step",
+                    epoch=meta.epoch,
+                    key="bad-draft-start",
+                    actor="worker-a",
+                    plan_id=pid,
+                    generation=meta.generation,
+                    expected_revision=None,
+                    ownership_version=None,
+                    orchestrator_token=None,
+                    attempt_id=a_rec.committed["attempt_id"],
+                    attempt_token=a_rec.private.attempt_token,
+                    attempt_version=a_rec.committed["version"],
+                    definition_version=a_rec.committed["definition_version"],
+                    payload=FrozenDict({"origin_worker": "worker-a", "relay": None, "observed_activity": "started"}),
+                )
+            )
+            before_cp = table_counts()
+            prior_before_cp = f.service.read_plan(pid)
+            bad_proposed_cp = dataclasses.replace(
+                checkpoint("passed", affected=("b",), artifact_version="v-bad-cp"),
+                reassessment=Reassessment(
+                    summary="Invalid proposed draft",
+                    facts=("f1",),
+                    assumptions=("a1",),
+                    disposition="material",
+                    reason="Bad draft proposal",
+                    affected_steps=("b",),
+                    unbounded=False,
+                    proposed_draft=dataclasses.replace(prior_before_cp.draft, horizon=-1),
+                ),
+            )
+            bad_cp_cmd = CommandEnvelope(
+                kind="record_checkpoint",
+                epoch=meta.epoch,
+                key="direct-bad-cp-proposed-draft",
+                actor="worker-a",
+                plan_id=pid,
+                generation=meta.generation,
+                expected_revision=None,
+                ownership_version=None,
+                orchestrator_token=None,
+                attempt_id=s_rec.committed["attempt_id"],
+                attempt_token=a_rec.private.attempt_token,
+                attempt_version=s_rec.committed["version"],
+                definition_version=s_rec.committed["definition_version"],
+                payload=FrozenDict({"checkpoint": bad_proposed_cp}),
+            )
+            with self.assertRaises(DomainError) as ctx:
+                f.service.execute(bad_cp_cmd)
+            self.assertEqual(ctx.exception.code, "invalid")
+            self.assertEqual(table_counts(), before_cp)
+            self.assertEqual(f.service.read_plan(pid), prior_before_cp)
+
+            # Submit a valid material checkpoint, then try resolve_reassessment(decision="apply") with invalid drafts
+            good_cp = checkpoint("passed", affected=("b",), artifact_version="v-good-cp")
+            cp_rec = f.service.execute(
+                CommandEnvelope(
+                    kind="record_checkpoint",
+                    epoch=meta.epoch,
+                    key="good-material-cp",
+                    actor="worker-a",
+                    plan_id=pid,
+                    generation=meta.generation,
+                    expected_revision=None,
+                    ownership_version=None,
+                    orchestrator_token=None,
+                    attempt_id=s_rec.committed["attempt_id"],
+                    attempt_token=a_rec.private.attempt_token,
+                    attempt_version=s_rec.committed["version"],
+                    definition_version=s_rec.committed["definition_version"],
+                    payload=FrozenDict({"checkpoint": good_cp}),
+                )
+            )
+            prior_before_resolve = f.service.read_plan(pid)
+            before_resolve = table_counts()
+            for label, bad_draft in (
+                ("negative-horizon", dataclasses.replace(prior_before_resolve.draft, horizon=-1)),
+                ("bad-roadmap-dep", dataclasses.replace(prior_before_resolve.draft, roadmap=bad_roadmap)),
+            ):
+                with self.subTest(label=label):
+                    bad_resolve_cmd = CommandEnvelope(
+                        kind="resolve_reassessment",
+                        epoch=prior_before_resolve.metadata.epoch,
+                        key=f"direct-bad-resolve-{label}",
+                        actor="orchestrator",
+                        plan_id=pid,
+                        generation=prior_before_resolve.metadata.generation,
+                        expected_revision=prior_before_resolve.metadata.revision,
+                        ownership_version=prior_before_resolve.metadata.ownership_version,
+                        orchestrator_token=p.private.orchestrator_token,
+                        attempt_id=None,
+                        attempt_token=None,
+                        attempt_version=None,
+                        definition_version=None,
+                        payload=FrozenDict({
+                            "checkpoint_id": cp_rec.committed["checkpoint_id"],
+                            "decision": "apply",
+                            "reason": "Apply invalid reassessment draft",
+                            "draft": bad_draft,
+                            "affected_steps": (),
+                            "unbounded": False,
+                        }),
+                    )
+                    with self.assertRaises(DomainError) as ctx:
+                        f.service.execute(bad_resolve_cmd)
+                    self.assertEqual(ctx.exception.code, "invalid")
+                    self.assertEqual(table_counts(), before_resolve)
+                    self.assertEqual(f.service.read_plan(pid), prior_before_resolve)
+                    self.assertEqual(len(f.service.list_plans()), 1)
+
+    def test_legacy_publication_is_deeply_detached_from_legacy_snapshot(self):
+        with make_service() as f:
+            p = f.create(steps=(step("a"), step("b", dependencies=("a",))))
+            pid = p.current_metadata.plan_id
+            ws = f.register(workspace("/synthetic/detach/a", 7021), p)
+            a_rec = f.service.execute(
+                f.command("assign_step", {"step_id": "a", "assignee": "worker-a", "context": context(ws)}, receipt=p)
+            )
+            meta = a_rec.current_metadata
+            s_rec = f.service.execute(
+                CommandEnvelope(
+                    kind="start_step",
+                    epoch=meta.epoch,
+                    key="detach-start",
+                    actor="worker-a",
+                    plan_id=pid,
+                    generation=meta.generation,
+                    expected_revision=None,
+                    ownership_version=None,
+                    orchestrator_token=None,
+                    attempt_id=a_rec.committed["attempt_id"],
+                    attempt_token=a_rec.private.attempt_token,
+                    attempt_version=a_rec.committed["version"],
+                    definition_version=a_rec.committed["definition_version"],
+                    payload=FrozenDict({"origin_worker": "worker-a", "relay": None, "observed_activity": "started"}),
+                )
+            )
+            cp_rec = f.service.execute(
+                CommandEnvelope(
+                    kind="record_checkpoint",
+                    epoch=meta.epoch,
+                    key="detach-cp",
+                    actor="worker-a",
+                    plan_id=pid,
+                    generation=meta.generation,
+                    expected_revision=None,
+                    ownership_version=None,
+                    orchestrator_token=None,
+                    attempt_id=s_rec.committed["attempt_id"],
+                    attempt_token=a_rec.private.attempt_token,
+                    attempt_version=s_rec.committed["version"],
+                    definition_version=s_rec.committed["definition_version"],
+                    payload=FrozenDict({"checkpoint": checkpoint("passed", artifact_version="v-det")}),
+                )
+            )
+            f.service.execute(
+                dataclasses.replace(
+                    f.command(
+                        "accept_step",
+                        {
+                            "step_id": "a",
+                            "artifact": ArtifactRef("code", "synthetic-artifact", "v-det", None, "Synthetic artifact output"),
+                            "stopped_resource_ids": (ws,),
+                            "stopped_reason": "done",
+                        },
+                        receipt=p,
+                    ),
+                    attempt_id=cp_rec.committed["attempt_id"],
+                    attempt_version=cp_rec.committed["version"],
+                    definition_version=cp_rec.committed["definition_version"],
+                )
+            )
+
+            view = f.service.read_plan(pid)
+            self.assertIsNotNone(view.legacy_publication)
+            self.assertEqual(view.legacy_publication, view.legacy_snapshot)
+            self.assertIsNot(view.legacy_publication, view.legacy_snapshot)
+            self.assertEqual(plans.canonical_bytes(view.legacy_publication), plans.canonical_bytes(view.legacy_snapshot))
+
+            expected_evidence = list(view.legacy_publication["steps"][0]["evidence"])
+            expected_deps = list(view.legacy_publication["steps"][1]["dependsOn"])
+            expected_baseline = list(view.legacy_publication["scope"]["baseline"])
+            expected_summary = view.legacy_publication["history"][0]["summary"]
+            self.assertTrue(expected_evidence)
+
+            # Mutate nested structures on legacy_snapshot and confirm legacy_publication is untouched
+            view.legacy_snapshot["steps"][0]["evidence"].append("tampered-evidence")
+            view.legacy_snapshot["steps"][1]["dependsOn"].append("tampered-dep")
+            view.legacy_snapshot["scope"]["baseline"].append("tampered-base")
+            view.legacy_snapshot["history"][0]["summary"] = "tampered-summary"
+
+            self.assertEqual(view.legacy_publication["steps"][0]["evidence"], expected_evidence)
+            self.assertEqual(view.legacy_publication["steps"][1]["dependsOn"], expected_deps)
+            self.assertEqual(view.legacy_publication["scope"]["baseline"], expected_baseline)
+            self.assertEqual(view.legacy_publication["history"][0]["summary"], expected_summary)
+
+    def test_non_draft_mutations_still_skip_plan_draft_deserialization(self):
+        with make_service() as f:
+            p = f.create(steps=(step("a"), step("b")))
+            pid = p.current_metadata.plan_id
+            ws = f.register(workspace("/synthetic/nodraft/a", 7022), p)
+            cur_meta = f.service.read_plan(pid).metadata
+
+            with mock.patch.object(plans._Plan, "draft", side_effect=AssertionError("non-draft write called Plan.draft")):
+                a_rec = f.service.execute(
+                    CommandEnvelope(
+                        kind="assign_step",
+                        epoch=cur_meta.epoch,
+                        key="nd-assign",
+                        actor="orchestrator",
+                        plan_id=pid,
+                        generation=cur_meta.generation,
+                        expected_revision=cur_meta.revision,
+                        ownership_version=cur_meta.ownership_version,
+                        orchestrator_token=p.private.orchestrator_token,
+                        attempt_id=None,
+                        attempt_token=None,
+                        attempt_version=None,
+                        definition_version=None,
+                        payload=FrozenDict({"step_id": "a", "assignee": "worker-a", "context": context(ws)}),
+                    )
+                )
+                s_rec = f.service.execute(
+                    CommandEnvelope(
+                        kind="start_step",
+                        epoch=cur_meta.epoch,
+                        key="nd-start",
+                        actor="worker-a",
+                        plan_id=pid,
+                        generation=cur_meta.generation,
+                        expected_revision=None,
+                        ownership_version=None,
+                        orchestrator_token=None,
+                        attempt_id=a_rec.committed["attempt_id"],
+                        attempt_token=a_rec.private.attempt_token,
+                        attempt_version=a_rec.committed["version"],
+                        definition_version=a_rec.committed["definition_version"],
+                        payload=FrozenDict({"origin_worker": "worker-a", "relay": None, "observed_activity": "started"}),
+                    )
+                )
+                hb_rec = f.service.execute(
+                    CommandEnvelope(
+                        kind="report_activity",
+                        epoch=cur_meta.epoch,
+                        key="nd-hb",
+                        actor="worker-a",
+                        plan_id=pid,
+                        generation=cur_meta.generation,
+                        expected_revision=None,
+                        ownership_version=None,
+                        orchestrator_token=None,
+                        attempt_id=s_rec.committed["attempt_id"],
+                        attempt_token=a_rec.private.attempt_token,
+                        attempt_version=s_rec.committed["version"],
+                        definition_version=s_rec.committed["definition_version"],
+                        payload=FrozenDict({"origin_worker": "worker-a", "relay": None, "observed_activity": "alive"}),
+                    )
+                )
+                cp_rec = f.service.execute(
+                    CommandEnvelope(
+                        kind="record_checkpoint",
+                        epoch=cur_meta.epoch,
+                        key="nd-cp",
+                        actor="worker-a",
+                        plan_id=pid,
+                        generation=cur_meta.generation,
+                        expected_revision=None,
+                        ownership_version=None,
+                        orchestrator_token=None,
+                        attempt_id=hb_rec.committed["attempt_id"],
+                        attempt_token=a_rec.private.attempt_token,
+                        attempt_version=hb_rec.committed["version"],
+                        definition_version=hb_rec.committed["definition_version"],
+                        payload=FrozenDict({"checkpoint": checkpoint("passed", artifact_version="v-nd")}),
+                    )
+                )
+                acc_rec = f.service.execute(
+                    CommandEnvelope(
+                        kind="accept_step",
+                        epoch=cur_meta.epoch,
+                        key="nd-accept",
+                        actor="orchestrator",
+                        plan_id=pid,
+                        generation=cur_meta.generation,
+                        expected_revision=cp_rec.current_metadata.revision,
+                        ownership_version=cp_rec.current_metadata.ownership_version,
+                        orchestrator_token=p.private.orchestrator_token,
+                        attempt_id=cp_rec.committed["attempt_id"],
+                        attempt_token=None,
+                        attempt_version=cp_rec.committed["version"],
+                        definition_version=cp_rec.committed["definition_version"],
+                        payload=FrozenDict({
+                            "step_id": "a",
+                            "artifact": ArtifactRef("code", "synthetic-artifact", "v-nd", None, "Synthetic artifact output"),
+                            "stopped_resource_ids": (ws,),
+                            "stopped_reason": "done",
+                        }),
+                    )
+                )
+                arch = f.service.manage_plan(
+                    "archive",
+                    {
+                        "plan_id": pid,
+                        "epoch": acc_rec.current_metadata.epoch,
+                        "generation": acc_rec.current_metadata.generation,
+                        "revision": acc_rec.current_metadata.revision,
+                        "ownership_version": acc_rec.current_metadata.ownership_version,
+                        "key": "nd-archive",
+                        "orchestrator_token": p.private.orchestrator_token,
+                    },
+                )
+                self.assertTrue(arch["archived"])
+
 
 if __name__ == "__main__":
     unittest.main()

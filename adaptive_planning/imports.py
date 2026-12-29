@@ -438,5 +438,6 @@ def import_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
     )
 
     view = plans._commit_projection(connection, plan_id, None)
+    view.draft
     committed = {"source_directory_id": canonical_dir_id}
     return MutationReceipt(committed, view.metadata, view.metadata, False, grant)
