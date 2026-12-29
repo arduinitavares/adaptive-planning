@@ -6,6 +6,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 from dataclasses import replace
 import hashlib
+import inspect
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -455,8 +456,8 @@ class TestImportPlanBatchParity(unittest.TestCase):
         self.f.store.read(check_matrix)
 
     def test_stored_receipt_replay_dedup_and_direct_tamper_fail_closed(self):
-        """stored_receipt fast path preserves grant only on original request, strips on dedup,
-        and direct calls / post-mutation calls still enforce origin_link strictly."""
+        """stored_receipt preserves grant only on original request, strips on dedup,
+        and always enforces origin_link strictly."""
         snap = _make_legacy_snapshot([("step-1", "in-progress", [])], task_id="b18-stored-receipt")
         payload = self._import_payload(snap, src_path="/synthetic/b18/sr-src", src_inode=5600)
         cmd1 = self.f.command("import_plan", payload, key="b18-sr-1")
@@ -517,13 +518,114 @@ class TestImportPlanBatchParity(unittest.TestCase):
         self.assertLessEqual(reg_spy.call_count, 4, f"Too many _Registry rebuilds: {reg_spy.call_count}")
         # Only _commit_projection loads plan (2 calls), zero inside create_unresolved_attempt loop!
         self.assertLessEqual(load_spy.call_count, 3, f"Too many _load_plan calls: {load_spy.call_count}")
-        # stored_receipt skips redundant origin_link on fresh import!
-        self.assertEqual(origin_spy.call_count, 0, f"Unexpected origin_link calls: {origin_spy.call_count}")
+        # stored_receipt always validates origin_link strictly (exactly 1 call on fresh import).
+        self.assertEqual(origin_spy.call_count, 1, f"Expected 1 strict origin_link call, got {origin_spy.call_count}")
         plan_id = receipt.committed_metadata.plan_id
         self.assertEqual(
             self.f.store.read(lambda db: db.execute("SELECT COUNT(*) FROM attempts WHERE plan_id=?", (plan_id,)).fetchone()[0]),
             n,
         )
+
+    def test_stored_receipt_savepoint_rollback_fails_closed(self):
+        """After import_plan + SAVEPOINT ROLLBACK TO, stored_receipt must fail closed with DomainError('invalid')."""
+        snap = _make_legacy_snapshot([("step-1", "in-progress", [])], task_id="b18-savepoint-rollback")
+        payload = self._import_payload(snap, src_path="/synthetic/b18/sp-src", src_inode=5850)
+        cmd = self.f.command("import_plan", payload, key="b18-sp-key")
+
+        def run(db):
+            db.execute("SAVEPOINT b18_sp")
+            receipt = imports.import_plan(db, cmd)
+            self.assertIsNotNone(receipt.private)
+            db.execute("ROLLBACK TO b18_sp")
+            db.execute("RELEASE b18_sp")
+            with self.assertRaises(DomainError) as err:
+                imports.stored_receipt(db, cmd, receipt)
+            self.assertEqual(err.exception.code, "invalid")
+
+        self.f.service._run_write(run)
+
+    def test_unresolved_attempt_batch_enforces_intra_batch_conflicts_without_external_checker(self):
+        """UnresolvedAttemptBatch rejects conflicting deferred writable reservations even without a custom conflict_checker."""
+        plan_rcpt = self.f.create(steps=(step("a"), step("b")), creation_id="batch-conflict-plan")
+        plan_id = plan_rcpt.committed_metadata.plan_id
+        ws_id = self.f.register(workspace("/synthetic/b18/batch-dup-ws", 5860), plan_rcpt)
+        before = self._counts()
+
+        def run_conflicting_batch(db):
+            reg = resources._Registry(db)
+            batch = recovery.UnresolvedAttemptBatch(reg)
+            plan = plans._load_plan(db, plan_id)
+            plan_meta = (self.f.epoch, plan.generation, plan.updated_at)
+            step_defs = {s.step_id: s.definition for s in plan.steps}
+            recovery.create_unresolved_attempt(
+                db, plan_id, "a", context(ws_id),
+                source="import:batch-conflict-test",
+                plan_meta=plan_meta, step_def_json=step_defs["a"], batch=batch,
+            )
+            recovery.create_unresolved_attempt(
+                db, plan_id, "b", context(ws_id),
+                source="import:batch-conflict-test",
+                plan_meta=plan_meta, step_def_json=step_defs["b"], batch=batch,
+            )
+            batch.flush(db)
+
+        with self.assertRaises(DomainError) as err:
+            self.f.service._run_write(run_conflicting_batch)
+        self.assertEqual(err.exception.code, "resource_conflict")
+        self.assertEqual(self._counts(), before)
+
+        # Also reject raw non-UnresolvedAttemptBatch objects passed to batch=.
+        def run_bad_batch(db):
+            recovery.create_unresolved_attempt(
+                db, plan_id, "a", context(ws_id),
+                source="import:bad-batch-test",
+                batch={"attempts": [], "holds": [], "store_hold_reasons": [], "resource_uses": []},  # type: ignore[arg-type]
+            )
+
+        with self.assertRaises(DomainError) as err_bad:
+            self.f.service._run_write(run_bad_batch)
+        self.assertEqual(err_bad.exception.code, "invalid")
+        self.assertEqual(self._counts(), before)
+
+    def test_create_unresolved_attempt_serializes_only_validated_context(self):
+        """create_unresolved_attempt accepts no external context_json; persisted context always matches reservation and execution_uses."""
+        sig = inspect.signature(recovery.create_unresolved_attempt)
+        self.assertNotIn("context_json", sig.parameters)
+
+        plan_rcpt = self.f.create(steps=(step("a"), step("b")), creation_id="validated-ctx-plan")
+        plan_id = plan_rcpt.committed_metadata.plan_id
+        ws_a = self.f.register(workspace("/synthetic/b18/val-ws-a", 5870), plan_rcpt)
+        ws_b = self.f.register(workspace("/synthetic/b18/val-ws-b", 5871), plan_rcpt)
+
+        def run(db):
+            reg = resources._Registry(db)
+            batch = recovery.UnresolvedAttemptBatch(reg)
+            plan = plans._load_plan(db, plan_id)
+            plan_meta = (self.f.epoch, plan.generation, plan.updated_at)
+            step_defs = {s.step_id: s.definition for s in plan.steps}
+            ctx_a = context(ws_a)
+            ctx_b = context(ws_b)
+            aid_a = recovery.create_unresolved_attempt(
+                db, plan_id, "a", ctx_a,
+                source="import:val-ctx-test",
+                plan_meta=plan_meta, step_def_json=step_defs["a"], batch=batch,
+            )
+            aid_b = recovery.create_unresolved_attempt(
+                db, plan_id, "b", ctx_b,
+                source="import:val-ctx-test",
+                plan_meta=plan_meta, step_def_json=step_defs["b"], batch=batch,
+            )
+            batch.flush(db)
+            for aid, expected_ctx, expected_ws in ((aid_a, ctx_a, ws_a), (aid_b, ctx_b, ws_b)):
+                raw = db.execute("SELECT payload FROM attempts WHERE plan_id=? AND attempt_id=?", (plan_id, aid)).fetchone()[0]
+                data = json.loads(raw)
+                self.assertEqual(data["context"], plans.to_jsonable(expected_ctx))
+                ns, owned = resources.execution_uses(db, plan_id, aid)
+                self.assertEqual([m["resource_id"] for m in ns["implementation"]["members"]], [expected_ws])
+                self.assertEqual(len(owned), 1)
+                self.assertEqual(plans.canonical_bytes(data[resources._USE_NAMESPACE]), plans.canonical_bytes(ns))
+
+        self.f.service._run_write(run)
 
     def test_direct_create_unresolved_attempt_legacy_signature_still_works(self):
         """Direct callers invoking recovery.create_unresolved_attempt without batch kwargs remain 100% compatible."""

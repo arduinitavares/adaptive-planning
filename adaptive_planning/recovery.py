@@ -886,6 +886,83 @@ def clear_restored_stale(connection, plan_id, attempt_id, *, proof=None, importe
             connection.execute('UPDATE holds SET active=0 WHERE plan_id=? AND hold_id=? AND reason=?',(plan_id,identity,raw))
 
 
+_REGISTRY_TYPE = resources._Registry
+
+
+class UnresolvedAttemptBatch:
+    """Transaction-local deferred unresolved-attempt batch that owns intra-batch conflict tracking."""
+
+    def __init__(self, registry: resources._Registry, *, get_conflict_checker=None):
+        if not isinstance(registry, _REGISTRY_TYPE):
+            raise DomainError("invalid", "UnresolvedAttemptBatch requires a transaction registry")
+        self.registry = registry
+        self._get_conflict_checker = get_conflict_checker
+        self._pending_active: list[tuple[str, str]] = []
+        self.attempts: list[tuple] = []
+        self.holds: list[tuple] = []
+        self.store_hold_reasons: list[tuple] = []
+        self.resource_uses: list[tuple] = []
+
+    def has_conflict(
+        self,
+        connection: sqlite3.Connection,
+        resource_ids: tuple[str, ...],
+        repository_exclusive: bool,
+    ) -> bool:
+        if self._get_conflict_checker is not None:
+            return self._get_conflict_checker().has_conflict(resource_ids, repository_exclusive)
+        if resources.conflicting_uses(connection, resource_ids, repository_exclusive, registry=self.registry):
+            return True
+        if not self._pending_active or not resource_ids:
+            return False
+        requested = tuple(dict.fromkeys(self.registry.resolve(rid) for rid in resource_ids))
+        for pending_rid, pending_scope in self._pending_active:
+            for req_rid in requested:
+                if resources._resource_overlap(
+                    self.registry, req_rid, pending_rid, repository_exclusive, pending_scope,
+                ):
+                    return True
+        return False
+
+    def record_active(self, resource_id: str, scope: str) -> None:
+        canonical = self.registry.resolve(resource_id)
+        if self._get_conflict_checker is not None:
+            self._get_conflict_checker().add_active(canonical, scope)
+        else:
+            self._pending_active.append((canonical, scope))
+
+    def flush(self, connection: sqlite3.Connection) -> None:
+        """Flush batched unresolved-attempt rows in exact foreign-key and rowid order."""
+        if self.attempts:
+            connection.executemany(
+                "INSERT INTO attempts(plan_id, attempt_id, step_id, assignee, state, version, definition_version, started_at, stopped_at, payload) "
+                "VALUES(?, ?, ?, ?, 'stale', 1, ?, NULL, NULL, ?)",
+                self.attempts,
+            )
+            self.attempts.clear()
+        if self.holds:
+            connection.executemany(
+                "INSERT INTO holds(hold_id, plan_id, reason, active, created_at) VALUES (?, ?, ?, 1, ?)",
+                self.holds,
+            )
+            self.holds.clear()
+        if self.store_hold_reasons:
+            connection.executemany(
+                "INSERT INTO store_hold_reasons(reason_id, epoch, kind, details, resolved, created_at) "
+                "VALUES (?, ?, 'identity', ?, 0, ?)",
+                self.store_hold_reasons,
+            )
+            self.store_hold_reasons.clear()
+        if self.resource_uses:
+            connection.executemany(
+                "INSERT INTO resource_uses(use_id, resource_id, plan_id, attempt_id, scope, status, created_at) "
+                "VALUES(?, ?, ?, ?, ?, 'unresolved', ?)",
+                self.resource_uses,
+            )
+            self.resource_uses.clear()
+        self._pending_active.clear()
+
+
 def _known_context_namespace(
     plan_id: PlanId,
     attempt_id: AttemptId,
@@ -927,14 +1004,14 @@ def _prepare_known_context_uses(
     ts: str,
     *,
     registry: resources._Registry | None = None,
-    conflict_checker=None,
+    batch: UnresolvedAttemptBatch | None = None,
 ) -> tuple[list[tuple], list[dict], resources._Registry | None]:
     if not execution.writes:
-        return [], [], registry
-    reg = resources._Registry(connection) if registry is None else registry
+        return [], [], (batch.registry if batch is not None else registry)
+    reg = batch.registry if batch is not None else (resources._Registry(connection) if registry is None else registry)
     resource_ids = resources._resolve_context(reg, execution)
-    if conflict_checker is not None:
-        has_conflict = conflict_checker.has_conflict(resource_ids, execution.repository_exclusive)
+    if batch is not None:
+        has_conflict = batch.has_conflict(connection, resource_ids, execution.repository_exclusive)
     else:
         has_conflict = bool(resources.conflicting_uses(
             connection, resource_ids, execution.repository_exclusive, registry=reg,
@@ -951,43 +1028,16 @@ def _prepare_known_context_uses(
     return use_rows, members, reg
 
 
-def flush_unresolved_attempt_batch(connection: sqlite3.Connection, batch_writes: dict[str, list[tuple]]) -> None:
-    """Flush batched unresolved-attempt rows in exact foreign-key and rowid order."""
-    if batch_writes["attempts"]:
-        connection.executemany(
-            "INSERT INTO attempts(plan_id, attempt_id, step_id, assignee, state, version, definition_version, started_at, stopped_at, payload) "
-            "VALUES(?, ?, ?, ?, 'stale', 1, ?, NULL, NULL, ?)",
-            batch_writes["attempts"],
-        )
-    if batch_writes["holds"]:
-        connection.executemany(
-            "INSERT INTO holds(hold_id, plan_id, reason, active, created_at) VALUES (?, ?, ?, 1, ?)",
-            batch_writes["holds"],
-        )
-    if batch_writes["store_hold_reasons"]:
-        connection.executemany(
-            "INSERT INTO store_hold_reasons(reason_id, epoch, kind, details, resolved, created_at) "
-            "VALUES (?, ?, 'identity', ?, 0, ?)",
-            batch_writes["store_hold_reasons"],
-        )
-    if batch_writes["resource_uses"]:
-        connection.executemany(
-            "INSERT INTO resource_uses(use_id, resource_id, plan_id, attempt_id, scope, status, created_at) "
-            "VALUES(?, ?, ?, ?, ?, 'unresolved', ?)",
-            batch_writes["resource_uses"],
-        )
-
-
 def _reserve_known_context(
     connection, plan_id, attempt_id, execution, ts, *,
-    registry: resources._Registry | None = None, conflict_checker=None,
+    registry: resources._Registry | None = None,
 ):
     """Register one known context's strict original cohort; every failure rolls back with the caller."""
     row = attempts._attempt_row(connection, plan_id, attempt_id)
     data = attempts._object(row[7], "imported attempt")
+    validated = _to_execution_context(execution)
     use_rows, _, reg = _prepare_known_context_uses(
-        connection, plan_id, attempt_id, execution, ts,
-        registry=registry, conflict_checker=conflict_checker,
+        connection, plan_id, attempt_id, validated, ts, registry=registry,
     )
     if use_rows:
         connection.executemany(
@@ -995,10 +1045,7 @@ def _reserve_known_context(
             "VALUES(?, ?, ?, ?, ?, 'unresolved', ?)",
             use_rows,
         )
-        if conflict_checker is not None:
-            for _, resource_id, _, _, scope, _ in use_rows:
-                conflict_checker.add_active(resource_id, scope)
-    data["context"] = plans.to_jsonable(execution)
+    data["context"] = plans.to_jsonable(validated)
     data.pop(resources._USE_NAMESPACE, None)
     connection.execute("UPDATE attempts SET payload=? WHERE plan_id=? AND attempt_id=?",
                        (json.dumps(data, sort_keys=True, ensure_ascii=False), plan_id, attempt_id))
@@ -1018,11 +1065,15 @@ def create_unresolved_attempt(
     attempt_id: AttemptId | None = None,
     plan_meta: tuple[str, str, str] | None = None,
     step_def_json: dict | None = None,
-    context_json: dict | None = None,
     registry: resources._Registry | None = None,
-    conflict_checker=None,
-    batch_writes: dict[str, list[tuple]] | None = None,
+    batch: UnresolvedAttemptBatch | None = None,
 ) -> AttemptId:
+    if batch is not None:
+        if not isinstance(batch, UnresolvedAttemptBatch):
+            raise DomainError("invalid", "batch must be an UnresolvedAttemptBatch instance")
+        if registry is not None and registry is not batch.registry:
+            raise DomainError("invalid", "batch registry does not match supplied registry")
+        registry = batch.registry
     if plan_meta is not None and step_def_json is not None:
         epoch, generation, updated_at = plan_meta
         step_definition = step_def_json
@@ -1061,20 +1112,20 @@ def create_unresolved_attempt(
     reason_row: tuple | None = None
     identity_hold_row: tuple | None = None
     if context is not None:
-        if batch_writes is not None or plan_meta is not None:
-            _to_execution_context(context)
-            ctx_json = context_json if context_json is not None else {
-                "kind": context.kind,
-                "repository_id": context.repository_id,
-                "workspace_id": context.workspace_id,
-                "repository_exclusive": context.repository_exclusive,
-                "external_ids": list(context.external_ids),
-                "writes": context.writes,
-                "checked_base": context.checked_base,
+        if batch is not None or plan_meta is not None:
+            validated = _to_execution_context(context)
+            ctx_json = {
+                "kind": validated.kind,
+                "repository_id": validated.repository_id,
+                "workspace_id": validated.workspace_id,
+                "repository_exclusive": validated.repository_exclusive,
+                "external_ids": list(validated.external_ids),
+                "writes": validated.writes,
+                "checked_base": validated.checked_base,
             }
             use_rows, members, _ = _prepare_known_context_uses(
-                connection, plan_id, attempt_id, context, ts,
-                registry=registry, conflict_checker=conflict_checker,
+                connection, plan_id, attempt_id, validated, ts,
+                registry=registry, batch=batch,
             )
             namespace = _known_context_namespace(
                 plan_id, attempt_id, step_id, assignee, def_version,
@@ -1086,9 +1137,9 @@ def create_unresolved_attempt(
             if (len(payload_str) * 4 > resources.MAX_FILE_BYTES
                     and len(plans.canonical_bytes(payload)) > resources.MAX_FILE_BYTES):
                 raise DomainError("limit_exceeded", "Execution-use history exceeds the 10MB content limit")
-            if conflict_checker is not None and use_rows:
+            if batch is not None and use_rows:
                 for _, resource_id, _, _, scope, _ in use_rows:
-                    conflict_checker.add_active(resource_id, scope)
+                    batch.record_active(resource_id, scope)
         else:
             connection.execute(
                 "INSERT INTO attempts(plan_id, attempt_id, step_id, assignee, state, version, definition_version, started_at, stopped_at, payload) "
@@ -1101,8 +1152,7 @@ def create_unresolved_attempt(
                 stale_hold_row,
             )
             _reserve_known_context(
-                connection, plan_id, attempt_id, context, ts,
-                registry=registry, conflict_checker=conflict_checker,
+                connection, plan_id, attempt_id, context, ts, registry=registry,
             )
             return attempt_id
     else:
@@ -1121,15 +1171,15 @@ def create_unresolved_attempt(
         payload_str = json.dumps(payload, sort_keys=True, ensure_ascii=False)
 
     attempt_row = (plan_id, attempt_id, step_id, assignee, def_version, payload_str)
-    if batch_writes is not None:
-        batch_writes["attempts"].append(attempt_row)
-        batch_writes["holds"].append(stale_hold_row)
+    if batch is not None:
+        batch.attempts.append(attempt_row)
+        batch.holds.append(stale_hold_row)
         if use_rows:
-            batch_writes["resource_uses"].extend(use_rows)
+            batch.resource_uses.extend(use_rows)
         if reason_row is not None:
-            batch_writes["store_hold_reasons"].append(reason_row)
+            batch.store_hold_reasons.append(reason_row)
         if identity_hold_row is not None:
-            batch_writes["holds"].append(identity_hold_row)
+            batch.holds.append(identity_hold_row)
     else:
         connection.execute(
             "INSERT INTO attempts(plan_id, attempt_id, step_id, assignee, state, version, definition_version, started_at, stopped_at, payload) "

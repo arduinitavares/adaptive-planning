@@ -5,7 +5,6 @@ from dataclasses import replace
 import hashlib
 import json
 import sqlite3
-import threading
 import uuid
 
 from adaptive_planning import plans, recovery, resources
@@ -26,9 +25,6 @@ from adaptive_planning.types import (
     StepDefinition,
 )
 from typing import Any, Mapping
-
-
-_LAST_IMPORT_ORIGIN = threading.local()
 
 
 def _unfreeze_json(val: Any) -> Any:
@@ -408,19 +404,6 @@ def stored_receipt(connection: sqlite3.Connection, command: Command, receipt: Mu
     """Only the first bootstrap request row may persist the original private grant."""
     if command.kind != "import_plan" or receipt.private is None:
         return receipt
-    cached = getattr(_LAST_IMPORT_ORIGIN, "value", None)
-    if cached is not None:
-        _LAST_IMPORT_ORIGIN.value = None
-        conn_id, total_changes, plan_id, cmd_id, rcpt_id, origin_epoch, origin_key = cached
-        if (connection.in_transaction
-                and id(connection) == conn_id
-                and connection.total_changes == total_changes
-                and receipt.committed_metadata.plan_id == plan_id
-                and id(command) == cmd_id
-                and id(receipt) == rcpt_id):
-            if origin_epoch == command.epoch and origin_key == command.key:
-                return receipt
-            return replace(receipt, private=None)
     origin = recovery.origin_link(connection, receipt.committed_metadata.plan_id)
     if origin["request_epoch"] == command.epoch and origin["request_key"] == command.key:
         return receipt
@@ -491,7 +474,6 @@ def import_replay(connection: sqlite3.Connection, command: Command, replayed: Mu
 
 def import_plan(connection: sqlite3.Connection, command: Command) -> MutationReceipt:
     """Import an authorized legacy plan with explicit publisher authority handoff."""
-    _LAST_IMPORT_ORIGIN.value = None
     epoch, host_id = connection.execute("SELECT epoch, host_id FROM installation WHERE id = 1").fetchone()
     if command.epoch != epoch:
         raise DomainError("stale_epoch", "The installation epoch has changed; re-read service info")
@@ -575,15 +557,10 @@ def import_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
             raise DomainError("invalid", "The import map contradicts its origin event")
         committed, committed_metadata, private = _original_receipt(connection, existing_plan_id, origin)
         current_meta = plans._metadata(connection, existing_plan_id)
-        receipt = MutationReceipt(
+        return MutationReceipt(
             committed, committed_metadata, current_meta, False,
             current_private(connection, existing_plan_id, private),
         )
-        _LAST_IMPORT_ORIGIN.value = (
-            id(connection), connection.total_changes, existing_plan_id,
-            id(command), id(receipt), origin["request_epoch"], origin["request_key"],
-        )
-        return receipt
 
     # Validate known_contexts
     known_contexts = payload.get("known_contexts", {})
@@ -711,28 +688,16 @@ def import_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
     constructor_attempts: dict[str, str] = {}
     initial_contexts: dict[str, JSONValue] = {}
     plan_meta = (epoch, generation, ts)
-    batch_writes: dict[str, list[tuple]] = {
-        "attempts": [],
-        "holds": [],
-        "store_hold_reasons": [],
-        "resource_uses": [],
-    }
+    attempt_batch = recovery.UnresolvedAttemptBatch(
+        registry,
+        get_conflict_checker=batch_state.get_conflict_index,
+    )
     source_tag = f"import:{import_id}"
     for s_def, s_dict, _ in step_defs:
         if s_dict.get("status") == "in-progress":
             raw_ctx = known_contexts.get(s_def.step_id)
             ctx = resolve_context_claims(connection, raw_ctx, _batch=batch_state) if raw_ctx is not None else None
-            ctx_json = None if ctx is None else {
-                "kind": ctx.kind,
-                "repository_id": ctx.repository_id,
-                "workspace_id": ctx.workspace_id,
-                "repository_exclusive": ctx.repository_exclusive,
-                "external_ids": list(ctx.external_ids),
-                "writes": ctx.writes,
-                "checked_base": ctx.checked_base,
-            }
             attempt_id = str(uuid.uuid4())
-            conflict_checker = batch_state.get_conflict_index() if (ctx is not None and ctx.writes) else None
             recovery.create_unresolved_attempt(
                 connection,
                 plan_id,
@@ -742,16 +707,21 @@ def import_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
                 attempt_id=attempt_id,
                 plan_meta=plan_meta,
                 step_def_json=step_def_jsons[s_def.step_id],
-                context_json=ctx_json,
-                registry=registry,
-                conflict_checker=conflict_checker,
-                batch_writes=batch_writes,
+                batch=attempt_batch,
             )
             constructor_attempts[s_def.step_id] = attempt_id
-            initial_contexts[s_def.step_id] = ctx_json
+            initial_contexts[s_def.step_id] = None if ctx is None else {
+                "kind": ctx.kind,
+                "repository_id": ctx.repository_id,
+                "workspace_id": ctx.workspace_id,
+                "repository_exclusive": ctx.repository_exclusive,
+                "external_ids": list(ctx.external_ids),
+                "writes": ctx.writes,
+                "checked_base": ctx.checked_base,
+            }
 
     batch_state.flush_resources()
-    recovery.flush_unresolved_attempt_batch(connection, batch_writes)
+    attempt_batch.flush(connection)
 
     grant = issue_orchestrator(connection, plan_id, command.actor)
 
@@ -796,9 +766,4 @@ def import_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
 
     view = plans._commit_projection(connection, plan_id, None)
     committed = {"source_directory_id": canonical_dir_id}
-    receipt = MutationReceipt(committed, view.metadata, view.metadata, False, grant)
-    _LAST_IMPORT_ORIGIN.value = (
-        id(connection), connection.total_changes, plan_id,
-        id(command), id(receipt), command.epoch, command.key,
-    )
-    return receipt
+    return MutationReceipt(committed, view.metadata, view.metadata, False, grant)
