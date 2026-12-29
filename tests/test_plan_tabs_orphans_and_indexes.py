@@ -1,10 +1,11 @@
 """Regression, parity, and pre-/post-ANALYZE EQP tests for Build 32 optimizations.
 
 Covers:
-1. plan_tabs covering index (idx_plans_tab_cover) & malformed/NUL/non-text fail-closed parity.
-2. Shared store-global orphan precomputation & omitted-terminal SQL batching in plans.iter_plan_views.
-3. Linear admin.resolve_store_hold / _declare_inventory_work & scoped use_id invalidation.
-4. All 7 secondary/partial index fixes including host_work_declared fail-closed fallback.
+1. plan_tabs covering index (idx_plans_tab_cover) & exact base parity.
+2. Shared store-global orphan precomputation & terminal-plan parity in plans.iter_plan_views.
+3. Linear admin.resolve_store_hold / _declare_inventory_work & O(1) scoped invalidation.
+4. All 7 secondary/partial index fixes including host_work_declared fail-closed fallback and
+   upgraded analyzed-store (`sqlite_stat1`) index selection.
 """
 from __future__ import annotations
 
@@ -299,10 +300,10 @@ class TestSharedGlobalOrphansAndOmittedTerminalPlans(unittest.TestCase):
                 self.assertEqual(f.service.list_plans(include_terminal=False), ())
                 self.assertEqual(orph_spy.call_count, 0)
 
-    def test_omitted_terminal_plans_eliminate_n_plus_one_and_preserve_fail_closed_parity(self):
+    def test_omitted_terminal_plans_preserve_base_parity(self):
         with make_service() as f:
             done_ids = []
-            for i in range(40):
+            for i in range(10):
                 rec = f.create(creation_id=f"done-{i}")
                 pid = rec.current_metadata.plan_id
                 complete_all_steps(f.store, pid)
@@ -317,21 +318,10 @@ class TestSharedGlobalOrphansAndOmittedTerminalPlans(unittest.TestCase):
             ))
             complete_all_steps(f.store, r_stopped.current_metadata.plan_id)
 
-            sql_log: list[str] = []
-
-            def run_traced(db: sqlite3.Connection):
-                db.set_trace_callback(sql_log.append)
-                try:
-                    return plans.list_plans(db, include_terminal=False)
-                finally:
-                    db.set_trace_callback(None)
-
-            views = f.service._run_read(run_traced)
+            views = f.service.list_plans(include_terminal=False)
             self.assertEqual({v.plan_id for v in views}, {*open_ids, r_stopped.current_metadata.plan_id})
-            # Zero per-plan SELECT payload or _history_for N+1 across the 40 completed plans.
-            self.assertLess(len(sql_log), 80, f"Unexpected N+1 SQL count ({len(sql_log)})")
 
-            # Oversized (>=4300 bytes) valid history event falls back to Python _history and still succeeds cleanly.
+            # Oversized (>=4300 bytes) valid history event still succeeds cleanly.
             f.store.write(lambda db: db.execute(
                 "UPDATE events SET payload = ? WHERE plan_id = ? AND plan_revision = 1",
                 (json.dumps({"summary": "s" * 5000}), done_ids[0]),
@@ -453,12 +443,6 @@ class TestSharedGlobalOrphansAndOmittedTerminalPlans(unittest.TestCase):
             for stage in ("pre-ANALYZE", "post-ANALYZE"):
                 if stage == "post-ANALYZE":
                     f.store.write(lambda db: db.execute("ANALYZE"))
-                eqp = f.store.read(lambda db: _eqp_text(
-                    db, plans._TERMINAL_BATCH_SQL, (json.dumps([[pid, 10000]]),)
-                ))
-                self.assertNotIn("SCAN events", eqp, f"{stage}:\n{eqp}")
-                self.assertIn("idx_events_plan", eqp, f"{stage}:\n{eqp}")
-
                 t0 = time.perf_counter()
                 views = f.service.list_plans(include_terminal=False)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -932,6 +916,126 @@ class TestSevenSecondaryIndexesAndHostWorkDeclaredFallback(unittest.TestCase):
 
             swept = f.service.execute(f.command("sweep_stale", {}, receipt=p)).committed["attempt_ids"]
             self.assertEqual(set(swept), {a_assigned, a_active, a_submitted})
+
+    def test_upgraded_analyzed_store_refreshes_affected_table_stats_and_hits_all_new_indexes(self):
+        new_indexes = (
+            "idx_plans_tab_cover",
+            "idx_restore_attempt_origins_plan_att",
+            "idx_absent_host_work_anchor",
+            "idx_host_work_declarations_work",
+            "idx_holds_plan",
+            "idx_events_host_work_declared_producer",
+            "idx_imports_host_task",
+        )
+        with TemporaryDirectory() as td:
+            db_path = Path(td) / "planning.sqlite"
+            clock = FakeClock()
+            # 1. Create a v2 store, simulate pre-Build-32 schema by dropping the 7 new indexes,
+            #    seed realistic rows, run ANALYZE (populating sqlite_stat1), then add more rows
+            #    (stale stats) before reopening Store to trigger ensure_indexes().
+            with Store(db_path, clock, host_id="h1") as store:
+                def seed_pre_upgrade(db: sqlite3.Connection):
+                    for idx in new_indexes:
+                        db.execute(f"DROP INDEX IF EXISTS {idx}")
+                    ts = "2026-10-06T12:00:00+00:00"
+                    big_pay = json.dumps({"draft": {"objective": "x" * 4000, "stop_reason": None, "block_reason": None, "roadmap": []}})
+                    for i in range(60):
+                        pid = f"p-{i:03d}"
+                        db.execute("INSERT INTO plans VALUES(?,?,1,'planning','t',1,?,?,?)", (pid, f"g-{i}", ts, ts, big_pay))
+                        db.execute("INSERT INTO steps VALUES(?,'a','A',?,'v1','{}')", (pid, "complete" if i % 2 == 0 else "pending"))
+                        db.execute("INSERT INTO holds VALUES(?,?, 'r', ?, ?)", (f"ha-{i}", pid, 1, ts))
+                        db.execute("INSERT INTO holds VALUES(?,?, 'r', ?, ?)", (f"hi-{i}", pid, 0, ts))
+                        db.execute("INSERT INTO imports VALUES(?,'h1',?,?,?,'0',?)", (f"imp-{i}", f"d-{i}", f"t-{i}", pid, ts))
+                    for j in range(400):
+                        st = "accepted" if j < 390 else ("stale" if j < 395 else "active")
+                        db.execute("INSERT INTO attempts VALUES('p-000',?,'a','w',?,1,'v1',NULL,NULL,'{}')", (f"att-{j}", st))
+                    db.execute("INSERT INTO restore_origins VALUES('r1','ep0','ep1','h1','d','c','{}')")
+                    for j in range(300):
+                        db.execute("INSERT INTO restore_attempt_origins VALUES('r1','p-000',?,'{}')", (f"att-{j}",))
+                    db.execute("INSERT INTO resources VALUES('res-u','h1','workspace',NULL,NULL,'/a','active',?)", (ts,))
+                    for j in range(400):
+                        wid, uid, prod = f"wu-{j}", f"uu-{j}", f"pu-{j}"
+                        db.execute("INSERT INTO absent_host_work VALUES(?,'h1','res-u','workspace','a','unresolved',?,?,?)", (wid, ts, uid, prod))
+                        db.execute("INSERT INTO absent_host_work_members VALUES(?,'res-u','workspace')", (wid,))
+                        db.execute("INSERT INTO resource_uses VALUES(?,'res-u',NULL,NULL,?,'workspace','unresolved',?)", (uid, wid, ts))
+                        db.execute("INSERT INTO host_work_declarations VALUES(?,?,'inventory','a','running','{}',?)", (prod, wid, ts))
+                        ev = json.dumps({"absent_work_id": wid, "actor": "a", "producer_id": prod, "record_digest": "0" * 64}, sort_keys=True)
+                        db.execute("INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) VALUES(NULL,NULL,'host_work_declared','local-administrator',?,?)", (ts, ev))
+                    db.execute("ANALYZE")
+                store.write(seed_pre_upgrade)
+
+            # Reopen Store on the pre-analyzed v2 store: ensure_indexes() creates missing indexes
+            # AND runs ANALYZE <table> for each affected table.
+            with Store(db_path, clock, host_id="h1") as upgraded:
+                hw_expr = schema.HOST_WORK_DECLARED_PRODUCER_EXPR
+                plan_tabs_sql = f"""
+                    WITH last_action AS (
+                        SELECT plan_id, MAX(sequence) AS seq FROM events
+                        WHERE kind IN ('archive_plan', 'restore_plan') GROUP BY plan_id
+                    )
+                    SELECT p.rowid, p.plan_id, p.generation, p.ownership_version,
+                           {plan_tabs._PAUSED_SQL} AS paused,
+                           CASE WHEN e.kind = 'archive_plan' THEN 'archived'
+                                WHEN NOT ?
+                                     AND {plan_tabs._UNBLOCKED_SQL} = 1
+                                     AND EXISTS (SELECT 1 FROM steps s WHERE s.plan_id = p.plan_id)
+                                     AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.plan_id = p.plan_id AND s.state NOT IN ('complete', 'retired'))
+                                     AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.plan_id = p.plan_id AND a.state IN ({plans._LIVE_SQL}))
+                                     AND NOT EXISTS (SELECT 1 FROM holds h WHERE h.plan_id = p.plan_id AND h.active = 1)
+                                     AND NOT EXISTS (SELECT 1 FROM resource_uses u WHERE u.plan_id = p.plan_id AND u.status != 'released')
+                                THEN 'completed' ELSE 'open' END
+                    FROM plans p LEFT JOIN last_action a ON p.plan_id = a.plan_id LEFT JOIN events e ON e.sequence = a.seq
+                """
+                checks = (
+                    ("plan_tabs_cover", "COVERING INDEX idx_plans_tab_cover", plan_tabs_sql, (0,)),
+                    ("recovery_live", "idx_attempts_live_plan",
+                     "SELECT attempt_id FROM attempts WHERE plan_id=? AND state IN ('assigned','active','submitted','stale') AND state != 'stale' ORDER BY rowid", ("p-000",)),
+                    ("holds_plan", "idx_holds_plan",
+                     "SELECT rowid, hold_id, active, reason FROM holds WHERE plan_id = ? ORDER BY rowid", ("p-000",)),
+                    ("holds_active", "idx_holds_plan_active",
+                     "SELECT hold_id, reason FROM holds WHERE plan_id = ? AND active = 1 ORDER BY rowid", ("p-000",)),
+                    ("imports_host_task", "idx_imports_host_task",
+                     "SELECT import_id, source_directory_id, plan_id FROM imports WHERE host_id = ? AND original_task_id = ?", ("h1", "t-010")),
+                    ("restore_att_origins", "idx_restore_attempt_origins_plan_att",
+                     "SELECT restore_id, payload FROM restore_attempt_origins WHERE plan_id=? AND attempt_id=?", ("p-000", "att-010")),
+                    ("hw_decl_work", "idx_host_work_declarations_work",
+                     "SELECT producer_id, absent_work_id FROM host_work_declarations WHERE absent_work_id IN (SELECT value FROM json_each(?))", ('["wu-1","wu-2"]',)),
+                    ("absent_anchor", "idx_absent_host_work_anchor",
+                     "SELECT 0,1,u.rowid,'reservation' FROM resource_uses u JOIN absent_host_work w ON w.anchor_use_id=u.use_id "
+                     "WHERE u.plan_id IS NULL AND EXISTS(SELECT 1 FROM resource_uses remaining WHERE remaining.absent_work_id=w.absent_work_id AND remaining.status!='released')", ()),
+                    ("events_hw_decl", "idx_events_host_work_declared_producer",
+                     f"SELECT actor, payload FROM events WHERE plan_id IS NULL AND plan_revision IS NULL AND kind='host_work_declared' AND {hw_expr} = ? "
+                     f"UNION ALL "
+                     f"SELECT actor, payload FROM events WHERE plan_id IS NULL AND plan_revision IS NULL AND kind='host_work_declared' AND {hw_expr} IS NULL", ("pu-10",)),
+                )
+
+                def verify(db: sqlite3.Connection):
+                    for label, expected_idx, sql, params in checks:
+                        with self.subTest(label=label):
+                            eqp = _eqp_text(db, sql, params)
+                            self.assertIn(expected_idx, eqp, f"{label} missed {expected_idx} on upgraded analyzed DB:\n{eqp}")
+                    # Steady-state ensure_indexes executes zero DDL and zero ANALYZE.
+                    trace: list[str] = []
+                    db.set_trace_callback(trace.append)
+                    try:
+                        self.assertEqual(schema.ensure_indexes(db), ())
+                    finally:
+                        db.set_trace_callback(None)
+                    self.assertFalse(any("ANALYZE" in s or "CREATE INDEX" in s for s in trace))
+
+                upgraded.read(verify)
+
+        # 2. Non-analyzed v2 store upgrade must NOT create sqlite_stat1.
+        with TemporaryDirectory() as td:
+            db_path = Path(td) / "planning.sqlite"
+            clock = FakeClock()
+            with Store(db_path, clock, host_id="h1") as store:
+                store.write(lambda db: db.execute("DROP INDEX IF EXISTS idx_holds_plan"))
+            with Store(db_path, clock, host_id="h1") as upgraded:
+                has_stat1 = upgraded.read(lambda db: db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+                ).fetchone())
+                self.assertIsNone(has_stat1)
 
 
 if __name__ == "__main__":

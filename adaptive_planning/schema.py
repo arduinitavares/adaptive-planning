@@ -554,7 +554,9 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
 
     When all indexes already exist, executes zero DDL statements. When indexes are missing, runs inside the
     caller's active transaction if present; otherwise wraps creation in an explicit transaction when in manual
-    transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls back cleanly.
+    transaction mode (`isolation_level is None`) so a mid-upgrade failure rolls back cleanly. If `sqlite_stat1`
+    already exists on an upgraded store, refreshes table statistics via `ANALYZE <table>` for each affected table
+    so newly created indexes are immediately eligible alongside existing analyzed indexes.
     """
     existing = {
         row[0]
@@ -563,12 +565,31 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
     missing = tuple((name, statement) for name, statement in NONUNIQUE_INDEX_STATEMENTS if name not in existing)
     if not missing:
         return ()
+    has_stat1 = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+        ).fetchone()
+        is not None
+    )
     manage_tx = not connection.in_transaction and connection.isolation_level is None
     if manage_tx:
         connection.execute("BEGIN IMMEDIATE")
     try:
         for _, statement in missing:
             connection.execute(statement)
+        if has_stat1:
+            placeholders = ",".join("?" for _ in missing)
+            affected_tables = [
+                row[0]
+                for row in connection.execute(
+                    f"SELECT DISTINCT tbl_name FROM sqlite_master "
+                    f"WHERE type = 'index' AND name IN ({placeholders}) ORDER BY tbl_name",
+                    tuple(name for name, _ in missing),
+                )
+            ]
+            for table in affected_tables:
+                quoted = '"' + table.replace('"', '""') + '"'
+                connection.execute(f"ANALYZE {quoted}")
         if manage_tx:
             connection.execute("COMMIT")
     except Exception:
