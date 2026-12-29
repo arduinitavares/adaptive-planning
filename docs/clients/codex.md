@@ -67,15 +67,15 @@ TOML entry using a literal Authorization header instead of `bearer_token_env_var
 ```toml
 [mcp_servers.adaptivePlanningLocal]
 url = "http://127.0.0.1:8790/mcp"
-http_headers = { Authorization = "Bearer SYNTHETIC_ONLY" }
+http_headers = { Authorization = "Bearer <local-token>" }
 
 [mcp_servers.adaptivePlanningRemote]
 url = "http://192.168.1.10:8790/mcp"
-http_headers = { Authorization = "Bearer SYNTHETIC_REMOTE_ONLY" }
+http_headers = { Authorization = "Bearer <remote-token>" }
 ```
 
-`SYNTHETIC_ONLY` is an example value. Never install that placeholder in real client
-configuration. With execution authorization, edit the private user configuration
+`<local-token>` and `<remote-token>` are placeholders. Never install them in real
+client configuration. With execution authorization, edit the private user configuration
 through a local channel, preserve existing entries, and enforce file mode `0600`
 and a private parent directory. Keep real values out of CLI arguments, repository
 files, transcripts and reports. Record only the surface and provisioning method.

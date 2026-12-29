@@ -7,8 +7,9 @@ on:
 permissions: {}
 
 jobs:
-  classify:
+  triage:
     if: >-
+      vars.AI_TRIAGE_ENABLED == 'true' &&
       github.repository == 'arduinitavares/adaptive-planning' &&
       github.repository_id == '1403641919' &&
       github.repository_owner_id == '22860948' &&
@@ -17,52 +18,38 @@ jobs:
       github.event.issue.user.id == 22860948 &&
       github.event.issue.state == 'open' &&
       github.run_attempt == '1'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    permissions:
-      contents: read
-      issues: read
-    outputs:
-      category: ${{ steps.prepare.outputs.category }}
-      report: ${{ steps.codex.outputs.final-message }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: prepare
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/issue-triage.mjs prepare
-      - name: Assess readiness
-        if: steps.prepare.outputs.eligible == 'true'
-        id: codex
-        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: '0.172.0'
-          model: gpt-6.2-sol
-          effort: high
-          permission-profile: ':read-only'
-          safety-strategy: drop-sudo
-          prompt-file: ${{ runner.temp }}/triage.txt
-          output-schema-file: .github/issue-triage.schema.json
-
-  # The model never runs on the runner with the issue write token.
-  label:
-    needs: classify
-    if: github.run_attempt == '1' && needs.classify.outputs.report != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 3
     permissions:
       contents: read
       issues: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Recheck the issue and add labels
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PREPARED_CATEGORY: ${{ needs.classify.outputs.category }}
-          REPORT: ${{ needs.classify.outputs.report }}
-        run: node scripts/issue-triage.mjs label
+    uses: arduinitavares/ai-workflows/.github/workflows/issue-triage.yml@35b8c982d23354bbdc75b4740a99dad08f0fca36
+    with:
+      sparse_checkout: |
+        /.github/ai-config.json
+        /docs/agents/triage-labels.md
+        /docs/clients/*.md
+        /docs/operations.md
+        /.github/workflows/issue-triage.yml
+        /README.md
+        /SKILL.md
+        /references/*.md
+        /pyproject.toml
+        /adaptive_planning/**/*.py
+        /assets/dashboard/*.js
+        /assets/dashboard/*.html
+        /assets/dashboard/*.css
+        /scripts/live_plan.py
+        /tests/**/*.py
+        /tests/test_frontend_dom.js
+        /tests/test_issue_triage.mjs
+        !/**/fixtures/**
+        !/**/__fixtures__/**
+        !/**/node_modules/**
+        !/**/generated/**
+        !/**/dist/**
+        !/**/*secret*
+        !/**/*credential*
+        !/**/__pycache__/**
+        !/**/state/**
+        !/**/*fixture*
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

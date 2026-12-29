@@ -1,11 +1,20 @@
 # Issue triage and pull request checks
 
-[Issue triage](../../.github/workflows/issue-triage.yml) runs once when the
-repository owner opens a new issue. Leave its state unset for automatic
-triage. The workflow uses OpenAI API credits to read the title and body
-against the repository and records its reasoning, checks and questions
-in the Actions summary. It adds a category (`bug` or `enhancement`) and one
-state. It never closes issues or posts issue comments.
+With `AI_TRIAGE_ENABLED=true`, the [caller](../../.github/workflows/issue-triage.yml)
+starts one assessment when the owner opens an undecided issue. Sol 6.2 receives
+the issue, project rules, selected excerpts and an index of available passages.
+It can request more excerpts to resolve a specific question. Each request uses
+OpenAI API credits and must add new evidence. All requests share five minutes.
+Sol has no tools. A separate job rechecks the issue before adding labels.
+
+Check the Actions summary for missing evidence or questions. Missing guidance
+or an API failure leaves labels unchanged. Follow up manually. Set
+`AI_TRIAGE_ENABLED=false` to pause new assessments. The former workflow ignores this
+switch. To roll back, disable the workflow in Actions first, then revert the
+migration as a whole and verify the restored files before enabling it again.
+
+Leave the state unset to opt into automatic triage. The workflow adds one
+category (`bug` or `enhancement`) and one state. It never closes issues or posts issue comments.
 
 | State | Next step |
 | --- | --- |
@@ -31,5 +40,4 @@ the current PR revision can trigger diagnosis using job and step names and
 filtered changes. Raw logs are excluded. Fixes and merges stay manual.
 
 To pause automatic PR review or diagnosis, set `AI_REVIEW_ENABLED` or
-`AI_DIAGNOSIS_ENABLED` to `false` respectively. Disable **Issue triage** in
-Actions to pause new issue assessments independently.
+`AI_DIAGNOSIS_ENABLED` to `false` respectively.

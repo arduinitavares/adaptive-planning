@@ -43,13 +43,13 @@ can serve other plans. Operators coordinate resources across instances.
     "adaptivePlanningLocal": {
       "serverUrl": "http://127.0.0.1:8790/mcp",
       "headers": {
-        "Authorization": "Bearer SYNTHETIC_ONLY"
+        "Authorization": "Bearer <local-token>"
       }
     },
     "adaptivePlanningRemote": {
       "serverUrl": "http://192.168.1.10:8790/mcp",
       "headers": {
-        "Authorization": "Bearer SYNTHETIC_REMOTE_ONLY"
+        "Authorization": "Bearer <remote-token>"
       }
     }
   }

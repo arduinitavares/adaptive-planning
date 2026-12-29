@@ -26,8 +26,9 @@ passing does not mean pristine output.
 The later Linux Docker exercise used Python 3.13.16 / SQLite 3.53.4.
 It covered bounded worker/checkpoint/outage flows, same-volume recreation,
 and a headless Chromium view. Its worker roles and review were synthetic.
-Earlier admin evidence covered unchanged backup/export/restore and recovery
-paths only: 27 of 30 source bindings still matched. It did not qualify changed
+The Task 23 Linux admin record (`task-23-linux-exercise-c230c48992ee.json`)
+covered only unchanged backup, export, restore and recovery paths. Of the 30
+source bindings, 27 still matched. The record did not qualify the changed
 transport or the whole later source. Historical browser results retained
 14 passes and five unknowns at their original runtime; changed JavaScript
 prevented carrying those functional passes to the later candidate.
