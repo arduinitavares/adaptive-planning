@@ -175,31 +175,8 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-_EXECUTION_COMMAND_DIGEST: ContextVar[dict[int, tuple[Any, str]] | None] = ContextVar(
-    "adaptive_planning_execution_command_digest", default=None,
-)
-
-
-@contextlib.contextmanager
-def _command_digest_scope() -> Iterator[None]:
-    """Share a single command_digest computation across one PlanningService._execute call."""
-    token = _EXECUTION_COMMAND_DIGEST.set({})
-    try:
-        yield
-    finally:
-        _EXECUTION_COMMAND_DIGEST.reset(token)
-
-
 def command_digest(command: Command) -> str:
-    cache = _EXECUTION_COMMAND_DIGEST.get()
-    if cache is not None:
-        cached = cache.get(id(command))
-        if cached is not None and cached[0] is command:
-            return cached[1]
-    digest = sha256_hex(canonical_bytes(command))
-    if cache is not None:
-        cache[id(command)] = (command, digest)
-    return digest
+    return sha256_hex(canonical_bytes(command))
 
 
 # --------------------------------------------------------------------------------------

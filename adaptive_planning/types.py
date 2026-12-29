@@ -1097,13 +1097,7 @@ def _freeze_nested(val: Any, *, _checked: bool = False) -> Any:
         return val
     if t is dict:
         return FrozenDict._from_frozen({k: _freeze_nested(v, _checked=True) for k, v in val.items()})
-    if t is tuple:
-        for item in val:
-            it = type(item)
-            if not (it in _SAFE_SCALARS or it is float or it is FrozenDict or it in _FROZEN_DTO_TYPES):
-                return tuple(_freeze_nested(x, _checked=True) for x in val)
-        return val
-    if t is list:
+    if t is list or t is tuple:
         return tuple(_freeze_nested(item, _checked=True) for item in val)
     if isinstance(val, FrozenDict):
         return val
@@ -2018,6 +2012,9 @@ def _parse_command_impl(raw: Mapping[str, JSONValue]) -> Command:
     if not isinstance(raw, _MAPPING_TYPES):
         raise DomainError("invalid", "Command must be a JSON mapping")
 
+    # Reject non-finite floats in entire raw command
+    _check_finite_floats(raw)
+
     # Reject unknown fields in envelope
     if not (raw.keys() <= _ENVELOPE_ALLOWED_FIELDS):
         unknown_env = raw.keys() - _ENVELOPE_ALLOWED_FIELDS
@@ -2463,7 +2460,7 @@ def _parse_command_impl(raw: Mapping[str, JSONValue]) -> Command:
             "original_snapshot": orig_snap_val,
             "provenance": prov,
             "writers_stopped": ws_stopped,
-            "known_contexts": FrozenDict._from_frozen(known_ctx),
+            "known_contexts": known_ctx,
         }
 
     elif kind == "resolve_store_hold":
@@ -2513,8 +2510,8 @@ def _parse_command_impl(raw: Mapping[str, JSONValue]) -> Command:
         if attempt_token is not None:
             raise DomainError("invalid", f"Orchestrator kind '{kind}' forbids attempt token")
 
-    # Every value constructed in validated_payload above is already validated and frozen.
-    frozen_payload = FrozenDict._from_frozen(validated_payload)
+    # Freeze payload contents (raw was already checked for finite floats above)
+    frozen_payload = _freeze_nested(validated_payload, _checked=True)
 
     cmd = CommandEnvelope(
         kind=kind,  # type: ignore[arg-type]

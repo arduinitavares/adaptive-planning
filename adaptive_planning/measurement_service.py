@@ -6,9 +6,7 @@ from contextlib import nullcontext
 import json
 import logging
 import sqlite3
-import sys
 import threading
-import weakref
 
 from adaptive_planning import measurements
 from adaptive_planning.ownership import hash_token, _require_attempt_capability
@@ -16,14 +14,6 @@ from adaptive_planning.types import DomainError
 
 _LEDGER_INIT_LOCK = threading.Lock()
 _DROPS_LOCK = threading.Lock()
-
-
-def _drain_pending_traces(service) -> None:
-    transport_mod = sys.modules.get("adaptive_planning.transport")
-    if transport_mod is not None:
-        drain = getattr(transport_mod, "drain_traces", None)
-        if drain is not None:
-            drain(service)
 
 
 def _measurement_op(service):
@@ -57,8 +47,6 @@ def ledger(service):
             existing = getattr(service, "_measurement_ledger", None)
             if existing is not None:
                 return existing
-            if not service._store.path.exists():
-                raise DomainError("closed", "Store database is no longer available")
             version = measurements.fingerprint()
             led = measurements.Ledger(service._store.path.parent / "measurements.sqlite")
             try:
@@ -68,16 +56,6 @@ def ledger(service):
                 raise
             # Set version BEFORE publishing ledger so concurrent threads never observe
             # _measurement_ledger without _measurement_version.
-            service_ref = weakref.ref(service)
-            raw_calls = led.calls
-
-            def _drained_calls(limit=20):
-                svc = service_ref()
-                if svc is not None:
-                    _drain_pending_traces(svc)
-                return raw_calls(limit)
-
-            led.calls = _drained_calls  # type: ignore[method-assign]
             service._measurement_version = version
             service._measurement_ledger = led
             return led
@@ -249,7 +227,6 @@ def read(service, plan_id=None, after=0, limit=100):
         return epoch, cases, db.execute("SELECT COALESCE(max(sequence),0) FROM events").fetchone()[0]
 
     epoch, cases, sequence = service._run_read(canonical)
-    _drain_pending_traces(service)
     try:
         with _measurement_op(service):
             store = ledger(service)

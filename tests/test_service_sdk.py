@@ -432,7 +432,6 @@ class TestService(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.f = make_service(Path(directory.name))
-        self.addCleanup(self.f.cleanup)
 
     def command_input(self, kind="create_plan", payload=None, **fields):
         if payload is None:

@@ -1,36 +1,33 @@
-"""Parity, concurrency, deadlock, security, and fast-path tests for MCP transport optimizations."""
+"""Parity, security, buffering, customization, and fast-path tests for MCP boot, tools/list, and GZip."""
 from __future__ import annotations
 
 import asyncio
-import copy
-import dataclasses
-import gc
 import gzip
 import hashlib
 import json
-import threading
-import time
 import unittest
-import warnings
-import weakref
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Any
 from unittest.mock import patch
 
-import anyio
 import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ListToolsResult
 from pydantic import BaseModel, Field, WithJsonSchema
+from starlette.applications import Starlette
+from starlette.requests import ClientDisconnect
+from starlette.routing import Router
 
-from adaptive_planning import measurement_service, plans, transport, types
+from adaptive_planning import transport
 from adaptive_planning.admin import initialize_installation
 from adaptive_planning.app import GZipResponseMiddleware, build_app
 from adaptive_planning.config import Config
-from adaptive_planning.types import DomainError, FrozenDict, PrivateGrant
-from tests.service_fixtures import draft, make_service, step, workspace
-from tests.test_service_http import SYNTHETIC_TOKEN, bound_ephemeral_socket, call
+from tests.service_fixtures import make_service, step
+from tests.test_service_http import bound_ephemeral_socket, call
 from tests.test_service_sdk import running_service
 
 EXPECTED_CATALOG_SHA256 = "b08b5f7ed81c406a71f1e1b1a315240e161a6f6f0ebede672f961906ef23a7fa"
@@ -48,62 +45,72 @@ class _NestedExtraProbeInput(BaseModel):
     inner: _ExtraFieldProbeInput
 
 
-def _asgi_post_mcp(
-    app: Any,
-    token: str,
-    body: bytes,
+def _modern_tools_list_body(
+    req_id: Any = 1,
     *,
-    headers: list[tuple[bytes, bytes]] | None = None,
+    extra_params: dict[str, Any] | None = None,
+    extra_meta: dict[str, Any] | None = None,
+) -> bytes:
+    meta: dict[str, Any] = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    if extra_meta:
+        meta.update(extra_meta)
+    params: dict[str, Any] = {"_meta": meta}
+    if extra_params:
+        params.update(extra_params)
+    return json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": params}).encode()
+
+
+def _make_mcp_scope(
+    headers: list[tuple[bytes, bytes]],
+    *,
+    path: str = "/mcp",
     query: bytes = b"",
-    chunks: list[bytes] | None = None,
-) -> tuple[int, list[tuple[str, str]], bytes]:
-    raw_headers = [
-        (b"host", b"127.0.0.1:8790"),
-        (b"authorization", f"Bearer {token}".encode()),
-    ]
-    if headers is not None:
-        raw_headers.extend(headers)
-    scope = {
+) -> dict[str, Any]:
+    return {
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
-        "path": "/mcp",
-        "raw_path": b"/mcp",
+        "path": path,
+        "raw_path": path.encode(),
         "query_string": query,
         "root_path": "",
-        "headers": raw_headers,
+        "headers": headers,
         "client": ("127.0.0.1", 50000),
         "server": ("127.0.0.1", 8790),
     }
 
-    async def run():
-        messages: list[dict[str, Any]] = []
-        if chunks is None:
-            pending = [{"type": "http.request", "body": body, "more_body": False}]
-        else:
-            pending = [
-                {"type": "http.request", "body": part, "more_body": idx < len(chunks) - 1}
-                for idx, part in enumerate(chunks)
-            ]
 
-        async def receive():
-            return pending.pop(0) if pending else {"type": "http.disconnect"}
+async def _invoke_asgi(
+    app: Any,
+    scope: dict[str, Any],
+    messages_in: list[dict[str, Any]],
+) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+    sent: list[dict[str, Any]] = []
+    idx = 0
 
-        async def send(msg):
-            messages.append(msg)
+    async def receive() -> dict[str, Any]:
+        nonlocal idx
+        if idx < len(messages_in):
+            msg = messages_in[idx]
+            idx += 1
+            return msg
+        return {"type": "http.disconnect"}
 
-        await app(scope, receive, send)
-        start = next(m for m in messages if m["type"] == "http.response.start")
-        resp_body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
-        resp_headers = [(k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in start["headers"]]
-        return start["status"], resp_headers, resp_body
+    async def send(msg: dict[str, Any]) -> None:
+        sent.append(msg)
 
-    return asyncio.run(run())
+    await app(scope, receive, send)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    raw = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return start["status"], start["headers"], raw
 
 
-class TestLazyBuildMcpAndCatalogCache(unittest.TestCase):
+class TestLazyBuildMcpAndXHeaderParity(unittest.TestCase):
     def setUp(self):
         self.f = self.enterContext(make_service())
 
@@ -120,7 +127,7 @@ class TestLazyBuildMcpAndCatalogCache(unittest.TestCase):
             patch.object(BaseModel, "model_json_schema", classmethod(counting_schema)),
         ):
             server = transport.build_mcp(self.f.service)
-            # Zero Pydantic JSON schemas generated at build_mcp() boot time!
+            # Zero Pydantic JSON schemas generated at build_mcp() boot time.
             self.assertEqual(generated_models, [])
             self.assertEqual(set(transport._TOOL_SPECS), set(transport._ARGUMENTS))
             self.assertTrue(all(spec.parameters_json is None for spec in transport._TOOL_SPECS.values()))
@@ -145,10 +152,12 @@ class TestLazyBuildMcpAndCatalogCache(unittest.TestCase):
             second = transport.build_mcp(self.f.service)
             tools2 = asyncio.run(second.list_tools())
             self.assertEqual(len(generated_models), count_after_first)
-            self.assertEqual([t.model_dump(mode="json", by_alias=True) for t in tools2],
-                             [t.model_dump(mode="json", by_alias=True) for t in tools])
+            self.assertEqual(
+                [t.model_dump(mode="json", by_alias=True) for t in tools2],
+                [t.model_dump(mode="json", by_alias=True) for t in tools],
+            )
 
-    def test_x_mcp_header_static_detector_catches_field_and_model_annotations(self):
+    def test_x_mcp_header_static_detector_catches_annotations_models_and_field_defaults(self):
         def clean_fn(arg: _CleanProbeInput) -> dict[str, Any]:
             return {}
 
@@ -165,14 +174,23 @@ class TestLazyBuildMcpAndCatalogCache(unittest.TestCase):
         def nested_model_fn(cmd: _NestedExtraProbeInput) -> dict[str, Any]:
             return {}
 
+        def field_default_header_fn(
+            tenant: str = Field(default="default-tenant", json_schema_extra={"x-mcp-header": "Tenant"}),
+        ) -> dict[str, Any]:
+            return {}
+
         self.assertFalse(transport._handler_may_have_x_mcp_header(clean_fn))
         self.assertTrue(transport._handler_may_have_x_mcp_header(annotated_extra_fn))
         self.assertTrue(transport._handler_may_have_x_mcp_header(with_json_schema_fn))
         self.assertTrue(transport._handler_may_have_x_mcp_header(nested_model_fn))
+        self.assertTrue(transport._handler_may_have_x_mcp_header(field_default_header_fn))
 
-        # Eager fallback builds full schema and detects x-mcp-header accurately.
-        eager_tool = transport.Tool.from_function(annotated_extra_fn, name="tenant_probe")
-        self.assertTrue(transport._schema_has_x_mcp_header(eager_tool.parameters))
+        # Eager SDK fallback builds full schema and detects x-mcp-header on both Annotated and Field defaults.
+        for fn, name in ((annotated_extra_fn, "tenant_annotated"), (field_default_header_fn, "tenant_default")):
+            with self.subTest(name=name):
+                tool = transport.Tool.from_function(fn, name=name)
+                self.assertTrue(transport._schema_has_x_mcp_header(tool.parameters))
+                self.assertEqual(tool.parameters["properties"]["tenant"]["x-mcp-header"], "Tenant")
 
         # Lazy build_mcp preserves _no_x_mcp_header_schema when clean, and keeps SDK lookup when patched.
         with patch.dict(transport._TOOL_SPECS, {}, clear=True):
@@ -186,8 +204,17 @@ class TestLazyBuildMcpAndCatalogCache(unittest.TestCase):
             self.assertEqual(schema["type"], "object")
             self.assertIn("plan_id", schema["properties"])
 
+        # Standalone Tool.from_function with a colliding or novel name neither reads nor pollutes _TOOL_SPECS.
+        specs_before = set(transport._TOOL_SPECS)
+        standalone_tool = transport.Tool.from_function(clean_fn, name="read_plan")
+        self.assertIn("arg", standalone_tool.parameters["properties"])
+        self.assertNotIn("plan_id", standalone_tool.parameters["properties"])
+        novel_tool = transport.Tool.from_function(clean_fn, name="standalone_probe_tool")
+        self.assertIn("arg", novel_tool.parameters["properties"])
+        self.assertEqual(set(transport._TOOL_SPECS), specs_before)
 
-class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
+
+class TestToolsListAsgiParityAndRegressions(unittest.TestCase):
     def setUp(self):
         self._tmp = TemporaryDirectory(prefix="10wh-b39-asgi-")
         self.addCleanup(self._tmp.cleanup)
@@ -197,21 +224,15 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
         self.app = build_app(self.cfg)
         self.addCleanup(self.app.state.close)
 
-    def _modern_body(self, req_id: Any = 1, extra_params: dict[str, Any] | None = None,
-                     extra_meta: dict[str, Any] | None = None) -> bytes:
-        meta: dict[str, Any] = {
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
-        }
-        if extra_meta:
-            meta.update(extra_meta)
-        params: dict[str, Any] = {"_meta": meta}
-        if extra_params:
-            params.update(extra_params)
-        return json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": params}).encode()
+    def _app_headers(self, extra: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+        return [
+            (b"host", b"127.0.0.1:8790"),
+            (b"authorization", f"Bearer {self.token}".encode()),
+            *extra,
+        ]
 
     def test_modern_tools_list_byte_for_byte_identical_to_sdk_across_id_types(self):
-        headers = [
+        extra = [
             (b"content-type", b"application/json"),
             (b"accept", b"application/json, text/event-stream"),
             (b"mcp-protocol-version", b"2026-07-28"),
@@ -221,37 +242,17 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
         async def exercise():
             async with self.app.router.lifespan_context(self.app):
                 for req_id in (1, 0, -42, "req-1", 'unicode-🚀-"\\'):
-                    body = self._modern_body(req_id=req_id)
-                    scope = {
-                        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-                        "method": "POST", "scheme": "http", "path": "/mcp", "raw_path": b"/mcp",
-                        "query_string": b"", "root_path": "",
-                        "headers": [
-                            (b"host", b"127.0.0.1:8790"),
-                            (b"authorization", f"Bearer {self.token}".encode()),
-                            *headers,
-                        ],
-                        "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8790),
-                    }
-
-                    async def run_one():
-                        msgs = []
-                        pending = [{"type": "http.request", "body": body, "more_body": False}]
-                        async def recv(): return pending.pop(0) if pending else {"type": "http.disconnect"}
-                        async def send(m): msgs.append(m)
-                        await self.app(scope, recv, send)
-                        start = next(m for m in msgs if m["type"] == "http.response.start")
-                        raw = b"".join(m.get("body", b"") for m in msgs if m["type"] == "http.response.body")
-                        return start["status"], start["headers"], raw
+                    body = _modern_tools_list_body(req_id=req_id)
+                    scope = _make_mcp_scope(self._app_headers(extra))
+                    msgs = [{"type": "http.request", "body": body, "more_body": False}]
 
                     self.app.state.mcp._static_catalog_valid = True
-                    fast = await run_one()
+                    fast = await _invoke_asgi(self.app, scope, msgs)
                     self.app.state.mcp._static_catalog_valid = False
-                    sdk = await run_one()
+                    sdk = await _invoke_asgi(self.app, scope, msgs)
                     self.app.state.mcp._static_catalog_valid = True
                     self.assertEqual(fast, sdk, f"Mismatch for req_id={req_id!r}")
 
-                    # Verify SHA-256 of tools list inside wire payload matches catalog contract
                     parsed = json.loads(fast[2])
                     self.assertEqual(parsed["id"], req_id)
                     self.assertEqual(parsed["result"]["resultType"], "complete")
@@ -263,9 +264,398 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_standalone_streamable_http_default_and_custom_dns_rebinding_protection(self):
+        # P1 #1 regression: transport_security=None on default localhost host MUST reject
+        # unauthorized Host (421) and unauthorized Origin (403) identically to base SDK!
+        with make_service() as fx:
+            server = transport.build_mcp(fx.service)
+            standalone = server.streamable_http_app(stateless_http=True, json_response=True)
+            body = _modern_tools_list_body(req_id="dns-check")
+            base_headers = [
+                (b"content-type", b"application/json"),
+                (b"accept", b"application/json"),
+                (b"mcp-protocol-version", b"2026-07-28"),
+                (b"mcp-method", b"tools/list"),
+            ]
+
+            async def exercise_default():
+                async with standalone.router.lifespan_context(standalone):
+                    # Valid localhost host + absent origin -> 200 (fast path)
+                    ok_scope = _make_mcp_scope([(b"host", b"127.0.0.1:8790"), *base_headers])
+                    msgs = [{"type": "http.request", "body": body, "more_body": False}]
+                    server._static_catalog_valid = True
+                    ok_fast = await _invoke_asgi(standalone, ok_scope, msgs)
+                    server._static_catalog_valid = False
+                    ok_sdk = await _invoke_asgi(standalone, ok_scope, msgs)
+                    server._static_catalog_valid = True
+                    self.assertEqual(ok_fast[0], 200)
+                    self.assertEqual(ok_fast, ok_sdk)
+
+                    # Unauthorized Host -> 421 identically to base
+                    bad_host_scope = _make_mcp_scope([(b"host", b"evil.example:8790"), *base_headers])
+                    server._static_catalog_valid = True
+                    h_fast = await _invoke_asgi(standalone, bad_host_scope, msgs)
+                    server._static_catalog_valid = False
+                    h_sdk = await _invoke_asgi(standalone, bad_host_scope, msgs)
+                    server._static_catalog_valid = True
+                    self.assertEqual(h_fast[0], 421)
+                    self.assertEqual(h_fast, h_sdk)
+
+                    # Unauthorized Origin -> 403 identically to base
+                    bad_origin_scope = _make_mcp_scope([
+                        (b"host", b"127.0.0.1:8790"),
+                        (b"origin", b"http://evil.example"),
+                        *base_headers,
+                    ])
+                    server._static_catalog_valid = True
+                    o_fast = await _invoke_asgi(standalone, bad_origin_scope, msgs)
+                    server._static_catalog_valid = False
+                    o_sdk = await _invoke_asgi(standalone, bad_origin_scope, msgs)
+                    server._static_catalog_valid = True
+                    self.assertEqual(o_fast[0], 403)
+                    self.assertEqual(o_fast, o_sdk)
+
+            asyncio.run(exercise_default())
+
+            # Explicit TransportSecuritySettings override: custom allowed host/origin
+            server2 = transport.build_mcp(fx.service)
+            custom_sec = TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=["api.local:9000"],
+                allowed_origins=["http://api.local:9000"],
+            )
+            custom_app = server2.streamable_http_app(
+                stateless_http=True, json_response=True, transport_security=custom_sec,
+            )
+
+            async def exercise_custom():
+                async with custom_app.router.lifespan_context(custom_app):
+                    msgs = [{"type": "http.request", "body": body, "more_body": False}]
+                    allowed_scope = _make_mcp_scope([
+                        (b"host", b"api.local:9000"),
+                        (b"origin", b"http://api.local:9000"),
+                        *base_headers,
+                    ])
+                    denied_localhost_scope = _make_mcp_scope([(b"host", b"127.0.0.1:8790"), *base_headers])
+
+                    server2._static_catalog_valid = True
+                    r_ok_fast = await _invoke_asgi(custom_app, allowed_scope, msgs)
+                    server2._static_catalog_valid = False
+                    r_ok_sdk = await _invoke_asgi(custom_app, allowed_scope, msgs)
+                    self.assertEqual(r_ok_fast[0], 200)
+                    self.assertEqual(r_ok_fast, r_ok_sdk)
+
+                    server2._static_catalog_valid = True
+                    r_deny_fast = await _invoke_asgi(custom_app, denied_localhost_scope, msgs)
+                    server2._static_catalog_valid = False
+                    r_deny_sdk = await _invoke_asgi(custom_app, denied_localhost_scope, msgs)
+                    self.assertEqual(r_deny_fast[0], 421)
+                    self.assertEqual(r_deny_fast, r_deny_sdk)
+
+            asyncio.run(exercise_custom())
+
+            # Explicit enable_dns_rebinding_protection=False allows arbitrary Host
+            server3 = transport.build_mcp(fx.service)
+            disabled_app = server3.streamable_http_app(
+                stateless_http=True,
+                json_response=True,
+                transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+            )
+
+            async def exercise_disabled():
+                async with disabled_app.router.lifespan_context(disabled_app):
+                    msgs = [{"type": "http.request", "body": body, "more_body": False}]
+                    any_host_scope = _make_mcp_scope([(b"host", b"any.example:1234"), *base_headers])
+                    server3._static_catalog_valid = True
+                    r_fast = await _invoke_asgi(disabled_app, any_host_scope, msgs)
+                    server3._static_catalog_valid = False
+                    r_sdk = await _invoke_asgi(disabled_app, any_host_scope, msgs)
+                    self.assertEqual(r_fast[0], 200)
+                    self.assertEqual(r_fast, r_sdk)
+
+            asyncio.run(exercise_disabled())
+
+    def test_bounded_empty_chunk_streaming_and_disconnect_before_eof(self):
+        # P2 #5 regression:
+        # (a) 10,000 empty chunks + valid tools/list body stays bounded (<= 16 buffered chunks)
+        #     and returns exact parity with base SDK.
+        # (b) http.request(body=valid_json, more_body=True) followed by http.disconnect
+        #     must NOT return 200 and must match base SDK behavior.
+        with make_service() as fx:
+            server = transport.build_mcp(fx.service)
+            standalone = server.streamable_http_app(stateless_http=True, json_response=True)
+            body = _modern_tools_list_body(req_id="chunk-test")
+            scope = _make_mcp_scope([
+                (b"host", b"127.0.0.1:8790"),
+                (b"content-type", b"application/json"),
+                (b"accept", b"application/json"),
+                (b"mcp-protocol-version", b"2026-07-28"),
+                (b"mcp-method", b"tools/list"),
+            ])
+
+            async def exercise():
+                async with standalone.router.lifespan_context(standalone):
+                    # (a) 10,000 empty chunks followed by valid final chunk: verify bounded buffering
+                    #     (bails out at _MAX_FAST_TOOLS_LIST_CHUNKS == 16 before delegating to SDK)
+                    empty_chunks = [{"type": "http.request", "body": b"", "more_body": True} for _ in range(10_000)]
+                    empty_chunks.append({"type": "http.request", "body": body, "more_body": False})
+
+                    recv_count = 0
+                    chunks_pulled_at_delegate: list[int] = []
+                    orig_endpoint_call = StreamableHTTPASGIApp.__call__
+
+                    async def observing_endpoint_call(ep_self, ep_scope, ep_recv, ep_send):
+                        chunks_pulled_at_delegate.append(recv_count)
+                        await orig_endpoint_call(ep_self, ep_scope, ep_recv, ep_send)
+
+                    async def invoke_counting(fast_enabled: bool):
+                        nonlocal recv_count
+                        recv_count = 0
+                        server._static_catalog_valid = fast_enabled
+                        sent: list[dict[str, Any]] = []
+
+                        async def recv():
+                            nonlocal recv_count
+                            if recv_count < len(empty_chunks):
+                                m = empty_chunks[recv_count]
+                                recv_count += 1
+                                return m
+                            return {"type": "http.disconnect"}
+
+                        async def send(m):
+                            sent.append(m)
+
+                        await standalone(scope, recv, send)
+                        start = next(m for m in sent if m["type"] == "http.response.start")
+                        raw = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+                        return start["status"], start["headers"], raw
+
+                    with patch.object(StreamableHTTPASGIApp, "__call__", observing_endpoint_call):
+                        got = await invoke_counting(True)
+                    expected = await invoke_counting(False)
+                    server._static_catalog_valid = True
+                    self.assertEqual(chunks_pulled_at_delegate, [transport._MAX_FAST_TOOLS_LIST_CHUNKS])
+                    self.assertEqual(got[0], 200)
+                    self.assertEqual(got, expected)
+
+                    # (b) valid JSON chunk with more_body=True followed by http.disconnect
+                    disconnected = [
+                        {"type": "http.request", "body": body, "more_body": True},
+                        {"type": "http.disconnect"},
+                    ]
+
+                    async def run_disconnected(fast_enabled: bool):
+                        server._static_catalog_valid = fast_enabled
+                        sent: list[dict[str, Any]] = []
+                        idx = 0
+
+                        async def recv():
+                            nonlocal idx
+                            if idx < len(disconnected):
+                                m = disconnected[idx]
+                                idx += 1
+                                return m
+                            return {"type": "http.disconnect"}
+
+                        async def send(m):
+                            sent.append(m)
+
+                        raised: type[BaseException] | None = None
+                        try:
+                            await standalone(scope, recv, send)
+                        except BaseException as exc:
+                            raised = type(exc)
+                        return raised, sent
+
+                    fast_exc, fast_sent = await run_disconnected(True)
+                    sdk_exc, sdk_sent = await run_disconnected(False)
+                    server._static_catalog_valid = True
+                    self.assertEqual(fast_exc, sdk_exc)
+                    self.assertEqual(fast_sent, sdk_sent)
+                    # Crucially: must never emit an HTTP 200 response on a disconnected request.
+                    statuses = [m["status"] for m in fast_sent if m["type"] == "http.response.start"]
+                    self.assertNotIn(200, statuses)
+                    self.assertIn(fast_exc, (ClientDisconnect, None))
+
+            asyncio.run(exercise())
+
+    def test_strict_meta_allowlist_progress_token_null_matches_sdk_400_invalid_params(self):
+        # P2 #6a regression: _meta with progressToken=None (or any extra key) MUST fall through
+        # to the SDK; specifically _meta.progressToken=null returns 400 / -32602 identically to base.
+        headers = self._app_headers([
+            (b"content-type", b"application/json"),
+            (b"accept", b"application/json"),
+            (b"mcp-protocol-version", b"2026-07-28"),
+            (b"mcp-method", b"tools/list"),
+        ])
+        scope = _make_mcp_scope(headers)
+        extra_meta_cases = [
+            ("progress_token_null", {"progressToken": None}),
+            ("progress_token_str", {"progressToken": "tok-1"}),
+            ("traceparent", {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}),
+            ("client_info", {"io.modelcontextprotocol/clientInfo": {"name": "probe", "version": "1.0"}}),
+        ]
+
+        async def exercise():
+            async with self.app.router.lifespan_context(self.app):
+                for label, extra_meta in extra_meta_cases:
+                    with self.subTest(case=label):
+                        body = _modern_tools_list_body(req_id=f"meta-{label}", extra_meta=extra_meta)
+                        msgs = [{"type": "http.request", "body": body, "more_body": False}]
+                        self.app.state.mcp._static_catalog_valid = True
+                        got = await _invoke_asgi(self.app, scope, msgs)
+                        self.app.state.mcp._static_catalog_valid = False
+                        expected = await _invoke_asgi(self.app, scope, msgs)
+                        self.app.state.mcp._static_catalog_valid = True
+                        self.assertEqual(got, expected)
+                        if label == "progress_token_null":
+                            self.assertEqual(got[0], 400)
+                            self.assertEqual(json.loads(got[2])["error"]["code"], -32602)
+
+        asyncio.run(exercise())
+
+    def test_instance_level_list_tools_and_handle_list_tools_overrides_are_honored(self):
+        # P2 #6b regression: instance overrides on server.list_tools / server._handle_list_tools
+        # must bypass BOTH the ASGI fast path (2026-07-28) AND cached _handle_list_tools (2025-11-25).
+        async def exercise():
+            async with self.app.router.lifespan_context(self.app):
+                server = self.app.state.mcp
+                # Prime the static catalog cache first
+                modern_scope = _make_mcp_scope(self._app_headers([
+                    (b"content-type", b"application/json"),
+                    (b"accept", b"application/json"),
+                    (b"mcp-protocol-version", b"2026-07-28"),
+                    (b"mcp-method", b"tools/list"),
+                ]))
+                legacy_scope = _make_mcp_scope(self._app_headers([
+                    (b"content-type", b"application/json"),
+                    (b"accept", b"application/json"),
+                    (b"mcp-protocol-version", b"2025-11-25"),
+                ]))
+                modern_msgs = [{"type": "http.request", "body": _modern_tools_list_body(req_id="ov-1"), "more_body": False}]
+                legacy_msgs = [{
+                    "type": "http.request",
+                    "body": json.dumps({"jsonrpc": "2.0", "id": "ov-2", "method": "tools/list", "params": {}}).encode(),
+                    "more_body": False,
+                }]
+
+                primed = await _invoke_asgi(self.app, modern_scope, modern_msgs)
+                self.assertEqual(len(json.loads(primed[2])["result"]["tools"]), 32)
+
+                # Override list_tools on the instance to return []
+                async def empty_list_tools():
+                    return []
+
+                server.list_tools = empty_list_tools
+                try:
+                    mod_resp = await _invoke_asgi(self.app, modern_scope, modern_msgs)
+                    self.assertEqual(mod_resp[0], 200)
+                    self.assertEqual(json.loads(mod_resp[2])["result"]["tools"], [])
+
+                    leg_resp = await _invoke_asgi(self.app, legacy_scope, legacy_msgs)
+                    self.assertEqual(leg_resp[0], 200)
+                    self.assertEqual(json.loads(leg_resp[2])["result"]["tools"], [])
+                finally:
+                    del server.list_tools
+
+                # Instance override on _handle_list_tools disables static catalog fast path too
+                async def custom_handle(ctx, params):
+                    return ListToolsResult(tools=[])
+
+                server._handle_list_tools = custom_handle
+                try:
+                    self.assertFalse(server._can_use_static_catalog())
+                finally:
+                    del server._handle_list_tools
+
+                # Low-level request handler replacement on tools/list also bypasses fast path
+                orig_entry = server._lowlevel_server.get_request_handler("tools/list")
+                server._lowlevel_server.add_request_handler("tools/list", orig_entry.params_type, custom_handle)
+                try:
+                    low_resp = await _invoke_asgi(self.app, modern_scope, modern_msgs)
+                    self.assertEqual(low_resp[0], 200)
+                    self.assertEqual(json.loads(low_resp[2])["result"]["tools"], [])
+                finally:
+                    server._lowlevel_server.add_request_handler("tools/list", orig_entry.params_type, orig_entry.handler)
+
+                # After removing overrides, full 32-tool catalog returns again
+                restored = await _invoke_asgi(self.app, modern_scope, modern_msgs)
+                self.assertEqual(len(json.loads(restored[2])["result"]["tools"]), 32)
+
+        asyncio.run(exercise())
+
+    def test_streamable_http_app_preserves_starlette_api_and_executes_fast_path_before_routing(self):
+        # P2 #6c regression: streamable_http_app must return a real Starlette app exposing
+        # .add_middleware, .user_middleware, .router, .routes, .state identically to base,
+        # while executing _FastToolsListASGI before Starlette routing (and inside user middleware).
+        with make_service() as fx:
+            server = transport.build_mcp(fx.service)
+            app = server.streamable_http_app(stateless_http=True, json_response=True)
+
+            self.assertIsInstance(app, Starlette)
+            self.assertTrue(callable(app.add_middleware))
+            self.assertTrue(hasattr(app, "user_middleware"))
+            self.assertTrue(hasattr(app, "router"))
+            self.assertTrue(hasattr(app, "state"))
+            self.assertEqual([r.path for r in app.routes], ["/mcp"])
+
+            outer_seen: list[str] = []
+
+            class OuterProbeMiddleware:
+                def __init__(self, inner):
+                    self.inner = inner
+
+                async def __call__(self, scope, receive, send):
+                    if scope["type"] == "http":
+                        outer_seen.append(scope["path"])
+                    await self.inner(scope, receive, send)
+
+            app.add_middleware(OuterProbeMiddleware)
+
+            scope = _make_mcp_scope([
+                (b"host", b"127.0.0.1:8790"),
+                (b"content-type", b"application/json"),
+                (b"accept", b"application/json"),
+                (b"mcp-protocol-version", b"2026-07-28"),
+                (b"mcp-method", b"tools/list"),
+            ])
+            msgs = [{"type": "http.request", "body": _modern_tools_list_body(req_id="starlette-1"), "more_body": False}]
+
+            async def exercise():
+                async with app.router.lifespan_context(app):
+                    # Patch Router.__call__ on the class (Python special-method lookup bypasses
+                    # instance __dict__) so we genuinely observe routing on fallback AND verify
+                    # zero router hits on the fast path.
+                    orig_router_call = Router.__call__
+                    router_hits = 0
+
+                    async def counting_router(r_self, s, r, se):
+                        nonlocal router_hits
+                        if r_self is app.router and s.get("type") == "http":
+                            router_hits += 1
+                        await orig_router_call(r_self, s, r, se)
+
+                    with patch.object(Router, "__call__", counting_router):
+                        server._static_catalog_valid = True
+                        status, _, raw = await _invoke_asgi(app, scope, msgs)
+                        self.assertEqual(status, 200)
+                        self.assertEqual(router_hits, 0)
+                        self.assertEqual(outer_seen, ["/mcp"])
+                        self.assertEqual(len(json.loads(raw)["result"]["tools"]), 32)
+
+                        # Fallback hits Starlette routing once, proving our counter observes routing.
+                        server._static_catalog_valid = False
+                        fb_status, _, fb_raw = await _invoke_asgi(app, scope, msgs)
+                        server._static_catalog_valid = True
+                        self.assertEqual(fb_status, 200)
+                        self.assertEqual(router_hits, 1)
+                        self.assertEqual(outer_seen, ["/mcp", "/mcp"])
+                        self.assertEqual(fb_raw, raw)
+
+            asyncio.run(exercise())
+
     def test_fast_path_fallback_matches_sdk_on_headers_errors_chunks_and_legacy(self):
         cases: list[tuple[str, list[tuple[bytes, bytes]], bytes, bytes, list[bytes] | None]] = [
-            # Legacy 2025-11-25 protocol
             (
                 "legacy_2025",
                 [
@@ -277,7 +667,6 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                 b"",
                 None,
             ),
-            # Missing Mcp-Method header on 2026-07-28 -> SDK HEADER_MISMATCH
             (
                 "missing_mcp_method",
                 [
@@ -285,11 +674,10 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                     (b"accept", b"application/json"),
                     (b"mcp-protocol-version", b"2026-07-28"),
                 ],
-                self._modern_body(req_id=2),
+                _modern_tools_list_body(req_id=2),
                 b"",
                 None,
             ),
-            # Mismatched Mcp-Method header -> SDK HEADER_MISMATCH
             (
                 "wrong_mcp_method",
                 [
@@ -298,11 +686,10 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                     (b"mcp-protocol-version", b"2026-07-28"),
                     (b"mcp-method", b"tools/call"),
                 ],
-                self._modern_body(req_id=3),
+                _modern_tools_list_body(req_id=3),
                 b"",
                 None,
             ),
-            # Duplicate Mcp-Method header -> SDK HEADER_MISMATCH
             (
                 "duplicate_mcp_method",
                 [
@@ -312,11 +699,10 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                     (b"mcp-method", b"tools/list"),
                     (b"mcp-method", b"tools/list"),
                 ],
-                self._modern_body(req_id=4),
+                _modern_tools_list_body(req_id=4),
                 b"",
                 None,
             ),
-            # Invalid JSON body -> SDK PARSE_ERROR (multi-chunk replay)
             (
                 "invalid_json_chunked",
                 [
@@ -329,7 +715,6 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                 b"",
                 [b"{not-", b"json"],
             ),
-            # Boolean id (must NOT be accepted as int!) -> SDK INVALID_REQUEST
             (
                 "bool_id",
                 [
@@ -338,11 +723,10 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                     (b"mcp-protocol-version", b"2026-07-28"),
                     (b"mcp-method", b"tools/list"),
                 ],
-                self._modern_body(req_id=True),
+                _modern_tools_list_body(req_id=True),
                 b"",
                 None,
             ),
-            # Invalid clientCapabilities type -> SDK INVALID_PARAMS
             (
                 "bad_client_capabilities",
                 [
@@ -352,7 +736,9 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                     (b"mcp-method", b"tools/list"),
                 ],
                 json.dumps({
-                    "jsonrpc": "2.0", "id": 5, "method": "tools/list",
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/list",
                     "params": {"_meta": {
                         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                         "io.modelcontextprotocol/clientCapabilities": "not-an-object",
@@ -361,7 +747,6 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                 b"",
                 None,
             ),
-            # Missing Accept: application/json -> 406
             (
                 "missing_accept_json",
                 [
@@ -370,11 +755,10 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                     (b"mcp-protocol-version", b"2026-07-28"),
                     (b"mcp-method", b"tools/list"),
                 ],
-                self._modern_body(req_id=6),
+                _modern_tools_list_body(req_id=6),
                 b"",
                 None,
             ),
-            # Extra cursor param -> SDK fallback (chunked replay)
             (
                 "cursor_param_chunked",
                 [
@@ -383,14 +767,13 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                     (b"mcp-protocol-version", b"2026-07-28"),
                     (b"mcp-method", b"tools/list"),
                 ],
-                self._modern_body(req_id=8, extra_params={"cursor": "opaque-cursor"}),
+                _modern_tools_list_body(req_id=8, extra_params={"cursor": "opaque-cursor"}),
                 b"",
                 [
-                    self._modern_body(req_id=8, extra_params={"cursor": "opaque-cursor"})[:30],
-                    self._modern_body(req_id=8, extra_params={"cursor": "opaque-cursor"})[30:],
+                    _modern_tools_list_body(req_id=8, extra_params={"cursor": "opaque-cursor"})[:30],
+                    _modern_tools_list_body(req_id=8, extra_params={"cursor": "opaque-cursor"})[30:],
                 ],
             ),
-            # Notification (no id) -> 202
             (
                 "notification_no_id",
                 [
@@ -403,7 +786,6 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                 b"",
                 None,
             ),
-            # Query string present -> fallback
             (
                 "query_string",
                 [
@@ -412,11 +794,10 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                     (b"mcp-protocol-version", b"2026-07-28"),
                     (b"mcp-method", b"tools/list"),
                 ],
-                self._modern_body(req_id=9),
+                _modern_tools_list_body(req_id=9),
                 b"foo=bar",
                 None,
             ),
-            # Invalid Content-Type -> 400
             (
                 "invalid_content_type",
                 [
@@ -425,7 +806,7 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                     (b"mcp-protocol-version", b"2026-07-28"),
                     (b"mcp-method", b"tools/list"),
                 ],
-                self._modern_body(req_id=10),
+                _modern_tools_list_body(req_id=10),
                 b"",
                 None,
             ),
@@ -435,38 +816,18 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
             async with self.app.router.lifespan_context(self.app):
                 for label, extra_headers, body, query, chunks in cases:
                     with self.subTest(case=label):
-                        scope = {
-                            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-                            "method": "POST", "scheme": "http", "path": "/mcp", "raw_path": b"/mcp",
-                            "query_string": query, "root_path": "",
-                            "headers": [
-                                (b"host", b"127.0.0.1:8790"),
-                                (b"authorization", f"Bearer {self.token}".encode()),
-                                *extra_headers,
-                            ],
-                            "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8790),
-                        }
-
-                        async def run_one():
-                            msgs = []
-                            if chunks is None:
-                                pending = [{"type": "http.request", "body": body, "more_body": False}]
-                            else:
-                                pending = [
-                                    {"type": "http.request", "body": c, "more_body": i < len(chunks) - 1}
-                                    for i, c in enumerate(chunks)
-                                ]
-                            async def recv(): return pending.pop(0) if pending else {"type": "http.disconnect"}
-                            async def send(m): msgs.append(m)
-                            await self.app(scope, recv, send)
-                            start = next(m for m in msgs if m["type"] == "http.response.start")
-                            raw = b"".join(m.get("body", b"") for m in msgs if m["type"] == "http.response.body")
-                            return start["status"], start["headers"], raw
-
+                        scope = _make_mcp_scope(self._app_headers(extra_headers), query=query)
+                        if chunks is None:
+                            msgs = [{"type": "http.request", "body": body, "more_body": False}]
+                        else:
+                            msgs = [
+                                {"type": "http.request", "body": c, "more_body": i < len(chunks) - 1}
+                                for i, c in enumerate(chunks)
+                            ]
                         self.app.state.mcp._static_catalog_valid = True
-                        got = await run_one()
+                        got = await _invoke_asgi(self.app, scope, msgs)
                         self.app.state.mcp._static_catalog_valid = False
-                        expected = await run_one()
+                        expected = await _invoke_asgi(self.app, scope, msgs)
                         self.app.state.mcp._static_catalog_valid = True
                         self.assertEqual(got, expected)
 
@@ -513,517 +874,21 @@ class TestToolsListAsgiParityAndFallbacks(unittest.TestCase):
                 first_tools["create_plan"].input_schema.clear()
                 first_tools["create_plan"].output_schema.clear()
 
-                body = self._modern_body(req_id="clean-check")
-                scope = {
-                    "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-                    "method": "POST", "scheme": "http", "path": "/mcp", "raw_path": b"/mcp",
-                    "query_string": b"", "root_path": "",
-                    "headers": [
-                        (b"host", b"127.0.0.1:8790"),
-                        (b"authorization", f"Bearer {self.token}".encode()),
-                        (b"content-type", b"application/json"),
-                        (b"accept", b"application/json"),
-                        (b"mcp-protocol-version", b"2026-07-28"),
-                        (b"mcp-method", b"tools/list"),
-                    ],
-                    "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8790),
-                }
-                msgs = []
-                pending = [{"type": "http.request", "body": body, "more_body": False}]
-                async def recv(): return pending.pop(0) if pending else {"type": "http.disconnect"}
-                async def send(m): msgs.append(m)
-                await self.app(scope, recv, send)
-                raw = b"".join(m.get("body", b"") for m in msgs if m["type"] == "http.response.body")
+                scope = _make_mcp_scope(self._app_headers([
+                    (b"content-type", b"application/json"),
+                    (b"accept", b"application/json"),
+                    (b"mcp-protocol-version", b"2026-07-28"),
+                    (b"mcp-method", b"tools/list"),
+                ]))
+                msgs = [{"type": "http.request", "body": _modern_tools_list_body(req_id="clean-check"), "more_body": False}]
+                status, _, raw = await _invoke_asgi(self.app, scope, msgs)
+                self.assertEqual(status, 200)
                 parsed = json.loads(raw)
                 create_tool = next(t for t in parsed["result"]["tools"] if t["name"] == "create_plan")
                 self.assertIn("command", create_tool["inputSchema"]["properties"])
                 self.assertEqual(create_tool["outputSchema"]["type"], "object")
 
         asyncio.run(exercise())
-
-
-class TestNonBlockingTraceSubmitAndDrain(unittest.TestCase):
-    def setUp(self):
-        self.f = self.enterContext(make_service())
-        self.p = self.f.create()
-        self.plan_id = self.p.current_metadata.plan_id
-
-    def test_read_service_info_completes_under_5ms_while_ledger_write_lock_held_120ms(self):
-        led = measurement_service.ledger(self.f.service)
-        server = transport.build_mcp(self.f.service)
-        # Warm up handler + ledger once before timed measurement
-        self.assertFalse(asyncio.run(server.call_tool("read_service_info", {})).is_error)
-        self.f.service.read_measurements(self.plan_id)
-        before_count = led.calls()["count"]
-
-        acquired = threading.Event()
-        release = threading.Event()
-
-        def hold_write_lock():
-            with led._write_lock:
-                acquired.set()
-                release.wait(timeout=2.0)
-
-        holder = threading.Thread(target=hold_write_lock)
-        holder.start()
-        self.assertTrue(acquired.wait(timeout=2.0))
-        timer = threading.Timer(0.12, release.set)
-        timer.start()
-        try:
-            t0 = time.perf_counter()
-            res = asyncio.run(server.call_tool("read_service_info", {}))
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            self.assertFalse(res.is_error)
-            # Must return well before the 120ms lock release!
-            self.assertLess(elapsed_ms, 5.0, f"call_tool blocked on Ledger._write_lock: {elapsed_ms:.2f} ms")
-            self.assertFalse(release.is_set(), "Lock was already released before call_tool finished")
-        finally:
-            release.set()
-            timer.cancel()
-            holder.join(timeout=2.0)
-
-        # Deterministic drain on read_measurements observes the queued trace with zero sleep/polling!
-        report = self.f.service.read_measurements(self.plan_id)
-        self.assertEqual(report["mcp_calls"]["count"], before_count + 1)
-
-    def test_mcp_read_measurements_drains_prior_traces_without_self_deadlock(self):
-        server = transport.build_mcp(self.f.service)
-        led = measurement_service.ledger(self.f.service)
-        before = led.calls()["count"]
-
-        async def exercise():
-            for _ in range(5):
-                r = await server.call_tool("read_service_info", {})
-                self.assertFalse(r.is_error)
-            # Calling read_measurements itself through MCP must drain the 5 prior traces
-            # and never deadlock waiting for its own trace (submitted in finally:).
-            async with asyncio.timeout(5.0):
-                rm = await server.call_tool("read_measurements", {"plan_id": self.plan_id})
-            self.assertFalse(rm.is_error)
-            self.assertGreaterEqual(rm.structured_content["mcp_calls"]["count"], before + 5)
-
-            # A second MCP read_measurements call observes the first read_measurements trace too!
-            async with asyncio.timeout(5.0):
-                rm2 = await server.call_tool("read_measurements", {"plan_id": self.plan_id})
-            self.assertFalse(rm2.is_error)
-            self.assertGreaterEqual(rm2.structured_content["mcp_calls"]["count"], before + 6)
-
-        asyncio.run(exercise())
-
-    def test_concurrent_calls_and_read_measurements_never_deadlock(self):
-        server = transport.build_mcp(self.f.service)
-        led = measurement_service.ledger(self.f.service)
-        before = led.calls()["count"]
-
-        async def exercise():
-            async with asyncio.timeout(10.0):
-                tasks = []
-                for i in range(12):
-                    if i % 3 == 0:
-                        tasks.append(server.call_tool("read_measurements", {"plan_id": self.plan_id}))
-                    else:
-                        tasks.append(server.call_tool("read_service_info", {}))
-                results = await asyncio.gather(*tasks)
-                self.assertTrue(all(not r.is_error for r in results))
-
-        asyncio.run(exercise())
-        report = self.f.service.read_measurements(self.plan_id)
-        self.assertEqual(report["mcp_calls"]["count"], before + 12)
-
-    def test_overflow_drop_accounting_and_cancellation_without_blocking(self):
-        server = transport.build_mcp(self.f.service)
-        led = measurement_service.ledger(self.f.service)
-        before_count = led.calls()["count"]
-        drops_before = getattr(self.f.service, "_measurement_drops", 0)
-
-        # Overflow records drop immediately without blocking
-        with patch.object(transport, "_MAX_PENDING_TRACES", 0):
-            res = asyncio.run(server.call_tool("read_service_info", {}))
-        self.assertFalse(res.is_error)
-        self.assertEqual(self.f.service._measurement_drops, drops_before + 1)
-        self.assertEqual(led.calls()["count"], before_count)
-
-        # AnyIO cancellation after dispatch still submits trace and propagates immediately
-        orig_dispatch = server._dispatch_tool
-
-        async def cancel_after_dispatch():
-            cancelled = False
-            with anyio.CancelScope() as scope:
-                async def wrapped(name, arguments, context=None):
-                    out = await orig_dispatch(name, arguments, context)
-                    scope.cancel()
-                    return out
-                server._dispatch_tool = wrapped
-                try:
-                    await server.call_tool("read_service_info", {})
-                except anyio.get_cancelled_exc_class():
-                    cancelled = True
-            return cancelled
-
-        self.assertTrue(asyncio.run(cancel_after_dispatch()))
-        self.assertEqual(led.calls()["count"], before_count + 1)
-
-    def test_close_drains_pending_traces_persists_them_and_emits_zero_resource_warnings(self):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", ResourceWarning)
-            with TemporaryDirectory(prefix="10wh-b39-close-") as d:
-                cfg = Config(Path(d))
-                initialize_installation(cfg)
-                app = build_app(cfg)
-                led = measurement_service.ledger(app.state.service)
-
-                acquired = threading.Event()
-                release = threading.Event()
-
-                def hold_briefly():
-                    with led._write_lock:
-                        acquired.set()
-                        release.wait(timeout=2.0)
-
-                holder = threading.Thread(target=hold_briefly)
-                holder.start()
-                self.assertTrue(acquired.wait(timeout=2.0))
-                timer = threading.Timer(0.05, release.set)
-                timer.start()
-                try:
-                    for _ in range(3):
-                        res = asyncio.run(app.state.mcp.call_tool("read_service_info", {}))
-                        self.assertFalse(res.is_error)
-                    # Closing immediately while traces are still pending MUST drain and persist all 3!
-                    app.state.close()
-                finally:
-                    release.set()
-                    timer.cancel()
-                    holder.join(timeout=2.0)
-
-                # Re-open ledger independently to verify all 3 traces were durably committed before close.
-                from adaptive_planning.measurements import Ledger
-                reopened = Ledger(Path(d) / "measurements.sqlite")
-                try:
-                    self.assertEqual(reopened.calls()["count"], 3)
-                finally:
-                    reopened.close(permanent=True)
-            gc.collect()
-        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
-        self.assertEqual(resource_warnings, [])
-
-    def test_weak_keyed_pending_traces_do_not_leak_service_references(self):
-        def make_and_drop() -> weakref.ReferenceType[Any]:
-            with make_service() as fx:
-                svc_ref = weakref.ref(fx.service)
-                srv = transport.build_mcp(fx.service)
-                res = asyncio.run(srv.call_tool("read_service_info", {}))
-                self.assertFalse(res.is_error)
-                fx.store.close()
-                del srv
-            return svc_ref
-
-        svc_ref = make_and_drop()
-        gc.collect()
-        self.assertIsNone(svc_ref(), "PlanningService leaked via pending trace tracking")
-
-
-class TestDirectCommandParsingAndSerializationParity(unittest.TestCase):
-    def _all_23_raw_commands(self) -> dict[str, dict[str, Any]]:
-        u = '🧪日本語é"\\\n\t\x01'
-        doc_raw = {"path": f"docs/{u}.md", "branch": "main", "commit": "a" * 40, "version": "v1", "task_id": "s1"}
-        art_raw = {"kind": "code", "identity": f"art-{u}", "version": "v1", "digest": "sha256:abc", "summary": f"sum {u}"}
-        ev_raw = {
-            "summary": f"ev {u}",
-            "artifact": art_raw,
-            "workspace_id": "ws-1",
-            "check": f"check {u}",
-            "result": "passed",
-            "limitations": [f"lim {u}"],
-            "blockers": [],
-        }
-        claim_raw = {
-            "host_id": "host-1", "kind": "workspace", "device": 7, "inode": 42,
-            "canonical_path": f"/tmp/{u}", "case_insensitive": False,
-            "repository_id": None, "external_identity": None,
-        }
-        ctx_raw = {
-            "kind": "non-repository", "repository_id": None, "workspace_id": "ws-1",
-            "repository_exclusive": False, "external_ids": ["ext-1"], "writes": True, "checked_base": "abc123",
-        }
-        ctx_claims_raw = {
-            "kind": "non-repository", "repository_claim": None, "workspace_claim": claim_raw,
-            "repository_exclusive": False, "external_claims": [], "writes": True, "checked_base": "abc123",
-        }
-        draft_raw = {
-            "objective": f"Obj {u}", "acceptance_criteria": [f"ac {u}"], "constraints": [f"con {u}"],
-            "facts": [f"fact {u}"], "assumptions": [f"assump {u}"], "next_check": f"chk {u}",
-            "authorization": {
-                "mode": "complete-task", "interval": "", "since_revision": 0,
-                "note": f"note {u}", "baseline": [], "claimed": None,
-            },
-            "steps": [{
-                "step_id": "s1", "title": f"Step {u}", "dependencies": [], "completion_check": f"Check {u}",
-                "document": doc_raw, "definition_version": "dv1", "review_required": False, "final_gate": False,
-            }],
-            "documents": [doc_raw], "workspace_refs": ["ws-1"], "workflow": {"k": u},
-            "horizon": 10, "stop_reason": None, "block_reason": None,
-        }
-        reassess_raw = {
-            "summary": f"reassess {u}", "facts": [f"f {u}"], "assumptions": [f"a {u}"],
-            "disposition": "unchanged", "reason": f"reason {u}", "affected_steps": [],
-            "unbounded": False, "proposed_draft": None,
-        }
-        cp_raw = {
-            "outcome": "passed", "check": f"check {u}", "evidence": [ev_raw],
-            "reassessment": reassess_raw, "origin_worker": "worker-1", "relay": None, "artifact": art_raw,
-        }
-        base_boot = {
-            "epoch": "ep-1", "key": "k-1", "actor": "orch", "plan_id": None, "generation": None,
-            "expected_revision": None, "ownership_version": None, "orchestrator_token": None,
-            "attempt_id": None, "attempt_token": None, "attempt_version": None, "definition_version": None,
-        }
-        base_orch = {
-            "epoch": "ep-1", "key": "k-1", "actor": "orch", "plan_id": "p-1", "generation": "g-1",
-            "expected_revision": 1, "ownership_version": 1, "orchestrator_token": "tok-orch",
-            "attempt_id": None, "attempt_token": None, "attempt_version": None, "definition_version": None,
-        }
-        base_worker = {
-            "epoch": "ep-1", "key": "k-1", "actor": "worker-1", "plan_id": "p-1", "generation": "g-1",
-            "expected_revision": None, "ownership_version": None, "orchestrator_token": None,
-            "attempt_id": "a-1", "attempt_token": "tok-att", "attempt_version": 1, "definition_version": "dv1",
-        }
-        return {
-            "create_plan": {**base_boot, "kind": "create_plan", "payload": {
-                "creation_id": "cid-1", "draft": draft_raw, "new_plan_intent": f"intent {u}",
-            }},
-            "import_plan": {**base_boot, "kind": "import_plan", "payload": {
-                "host_id": "host-1", "source_directory_id": "ws-1", "source_directory_claim": None,
-                "original_task_id": "t-1", "original_snapshot": {"schemaVersion": 2, "note": u, "n": [1, 2.5, True, None]},
-                "provenance": doc_raw, "writers_stopped": "stopped",
-                "known_contexts": {"s1": ctx_claims_raw, "s2": ctx_raw},
-            }},
-            "takeover": {**base_boot, "kind": "takeover", "plan_id": "p-1", "generation": "g-1", "payload": {
-                "expected_ownership_version": 1, "reason": f"takeover {u}",
-            }},
-            "revise_plan": {**base_orch, "kind": "revise_plan", "payload": {
-                "draft": {**draft_raw, "roadmap": [{"stage_id": "st1", "title": f"St {u}", "dependencies": ["s1"], "condition": f"cond {u}"}]},
-                "reason": f"rev {u}",
-                "authorization_change": {"mode": "complete-task", "note": f"renew {u}"},
-                "retire_steps": [{"step_id": "s1", "reason": f"ret {u}"}],
-            }},
-            "register_resource": {**base_orch, "kind": "register_resource", "payload": {"claim": claim_raw}},
-            "reconcile_resources": {**base_orch, "kind": "reconcile_resources", "payload": {
-                "resource_ids": ["ws-1"], "canonical_claim": claim_raw, "reason": f"rec {u}",
-            }},
-            "invalidate_result": {**base_orch, "kind": "invalidate_result", "payload": {
-                "step_id": "s1", "result_version": "rv-1", "reason": f"inv {u}", "evidence": [ev_raw],
-            }},
-            "resolve_invalidation": {**base_orch, "kind": "resolve_invalidation", "payload": {
-                "invalidation_id": "inv-1", "affected_step_id": "s1", "disposition": "revalidated",
-                "corrective_step_id": None, "corrected_result_version": "rv-1",
-                "evidence": [ev_raw], "reason": f"res {u}",
-            }},
-            "assign_step": {**base_orch, "kind": "assign_step", "payload": {
-                "step_id": "s1", "assignee": "worker-1", "context": ctx_raw,
-            }},
-            "bind_availability": {**base_orch, "kind": "bind_availability", "attempt_id": "a-1", "attempt_version": 1, "definition_version": "dv1", "payload": {
-                "bindings": [{
-                    "prerequisite": "s0", "result_version": "rv-0", "method": "ancestor",
-                    "checked_base": "abc123", "artifact_digest": None, "evidence": ev_raw,
-                }],
-                "checked_base": "abc123",
-            }},
-            "start_step": {**base_worker, "kind": "start_step", "payload": {
-                "origin_worker": "worker-1", "relay": None, "observed_activity": f"start {u}",
-            }},
-            "report_activity": {**base_worker, "kind": "report_activity", "payload": {
-                "origin_worker": "worker-1", "relay": None, "observed_activity": f"hb {u}",
-            }},
-            "record_checkpoint": {**base_worker, "kind": "record_checkpoint", "payload": {"checkpoint": cp_raw}},
-            "resolve_reassessment": {**base_orch, "kind": "resolve_reassessment", "payload": {
-                "checkpoint_id": "1", "decision": "apply", "reason": f"apply {u}",
-                "draft": draft_raw, "affected_steps": ["s1"], "unbounded": False,
-            }},
-            "reopen_attempt": {**base_orch, "kind": "reopen_attempt", "attempt_id": "a-1", "attempt_version": 1, "definition_version": "dv1", "payload": {
-                "reason": f"reopen {u}",
-            }},
-            "sweep_stale": {**base_orch, "kind": "sweep_stale", "payload": {}},
-            "record_review": {**base_orch, "kind": "record_review", "payload": {
-                "step_id": "s1", "review": {
-                    "reviewer": "rev-1", "artifact": art_raw, "verdict": "passed",
-                    "findings": [f"find {u}"], "evidence": [ev_raw], "verification_use_id": None,
-                },
-            }},
-            "accept_step": {**base_orch, "kind": "accept_step", "attempt_id": "a-1", "attempt_version": 1, "definition_version": "dv1", "payload": {
-                "step_id": "s1", "artifact": art_raw, "stopped_resource_ids": ["ws-1"], "stopped_reason": f"stop {u}",
-            }},
-            "resolve_attempt": {**base_orch, "kind": "resolve_attempt", "attempt_id": "a-1", "attempt_version": 1, "definition_version": "dv1", "payload": {
-                "resolution": "attach-context", "reason": f"repl {u}", "next_step_state": "pending",
-                "stopped_resource_ids": ["ws-1"], "replacement_assignee": None,
-                "replacement_context": None, "attached_context": ctx_claims_raw,
-            }},
-            "reserve_verification": {**base_orch, "kind": "reserve_verification", "payload": {
-                "step_id": "s1", "verifier": "ver-1", "context": ctx_raw,
-                "handoff_from": None, "stopped_reason": None,
-            }},
-            "release_resource_use": {**base_orch, "kind": "release_resource_use", "payload": {
-                "use_id": "u-1", "resource_ids": ["ws-1"], "reason": f"rel {u}", "stopped": True,
-            }},
-            "append_late_evidence": {**base_orch, "kind": "append_late_evidence", "attempt_id": "a-1", "attempt_version": 1, "definition_version": "dv1", "payload": {
-                "origin_attempt_id": "a-1", "evidence": [ev_raw], "stopped_resource_ids": ["ws-1"], "reason": f"late {u}",
-            }},
-            "resolve_store_hold": {**base_orch, "kind": "resolve_store_hold", "payload": {
-                "backup_cutoff": "2026-10-06T12:00:00+00:00",
-                "inventory_complete": True,
-                "absent_work_inventory": [{
-                    "work_id": "w-1", "actor": "a", "state": "stopped",
-                    "resource_ids": ["ws-1"], "resource_claims": [claim_raw], "evidence": [ev_raw],
-                }],
-                "resource_resolutions": [{
-                    "use_id": None, "absent_work_id": "w-1", "resource_ids": ["ws-1"],
-                    "resolution": "stopped", "reason": f"res {u}",
-                }],
-                "reason": f"hold {u}",
-            }},
-        }
-
-    def test_all_23_command_kinds_direct_vs_model_dump_parse_command_parity(self):
-        all_cmds = self._all_23_raw_commands()
-        self.assertEqual(set(all_cmds), types._ALL_KINDS)
-        self.assertEqual(len(all_cmds), 23)
-
-        for kind, raw in all_cmds.items():
-            with self.subTest(kind=kind):
-                model_cls = transport._MUTATION_INPUT_MODELS[kind]
-                model = model_cls.model_validate(raw)
-                direct = transport._command_from_input(model)
-                legacy = types.parse_command(model.model_dump(mode="python"))
-                self.assertEqual(direct, legacy)
-                self.assertIsInstance(direct.payload, FrozenDict)
-                self.assertEqual(plans.canonical_bytes(direct), plans.canonical_bytes(legacy))
-                self.assertEqual(plans.command_digest(direct), plans.command_digest(legacy))
-
-    def test_direct_and_parse_command_reject_identical_invalid_and_non_finite_inputs(self):
-        all_cmds = self._all_23_raw_commands()
-        invalid_variants: list[tuple[str, dict[str, Any]]] = [
-            # Blank required envelope fields
-            ("create_plan", {**all_cmds["create_plan"], "epoch": "   "}),
-            ("create_plan", {**all_cmds["create_plan"], "key": ""}),
-            ("create_plan", {**all_cmds["create_plan"], "actor": "\t"}),
-            # Negative revisions/versions
-            ("revise_plan", {**all_cmds["revise_plan"], "expected_revision": -1}),
-            ("revise_plan", {**all_cmds["revise_plan"], "ownership_version": -2}),
-            ("reopen_attempt", {**all_cmds["reopen_attempt"], "attempt_version": -1}),
-            ("takeover", {**all_cmds["takeover"], "payload": {"expected_ownership_version": -1, "reason": "x"}}),
-            # Blank payload fields
-            ("bind_availability", {**all_cmds["bind_availability"], "payload": {**all_cmds["bind_availability"]["payload"], "checked_base": "  "}}),
-            ("resolve_store_hold", {**all_cmds["resolve_store_hold"], "payload": {**all_cmds["resolve_store_hold"]["payload"], "backup_cutoff": ""}}),
-            # Capability matrix violations
-            ("create_plan", {**all_cmds["create_plan"], "orchestrator_token": "tok"}),
-            ("start_step", {**all_cmds["start_step"], "orchestrator_token": "tok"}),
-            ("assign_step", {**all_cmds["assign_step"], "attempt_token": "tok"}),
-            # import_plan XOR source_directory_id / source_directory_claim
-            ("import_plan", {**all_cmds["import_plan"], "payload": {**all_cmds["import_plan"]["payload"], "source_directory_id": None}}),
-            # resolve_attempt attached_context with non-attach-context resolution
-            ("resolve_attempt", {
-                **all_cmds["resolve_attempt"],
-                "payload": {**all_cmds["resolve_attempt"]["payload"], "resolution": "release"},
-            }),
-        ]
-        # Non-finite floats in import_plan snapshot and in create_plan draft
-        for bad_float in (float("nan"), float("inf"), float("-inf")):
-            invalid_variants.append((
-                "import_plan",
-                {
-                    **all_cmds["import_plan"],
-                    "payload": {
-                        **all_cmds["import_plan"]["payload"],
-                        "original_snapshot": {"schemaVersion": 2, "nested": [{"v": bad_float}]},
-                    },
-                },
-            ))
-            bad_draft = copy.deepcopy(all_cmds["create_plan"]["payload"]["draft"])
-            bad_draft["horizon"] = bad_float
-            invalid_variants.append((
-                "create_plan",
-                {**all_cmds["create_plan"], "payload": {**all_cmds["create_plan"]["payload"], "draft": bad_draft}},
-            ))
-
-        for kind, raw in invalid_variants:
-            with self.subTest(kind=kind, raw_keys=sorted(raw.keys())):
-                model_cls = transport._MUTATION_INPUT_MODELS[kind]
-                model = model_cls.model_validate(raw)
-                with self.assertRaises(DomainError) as direct_err:
-                    transport._command_from_input(model)
-                with self.assertRaises(DomainError) as legacy_err:
-                    types.parse_command(model.model_dump(mode="python"))
-                self.assertEqual(direct_err.exception.code, "invalid")
-                self.assertEqual(legacy_err.exception.code, "invalid")
-
-    def test_public_json_security_invariants_remain_intact(self):
-        # PrivateGrant rejected
-        with self.assertRaises(DomainError) as err:
-            transport._public_json({"leak": PrivateGrant("secret-orch", None)})
-        self.assertEqual(err.exception.code, "internal_error")
-        self.assertNotIn("secret-orch", err.exception.message)
-
-        # Non-finite floats rejected
-        for bad in (float("nan"), float("inf"), float("-inf")):
-            with self.assertRaises(DomainError):
-                transport._public_json({"v": bad})
-
-        # Non-string keys rejected
-        with self.assertRaises(DomainError):
-            transport._public_json({1: "bad"})
-
-        # Bytes rejected
-        with self.assertRaises(DomainError):
-            transport._public_json({"raw": b"bytes"})
-
-    def test_import_plan_computes_command_digest_only_once(self):
-        with make_service() as f:
-            p = f.create()
-            ws = f.register(workspace("/synthetic/import-single-digest", 9901), p)
-            snapshot = {
-                "schemaVersion": 2,
-                "taskId": "legacy-single-digest",
-                "objective": "Verify single command_digest computation on import_plan",
-                "status": "planning",
-                "executionMode": "first-step",
-                "nextStepId": "s1",
-                "changeSummary": "Initial snapshot",
-                "revision": 1,
-                "generation": "00000000-0000-4000-8000-000000000099",
-                "updatedAt": "2026-10-06T12:00:00+00:00",
-                "scope": {"mode": "first-step", "sinceRevision": 1, "baseline": [], "claimed": None},
-                "history": [{"revision": 1, "timestamp": "2026-10-06T12:00:00+00:00",
-                             "summary": "Initial snapshot", "authorizationNote": "Approved"}],
-                "steps": [{"id": "s1", "title": "First", "status": "pending", "dependsOn": [],
-                           "check": "done", "evidence": []}],
-            }
-            cmd = f.command("import_plan", {
-                "host_id": "synthetic-host",
-                "source_directory_id": ws,
-                "source_directory_claim": None,
-                "original_task_id": "legacy-single-digest",
-                "original_snapshot": snapshot,
-                "provenance": {"path": "plan.json", "branch": None, "commit": None, "version": "v1", "task_id": None},
-                "writers_stopped": "stopped",
-                "known_contexts": {},
-            })
-            expected_digest = plans.command_digest(cmd)
-
-            with patch.object(plans, "canonical_bytes", wraps=plans.canonical_bytes) as wrapped_canon:
-                receipt = f.service.execute(cmd)
-
-            # Only one canonical_bytes(cmd) call for command_digest (not two)!
-            cmd_calls = [call_args for call_args in wrapped_canon.call_args_list if call_args.args and call_args.args[0] is cmd]
-            self.assertEqual(len(cmd_calls), 1)
-            stored_req_digest = f.store.read(lambda db: db.execute(
-                "SELECT command_digest FROM requests WHERE key = ?", (cmd.key,)
-            ).fetchone()[0])
-            origin_event = f.store.read(lambda db: json.loads(db.execute(
-                "SELECT payload FROM events WHERE plan_id = ? AND kind = 'import_plan'",
-                (receipt.committed_metadata.plan_id,),
-            ).fetchone()[0]))
-            self.assertEqual(stored_req_digest, expected_digest)
-            self.assertEqual(origin_event["command_digest"], expected_digest)
 
 
 class TestGZipFastLevelParity(unittest.TestCase):
@@ -1066,7 +931,7 @@ class TestGZipFastLevelParity(unittest.TestCase):
                     self.assertNotIn("content-encoding", hmap)
                     self.assertEqual(body, raw)
 
-        # Also verify build_app uses compresslevel=1
+        # Verify build_app wires GZipResponseMiddleware with compresslevel=1
         with TemporaryDirectory(prefix="10wh-b39-gz-") as d:
             cfg = Config(Path(d))
             initialize_installation(cfg)

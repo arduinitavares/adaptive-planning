@@ -1,13 +1,10 @@
 """Shared planning service: idempotent command execution and immutable, bounded reads."""
 from __future__ import annotations
 
-import os
 import sqlite3
-import sys
 import uuid
-import weakref
 import zlib
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -79,34 +76,6 @@ class PlanningService:
         self._base_url = base_url.rstrip("/")
         self._clock = clock
         self._stale_seconds = stale_seconds
-        self._install_store_close_drain(store)
-
-    def _install_store_close_drain(self, store: Store) -> None:
-        services = getattr(store, "_trace_drain_services", None)
-        if services is None:
-            services = weakref.WeakSet()
-            store._trace_drain_services = services
-            original_close = store.close
-
-            def close_with_trace_drain() -> None:
-                if (
-                    os.getpid() == getattr(store, "_birth_pid", os.getpid())
-                    and not getattr(getattr(store, "_operation_local", None), "depth", 0)
-                    and not getattr(store, "_closed", False)
-                ):
-                    transport_mod = sys.modules.get("adaptive_planning.transport")
-                    if transport_mod is not None:
-                        drain = getattr(transport_mod, "drain_traces", None)
-                        if drain is not None:
-                            for svc in list(services):
-                                drain(svc)
-                original_close()
-
-            store.close = close_with_trace_drain  # type: ignore[method-assign]
-        services.add(self)
-
-    def close(self) -> None:
-        self._store.close()
 
     def _run_write(self, operation: Callable[[sqlite3.Connection], object]) -> object:
         with plans.service_context(self._base_url, self._clock), attempts.activity_policy(self._stale_seconds):
@@ -170,39 +139,37 @@ class PlanningService:
             command.kind, command_relay(command), command.orchestrator_token, command.attempt_token)
         # The matrix leaves the orchestrator token only on orchestrator and relayed commands. Authentication
         # of the current owner, epoch and generation precedes exact replay, which precedes new-command checks.
-        digest_scope = plans._command_digest_scope() if command.kind == "import_plan" else nullcontext()
-        with digest_scope:
-            try:
-                authenticated_attempt = None
-                if command.kind in WORKER_KINDS:
-                    authenticated_attempt = attempts.require_attempt(db, command)
-                elif command.orchestrator_token is not None:
-                    require_orchestrator(db, command)
-                replayed = plans.replay_request(db, command)
-                if replayed is not None:
-                    replayed = imports.import_replay(db, command, replayed)
-                    return recovery.replacement_replay(db, command, replayed)
-                if command.plan_id is not None and command.kind != "takeover" and lifecycle.is_archived(db, command.plan_id):
-                    raise DomainError("held", "Restore the archived plan first")
-                if authenticated_attempt is not None:
-                    with attempts._authenticated_attempt(db, command, authenticated_attempt):
-                        receipt = HANDLERS[command.kind](db, command)
-                else:
+        try:
+            authenticated_attempt = None
+            if command.kind in WORKER_KINDS:
+                authenticated_attempt = attempts.require_attempt(db, command)
+            elif command.orchestrator_token is not None:
+                require_orchestrator(db, command)
+            replayed = plans.replay_request(db, command)
+            if replayed is not None:
+                replayed = imports.import_replay(db, command, replayed)
+                return recovery.replacement_replay(db, command, replayed)
+            if command.plan_id is not None and command.kind != "takeover" and lifecycle.is_archived(db, command.plan_id):
+                raise DomainError("held", "Restore the archived plan first")
+            if authenticated_attempt is not None:
+                with attempts._authenticated_attempt(db, command, authenticated_attempt):
                     receipt = HANDLERS[command.kind](db, command)
-            except DomainError as error:
-                if error.current_metadata is None and error.code in ("stale", "conflict") and command.plan_id:
-                    try:
-                        error.current_metadata = plans._metadata(db, command.plan_id)
-                    except DomainError:
-                        pass
-                raise
-            db.execute(
-                "INSERT INTO requests (request_id, epoch, key, command_digest, plan_id, response_payload, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (str(uuid.uuid4()), epoch, command.key, plans.command_digest(command),
-                 receipt.committed_metadata.plan_id,
-                 plans.encode_response(imports.stored_receipt(db, command, receipt)), self._clock().isoformat()))
-            return receipt
+            else:
+                receipt = HANDLERS[command.kind](db, command)
+        except DomainError as error:
+            if error.current_metadata is None and error.code in ("stale", "conflict") and command.plan_id:
+                try:
+                    error.current_metadata = plans._metadata(db, command.plan_id)
+                except DomainError:
+                    pass
+            raise
+        db.execute(
+            "INSERT INTO requests (request_id, epoch, key, command_digest, plan_id, response_payload, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (str(uuid.uuid4()), epoch, command.key, plans.command_digest(command),
+             receipt.committed_metadata.plan_id,
+             plans.encode_response(imports.stored_receipt(db, command, receipt)), self._clock().isoformat()))
+        return receipt
 
     # ------------------------------------------------------------------ reads
     def read_service_info(self) -> InstallationView:
@@ -518,7 +485,7 @@ def _compose_app(config, token, clock, store):
                 async with server.session_manager.run():
                     yield
         finally:
-            service.close()
+            store.close()
 
     async def public_server_error(request, error):
         # Starlette can answer before re-raising to the outer RequestBoundary. Ignore
@@ -531,7 +498,7 @@ def _compose_app(config, token, clock, store):
                     exception_handlers={500: public_server_error})
     app.state.service = service
     app.state.mcp = server
-    app.state.close = service.close
+    app.state.close = store.close
     # Starlette normally places ServerErrorMiddleware outside user middleware. Wrap the
     # complete eagerly built stack inside GZipResponseMiddleware and then RequestBoundary
     # so Host/Origin/Bearer checks run outermost and MCPHttpErrors inspects uncompressed JSON.

@@ -294,29 +294,23 @@ class ServiceMeasurements(unittest.TestCase):
         real_submit = transport._submit_trace
 
         async def exercise():
-            entered_dispatch = asyncio.Event()
             submitted = asyncio.Event()
-
-            async def blocked_dispatch(name, arguments, context=None):
-                entered_dispatch.set()
-                await asyncio.Event().wait()
 
             def tracked_submit(*args, **kwargs):
                 fut = real_submit(*args, **kwargs)
                 submitted.set()
                 return fut
 
-            with (
-                patch.object(server, "_dispatch_tool", side_effect=blocked_dispatch),
-                patch.object(transport, "_submit_trace", side_effect=tracked_submit),
-            ):
+            with patch.object(transport, "_submit_trace", side_effect=tracked_submit):
                 task = asyncio.create_task(server.call_tool("read_service_info", {}))
-                await entered_dispatch.wait()
+                await submitted.wait()
+                # Yield once so call_tool enters `await waiter` while all worker slots are occupied
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await task
-                # Trace was submitted and cancellation propagated IMMEDIATELY while worker slots are still occupied
-                self.assertTrue(submitted.is_set())
+                # Cancellation propagated IMMEDIATELY while worker slots are still occupied
                 self.assertFalse(release.is_set())
 
         try:
