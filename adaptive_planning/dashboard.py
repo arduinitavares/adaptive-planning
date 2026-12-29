@@ -287,11 +287,8 @@ def _concrete_etag_matches(tags: tuple[str, ...], etag: str) -> bool:
     return opaque in tags
 
 
-def _not_modified(etag: str, *, fence: str | None = None) -> Response:
-    headers = {**HEADERS, "ETag": etag}
-    if fence is not None:
-        headers["X-Plan-Fence"] = fence
-    return Response(status_code=304, headers=headers)
+def _not_modified(etag: str, *, extra_headers: dict[str, str] | None = None) -> Response:
+    return Response(status_code=304, headers={**HEADERS, "ETag": etag, **(extra_headers or {})})
 
 
 def _public_read(operation):
@@ -472,25 +469,29 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             wildcard, tags = _parse_if_none_match(request)
             def run(db):
                 fence = projections.plan_fence(db, plan_id)
+                # The plan can be unchanged while another plan advances the store.
+                # Return its sequence from the same read transaction, even on 304.
+                sequence = projections._store_sequence(db)
                 if readiness:
                     etag = _make_etag("plan", plan_id, True, fence, service._base_url,
                                       projections.MAX_PAGE_BYTES, projections.COORDINATION_SUMMARY_LIMIT,
                                       weak=True)
                 else:
-                    etag = _make_etag("plan", plan_id, False, fence, projections._store_sequence(db),
+                    etag = _make_etag("plan", plan_id, False, fence, sequence,
                                       service._base_url, projections.MAX_PAGE_BYTES,
                                       projections.COORDINATION_SUMMARY_LIMIT)
                 if _concrete_etag_matches(tags, etag):
-                    return None, etag, fence
+                    return None, etag, fence, sequence
                 data = (projections.dashboard_plan(db, plan_id, fence=fence) if readiness
                         else projections.project_plan(db, plan_id))
-                return data, etag, fence
-            data, etag, fence = service._run_read(run)
+                return data, etag, fence, sequence
+            data, etag, fence, sequence = service._run_read(run)
+            headers = {"X-Plan-Fence": fence, "X-Store-Sequence": str(sequence)}
             if data is None:
-                return _not_modified(etag, fence=fence)
-            response = _bounded_json(data, extra_headers={"ETag": etag, "X-Plan-Fence": fence})
+                return _not_modified(etag, extra_headers=headers)
+            response = _bounded_json(data, extra_headers={"ETag": etag, **headers})
             if wildcard:
-                return _not_modified(etag, fence=fence)
+                return _not_modified(etag, extra_headers=headers)
             if request.method == "HEAD":
                 return Response(headers=dict(response.headers))
             return response

@@ -2196,16 +2196,8 @@
     let renderedEventsLastSeq = 0;
     let renderedEventRecords = new Map();
 
-    function renderServiceState(view, items, events, sequence) {
-      document.getElementById('service-section').hidden = false;
-      document.getElementById('plan-index-link').hidden = false;
-      const published = document.getElementById('published-state');
-      published.hidden = false;
-      published.dataset.revision = String(view.metadata.revision);
-      published.dataset.storeSequence = String(view.coordination.store_sequence);
-      published.dataset.eventSequence = String(sequence);
-      setText(published, `Last published state: Rev #${view.metadata.revision} · ${view.published_at}`);
-      const coord = view.coordination;
+    function renderCoordinationSummary(coord) {
+      document.getElementById('published-state').dataset.storeSequence = String(coord.store_sequence);
       if (renderedResultVersions === null || !deepEqual(coord.result_versions, renderedResultVersions)) {
         renderedResultVersions = coord.result_versions;
         renderedResultVersionsText = JSON.stringify(coord.result_versions);
@@ -2214,6 +2206,18 @@
         `Store sequence ${coord.store_sequence} · owner ${coord.ownership_actor} (version ${coord.ownership_version}). ` +
         Object.entries(coord.total_counts).map(([kind, count]) => `${kind}: ${count}`).join(' · ') +
         ` · Accepted result versions: ${renderedResultVersionsText}`);
+    }
+
+    function renderServiceState(view, items, events, sequence) {
+      document.getElementById('service-section').hidden = false;
+      document.getElementById('plan-index-link').hidden = false;
+      const published = document.getElementById('published-state');
+      published.hidden = false;
+      published.dataset.revision = String(view.metadata.revision);
+      published.dataset.eventSequence = String(sequence);
+      setText(published, `Last published state: Rev #${view.metadata.revision} · ${view.published_at}`);
+      const coord = view.coordination;
+      renderCoordinationSummary(coord);
       const identityPrefix = encodeKeyPart(view.metadata.epoch) + '|' + encodeKeyPart(view.plan_id) + '|' +
         encodeKeyPart(view.metadata.generation);
       const list = document.getElementById('coordination-list');
@@ -2382,7 +2386,8 @@
       if (response.status === 304) {
         if (!etag) throw new Error('Unexpected 304 without conditional ETag');
         if (nextEtag !== null && etagOpaque(nextEtag) !== etagOpaque(etag)) throw cursorConflict();
-        return {notModified: true, etag: nextEtag || etag, fence, value: null};
+        const storeSequence = responseHeader(response, 'x-store-sequence');
+        return {notModified: true, etag: nextEtag || etag, fence, storeSequence, value: null};
       }
       const value = await response.json();
       if (!response.ok) {
@@ -2523,6 +2528,17 @@
     const MAX_BACKOFF_TICKS = 8;
     const HIDDEN_POLL_TICKS = 10;
 
+    function confirmedView(view, fence, response) {
+      if (fence && response.fence && response.fence !== fence) throw cursorConflict();
+      // Only advance the counter on a confirmed match. Older servers and
+      // intermediaries can omit these headers without invalidating the plan.
+      const raw = response.storeSequence;
+      if (!fence || response.fence !== fence || !/^[0-9]{1,16}$/.test(raw)) return view;
+      const sequence = Number(raw);
+      if (!Number.isSafeInteger(sequence) || sequence <= view.coordination.store_sequence) return view;
+      return {...view, coordination: {...view.coordination, store_sequence: sequence}};
+    }
+
     async function readServicePublication() {
       const first = await fetchPublicDetailed(bodyData.planUrl, servicePlanEtag);
       if (first.notModified) {
@@ -2530,7 +2546,7 @@
           servicePlanEtag = null;
           throw new Error('Unexpected 304 without cached plan');
         }
-        if (first.fence && servicePlanFence && first.fence !== servicePlanFence) throw cursorConflict();
+        const view = confirmedView(serviceView, servicePlanFence, first);
         const nextEtag = first.etag || servicePlanEtag;
         const nextFence = first.fence || servicePlanFence;
         let warningsRefreshed = false;
@@ -2540,10 +2556,10 @@
             serviceWarningsLast === null ||
             (serviceWarningsLast.overdue && serviceWarningsLast.overdue.length > 0) ||
             (serviceWarningsLast.unassessable_activity && serviceWarningsLast.unassessable_activity.length > 0))) {
-          warnings = await readServiceWarnings(serviceView, serviceItems, nextFence);
+          warnings = await readServiceWarnings(view, serviceItems, nextFence);
           warningsRefreshed = true;
         }
-        return {unchanged: true, etag: nextEtag, fence: nextFence, warnings, warningsRefreshed};
+        return {unchanged: true, view, etag: nextEtag, fence: nextFence, warnings, warningsRefreshed};
       }
       const view = first.value;
       const viewEtag = first.etag;
@@ -2607,8 +2623,7 @@
       let confirmedEtag = viewEtag;
       let confirmedFence = viewFence;
       if (confirmedRes.notModified) {
-        if (viewFence && confirmedRes.fence && confirmedRes.fence !== viewFence) throw cursorConflict();
-        confirmed = view;
+        confirmed = confirmedView(view, viewFence, confirmedRes);
         confirmedEtag = confirmedRes.etag || viewEtag;
         confirmedFence = confirmedRes.fence || viewFence;
       } else {
@@ -2687,6 +2702,10 @@
             if (bodyData.planId) {
               const state = await readServicePublication();
               if (state.unchanged) {
+                if (state.view !== serviceView) {
+                  renderCoordinationSummary(state.view.coordination);
+                  serviceView = state.view;
+                }
                 servicePlanEtag = state.etag;
                 servicePlanFence = state.fence;
                 if (state.warningsRefreshed) {

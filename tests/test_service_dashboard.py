@@ -1111,6 +1111,7 @@ class TestService(unittest.TestCase):
         self.assertEqual(dict(h_c2)["x-plan-fence"], fence_a)
         self.assertEqual(json.loads(b_c2)["items"][0]["value"]["attempt_id"], "att-b")
         self.assertGreater(json.loads(b_c2)["store_sequence"], seq_before)
+        self.assertEqual(dict(h304)["x-store-sequence"], str(json.loads(b_c2)["store_sequence"]))
 
         # Recovery warnings still report global store_sequence > seq_before while keeping Plan A's X-Plan-Fence.
         st_w2, h_w2, b_w2 = self.request(warn_path)
