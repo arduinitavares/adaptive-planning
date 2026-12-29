@@ -926,8 +926,7 @@ def _public_event_payload(db,event,raw):
 
 
 def _write_json_array(handle, items, encode) -> None:
-    close = getattr(items, "close", None)
-    try:
+    with closing(items):
         handle.write("[")
         first = True
         for item in items:
@@ -937,9 +936,6 @@ def _write_json_array(handle, items, encode) -> None:
                 handle.write(", ")
             handle.write(encode(item))
         handle.write("]")
-    finally:
-        if close is not None:
-            close()
 
 
 def export_database(store, destination: Path) -> None:
@@ -972,9 +968,9 @@ def export_database(store, destination: Path) -> None:
         # The ordinary renderer's legacy history accepts arbitrary summary values.
         # Export instead reconstructs its explicit public history fields, admitting
         # text only from the two known summary producers.
-        with closing(db.execute("SELECT plan_id FROM plans ORDER BY created_at, rowid")) as cursor:
-            for (plan_id,) in cursor:
-                view = plans.to_jsonable(plans.project_plan(db, plan_id))
+        with closing(plans.iter_plan_views(db, include_terminal=True)) as views:
+            for plan in views:
+                view = plans.to_jsonable(plan)
                 history = []
                 with closing(db.execute(
                     "SELECT plan_revision,published_at,kind,payload FROM events "
@@ -1006,24 +1002,16 @@ def export_database(store, destination: Path) -> None:
             for row in cursor:
                 yield dict(zip(("resource_id", "host_id", "kind", "repository_id", "canonical_path"), row))
 
-    with tempfile.TemporaryDirectory(prefix="planning-export-snap-") as snap_dir_name:
-        snap_dir = Path(snap_dir_name)
-        os.chmod(snap_dir, 0o700)
-        snapshot_db = _stage(snap_dir, "snapshot-")
+    # An empty filename gives SQLite a private, disk-backed temporary
+    # database. Closing it cleans up the snapshot even on write errors.
+    with closing(sqlite3.connect("", isolation_level=None)) as snap_db:
+        store.read(lambda source: source.backup(snap_db))
+        snap_db.execute("PRAGMA query_only = ON")
 
-        def copy_snapshot(db):
-            with closing(sqlite3.connect(snapshot_db)) as target:
-                db.backup(target, pages=-1)
-
-        store.read(copy_snapshot)
-
-        # Live authority read transaction is released before writing to the export
-        # destination, so a slow destination cannot pin the authority WAL.
+        # Finish the live read before touching the potentially slow destination.
         stage = _stage(destination.parent, ".planning-export-")
         try:
-            snap_uri = (snapshot_db.parent.resolve() / snapshot_db.name).as_uri() + "?mode=ro&immutable=1"
-            with plans.service_context("http://127.0.0.1:8790", store.clock), \
-                 closing(sqlite3.connect(snap_uri, uri=True, isolation_level=None)) as snap_db:
+            with plans.service_context("http://127.0.0.1:8790", store.clock):
                 installation = dict(zip(
                     ("epoch", "schema_version", "host_id", "store_hold", "restore_cutoff"),
                     snap_db.execute("SELECT epoch,schema_version,host_id,store_hold,restore_cutoff FROM installation").fetchone(),

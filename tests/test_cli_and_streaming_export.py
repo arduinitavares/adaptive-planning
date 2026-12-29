@@ -14,13 +14,29 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from adaptive_planning import admin
+from adaptive_planning import admin, plans, resources
 from adaptive_planning.store import Store, maintenance_ownership
 from adaptive_planning.types import Review
-from tests.service_fixtures import FakeClock, checkpoint, make_service, step
+from tests.service_fixtures import FakeClock, checkpoint, context, make_service, step, workspace
 
 
 class TestStreamingExport(unittest.TestCase):
+    def test_export_shares_one_registry_for_the_snapshot_and_matches_plan_list(self):
+        with TemporaryDirectory() as td, make_service(Path(td)) as f:
+            for i in range(12):
+                receipt = f.create(steps=(step("a"),), creation_id=f"plan-{i}")
+                rid = f.register(workspace(f"/synthetic/ws-{i}", 260 + i), receipt)
+                f.service.execute(f.command("assign_step", {
+                    "step_id": "a", "assignee": "worker-a", "context": context(rid),
+                }, receipt=receipt))
+            with plans.service_context("http://127.0.0.1:8790", f.clock):
+                expected = f.store.read(lambda db: plans.to_jsonable(plans.list_plans(db, True)))
+            target = Path(td) / "public.json"
+            with patch.object(resources, "_Registry", wraps=resources._Registry) as registry:
+                admin.export_database(f.store, target)
+                self.assertEqual(registry.call_count, 1)
+            self.assertEqual(json.loads(target.read_text())["plans"], expected)
+
     def test_large_event_payloads_are_streamed_individually(self):
         count, size = 256, 64 * 1024
         with TemporaryDirectory() as td:
@@ -97,7 +113,10 @@ class TestStreamingExport(unittest.TestCase):
                 self.assertIsNotNone(retained_exc)
                 self.assertEqual(retained_exc.errno, errno.ENOSPC)
 
-                # Commit event 601 while retained_exc (with its traceback) stays alive!
+                self.assertFalse((directory / "export.json").exists())
+                self.assertFalse(list(directory.glob(".planning-export-*")))
+
+                # Commit another event while the original traceback stays alive.
                 s.write(
                     lambda db: db.execute(
                         "INSERT INTO events(kind, actor, published_at, payload) VALUES('create_plan', 'u', ?, '{}')",
@@ -181,7 +200,7 @@ class TestStreamingExport(unittest.TestCase):
                     t_exp.start()
                     self.assertTrue(write_paused.wait(timeout=5.0))
 
-                    # While export is paused writing to destination, publish update #21 and truncate WAL!
+                    # Another write and checkpoint can finish while export is stalled.
                     s.write(
                         lambda db: db.execute(
                             "INSERT INTO events(kind, actor, published_at, payload) VALUES('pause_plan', 'u', ?, '{}')",
