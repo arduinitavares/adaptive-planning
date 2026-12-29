@@ -3875,7 +3875,7 @@
 
       if (focusFirstRevealed && firstNewlyRevealedSummary) {
         if (typeof firstNewlyRevealedSummary.focus === 'function') {
-          firstNewlyRevealedSummary.focus({ preventScroll: true });
+          firstNewlyRevealedSummary.focus();
         }
         return;
       }

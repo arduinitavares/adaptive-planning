@@ -4428,7 +4428,7 @@ async function testCoordinationWindowingAndLazyPre() {
     assert.equal(btn.textContent, 'Show more coordination items (60 remaining)');
     assert.equal(h.context.document.activeElement, list.children[100].querySelector('summary'),
       'Activating Show more moves focus to first newly revealed <summary> even when more pages remain');
-    assert.equal(lastFocusOptions()?.preventScroll, true);
+    assert.equal(lastFocusOptions(), undefined, 'Explicit Show more expansion uses plain focus() so offscreen summaries scroll into view');
     assert.equal(droppedFocus(), null);
     assert.equal(list.children[150].querySelector('pre').textContent, '', 'Newly revealed closed rows stay lazy');
 
@@ -4440,7 +4440,7 @@ async function testCoordinationWindowingAndLazyPre() {
     assert.equal(droppedFocus(), btn);
     assert.equal(h.context.document.activeElement, list.children[200].querySelector('summary'),
       'Removing focused Show more button shifts focus to first newly revealed <summary>');
-    assert.equal(lastFocusOptions()?.preventScroll, true);
+    assert.equal(lastFocusOptions(), undefined, 'Final Show more expansion uses plain focus() so newly revealed summary stays visible');
 
     // Plan identity change (epoch) resets expanded window back to default 100 and clears open state
     const openItem5 = list.children[5];
@@ -4523,7 +4523,7 @@ async function testCoordinationWindowingAndLazyPre() {
     assert.equal(btn.textContent, 'Show more coordination items (149 remaining)');
     assert.equal(h.context.document.activeElement, list.children[100].querySelector('summary'),
       'Show more moves focus to first newly revealed <summary> (#100) while additional pages remain');
-    assert.equal(lastFocusOptions()?.preventScroll, true);
+    assert.equal(lastFocusOptions(), undefined);
     assert.deepEqual(h.errors, []);
   }
 
@@ -4542,7 +4542,7 @@ async function testCoordinationWindowingAndLazyPre() {
     assert.equal(btn.textContent, 'Show more coordination items (150 remaining)');
     assert.equal(h.context.document.activeElement, list.children[100].querySelector('summary'),
       'First expansion on 350-item list focuses newly revealed row #100 summary');
-    assert.equal(lastFocusOptions()?.preventScroll, true);
+    assert.equal(lastFocusOptions(), undefined);
 
     btn.focus();
     btn.listeners.click();
@@ -4550,7 +4550,7 @@ async function testCoordinationWindowingAndLazyPre() {
     assert.equal(btn.textContent, 'Show more coordination items (50 remaining)');
     assert.equal(h.context.document.activeElement, list.children[200].querySelector('summary'),
       'Second expansion on 350-item list focuses newly revealed row #200 summary');
-    assert.equal(lastFocusOptions()?.preventScroll, true);
+    assert.equal(lastFocusOptions(), undefined);
 
     // 5b. Polling eviction of a focused top row focuses nearest surviving <summary> at that index (not "Show more")
     state.view.metadata.epoch = 'epoch-top-evict';
