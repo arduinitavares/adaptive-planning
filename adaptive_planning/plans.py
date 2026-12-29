@@ -58,6 +58,8 @@ from adaptive_planning.types import (
     _to_evidence,
     _to_execution_context,
     _to_plan_draft,
+    _to_roadmap_stage,
+    _MAX_ROADMAP_STAGES,
 )
 
 Command = Any
@@ -755,6 +757,40 @@ def _plan_view(connection: sqlite3.Connection, plan: _Plan, agg: _Aggregates, st
     items, next_cursor = _coordination_page(
         connection, plan, _START_KEY, COORDINATION_SUMMARY_LIMIT, base_size, agg=agg, strict=False, per_kind_arrays=True)
     return dataclasses.replace(view, coordination=_coordination_view(connection, plan, agg, items, next_cursor))
+
+
+def check_plan_shell(connection: sqlite3.Connection, plan_id: PlanId) -> PlanId:
+    """Verify a plan row exists and its stored payload is structurally readable in O(1)."""
+    row = connection.execute(
+        "SELECT plan_id, payload FROM plans WHERE plan_id = ?", (plan_id,)
+    ).fetchone()
+    if row is None:
+        raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
+    try:
+        data = json.loads(row[1])
+        if not isinstance(data, dict):
+            raise ValueError("Stored plan payload is malformed")
+        draft_raw = data.get("draft")
+        if not isinstance(draft_raw, dict):
+            raise ValueError("Stored plan draft is malformed")
+        if "roadmap" in draft_raw:
+            roadmap_raw = draft_raw["roadmap"]
+            if not isinstance(roadmap_raw, list) or len(roadmap_raw) > _MAX_ROADMAP_STAGES:
+                raise ValueError("Stored plan roadmap is malformed")
+            seen_stages: set[str] = set()
+            for item in roadmap_raw:
+                stage = _to_roadmap_stage(item)
+                if stage.stage_id in seen_stages:
+                    raise ValueError("Stored plan roadmap has duplicate stage IDs")
+                seen_stages.add(stage.stage_id)
+        draft_check = {k: v for k, v in draft_raw.items() if k != "roadmap"}
+        draft_check.setdefault("steps", [])
+        parsed = _to_plan_draft(draft_check)
+        if not parsed.objective.strip():
+            raise ValueError("Stored plan objective is empty")
+    except (DomainError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Stored plan payload is malformed") from exc
+    return row[0]
 
 
 def project_plan(connection: sqlite3.Connection, plan_id: PlanId) -> PlanView:
