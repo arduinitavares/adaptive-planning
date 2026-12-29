@@ -3734,14 +3734,14 @@
             nextLimit++;
           }
           coordWindowLimit = nextLimit;
-          renderCoordinationList(items, identityPrefix);
+          renderCoordinationList(items, identityPrefix, true);
         });
         coordLoadMoreBtn = btn;
       }
       return coordLoadMoreBtn;
     }
 
-    function renderCoordinationList(items, identityPrefix) {
+    function renderCoordinationList(items, identityPrefix, focusFirstRevealed = false) {
       const list = document.getElementById('coordination-list');
       const activeEl = document.activeElement;
       const focusInsideCoordList = Boolean(
@@ -3750,15 +3750,20 @@
       const focusedLoadMore = Boolean(
         focusInsideCoordList && coordLoadMoreBtn && activeEl === coordLoadMoreBtn
       );
-      let focusedItemIndex = -1;
+      let focusedRowIndex = -1;
       if (focusInsideCoordList && !focusedLoadMore && typeof activeEl.closest === 'function') {
         const focusedDetails = activeEl.closest('.coordination-item');
         if (focusedDetails) {
           const prevChildren = list.children;
+          let rowIdx = 0;
           for (let i = 0; i < prevChildren.length; i++) {
-            if (prevChildren[i] === focusedDetails) {
-              focusedItemIndex = i;
+            const child = prevChildren[i];
+            if (child === focusedDetails) {
+              focusedRowIndex = rowIdx;
               break;
+            }
+            if (child.classList && child.classList.contains('coordination-item')) {
+              rowIdx++;
             }
           }
         }
@@ -3861,24 +3866,35 @@
           renderedCoordEmptyNode = list.querySelector('.empty-message') ||
             textElement('p', 'empty-message', 'No coordination records.');
         }
+        renderedCoordEmptyNode.tabIndex = -1;
+        renderedCoordEmptyNode.setAttribute('tabindex', '-1');
         coordinationNodes.push(renderedCoordEmptyNode);
       }
 
       syncChildrenOrder(list, coordinationNodes);
 
+      if (focusFirstRevealed && firstNewlyRevealedSummary) {
+        if (typeof firstNewlyRevealedSummary.focus === 'function') {
+          firstNewlyRevealedSummary.focus({ preventScroll: true });
+        }
+        return;
+      }
+
       const focusLost = focusInsideCoordList &&
         (!document.activeElement || !list.contains(document.activeElement));
       if (focusLost) {
         let fallbackFocus = null;
-        if (focusedLoadMore && firstNewlyRevealedSummary) {
-          fallbackFocus = firstNewlyRevealedSummary;
-        } else if (hiddenCount > 0 && coordLoadMoreBtn && list.contains(coordLoadMoreBtn)) {
-          fallbackFocus = coordLoadMoreBtn;
-        } else if (visibleRecords.length > 0) {
-          const targetIdx = focusedItemIndex >= 0
-            ? Math.min(focusedItemIndex, visibleRecords.length - 1)
-            : 0;
-          fallbackFocus = visibleRecords[targetIdx].summaryEl;
+        if (visibleRecords.length > 0) {
+          if (focusedLoadMore) {
+            fallbackFocus = firstNewlyRevealedSummary || visibleRecords[visibleRecords.length - 1].summaryEl;
+          } else {
+            const targetIdx = focusedRowIndex >= 0
+              ? Math.min(focusedRowIndex, visibleRecords.length - 1)
+              : 0;
+            fallbackFocus = visibleRecords[targetIdx].summaryEl;
+          }
+        } else if (renderedCoordEmptyNode && list.contains(renderedCoordEmptyNode)) {
+          fallbackFocus = renderedCoordEmptyNode;
         }
         if (fallbackFocus && typeof fallbackFocus.focus === 'function') {
           fallbackFocus.focus({ preventScroll: true });

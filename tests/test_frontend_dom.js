@@ -4337,10 +4337,11 @@ async function testCoordinationWindowingAndLazyPre() {
     assert.equal(btn.getAttribute('aria-controls'), 'coordination-list');
     assert.equal(btn.textContent, 'Show more coordination items (150 remaining)');
     assert.equal(droppedFocus(), summary150, 'Detaching focused closed item #150 triggered native focus drop');
-    assert.equal(h.context.document.activeElement, btn, 'Focus transfers to Show more button when focused row detaches');
+    assert.equal(h.context.document.activeElement, item200.querySelector('summary'),
+      'Focus transfers to nearest surviving <summary> when focused row detaches');
     assert.equal(lastFocusOptions()?.preventScroll, true);
 
-    // Closing item #200 and polling detaches it cleanly -> strictly bounded 100 + 1 button (151 remaining)
+    // Closing item #200 (now focused at row index 100) and polling detaches it cleanly -> focus moves to surviving row #99
     item200.open = false;
     resetDroppedFocus();
     state.view.coordination.store_sequence = 3;
@@ -4348,8 +4349,10 @@ async function testCoordinationWindowingAndLazyPre() {
     assert.equal(item200.parent, null, 'Closing out-of-window item #200 detaches it on next poll');
     assert.equal(list.children.length, 101);
     assert.equal(btn.textContent, 'Show more coordination items (151 remaining)');
-    assert.equal(h.context.document.activeElement, btn, 'Focus stays on Show more button when unchanged');
-    assert.equal(droppedFocus(), null);
+    assert.equal(droppedFocus(), item200.querySelector('summary'));
+    assert.equal(h.context.document.activeElement, list.children[99].querySelector('summary'),
+      'Evicting focused row #100 moves focus to nearest surviving <summary> (#99), not Show more');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
     assert.deepEqual(h.errors, []);
   }
 
@@ -4418,16 +4421,19 @@ async function testCoordinationWindowingAndLazyPre() {
     const btn = list.querySelector('button');
     assert.equal(btn.textContent, 'Show more coordination items (160 remaining)');
 
-    // Focus button and expand once -> 200 items + button (60 remaining), focus stays on button
+    // Focus button and expand once -> 200 items + button (60 remaining), focus moves to first newly revealed <summary> (#100)
     btn.focus();
     btn.listeners.click();
     assert.equal(list.children.length, 201);
     assert.equal(btn.textContent, 'Show more coordination items (60 remaining)');
-    assert.equal(h.context.document.activeElement, btn, 'Focus stays on Show more button when more remain');
+    assert.equal(h.context.document.activeElement, list.children[100].querySelector('summary'),
+      'Activating Show more moves focus to first newly revealed <summary> even when more pages remain');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
     assert.equal(droppedFocus(), null);
     assert.equal(list.children[150].querySelector('pre').textContent, '', 'Newly revealed closed rows stay lazy');
 
     // Second click exhausts remaining 60 -> all 260 shown, button removed, focus shifts to first newly revealed summary (#200)
+    btn.focus();
     btn.listeners.click();
     assert.equal(list.children.length, 260);
     assert.equal(list.querySelector('button'), null, 'Button removed once all items are visible');
@@ -4496,7 +4502,7 @@ async function testCoordinationWindowingAndLazyPre() {
 
   // 4. Out-of-window open item skipped cleanly when counting +100 batch reveal
   {
-    const {h, state} = coordFixture(250);
+    const {h, state, lastFocusOptions} = coordFixture(250);
     await h.settle();
     const list = h.el('coordination-list');
     const item105 = list.children[105];
@@ -4508,12 +4514,127 @@ async function testCoordinationWindowingAndLazyPre() {
     assert.equal(list.children.length, 102);
     const btn = list.children[101];
     assert.equal(btn.textContent, 'Show more coordination items (249 remaining)');
+    btn.focus();
     btn.listeners.click();
     // Reveals 100 NEW hidden items (skipping already-open #105) -> 201 items + button (149 remaining)
     assert.equal(list.children.length, 202);
     assert.equal(list.children[105], item105);
     assert.equal(item105.open, true);
     assert.equal(btn.textContent, 'Show more coordination items (149 remaining)');
+    assert.equal(h.context.document.activeElement, list.children[100].querySelector('summary'),
+      'Show more moves focus to first newly revealed <summary> (#100) while additional pages remain');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
+    assert.deepEqual(h.errors, []);
+  }
+
+  // 5. Multi-page "Show more" expansion, polling top-row eviction, button shrink, and empty-list focus preservation
+  {
+    const {h, state, droppedFocus, resetDroppedFocus, lastFocusOptions} = coordFixture(350);
+    await h.settle();
+    const list = h.el('coordination-list');
+    const btn = list.querySelector('button');
+    assert.equal(btn.textContent, 'Show more coordination items (250 remaining)');
+
+    // 5a. Expanding a 350-item list via "Show more" when more pages remain focuses first newly revealed <summary>
+    btn.focus();
+    btn.listeners.click();
+    assert.equal(list.children.length, 201);
+    assert.equal(btn.textContent, 'Show more coordination items (150 remaining)');
+    assert.equal(h.context.document.activeElement, list.children[100].querySelector('summary'),
+      'First expansion on 350-item list focuses newly revealed row #100 summary');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
+
+    btn.focus();
+    btn.listeners.click();
+    assert.equal(list.children.length, 301);
+    assert.equal(btn.textContent, 'Show more coordination items (50 remaining)');
+    assert.equal(h.context.document.activeElement, list.children[200].querySelector('summary'),
+      'Second expansion on 350-item list focuses newly revealed row #200 summary');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
+
+    // 5b. Polling eviction of a focused top row focuses nearest surviving <summary> at that index (not "Show more")
+    state.view.metadata.epoch = 'epoch-top-evict';
+    state.items = mkItems(350);
+    state.view.coordination.store_sequence = 2;
+    await h.tick();
+    assert.equal(list.children.length, 101);
+    const evictedRow = list.children[2];
+    const evictedSummary = evictedRow.querySelector('summary');
+    evictedSummary.focus();
+    resetDroppedFocus();
+    // Move att-2 to the end (past window boundary 100) as if released and reordered
+    const reordered = state.items.filter(it => it.value.attempt_id !== 'att-2');
+    reordered.push(state.items[2]);
+    state.items = reordered;
+    state.view.coordination.store_sequence = 3;
+    await h.tick();
+    assert.equal(evictedRow.parent, null, 'Evicted row att-2 must detach');
+    assert.equal(droppedFocus(), evictedSummary);
+    assert.equal(h.context.document.activeElement, list.children[2].querySelector('summary'),
+      'Polling eviction of focused top row #2 focuses surviving row #2 <summary> rather than jumping to Show more');
+    assert.equal(list.children[2].querySelector('summary').textContent.includes('att-3'), true);
+    assert.equal(lastFocusOptions()?.preventScroll, true);
+
+    // 5c. Focused "Show more" button removed by poll when list shrinks (no newly revealed rows) -> last surviving <summary>
+    const shrinkBtn = list.querySelector('button');
+    assert.ok(shrinkBtn);
+    shrinkBtn.focus();
+    resetDroppedFocus();
+    state.items = state.items.slice(0, 80);
+    state.view.coordination.store_sequence = 4;
+    await h.tick();
+    assert.equal(list.children.length, 80);
+    assert.equal(list.querySelector('button'), null);
+    assert.equal(droppedFocus(), shrinkBtn);
+    assert.equal(h.context.document.activeElement, list.children[79].querySelector('summary'),
+      'Removing focused Show more button on shrink focuses last surviving <summary>');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
+
+    // 5d. Transitioning from a focused row to an empty list focuses tabindex="-1" empty-state <p> (never document.body)
+    const soleSummary = list.children[0].querySelector('summary');
+    soleSummary.focus();
+    resetDroppedFocus();
+    state.items = [];
+    state.view.coordination.store_sequence = 5;
+    state.view.coordination.total_counts.attempts = 0;
+    await h.tick();
+    assert.equal(list.children.length, 1);
+    const emptyMsg = list.children[0];
+    assert.equal(emptyMsg.className, 'empty-message');
+    assert.equal(emptyMsg.getAttribute('tabindex'), '-1');
+    assert.equal(droppedFocus(), soleSummary);
+    assert.equal(h.context.document.activeElement, emptyMsg,
+      'Transitioning from focused row to empty list focuses tabindex=-1 empty-state paragraph');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
+
+    // 5e. Repopulating from empty while empty-state <p> is focused hands focus cleanly to first row <summary>
+    resetDroppedFocus();
+    state.items = mkItems(350);
+    state.view.coordination.store_sequence = 6;
+    state.view.coordination.total_counts.attempts = 350;
+    await h.tick();
+    assert.equal(droppedFocus(), emptyMsg);
+    assert.equal(h.context.document.activeElement, list.children[0].querySelector('summary'),
+      'Repopulating from focused empty-state paragraph moves focus to first row <summary>');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
+
+    // 5f. Transitioning from focused "Show more" button to an empty list (epoch reset) focuses tabindex="-1" empty-state <p>
+    const emptyBtn = list.querySelector('button');
+    assert.ok(emptyBtn);
+    emptyBtn.focus();
+    resetDroppedFocus();
+    state.view.metadata.epoch = 'epoch-empty-reset';
+    state.items = [];
+    state.view.coordination.store_sequence = 7;
+    state.view.coordination.total_counts.attempts = 0;
+    await h.tick();
+    assert.equal(list.children.length, 1);
+    assert.equal(list.children[0], emptyMsg);
+    assert.equal(emptyMsg.getAttribute('tabindex'), '-1');
+    assert.equal(droppedFocus(), emptyBtn);
+    assert.equal(h.context.document.activeElement, emptyMsg,
+      'Transitioning from focused Show more button to empty list focuses tabindex=-1 empty-state paragraph');
+    assert.equal(lastFocusOptions()?.preventScroll, true);
     assert.deepEqual(h.errors, []);
   }
 
