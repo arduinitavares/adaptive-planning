@@ -667,6 +667,126 @@ class TestAttemptCoverDifferentialParityAndCorruption(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "invalid")
         self.assertEqual(measurement_lifecycle._cached_timestamp.cache_info().currsize, 2)
 
+    def test_error_precedence_matches_base_rowid_order_and_propagates_real_sqlite_errors(self):
+        base_ts = "2026-10-18T12:00:00+00:00"
+
+        # 1. Malformed JSON at rowid 1 (attempt_id='z') + invalid timestamp at rowid 2 (attempt_id='a')
+        #    -> base raises JSONDecodeError; covering path must match (NOT DomainError!).
+        with make_service() as f:
+            pid = f.create(steps=(step("a"),), creation_id="err-prec-1").current_metadata.plan_id
+            f.store.write(lambda db: db.executemany(
+                "INSERT INTO attempts(rowid,plan_id,attempt_id,step_id,assignee,state,version,definition_version,"
+                "started_at,stopped_at,payload) VALUES(?,?,?,?,?,'rejected',1,'v1',?,?,?)",
+                [
+                    (1, pid, "att-z", "a", "w", base_ts, base_ts, "{broken-json"),
+                    (2, pid, "att-a", "a", "w", "not-a-timestamp", base_ts, "{}"),
+                ],
+            ))
+            with self.assertRaises(json.JSONDecodeError):
+                f.service.read_measurements(pid)
+            with patch.object(measurement_lifecycle, "_can_use_json_index_expr", return_value=False):
+                with self.assertRaises(json.JSONDecodeError):
+                    f.service.read_measurements(pid)
+
+        # 2. Invalid timestamp at rowid 1 (attempt_id='z') + malformed JSON at rowid 2 (attempt_id='a')
+        #    -> base raises DomainError; covering path must match (NOT JSONDecodeError!).
+        with make_service() as f:
+            pid = f.create(steps=(step("a"),), creation_id="err-prec-2").current_metadata.plan_id
+            f.store.write(lambda db: db.executemany(
+                "INSERT INTO attempts(rowid,plan_id,attempt_id,step_id,assignee,state,version,definition_version,"
+                "started_at,stopped_at,payload) VALUES(?,?,?,?,?,'rejected',1,'v1',?,?,?)",
+                [
+                    (1, pid, "att-z", "a", "w", "not-a-timestamp", base_ts, "{}"),
+                    (2, pid, "att-a", "a", "w", base_ts, base_ts, "{broken-json"),
+                ],
+            ))
+            with self.assertRaises(DomainError) as fast_err:
+                f.service.read_measurements(pid)
+            self.assertEqual(fast_err.exception.code, "invalid")
+            with patch.object(measurement_lifecycle, "_can_use_json_index_expr", return_value=False):
+                with self.assertRaises(DomainError) as base_err:
+                    f.service.read_measurements(pid)
+                self.assertEqual(base_err.exception.code, "invalid")
+
+        # 3. Earlier rowid malformed JSON + later rowid invalid UTF-8 payload in the SAME fallback batch
+        #    -> base hits rowid 1 first (JSONDecodeError); covering path must match (NOT OperationalError!).
+        with make_service() as f:
+            pid = f.create(steps=(step("a"),), creation_id="err-prec-3").current_metadata.plan_id
+            f.store.write(lambda db: db.executemany(
+                "INSERT INTO attempts(rowid,plan_id,attempt_id,step_id,assignee,state,version,definition_version,"
+                "started_at,stopped_at,payload) VALUES(?,?,?,?,?,'rejected',1,'v1',?,?,?)",
+                [
+                    (1, pid, "att-z", "a", "w", base_ts, base_ts, "{broken-json"),
+                    (2, pid, "att-a", "a", "w", base_ts, base_ts, "{}"),
+                ],
+            ))
+            with closing(sqlite3.connect(f.store.path)) as raw:
+                raw.execute("UPDATE attempts SET payload = CAST(X'FFFE' AS TEXT) WHERE rowid = 2")
+                raw.commit()
+            with self.assertRaises(json.JSONDecodeError):
+                f.service.read_measurements(pid)
+            with patch.object(measurement_lifecycle, "_can_use_json_index_expr", return_value=False):
+                with self.assertRaises(json.JSONDecodeError):
+                    f.service.read_measurements(pid)
+
+        # 4. Earlier rowid malformed JSON + later rowid invalid UTF-8 non-payload column (assignee)
+        #    -> covering cursor.fetchmany() hits UTF-8 OperationalError first; must delegate to base
+        #       so rowid 1's JSONDecodeError wins identically to base!
+        with make_service() as f:
+            pid = f.create(steps=(step("a"),), creation_id="err-prec-4").current_metadata.plan_id
+            f.store.write(lambda db: db.executemany(
+                "INSERT INTO attempts(rowid,plan_id,attempt_id,step_id,assignee,state,version,definition_version,"
+                "started_at,stopped_at,payload) VALUES(?,?,?,?,?,'rejected',1,'v1',?,?,?)",
+                [
+                    (1, pid, "att-z", "a", "w", base_ts, base_ts, "{broken-json"),
+                    (2, pid, "att-a", "a", "w", base_ts, base_ts, "{}"),
+                ],
+            ))
+            with closing(sqlite3.connect(f.store.path)) as raw:
+                raw.execute("UPDATE attempts SET assignee = CAST(X'FFFE' AS TEXT) WHERE rowid = 2")
+                raw.commit()
+            with self.assertRaises(json.JSONDecodeError):
+                f.service.read_measurements(pid)
+            with patch.object(measurement_lifecycle, "_can_use_json_index_expr", return_value=False):
+                with self.assertRaises(json.JSONDecodeError):
+                    f.service.read_measurements(pid)
+
+        # 5. Genuine SQLite engine OperationalError (non-zero sqlite_errorcode, e.g. SQLITE_BUSY=5)
+        #    MUST propagate immediately without retrying via _load_attempt_summary_base.
+        with make_service() as f:
+            pid = f.create(steps=(step("a"),), creation_id="err-prec-sqlite").current_metadata.plan_id
+            f.store.write(lambda db: db.execute(
+                "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
+                "VALUES(?,'att-1','a','w','rejected',1,'v1','{}')",
+                (pid,),
+            ))
+
+            class _BusyCursor:
+                def fetchmany(self, _n):
+                    err = sqlite3.OperationalError("database is locked")
+                    err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    err.sqlite_errorname = "SQLITE_BUSY"
+                    raise err
+
+                def close(self):
+                    pass
+
+            class _BusyConn:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, sql, params=()):
+                    if "FROM attempts WHERE plan_id IN" in sql and "typeof(attempt_id)" in sql:
+                        return _BusyCursor()
+                    return self._inner.execute(sql, params)
+
+            with closing(sqlite3.connect(f.store.path)) as raw:
+                with patch.object(measurement_lifecycle, "_load_attempt_summary_base") as base_spy:
+                    with self.assertRaises(sqlite3.OperationalError) as busy_ctx:
+                        measurement_lifecycle._load_attempt_summary(_BusyConn(raw), [pid], {}, {})
+                    self.assertEqual(busy_ctx.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                    self.assertEqual(base_spy.call_count, 0)
+
 
 # ---- Reference pre-optimization render_measurements (exact 9e85ea90 logic) ----
 
@@ -1251,6 +1371,150 @@ class TestRenderMeasurementsByteParityAndCavemanCache(unittest.TestCase):
             measurement_dashboard._caveman_ultra(f"Unique plan title number {i} for calibration", 7)
         self.assertLessEqual(measurement_dashboard._caveman_tokens_cached.cache_info().currsize, 2048)
         self.assertLessEqual(measurement_dashboard._caveman_ultra_cached.cache_info().currsize, 2048)
+
+    def test_fractional_receipt_neumaier_sum_parity_resource_and_rework(self):
+        # In Python 3.12+, sum([10.2, 21.9, 27.9]) == 60.0 ("1 min") via Neumaier summation,
+        # whereas naive += yields 59.99999999999999 ("60.00 sec"). Verify exact byte-for-byte
+        # parity with base for both resource and rework fractional receipts (and via Ledger).
+        base = example_report()
+        tpl = base["plans"][0]
+        fracs = (10.2, 21.9, 27.9)
+        plans_list = []
+        for idx, val in enumerate(fracs):
+            p = deepcopy(tpl)
+            p["plan_id"] = f"frac-{idx}"
+            p["case_kind"] = "operational"
+            p["resources"]["worker_seconds"] = {"known_sum": val, "coverage": "partial"}
+            p["rework"]["worker_seconds"] = {"known_sum": val, "coverage": "partial"}
+            p["rework"]["human_seconds"] = {"known_sum": val, "coverage": "partial"}
+            p["rework"]["reviewer_seconds"] = {"known_sum": val, "coverage": "partial"}
+            plans_list.append(p)
+        data = {**base, "plans": plans_list}
+
+        expected = _ref_render_measurements(data, "operational")
+        actual = measurement_dashboard.render_measurements(data, "operational")
+        self.assertEqual(actual, expected)
+        self.assertIn("1 min", actual)
+        self.assertNotIn("60.00 sec", actual)
+
+        # Also exercise end-to-end through Service + measurement Ledger with 3 operational plans!
+        with make_service() as f:
+            obs_time = f.clock().isoformat()
+            for idx, val in enumerate(fracs):
+                rec = f.create(creation_id=f"ledger-frac-{idx}")
+                pid = rec.current_metadata.plan_id
+                tok = rec.private.orchestrator_token
+                f.service.record_measurement({
+                    "source_record_id": f"ctx-{idx}", "epoch": f.epoch, "plan_id": pid,
+                    "kind": "context", "observed_at": obs_time, "step_id": None,
+                    "attempt_id": None, "checkpoint_sequence": None,
+                    "data": {"case_kind": "operational"},
+                })
+                f.service.record_measurement({
+                    "source_record_id": f"eff-{idx}", "epoch": f.epoch, "plan_id": pid,
+                    "kind": "effort", "observed_at": obs_time, "step_id": None,
+                    "attempt_id": None, "checkpoint_sequence": None,
+                    "data": {
+                        "activity_kind": "implement", "corrective_rework": False,
+                        "metrics": {"worker_seconds": val}, "source": "client_measured",
+                        "evidence": f"frac-{idx}",
+                    },
+                }, orchestrator_token=tok)
+                f.service.record_measurement({
+                    "source_record_id": f"def-{idx}", "epoch": f.epoch, "plan_id": pid,
+                    "kind": "defect", "observed_at": obs_time, "step_id": None,
+                    "attempt_id": None, "checkpoint_sequence": None,
+                    "data": {
+                        "defect_id": f"def-{idx}", "cause": "regression",
+                        "stage": "caught", "status": "resolved",
+                        "evidence": f"defect-{idx}",
+                    },
+                }, orchestrator_token=tok)
+                f.service.record_measurement({
+                    "source_record_id": f"rw-{idx}", "epoch": f.epoch, "plan_id": pid,
+                    "kind": "effort", "observed_at": obs_time, "step_id": None,
+                    "attempt_id": None, "checkpoint_sequence": None,
+                    "data": {
+                        "activity_kind": "implement", "corrective_rework": True,
+                        "cause_id": f"def-{idx}",
+                        "metrics": {"worker_seconds": val}, "source": "client_measured",
+                        "evidence": f"frac-rw-{idx}",
+                    },
+                }, orchestrator_token=tok)
+            ledger_rep = f.service.read_measurements(None)
+            expected_html = _ref_render_measurements(ledger_rep, "operational")
+            actual_html = measurement_dashboard.render_measurements(ledger_rep, "operational")
+            self.assertEqual(actual_html, expected_html)
+            self.assertIn("1 min", actual_html)
+            self.assertNotIn("60.00 sec", actual_html)
+
+    def test_malformed_metric_shapes_and_invalid_then_missing_counters_match_base(self):
+        # 1. Non-dict measured_wall_seconds=[3] on inline report (<= 64 KiB) must render identically to base
+        #    without raising AttributeError on .values().
+        data_wall = example_report()
+        data_wall["plans"][0]["time"]["measured_wall_seconds"] = [3]
+        self.assertEqual(
+            measurement_dashboard.render_measurements(data_wall, "operational"),
+            _ref_render_measurements(data_wall, "operational"),
+        )
+
+        # 2. Invalid non-numeric counter on plan 0 followed by None (missing) on plan 1 must short-circuit
+        #    to None (Unknown) identically to base instead of raising TypeError via eager +=.
+        base = example_report()
+        p0 = deepcopy(base["plans"][0])
+        p1 = deepcopy(base["plans"][0])
+        p0["plan_id"] = "bad-first"
+        p1["plan_id"] = "none-second"
+        p0["lifecycle"].update(
+            attempts="not-an-int",
+            unresolved_review_bindings="bad",
+            event_count="bad",
+            revisions="bad",
+            active_holds="bad",
+            invalidations="bad",
+            checkpoints={"passed": "bad", "failed": "bad", "blocked": "bad"},
+            reassessments={"material": "bad", "unchanged": "bad"},
+        )
+        p0["outcomes"]["verified"] = "bad"
+        p1["lifecycle"].update(
+            attempts=None,
+            unresolved_review_bindings=None,
+            event_count=None,
+            revisions=None,
+            active_holds=None,
+            invalidations=None,
+            checkpoints={"passed": None, "failed": None, "blocked": None},
+            reassessments={"material": None, "unchanged": None},
+        )
+        p1["outcomes"]["verified"] = None
+        data_invalid_none = {**base, "plans": [p0, p1]}
+        self.assertEqual(
+            measurement_dashboard.render_measurements(data_invalid_none, "operational"),
+            _ref_render_measurements(data_invalid_none, "operational"),
+        )
+        # Also verify _aggregate_cohort directly short-circuits accepted_steps/total_steps/reviewed on invalid+None
+        p0_steps = deepcopy(p0)
+        p1_steps = deepcopy(p1)
+        p0_steps["lifecycle"].update(accepted_steps="bad", total_steps="bad", accepted_with_linked_review="bad")
+        p1_steps["lifecycle"].update(accepted_steps=None, total_steps=None, accepted_with_linked_review=None)
+        agg_steps = measurement_dashboard._aggregate_cohort([p0_steps, p1_steps])
+        self.assertIsNone(agg_steps.accepted_steps)
+        self.assertIsNone(agg_steps.total_steps)
+        self.assertIsNone(agg_steps.accepted_with_linked_review)
+
+        # 3. Malformed money / versions shapes render safely without raising AttributeError/TypeError.
+        data_malformed = example_report()
+        data_malformed["plans"][0]["money"] = ["not-a-dict"]
+        data_malformed["plans"][0]["versions"] = ["not-a-dict", {"model_id": "m-ok"}]
+        html_malformed = measurement_dashboard.render_measurements(data_malformed, "operational")
+        self.assertIn("m-ok", html_malformed)
+        self.assertIn("No billing receipts", html_malformed)
+
+        data_malformed_bucket = example_report()
+        data_malformed_bucket["plans"][0]["money"] = {"billing_amount:USD:isolated": "not-a-dict"}
+        data_malformed_bucket["plans"][0]["versions"] = None
+        html_malformed_bucket = measurement_dashboard.render_measurements(data_malformed_bucket, "operational")
+        self.assertIn("No billing receipts", html_malformed_bucket)
 
 
 if __name__ == "__main__":

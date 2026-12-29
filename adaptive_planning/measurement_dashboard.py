@@ -294,20 +294,22 @@ class _CohortAggregate:
     )
 
 
-def _format_quantity(total, known_count: int, complete: bool, plan_count: int):
+def _format_quantity(vals: list, complete: bool, plan_count: int):
+    known_count = len(vals)
     label = (
         "Client-attested complete" if complete else
         f"Lower bound · receipts in {known_count} of {plan_count} plans" if known_count else "No receipts"
     )
-    return (total if known_count else None), label
+    return (sum(vals) if known_count else None), label
 
 
-def _format_defect(total, known_count: int, complete: bool, plan_count: int):
+def _format_defect(vals: list, complete: bool, plan_count: int):
+    known_count = len(vals)
     note = (
         "Client-attested complete" if complete else
         f"Lower bound · {known_count} of {plan_count} plans with defect evidence" if known_count else "No defect receipts"
     )
-    return (total if known_count else None), note
+    return (sum(vals) if known_count else None), note
 
 
 def _aggregate_cohort(plans) -> _CohortAggregate:
@@ -317,9 +319,21 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
     agg.count = count
     has_plans = count > 0
 
-    acc_sum = tot_sum = rev_sum = unres_sum = att_sum = ev_sum = 0
-    revis_sum = hold_sum = inv_sum = 0
-    cp_p_sum = cp_f_sum = cp_b_sum = rm_sum = ru_sum = ver_sum = 0
+    acc_vals: list = []
+    tot_vals: list = []
+    rev_vals: list = []
+    unres_vals: list = []
+    att_vals: list = []
+    ev_vals: list = []
+    revis_vals: list = []
+    hold_vals: list = []
+    inv_vals: list = []
+    cp_p_vals: list = []
+    cp_f_vals: list = []
+    cp_b_vals: list = []
+    rm_vals: list = []
+    ru_vals: list = []
+    ver_vals: list = []
 
     acc_ok = tot_ok = rev_ok = unres_ok = att_ok = ev_ok = has_plans
     revis_ok = hold_ok = inv_ok = has_plans
@@ -329,12 +343,18 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
     with_wall = with_est = 0
 
     reg_complete = has_plans
-    caught_sum = caught_n = escaped_sum = escaped_n = 0
+    caught_vals: list = []
+    escaped_vals: list = []
 
-    rw_w_sum = rw_w_n = rw_h_sum = rw_h_n = rw_r_sum = rw_r_n = 0
+    rw_w_vals: list = []
+    rw_h_vals: list = []
+    rw_r_vals: list = []
     rw_w_comp = rw_h_comp = rw_r_comp = has_plans
 
-    rs_w_sum = rs_w_n = rs_i_sum = rs_i_n = rs_o_sum = rs_o_n = rs_t_sum = rs_t_n = 0
+    rs_w_vals: list = []
+    rs_i_vals: list = []
+    rs_o_vals: list = []
+    rs_t_vals: list = []
     rs_w_comp = rs_i_comp = rs_o_comp = rs_t_comp = has_plans
 
     closed_spans: list = []
@@ -357,55 +377,55 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
             if v is None:
                 acc_ok = False
             elif acc_ok:
-                acc_sum += v
+                acc_vals.append(v)
 
             v = lc.get("total_steps")
             if v is None:
                 tot_ok = False
             elif tot_ok:
-                tot_sum += v
+                tot_vals.append(v)
 
             v = lc.get("accepted_with_linked_review")
             if v is None:
                 rev_ok = False
             elif rev_ok:
-                rev_sum += v
+                rev_vals.append(v)
 
             v = lc.get("unresolved_review_bindings")
             if v is None:
                 unres_ok = False
             elif unres_ok:
-                unres_sum += v
+                unres_vals.append(v)
 
             v = lc.get("attempts")
             if v is None:
                 att_ok = False
             elif att_ok:
-                att_sum += v
+                att_vals.append(v)
 
             v = lc.get("event_count")
             if v is None:
                 ev_ok = False
             elif ev_ok:
-                ev_sum += v
+                ev_vals.append(v)
 
             v = lc.get("revisions")
             if v is None:
                 revis_ok = False
             elif revis_ok:
-                revis_sum += v
+                revis_vals.append(v)
 
             v = lc.get("active_holds")
             if v is None:
                 hold_ok = False
             elif hold_ok:
-                hold_sum += v
+                hold_vals.append(v)
 
             v = lc.get("invalidations")
             if v is None:
                 inv_ok = False
             elif inv_ok:
-                inv_sum += v
+                inv_vals.append(v)
 
             cps = lc.get("checkpoints")
             if isinstance(cps, dict):
@@ -413,19 +433,19 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
                 if v is None:
                     cp_p_ok = False
                 elif cp_p_ok:
-                    cp_p_sum += v
+                    cp_p_vals.append(v)
 
                 v = cps.get("failed")
                 if v is None:
                     cp_f_ok = False
                 elif cp_f_ok:
-                    cp_f_sum += v
+                    cp_f_vals.append(v)
 
                 v = cps.get("blocked")
                 if v is None:
                     cp_b_ok = False
                 elif cp_b_ok:
-                    cp_b_sum += v
+                    cp_b_vals.append(v)
             else:
                 cp_p_ok = cp_f_ok = cp_b_ok = False
 
@@ -435,13 +455,13 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
                 if v is None:
                     rm_ok = False
                 elif rm_ok:
-                    rm_sum += v
+                    rm_vals.append(v)
 
                 v = reass.get("unchanged")
                 if v is None:
                     ru_ok = False
                 elif ru_ok:
-                    ru_sum += v
+                    ru_vals.append(v)
             else:
                 rm_ok = ru_ok = False
 
@@ -482,7 +502,7 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
             if v is None:
                 ver_ok = False
             elif ver_ok:
-                ver_sum += v
+                ver_vals.append(v)
         else:
             ver_ok = False
 
@@ -490,12 +510,10 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
         if isinstance(reg, dict):
             v = reg.get("caught")
             if v is not None:
-                caught_sum += v
-                caught_n += 1
+                caught_vals.append(v)
             v = reg.get("escaped")
             if v is not None:
-                escaped_sum += v
-                escaped_n += 1
+                escaped_vals.append(v)
             if reg.get("coverage") != "client_attested_complete":
                 reg_complete = False
         else:
@@ -507,8 +525,7 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
             if isinstance(entry, dict):
                 ws_ks = entry.get("known_sum")
                 if ws_ks is not None:
-                    rs_w_sum += ws_ks
-                    rs_w_n += 1
+                    rs_w_vals.append(ws_ks)
                 if entry.get("coverage") != "client_attested_complete":
                     rs_w_comp = False
             else:
@@ -519,8 +536,7 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
             if isinstance(entry, dict):
                 it_ks = entry.get("known_sum")
                 if it_ks is not None:
-                    rs_i_sum += it_ks
-                    rs_i_n += 1
+                    rs_i_vals.append(it_ks)
                 if entry.get("coverage") != "client_attested_complete":
                     rs_i_comp = False
             else:
@@ -531,8 +547,7 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
             if isinstance(entry, dict):
                 ot_ks = entry.get("known_sum")
                 if ot_ks is not None:
-                    rs_o_sum += ot_ks
-                    rs_o_n += 1
+                    rs_o_vals.append(ot_ks)
                 if entry.get("coverage") != "client_attested_complete":
                     rs_o_comp = False
             else:
@@ -543,8 +558,7 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
             if isinstance(entry, dict):
                 tc_ks = entry.get("known_sum")
                 if tc_ks is not None:
-                    rs_t_sum += tc_ks
-                    rs_t_n += 1
+                    rs_t_vals.append(tc_ks)
                 if entry.get("coverage") != "client_attested_complete":
                     rs_t_comp = False
             else:
@@ -573,8 +587,7 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
             if isinstance(entry, dict):
                 ks = entry.get("known_sum")
                 if ks is not None:
-                    rw_w_sum += ks
-                    rw_w_n += 1
+                    rw_w_vals.append(ks)
                 if entry.get("coverage") != "client_attested_complete":
                     rw_w_comp = False
             else:
@@ -584,8 +597,7 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
             if isinstance(entry, dict):
                 ks = entry.get("known_sum")
                 if ks is not None:
-                    rw_h_sum += ks
-                    rw_h_n += 1
+                    rw_h_vals.append(ks)
                 if entry.get("coverage") != "client_attested_complete":
                     rw_h_comp = False
             else:
@@ -595,8 +607,7 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
             if isinstance(entry, dict):
                 ks = entry.get("known_sum")
                 if ks is not None:
-                    rw_r_sum += ks
-                    rw_r_n += 1
+                    rw_r_vals.append(ks)
                 if entry.get("coverage") != "client_attested_complete":
                     rw_r_comp = False
             else:
@@ -604,42 +615,47 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
         else:
             rw_w_comp = rw_h_comp = rw_r_comp = False
 
-        for row in plan.get("versions", ()):
-            if row.get("workflow_version") or row.get("skill_version") or row.get("model_id"):
-                cov_version += 1
-                break
+        versions = plan.get("versions")
+        if isinstance(versions, (list, tuple)):
+            for row in versions:
+                if isinstance(row, dict) and (
+                    row.get("workflow_version") or row.get("skill_version") or row.get("model_id")
+                ):
+                    cov_version += 1
+                    break
 
         time_d = plan.get("time")
         if isinstance(time_d, dict):
             wall = time_d.get("measured_wall_seconds")
-            if wall and any(val is not None for val in wall.values()):
+            if isinstance(wall, dict) and any(val is not None for val in wall.values()):
                 with_wall += 1
 
         if plan.get("estimated_resources"):
             with_est += 1
 
         money = plan.get("money")
-        if money:
+        if isinstance(money, dict):
             for key, value in money.items():
-                ks = value.get("known_sum")
-                if ks is not None:
-                    money_buckets[key] = money_buckets.get(key, 0) + ks
+                if isinstance(value, dict):
+                    ks = value.get("known_sum")
+                    if ks is not None:
+                        money_buckets[key] = money_buckets.get(key, 0) + ks
 
-    agg.accepted_steps = acc_sum if acc_ok else None
-    agg.total_steps = tot_sum if tot_ok else None
-    agg.accepted_with_linked_review = rev_sum if rev_ok else None
-    agg.unresolved_review_bindings = unres_sum if unres_ok else None
-    agg.attempts = att_sum if att_ok else None
-    agg.event_count = ev_sum if ev_ok else None
-    agg.revisions = revis_sum if revis_ok else None
-    agg.active_holds = hold_sum if hold_ok else None
-    agg.invalidations = inv_sum if inv_ok else None
-    agg.cp_passed = cp_p_sum if cp_p_ok else None
-    agg.cp_failed = cp_f_sum if cp_f_ok else None
-    agg.cp_blocked = cp_b_sum if cp_b_ok else None
-    agg.reass_material = rm_sum if rm_ok else None
-    agg.reass_unchanged = ru_sum if ru_ok else None
-    agg.outcomes_verified = ver_sum if ver_ok else None
+    agg.accepted_steps = sum(acc_vals) if acc_ok else None
+    agg.total_steps = sum(tot_vals) if tot_ok else None
+    agg.accepted_with_linked_review = sum(rev_vals) if rev_ok else None
+    agg.unresolved_review_bindings = sum(unres_vals) if unres_ok else None
+    agg.attempts = sum(att_vals) if att_ok else None
+    agg.event_count = sum(ev_vals) if ev_ok else None
+    agg.revisions = sum(revis_vals) if revis_ok else None
+    agg.active_holds = sum(hold_vals) if hold_ok else None
+    agg.invalidations = sum(inv_vals) if inv_ok else None
+    agg.cp_passed = sum(cp_p_vals) if cp_p_ok else None
+    agg.cp_failed = sum(cp_f_vals) if cp_f_ok else None
+    agg.cp_blocked = sum(cp_b_vals) if cp_b_ok else None
+    agg.reass_material = sum(rm_vals) if rm_ok else None
+    agg.reass_unchanged = sum(ru_vals) if ru_ok else None
+    agg.outcomes_verified = sum(ver_vals) if ver_ok else None
 
     agg.cov_canonical = cov_canonical
     agg.cov_token = cov_token
@@ -648,16 +664,16 @@ def _aggregate_cohort(plans) -> _CohortAggregate:
     agg.with_wall = with_wall
     agg.with_est = with_est
 
-    agg.def_caught = _format_defect(caught_sum, caught_n, reg_complete, count)
-    agg.def_escaped = _format_defect(escaped_sum, escaped_n, reg_complete, count)
+    agg.def_caught = _format_defect(caught_vals, reg_complete, count)
+    agg.def_escaped = _format_defect(escaped_vals, reg_complete, count)
 
-    agg.rework_worker = _format_quantity(rw_w_sum, rw_w_n, rw_w_comp, count)
-    agg.rework_human = _format_quantity(rw_h_sum, rw_h_n, rw_h_comp, count)
-    agg.rework_reviewer = _format_quantity(rw_r_sum, rw_r_n, rw_r_comp, count)
-    agg.res_worker = _format_quantity(rs_w_sum, rs_w_n, rs_w_comp, count)
-    agg.res_input = _format_quantity(rs_i_sum, rs_i_n, rs_i_comp, count)
-    agg.res_output = _format_quantity(rs_o_sum, rs_o_n, rs_o_comp, count)
-    agg.res_tool_calls = _format_quantity(rs_t_sum, rs_t_n, rs_t_comp, count)
+    agg.rework_worker = _format_quantity(rw_w_vals, rw_w_comp, count)
+    agg.rework_human = _format_quantity(rw_h_vals, rw_h_comp, count)
+    agg.rework_reviewer = _format_quantity(rw_r_vals, rw_r_comp, count)
+    agg.res_worker = _format_quantity(rs_w_vals, rs_w_comp, count)
+    agg.res_input = _format_quantity(rs_i_vals, rs_i_comp, count)
+    agg.res_output = _format_quantity(rs_o_vals, rs_o_comp, count)
+    agg.res_tool_calls = _format_quantity(rs_t_vals, rs_t_comp, count)
 
     agg.closed_spans = closed_spans
     agg.acceptance_spans = acceptance_spans
@@ -810,7 +826,7 @@ def _volume(plans, agg: _CohortAggregate | None = None):
     passed = agg.cp_passed
     failed = agg.cp_failed
     blocked = agg.cp_blocked
-    checkpoints = (passed + failed + blocked) if (passed is not None and failed is not None and blocked is not None) else None
+    checkpoints = sum((passed, failed, blocked)) if (passed is not None and failed is not None and blocked is not None) else None
     material = agg.reass_material
     unchanged = agg.reass_unchanged
     attempts = agg.attempts
@@ -923,7 +939,8 @@ def _comparison(plans, agg: _CohortAggregate | None = None):
     rows_append = rows.append
 
     for plan, med_val in zip(plans, medians):
-        lifecycle = plan.get("lifecycle") or {}
+        lc = plan.get("lifecycle")
+        lifecycle = lc if isinstance(lc, dict) else {}
         spans = lifecycle.get("closed_attempt_elapsed_seconds") or ()
         accepted = lifecycle.get("accepted_steps")
         total = lifecycle.get("total_steps")
@@ -1059,9 +1076,12 @@ def _versions(plans, data, query=None, *, inline_raw: bool = True, base_path: st
     rows = []
     missing = 0
     for plan in plans:
-        versions = plan.get("versions") or []
+        raw_versions = plan.get("versions")
+        versions = raw_versions if isinstance(raw_versions, (list, tuple)) else ()
         latest = {}
         for row in versions:
+            if not isinstance(row, dict):
+                continue
             for key in ("workflow_version", "skill_version", "model_id", "provider", "effort"):
                 val = row.get(key)
                 if val:

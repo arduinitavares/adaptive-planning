@@ -132,6 +132,50 @@ def _iter_attempt_payloads(db: sqlite3.Connection, rowids: list[int]) -> Iterato
             yield payloads.pop(rid)
 
 
+def _is_utf8_decode_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True only for Python sqlite3 column UTF-8 decode errors, never real SQLite engine errors."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    return not code and "UTF-8" in str(exc)
+
+
+def _load_attempt_summary_base(
+    db: sqlite3.Connection,
+    plan_ids: list[str],
+    rv_created: dict[tuple[str, str], str],
+    complete_step_raw: dict[tuple[str, str], str],
+) -> tuple[
+    dict[tuple[str, str], tuple[Any, Any]],
+    dict[str, int],
+    dict[str, list[float]],
+    set[tuple[str, str]],
+    dict[tuple[str, str], list[tuple[Any, ...]]],
+]:
+    """Exact insertion-order (plan_id, rowid) fallback scan used on old/fallback/error paths."""
+    latest_attempt: dict[tuple[str, str], tuple[Any, Any]] = {}
+    attempt_count: dict[str, int] = defaultdict(int)
+    closed_by_plan: dict[str, list[float]] = defaultdict(list)
+    live_steps: set[tuple[str, str]] = set()
+    accepted_candidates: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
+
+    with closing(_attempt_rows(db, plan_ids)) as cursor:
+        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in cursor:
+            data = json.loads(raw)
+            rv = data.get("result_version") if isinstance(data, dict) else None
+            step_key = (pid, sid)
+            latest_attempt[step_key] = (aid, rv)
+            attempt_count[pid] += 1
+            rv_key = (pid, rv) if isinstance(rv, str) and rv else None
+            end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
+            seconds = _span(start, end_ts)
+            if seconds is not None:
+                closed_by_plan[pid].append(seconds)
+            if state in _LIVE_STATES:
+                live_steps.add(step_key)
+            elif state == "accepted" and step_key in complete_step_raw:
+                accepted_candidates[step_key].append((aid, assignee, def_ver, raw))
+    return latest_attempt, attempt_count, closed_by_plan, live_steps, accepted_candidates
+
+
 def _load_attempt_summary(
     db: sqlite3.Connection,
     plan_ids: list[str],
@@ -146,37 +190,22 @@ def _load_attempt_summary(
 ]:
     """Stream attempt metadata via the covering expression index without reading clean payloads.
 
-    Preserves exact (plan_id, rowid) semantics for latest_attempt and closed_by_plan while
-    fetching attempts.payload by integer rowid ONLY for NULL-sentinel fallback rows here
-    and ONLY for unique winning accepted rows inside _validate_plan_chunk.
+    Preserves exact (plan_id, rowid) semantics for latest_attempt, closed_by_plan, and
+    corrupt-row error precedence while fetching attempts.payload by integer rowid ONLY for
+    NULL-sentinel fallback rows here and ONLY for unique winning accepted rows inside
+    _validate_plan_chunk.
     """
+    if not plan_ids:
+        return {}, defaultdict(int), defaultdict(list), set(), defaultdict(list)
+
+    if not _can_use_json_index_expr() or not _has_attempt_cover_index(db):
+        return _load_attempt_summary_base(db, plan_ids, rv_created, complete_step_raw)
+
     latest_attempt: dict[tuple[str, str], tuple[Any, Any]] = {}
     attempt_count: dict[str, int] = defaultdict(int)
     closed_by_plan: dict[str, list[float]] = defaultdict(list)
     live_steps: set[tuple[str, str]] = set()
     accepted_candidates: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
-
-    if not plan_ids:
-        return latest_attempt, attempt_count, closed_by_plan, live_steps, accepted_candidates
-
-    if not _can_use_json_index_expr() or not _has_attempt_cover_index(db):
-        with closing(_attempt_rows(db, plan_ids)) as cursor:
-            for pid, aid, sid, assignee, state, def_ver, start, stop, raw in cursor:
-                data = json.loads(raw)
-                rv = data.get("result_version") if isinstance(data, dict) else None
-                step_key = (pid, sid)
-                latest_attempt[step_key] = (aid, rv)
-                attempt_count[pid] += 1
-                rv_key = (pid, rv) if isinstance(rv, str) and rv else None
-                end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
-                seconds = _span(start, end_ts)
-                if seconds is not None:
-                    closed_by_plan[pid].append(seconds)
-                if state in _LIVE_STATES:
-                    live_steps.add(step_key)
-                elif state == "accepted" and step_key in complete_step_raw:
-                    accepted_candidates[step_key].append((aid, assignee, def_ver, raw))
-        return latest_attempt, attempt_count, closed_by_plan, live_steps, accepted_candidates
 
     unique_plan_ids = list(dict.fromkeys(plan_ids))
     latest_rowid: dict[tuple[str, str], int] = {}
@@ -207,40 +236,48 @@ def _load_attempt_summary(
         "AND typeof(attempt_id) <> 'null'",
         unique_plan_ids,
     )
-    with closing(cursor):
-        while batch := cursor.fetchmany(_ATTEMPT_SCAN_CHUNK):
-            fallback_rowids = [r[0] for r in batch if r[9] is None]
-            fallback = _iter_attempt_payloads(db, fallback_rowids) if fallback_rowids else None
-            for rid, pid, aid, sid, assignee, state, def_ver, start, stop, rv_enc in batch:
-                if pid != cur_pid:
-                    flush_closed()
-                    cur_pid = pid
-                if rv_enc is None:
-                    obj = json.loads(next(fallback))  # type: ignore[arg-type]
-                    is_dict = type(obj) is dict
-                    rv = obj.get("result_version") if is_dict else None
-                else:
-                    is_dict = True
-                    rv = None if type(rv_enc) is int else rv_enc
-                step_key = (pid, sid)
-                prev_rid = latest_rowid.get(step_key)
-                if prev_rid is None or rid > prev_rid:
-                    latest_rowid[step_key] = rid
-                    latest_attempt[step_key] = (aid, rv)
-                attempt_count[pid] += 1
-                rv_key = (pid, rv) if isinstance(rv, str) and rv else None
-                end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
-                seconds = _span(start, end_ts)
-                if seconds is not None:
-                    if prev_closed_rid is not None and rid < prev_closed_rid:
-                        closed_in_order = False
-                    prev_closed_rid = rid
-                    cur_closed_rids.append(rid)
-                    cur_closed_vals.append(seconds)
-                if state in _LIVE_STATES:
-                    live_steps.add(step_key)
-                elif state == "accepted" and step_key in complete_step_raw:
-                    accepted_candidates[step_key].append((aid, assignee, def_ver, rv, is_dict, rid))
+    try:
+        with closing(cursor):
+            while batch := cursor.fetchmany(_ATTEMPT_SCAN_CHUNK):
+                fallback_rowids = [r[0] for r in batch if r[9] is None]
+                fallback = _iter_attempt_payloads(db, fallback_rowids) if fallback_rowids else None
+                for rid, pid, aid, sid, assignee, state, def_ver, start, stop, rv_enc in batch:
+                    if pid != cur_pid:
+                        flush_closed()
+                        cur_pid = pid
+                    if rv_enc is None:
+                        obj = json.loads(next(fallback))  # type: ignore[arg-type]
+                        is_dict = type(obj) is dict
+                        rv = obj.get("result_version") if is_dict else None
+                    else:
+                        is_dict = True
+                        rv = None if type(rv_enc) is int else rv_enc
+                    step_key = (pid, sid)
+                    prev_rid = latest_rowid.get(step_key)
+                    if prev_rid is None or rid > prev_rid:
+                        latest_rowid[step_key] = rid
+                        latest_attempt[step_key] = (aid, rv)
+                    attempt_count[pid] += 1
+                    rv_key = (pid, rv) if isinstance(rv, str) and rv else None
+                    end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
+                    seconds = _span(start, end_ts)
+                    if seconds is not None:
+                        if prev_closed_rid is not None and rid < prev_closed_rid:
+                            closed_in_order = False
+                        prev_closed_rid = rid
+                        cur_closed_rids.append(rid)
+                        cur_closed_vals.append(seconds)
+                    if state in _LIVE_STATES:
+                        live_steps.add(step_key)
+                    elif state == "accepted" and step_key in complete_step_raw:
+                        accepted_candidates[step_key].append((aid, assignee, def_ver, rv, is_dict, rid))
+    except (DomainError, ValueError, TypeError):
+        # Preserve exact (plan_id, rowid) exception precedence on corrupt rows.
+        return _load_attempt_summary_base(db, plan_ids, rv_created, complete_step_raw)
+    except sqlite3.OperationalError as exc:
+        if _is_utf8_decode_error(exc):
+            return _load_attempt_summary_base(db, plan_ids, rv_created, complete_step_raw)
+        raise
     flush_closed()
     return latest_attempt, attempt_count, closed_by_plan, live_steps, accepted_candidates
 
