@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable, TypeVar
 
-from adaptive_planning.schema import SCHEMA_VERSION, initialize_schema
+from adaptive_planning.schema import SCHEMA_VERSION, ensure_indexes, initialize_schema
 from adaptive_planning.types import Clock, DomainError, Epoch
 
 T = TypeVar("T")
@@ -449,6 +449,8 @@ class Store:
                         "invalid",
                         f"Host ID mismatch: stored {stored_host_id!r} != requested {self._requested_host_id!r}",
                     )
+                if schema_ver == SCHEMA_VERSION and authority_kind == "authority":
+                    ensure_indexes(conn)
                 self._enforce_file_permissions()
                 conn.execute("COMMIT")
                 committed = True

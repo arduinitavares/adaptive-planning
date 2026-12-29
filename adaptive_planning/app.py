@@ -131,8 +131,8 @@ class PlanningService:
                                     restore_cutoff=cutoff)
         return self._run_read(run)  # type: ignore[return-value]
 
-    def list_plans(self, include_terminal: bool = False) -> tuple[PlanView, ...]:
-        return self._run_read(lambda db: plans.list_plans(db, include_terminal))  # type: ignore[return-value]
+    def list_plans(self, include_terminal: bool = False, *, max_bytes: int | None = None) -> tuple[PlanView, ...]:
+        return self._run_read(lambda db: plans.list_plans(db, include_terminal, max_bytes=max_bytes))  # type: ignore[return-value]
 
     def read_plan(self, plan_id: PlanId) -> PlanView:
         return self._run_read(lambda db: plans.project_plan(db, plan_id))  # type: ignore[return-value]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 
 SCHEMA_VERSION: int = 2
@@ -7,6 +8,9 @@ SCHEMA_VERSION: int = 2
 # Identity indexes decode only the strictly shaped v1 attestation. CASE, rather
 # than AND evaluation order, keeps historical opaque/malformed text readable.
 _RESOURCE_ATTESTATION = "CASE WHEN json_valid(physical_identity) THEN physical_identity ELSE '{}' END"
+_EVENT_PAYLOAD = "CASE WHEN json_valid(payload) THEN payload ELSE '{}' END"
+_EVENT_REVIEW_ID = f"json_extract({_EVENT_PAYLOAD}, '$.review_id')"
+_EVENT_VALID_OBJECT = f"json_valid(payload) AND json_type({_EVENT_PAYLOAD}) = 'object'"
 _DEVICE = f"json_extract({_RESOURCE_ATTESTATION}, '$.device')"
 _INODE = f"json_extract({_RESOURCE_ATTESTATION}, '$.inode')"
 _EXTERNAL = f"json_extract({_RESOURCE_ATTESTATION}, '$.external_identity')"
@@ -92,6 +96,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     PRIMARY KEY (plan_id, step_id),
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE CASCADE
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_steps_unfinished ON steps (plan_id)
+WHERE state NOT IN ('complete', 'retired');""",
     # 4. attempts
     """CREATE TABLE IF NOT EXISTS attempts (
     plan_id TEXT NOT NULL,
@@ -109,6 +115,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     FOREIGN KEY (plan_id, step_id) REFERENCES steps (plan_id, step_id) ON DELETE CASCADE
 );""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_step_history ON attempts (plan_id, step_id);""",
+    """CREATE INDEX IF NOT EXISTS idx_attempts_live_plan ON attempts (plan_id, state)
+WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
     # 5. capabilities
     """CREATE TABLE IF NOT EXISTS capabilities (
     capability_id TEXT PRIMARY KEY,
@@ -121,6 +129,9 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     payload TEXT NOT NULL DEFAULT '{}',
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE CASCADE
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_capabilities_lookup ON capabilities (plan_id, role, epoch, secret_hash);""",
+    """CREATE INDEX IF NOT EXISTS idx_capabilities_active_orch ON capabilities (plan_id, role, revoked)
+WHERE revoked = 0;""",
     # 6. resources
     """CREATE TABLE IF NOT EXISTS resources (
     resource_id TEXT PRIMARY KEY,
@@ -288,6 +299,8 @@ END;""",
     resolved INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT ''
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_store_hold_reasons_open ON store_hold_reasons (resolved)
+WHERE resolved = 0;""",
     # 11. resource_uses
     """CREATE TABLE IF NOT EXISTS resource_uses (
     use_id TEXT PRIMARY KEY,
@@ -310,6 +323,8 @@ END;""",
     """CREATE INDEX IF NOT EXISTS idx_resource_uses_unresolved ON resource_uses (resource_id, status)
 WHERE status IN ('active', 'unresolved');""",
     """CREATE INDEX IF NOT EXISTS idx_resource_uses_plan_attempt ON resource_uses (plan_id, attempt_id);""",
+    """CREATE INDEX IF NOT EXISTS idx_resource_uses_nonreleased_plan ON resource_uses (plan_id, status)
+WHERE status != 'released';""",
     """CREATE INDEX IF NOT EXISTS idx_resource_uses_absent ON resource_uses (absent_work_id);""",
     """CREATE TRIGGER IF NOT EXISTS trg_resource_uses_scope_insert
 BEFORE INSERT ON resource_uses
@@ -364,6 +379,7 @@ END;""",
     PRIMARY KEY (plan_id, attempt_id, sequence),
     FOREIGN KEY (plan_id, attempt_id) REFERENCES attempts (plan_id, attempt_id) ON DELETE CASCADE
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_checkpoints_plan_seq ON checkpoints (plan_id, sequence);""",
     # 14. holds
     """CREATE TABLE IF NOT EXISTS holds (
     hold_id TEXT PRIMARY KEY,
@@ -373,6 +389,8 @@ END;""",
     created_at TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE CASCADE
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_holds_plan_active ON holds (plan_id, active)
+WHERE active = 1;""",
     # 15. reviews
     """CREATE TABLE IF NOT EXISTS reviews (
     review_id TEXT PRIMARY KEY,
@@ -388,6 +406,8 @@ END;""",
     created_at TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (plan_id, attempt_id, step_id) REFERENCES attempts (plan_id, attempt_id, step_id) ON DELETE CASCADE
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_reviews_plan_step_attempt ON reviews (plan_id, step_id, attempt_id);""",
+    """CREATE INDEX IF NOT EXISTS idx_reviews_plan_attempt_step ON reviews (plan_id, attempt_id, step_id);""",
     # 16. result_versions
     """CREATE TABLE IF NOT EXISTS result_versions (
     plan_id TEXT NOT NULL,
@@ -402,6 +422,7 @@ END;""",
     UNIQUE (plan_id, result_version, step_id),
     FOREIGN KEY (plan_id, step_id) REFERENCES steps (plan_id, step_id) ON DELETE CASCADE
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_result_versions_plan_step ON result_versions (plan_id, step_id, result_version);""",
     # 17. events
     """CREATE TABLE IF NOT EXISTS events (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -416,6 +437,15 @@ END;""",
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE SET NULL
 );""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan ON events (plan_id);""",
+    """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
+    """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
+WHERE kind IN ('archive_plan', 'restore_plan');""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_review_id
+ON events (plan_id, {_EVENT_REVIEW_ID}, sequence)
+WHERE {_EVENT_VALID_OBJECT} AND json_type({_EVENT_PAYLOAD}, '$.review_id') = 'text';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_invalid_payload
+ON events (plan_id, sequence)
+WHERE NOT json_valid(payload) OR json_type({_EVENT_PAYLOAD}) != 'object';""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,
@@ -428,6 +458,7 @@ END;""",
     UNIQUE (epoch, key),
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE SET NULL
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_requests_plan ON requests (plan_id);""",
     # 19. creation_ids
     """CREATE TABLE IF NOT EXISTS creation_ids (
     epoch TEXT NOT NULL,
@@ -450,12 +481,31 @@ END;""",
     UNIQUE (host_id, source_directory_id, original_task_id),
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE CASCADE
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_imports_plan ON imports (plan_id);""",
 )
 
 SCHEMA_DDL: str = "\n\n".join(SCHEMA_STATEMENTS)
+
+_NONUNIQUE_INDEX_RE = re.compile(r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)\b")
+NONUNIQUE_INDEX_STATEMENTS: tuple[tuple[str, str], ...] = tuple(
+    (match.group(1), statement)
+    for statement in SCHEMA_STATEMENTS
+    if (match := _NONUNIQUE_INDEX_RE.match(statement)) is not None
+)
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:
     """Initialize all normative database tables, constraints, triggers, and indexes without breaking transactions."""
     for statement in SCHEMA_STATEMENTS:
         connection.execute(statement)
+
+
+def ensure_indexes(connection: sqlite3.Connection) -> None:
+    """Idempotently add missing non-unique indexes to an already-admitted v2 authority store."""
+    existing = {
+        row[0]
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+    }
+    for name, statement in NONUNIQUE_INDEX_STATEMENTS:
+        if name not in existing:
+            connection.execute(statement)

@@ -361,7 +361,9 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def api_plans(request):
         def read():
             _query(request, set())
-            return _bounded_json({"plans": service.list_plans(include_terminal=True)})
+            return _bounded_json(
+                {"plans": service.list_plans(include_terminal=True, max_bytes=projections.MAX_PAGE_BYTES)}
+            )
         return _public_read(read)
 
     def api_plan_index(request):

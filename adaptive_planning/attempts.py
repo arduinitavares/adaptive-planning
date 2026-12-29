@@ -252,17 +252,52 @@ def _audit_event(connection, plan_id, sequence, **links):
     return data
 
 
+_EVENT_PAYLOAD_SQL = "CASE WHEN json_valid(payload) THEN payload ELSE '{}' END"
+
+
+def _review_events_for_ids(connection: sqlite3.Connection, plan_id: str, review_ids) -> list[tuple[int, str]]:
+    """Fetch all same-plan events (any kind) mentioning any review_id in `review_ids`, ordered by sequence."""
+    if not review_ids:
+        return []
+    rows = connection.execute(
+        f"SELECT sequence, payload FROM events "
+        f"WHERE plan_id = ? "
+        f"AND json_valid(payload) "
+        f"AND json_type({_EVENT_PAYLOAD_SQL}) = 'object' "
+        f"AND json_type({_EVENT_PAYLOAD_SQL}, '$.review_id') = 'text' "
+        f"AND json_extract({_EVENT_PAYLOAD_SQL}, '$.review_id') IN (SELECT value FROM json_each(?))",
+        (plan_id, json.dumps(list(review_ids))),
+    ).fetchall()
+    rows.sort(key=lambda item: item[0])
+    return rows
+
+
 def _matching_reviews(connection, plan_id, producer, artifact):
     matched = {}
+    artifact_ok: dict[str, bool] = {}
+    evidence_ok: dict[str, bool] = {}
     for review_id, reviewer, verdict, raw_evidence, raw_artifact in connection.execute(
             "SELECT review_id,reviewer,verdict,evidence,artifact FROM reviews "
             "WHERE plan_id=? AND attempt_id=? AND step_id=?", (plan_id, producer[0], producer[1])):
-        try:
-            evidence, supplied = json.loads(raw_evidence), _artifact(json.loads(raw_artifact))
-        except (ValueError, TypeError, DomainError):
+        if verdict != "passed" or not _nonblank(reviewer) or reviewer == producer[2]:
             continue
-        if (verdict == "passed" and _nonblank(reviewer) and reviewer != producer[2]
-                and supplied == artifact and _passing_evidence(evidence, artifact)):
+        ok = artifact_ok.get(raw_artifact)
+        if ok is None:
+            try:
+                ok = _artifact(json.loads(raw_artifact)) == artifact
+            except (ValueError, TypeError, DomainError):
+                ok = False
+            artifact_ok[raw_artifact] = ok
+        if not ok:
+            continue
+        ev_ok = evidence_ok.get(raw_evidence)
+        if ev_ok is None:
+            try:
+                ev_ok = _passing_evidence(json.loads(raw_evidence), artifact)
+            except (ValueError, TypeError, DomainError):
+                ev_ok = False
+            evidence_ok[raw_evidence] = ev_ok
+        if ev_ok:
             matched[review_id] = reviewer
     return matched
 
@@ -281,11 +316,11 @@ def _validate_proof_pointers(connection, plan_id, source, checkpoints, reviews, 
             raise DomainError("invalid", "Accepted output review pointer does not identify a matching passing review")
 
 
-def _review_after_invalidation(connection, plan_id, invalidation_sequence, reviews, links) -> bool:
-    """Only the first exact-ID link records a review; later references cannot refresh it."""
+def _max_valid_review_sequence(connection, plan_id, reviews, links) -> int:
+    """Return the highest first-seen sequence among valid scoped review events, or -1 if none."""
     seen = set()
-    for sequence, raw in connection.execute(
-            "SELECT sequence,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
+    max_seq = -1
+    for sequence, raw in _review_events_for_ids(connection, plan_id, reviews):
         try:
             data = _object(raw, "review audit event")
         except DomainError:
@@ -294,9 +329,14 @@ def _review_after_invalidation(connection, plan_id, invalidation_sequence, revie
         if not _nonblank(review_id) or review_id not in reviews or review_id in seen:
             continue
         seen.add(review_id)
-        if sequence > invalidation_sequence and _audit_links(data, **links):
-            return True
-    return False
+        if _audit_links(data, **links) and sequence > max_seq:
+            max_seq = sequence
+    return max_seq
+
+
+def _review_after_invalidation(connection, plan_id, invalidation_sequence, reviews, links) -> bool:
+    """Only the first exact-ID link records a review; later references cannot refresh it."""
+    return _max_valid_review_sequence(connection, plan_id, reviews, links) > invalidation_sequence
 
 
 def _require_valid_result(connection, plan_id, prerequisite, result_version, artifact, reviews, definition, producer_id):
@@ -308,25 +348,32 @@ def _require_valid_result(connection, plan_id, prerequisite, result_version, art
         if (data.get("result_version") == result_version
                 and data.get("producer_step_id", data.get("step_id")) == prerequisite):
             invalidations.append((sequence, data.get("invalidation_id")))
+    if not invalidations:
+        return
     ids = [identity for _, identity in invalidations]
     if any(not _nonblank(identity) for identity in ids) or len(ids) != len(set(ids)):
         raise DomainError("held", "The accepted result has ambiguous invalidation history")
+    inv_seq_by_id = {identity: seq for seq, identity in invalidations}
+    latest_resolution: dict[str, dict] = {}
+    for res_seq, raw in connection.execute(
+            "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='resolve_invalidation' AND sequence>? ORDER BY sequence",
+            (plan_id, invalidations[0][0])):
+        candidate = _object(raw, "invalidation resolution")
+        iid = candidate.get("invalidation_id")
+        if (isinstance(iid, str) and iid in inv_seq_by_id and res_seq > inv_seq_by_id[iid]
+                and candidate.get("affected_step_id") == prerequisite):
+            latest_resolution[iid] = candidate
     links = dict(step_id=prerequisite, attempt_id=producer_id, result_version=result_version,
                  artifact=artifact, definition=definition)
+    max_review_seq = (_max_valid_review_sequence(connection, plan_id, reviews, links)
+                      if definition["review_required"] else None)
     for sequence, invalidation_id in invalidations:
-        resolution = None
-        for (raw,) in connection.execute(
-                "SELECT payload FROM events WHERE plan_id=? AND kind='resolve_invalidation' AND sequence>? ORDER BY sequence",
-                (plan_id, sequence)):
-            candidate = _object(raw, "invalidation resolution")
-            if candidate.get("invalidation_id") == invalidation_id and candidate.get("affected_step_id") == prerequisite:
-                resolution = candidate
+        resolution = latest_resolution.get(invalidation_id)
         if (resolution is None or resolution.get("disposition") != "revalidated"
                 or resolution.get("corrected_result_version") != result_version
                 or not _audit_links(resolution, **links)
                 or not _passing_evidence(resolution.get("evidence"), artifact)
-                or (definition["review_required"]
-                    and not _review_after_invalidation(connection, plan_id, sequence, reviews, links))):
+                or (max_review_seq is not None and max_review_seq <= sequence)):
             raise DomainError("held", "The original accepted result requires explicit producer revalidation")
 
 

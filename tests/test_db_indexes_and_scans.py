@@ -1,0 +1,573 @@
+"""Targeted regression tests for SQLite indexes, batch reads, and invalidation/review provenance."""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import sqlite3
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from adaptive_planning import admin, attempts, checkpoints, ownership, plan_tabs, plans, reviews, schema
+from adaptive_planning.app import build_app
+from adaptive_planning.config import Config
+from adaptive_planning.store import Store, inspect_image
+from adaptive_planning.transport import build_mcp
+from adaptive_planning.types import (
+    ArtifactRef, Checkpoint, DomainError, Evidence, Reassessment, Review, RoadmapStage,
+)
+from tests.service_fixtures import FakeClock, checkpoint, draft, make_service, step
+from tests.test_service_http import call as http_call
+from tests.test_service_plans import (
+    complete_all_steps, insert_attempt, insert_hold, insert_owned_use, insert_store_hold, set_step_state,
+)
+
+
+def _eqp_text(db: sqlite3.Connection, sql: str, params=()) -> str:
+    return "\n".join(row[3] for row in db.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall())
+
+
+class TestCoreSqliteIndexes(unittest.TestCase):
+    EXPECTED_INDEXES = (
+        "idx_capabilities_lookup",
+        "idx_capabilities_active_orch",
+        "idx_events_plan_kind_seq",
+        "idx_events_lifecycle",
+        "idx_events_plan_review_id",
+        "idx_events_plan_invalid_payload",
+        "idx_reviews_plan_step_attempt",
+        "idx_reviews_plan_attempt_step",
+        "idx_holds_plan_active",
+        "idx_requests_plan",
+        "idx_store_hold_reasons_open",
+        "idx_steps_unfinished",
+        "idx_attempts_live_plan",
+        "idx_resource_uses_nonreleased_plan",
+        "idx_checkpoints_plan_seq",
+        "idx_imports_plan",
+        "idx_result_versions_plan_step",
+    )
+
+    def test_query_plans_use_targeted_indexes(self):
+        with make_service() as f:
+            receipt = f.create()
+            pid = receipt.current_metadata.plan_id
+            epoch = f.store.installation_epoch()
+            tok_hash = ownership.hash_token(receipt.private.orchestrator_token)
+
+            def check(db: sqlite3.Connection):
+                existing = {
+                    row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+                }
+                for name in self.EXPECTED_INDEXES:
+                    self.assertIn(name, existing)
+
+                cases = (
+                    ("requests", "idx_requests_plan",
+                     "SELECT response_payload FROM requests WHERE plan_id = ? ORDER BY rowid LIMIT 1", (pid,)),
+                    ("capabilities_lookup", "idx_capabilities_lookup",
+                     "SELECT revoked, valid_until FROM capabilities WHERE plan_id = ? AND role = 'orchestrator' "
+                     "AND secret_hash = ? AND epoch = ?", (pid, tok_hash, epoch)),
+                    ("capabilities_active", "idx_capabilities_active_orch",
+                     "SELECT payload FROM capabilities WHERE plan_id = ? AND role = 'orchestrator' AND revoked = 0 "
+                     "ORDER BY rowid DESC LIMIT 1", (pid,)),
+                    ("is_archived", "idx_events_lifecycle",
+                     "SELECT kind FROM events WHERE plan_id = ? AND kind IN ('archive_plan', 'restore_plan') "
+                     "ORDER BY sequence DESC LIMIT 1", (pid,)),
+                    ("invalidations_count", "idx_events_plan_kind_seq",
+                     "SELECT COUNT(*) FROM events WHERE plan_id = ? AND kind = 'invalidate_result'", (pid,)),
+                    ("reviews_step_prefix", "idx_reviews_plan_step_attempt",
+                     "SELECT review_id FROM reviews WHERE plan_id = ? AND step_id = ?",
+                     (pid, "a")),
+                    ("reviews_attempt_step", "idx_reviews_plan_attempt_step",
+                     "SELECT review_id FROM reviews WHERE plan_id = ? AND attempt_id = ? AND step_id = ?",
+                     (pid, "att-1", "a")),
+                    ("holds_active", "idx_holds_plan_active",
+                     "SELECT hold_id, reason FROM holds WHERE plan_id = ? AND active = 1 ORDER BY rowid", (pid,)),
+                    ("store_is_held", "idx_store_hold_reasons_open",
+                     "SELECT store_hold OR EXISTS(SELECT 1 FROM store_hold_reasons WHERE resolved = 0) "
+                     "FROM installation WHERE id = 1", ()),
+                    ("steps_unfinished", "idx_steps_unfinished",
+                     "SELECT 1 FROM steps WHERE plan_id = ? AND state NOT IN ('complete', 'retired')", (pid,)),
+                    ("attempts_live", "idx_attempts_live_plan",
+                     f"SELECT 1 FROM attempts WHERE plan_id = ? AND state IN ({plans._LIVE_SQL})", (pid,)),
+                    ("uses_nonreleased", "idx_resource_uses_nonreleased_plan",
+                     "SELECT COUNT(*) FROM resource_uses WHERE plan_id = ? AND status != 'released'", (pid,)),
+                    ("checkpoints_plan_seq", "idx_checkpoints_plan_seq",
+                     "SELECT 1 FROM checkpoints WHERE plan_id = ? AND sequence = ?", (pid, 1)),
+                    ("imports_plan", "idx_imports_plan",
+                     "SELECT import_id FROM imports WHERE plan_id = ?", (pid,)),
+                    ("result_versions_step", "idx_result_versions_plan_step",
+                     "SELECT result_version FROM result_versions WHERE plan_id = ? AND step_id = ?", (pid, "a")),
+                    ("events_review_id", "idx_events_plan_review_id",
+                     f"SELECT sequence, payload FROM events WHERE plan_id = ? AND json_valid(payload) "
+                     f"AND json_type({attempts._EVENT_PAYLOAD_SQL}) = 'object' "
+                     f"AND json_type({attempts._EVENT_PAYLOAD_SQL}, '$.review_id') = 'text' "
+                     f"AND json_extract({attempts._EVENT_PAYLOAD_SQL}, '$.review_id') IN (SELECT value FROM json_each(?))",
+                     (pid, '["rev-1"]')),
+                    ("events_invalid_payload", "idx_events_plan_invalid_payload",
+                     f"SELECT 1 FROM events WHERE plan_id = ? "
+                     f"AND (NOT json_valid(payload) OR json_type({attempts._EVENT_PAYLOAD_SQL}) != 'object') LIMIT 1",
+                     (pid,)),
+                )
+                for label, expected_idx, sql, params in cases:
+                    with self.subTest(label=label):
+                        plan_txt = _eqp_text(db, sql, params)
+                        self.assertIn(expected_idx, plan_txt, f"{label} did not use {expected_idx}:\n{plan_txt}")
+
+            f.store.read(check)
+
+    def test_existing_v2_store_upgrades_missing_indexes_safely_even_with_malformed_event_json(self):
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "planning.sqlite"
+            clock = FakeClock()
+            with Store(db_path, clock, host_id="h1") as store:
+                store.write(lambda db: db.execute(
+                    "INSERT INTO events(plan_id, kind, actor, published_at, payload) "
+                    "VALUES(NULL, 'note', 'tester', '2026-01-01T00:00:00Z', '{malformed-json')"
+                ))
+
+            # Simulate an older v2 database missing the new non-unique indexes.
+            with closing(sqlite3.connect(db_path)) as raw:
+                for name in self.EXPECTED_INDEXES:
+                    raw.execute(f"DROP INDEX IF EXISTS {name}")
+                raw.commit()
+                raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            # Admission inspection must NOT mutate the source database.
+            before_bytes = db_path.read_bytes()
+            metadata = inspect_image(db_path, host_id="h1")
+            self.assertEqual(metadata["schema_version"], schema.SCHEMA_VERSION)
+            self.assertEqual(db_path.read_bytes(), before_bytes)
+            with closing(sqlite3.connect(db_path)) as raw:
+                existing_before = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                self.assertNotIn("idx_capabilities_lookup", existing_before)
+
+            # Opening Store on the admitted v2 authority creates all missing indexes idempotently.
+            with Store(db_path, clock, host_id="h1") as upgraded:
+                existing_after = upgraded.read(
+                    lambda db: {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                )
+                for name in self.EXPECTED_INDEXES:
+                    self.assertIn(name, existing_after)
+
+
+class TestDuplicateCandidatesUnicode(unittest.TestCase):
+    def test_unicode_and_ascii_whitespace_preserve_exact_strip_semantics_and_order(self):
+        with make_service() as f:
+            def create_with(creation_id: str, objective: str, workspace_refs: tuple[str, ...], intent: str | None = None):
+                return f.service.execute(f.command("create_plan", {
+                    "creation_id": creation_id,
+                    "draft": dataclasses.replace(draft(), objective=objective, workspace_refs=workspace_refs),
+                    "new_plan_intent": intent,
+                }))
+
+            # Create plans with NBSP, EM SPACE, IDEOGRAPHIC SPACE, ASCII control whitespace, and completed plan.
+            p1 = create_with("u-1", "\u00a0Ship release\u2003", ("ws-a",))
+            p2 = create_with("u-2", "\u3000Ship release\x1c", ("ws-a",), "second with unicode ws")
+            done = create_with("u-done", "  Ship release  ", ("ws-a",), "will complete")
+            complete_all_steps(f.store, done.current_metadata.plan_id)
+            create_with("u-disjoint", "\u00a0Ship release\u00a0", ("ws-other",), "disjoint workspace")
+            create_with("u-unrelated", "Unrelated objective", ("ws-a",))
+
+            probe = dataclasses.replace(draft(), objective="\t\u2003Ship release\u00a0", workspace_refs=("ws-a",))
+            with mock.patch.object(plans, "_load_plan", wraps=plans._load_plan) as load_spy:
+                candidates = f.store.read(lambda db: plans._duplicate_candidates(db, probe))
+            self.assertEqual(candidates, [p1.current_metadata.plan_id, p2.current_metadata.plan_id])
+            # Unrelated and disjoint-workspace plans must never trigger _load_plan.
+            self.assertEqual(load_spy.call_count, 3)
+
+            # Distinct objective should touch zero plans via _load_plan.
+            unique = dataclasses.replace(draft(), objective="Completely brand new objective", workspace_refs=("ws-a",))
+            with mock.patch.object(plans, "_load_plan", wraps=plans._load_plan) as load_spy:
+                self.assertEqual(f.store.read(lambda db: plans._duplicate_candidates(db, unique)), [])
+                self.assertEqual(load_spy.call_count, 0)
+
+
+class TestPlanIndexAndTabStatusParity(unittest.TestCase):
+    def test_batch_summaries_and_tabs_match_canonical_status_across_all_branches(self):
+        with make_service() as f:
+            def revise(receipt, **changes):
+                base = f.service.read_plan(receipt.current_metadata.plan_id).draft
+                return f.service.execute(f.command("revise_plan", {
+                    "draft": dataclasses.replace(base, **changes), "reason": "parity",
+                    "authorization_change": None, "retire_steps": (),
+                }, receipt=receipt))
+
+            # 1. planning
+            p_planning = f.create(creation_id="st-planning").current_metadata.plan_id
+            # 2. running via live attempt (no holds)
+            p_running_live = f.create(creation_id="st-running-live").current_metadata.plan_id
+            insert_attempt(f.store, p_running_live, "att-1", "a", "active")
+            # 3. running via live attempt + step-level hold on existing step (global_holds == 0)
+            p_running_step_hold = f.create(creation_id="st-running-sh").current_metadata.plan_id
+            insert_attempt(f.store, p_running_step_hold, "att-2", "a", "active")
+            insert_hold(f.store, p_running_step_hold, "h-step", "b")
+            # 4. blocked via live attempt + plan-level global hold
+            p_blocked_global_hold = f.create(creation_id="st-blocked-gh").current_metadata.plan_id
+            insert_attempt(f.store, p_blocked_global_hold, "att-3", "a", "active")
+            insert_hold(f.store, p_blocked_global_hold, "h-global", None)
+            # 5. blocked via live attempt + hold referencing nonexistent step (coerced to global hold)
+            p_blocked_orphan_hold = f.create(creation_id="st-blocked-oh").current_metadata.plan_id
+            insert_attempt(f.store, p_blocked_orphan_hold, "att-4", "a", "active")
+            insert_hold(f.store, p_blocked_orphan_hold, "h-orphan", "nonexistent-step")
+            # 6. running via started + logically executable pending step (no live attempt)
+            p_running_ready = f.create(creation_id="st-running-ready",
+                                       steps=(step("a"), step("b", ("a",)))).current_metadata.plan_id
+            set_step_state(f.store, p_running_ready, "a", "complete", ("verified",))
+            # 7. blocked via started + pending step NOT ready (missing prerequisite evidence)
+            p_blocked_not_ready = f.create(creation_id="st-blocked-nr",
+                                           steps=(step("a"), step("b", ("a",)))).current_metadata.plan_id
+            set_step_state(f.store, p_blocked_not_ready, "a", "complete", ())
+            # 8. blocked via stale attempt on started plan with pending steps
+            p_blocked_stale = f.create(creation_id="st-blocked-stale",
+                                       steps=(step("a"), step("b"))).current_metadata.plan_id
+            set_step_state(f.store, p_blocked_stale, "a", "complete", ("verified",))
+            insert_attempt(f.store, p_blocked_stale, "att-stale", "b", "stale")
+            # 9. complete (all complete/retired)
+            p_complete = f.create(creation_id="st-complete", steps=(step("a"), step("b"))).current_metadata.plan_id
+            set_step_state(f.store, p_complete, "a", "complete", ("verified",))
+            set_step_state(f.store, p_complete, "b", "retired")
+            # 10. blocked on all-complete steps due to roadmap
+            r_roadmap = f.create(creation_id="st-roadmap", steps=(step("a"),))
+            revise(r_roadmap, roadmap=(RoadmapStage("r1", "Later", ("a",), "if needed"),))
+            p_blocked_roadmap = r_roadmap.current_metadata.plan_id
+            set_step_state(f.store, p_blocked_roadmap, "a", "complete", ("verified",))
+            # 11. blocked on all-complete steps due to non-released resource use
+            p_blocked_use = f.create(creation_id="st-use", steps=(step("a"),)).current_metadata.plan_id
+            set_step_state(f.store, p_blocked_use, "a", "complete", ("verified",))
+            insert_owned_use(f.store, p_blocked_use, "a", "unresolved")
+            # 12. stopped
+            r_stopped = f.create(creation_id="st-stopped")
+            revise(r_stopped, stop_reason="paused by owner")
+            p_stopped = r_stopped.current_metadata.plan_id
+            # 13. explicitly blocked
+            r_blocked = f.create(creation_id="st-blocked")
+            revise(r_blocked, block_reason="waiting on approval")
+            p_blocked = r_blocked.current_metadata.plan_id
+
+            all_ids = [
+                p_planning, p_running_live, p_running_step_hold, p_blocked_global_hold,
+                p_blocked_orphan_hold, p_running_ready, p_blocked_not_ready, p_blocked_stale,
+                p_complete, p_blocked_roadmap, p_blocked_use, p_stopped, p_blocked,
+            ]
+
+            def assert_parity():
+                expected = {pid: f.service.read_plan(pid).status for pid in all_ids}
+                index_statuses = {
+                    item["plan_id"]: item["status"]
+                    for item in f.service.read_plan_index(limit=100)["plans"]
+                }
+                self.assertEqual(index_statuses, expected)
+
+                open_tab = f.service._run_read(lambda db: plan_tabs.read_tab(db, "open", None, None, 100))
+                done_tab = f.service._run_read(lambda db: plan_tabs.read_tab(db, "completed", None, None, 100))
+                self.assertEqual(
+                    {item["plan_id"]: item["status"] for item in open_tab["plans"] + done_tab["plans"]},
+                    expected,
+                )
+                self.assertEqual(
+                    {item["plan_id"] for item in done_tab["plans"]},
+                    {pid for pid, st in expected.items() if st == "complete"},
+                )
+
+            assert_parity()
+            insert_store_hold(f.store, f.epoch)
+            assert_parity()
+
+
+class TestListPlansBudgetAndEarlyStop(unittest.TestCase):
+    def test_list_plans_early_stop_parity_and_export_unbounded(self):
+        with make_service() as f:
+            ids = []
+            for idx in range(5):
+                large = dataclasses.replace(
+                    draft(), objective=f"Bounded list plan {idx}",
+                    facts=(f"fact-{idx}-" + ("x" * 2000),) * 10,
+                )
+                rec = f.service.execute(f.command("create_plan", {
+                    "creation_id": f"bound-{idx}", "draft": large, "new_plan_intent": f"separate {idx}",
+                }))
+                ids.append(rec.current_metadata.plan_id)
+
+            all_views = f.service.list_plans(include_terminal=True)
+            self.assertEqual(len(all_views), 5)
+            exact_compact = len(plans.canonical_bytes({"plans": all_views}))
+            one_plan_size = len(plans.canonical_bytes({"plans": all_views[:1]}))
+
+            # Exact boundary succeeds.
+            self.assertEqual(len(f.service.list_plans(include_terminal=True, max_bytes=exact_compact)), 5)
+            # One byte below exact compact size raises limit_exceeded.
+            with self.assertRaises(DomainError) as ctx:
+                f.service.list_plans(include_terminal=True, max_bytes=exact_compact - 1)
+            self.assertEqual(ctx.exception.code, "limit_exceeded")
+
+            # Early stop: with budget enough for only 1 plan, must stop on plan #2 and never hydrate plans #3..5.
+            with mock.patch.object(plans, "_plan_view_with_size", wraps=plans._plan_view_with_size) as pv_spy:
+                with self.assertRaises(DomainError) as ctx:
+                    f.service.list_plans(include_terminal=True, max_bytes=one_plan_size + 10)
+                self.assertEqual(ctx.exception.code, "limit_exceeded")
+                self.assertEqual(pv_spy.call_count, 2)
+
+            # Bounded HTTP GET /api/plans and MCP list_plans both fail fast with patched MAX_PAGE_BYTES,
+            # while admin.export_database stays unbounded.
+            config = Config(f.directory)
+            admin.initialize_installation(config)
+            app = build_app(config)
+            self.addCleanup(app.state.close)
+            server = build_mcp(f.service)
+
+            with mock.patch.object(plans, "MAX_PAGE_BYTES", one_plan_size + 10):
+                with mock.patch.object(plans, "_plan_view_with_size", wraps=plans._plan_view_with_size) as pv_spy:
+                    status, _, body = http_call(app, "GET", "/api/plans", [("host", b"127.0.0.1:8790")])
+                    self.assertEqual(status, 413)
+                    self.assertEqual(json.loads(body)["error"]["code"], "limit_exceeded")
+                    self.assertEqual(pv_spy.call_count, 2)
+
+                with mock.patch.object(plans, "_plan_view_with_size", wraps=plans._plan_view_with_size) as pv_spy:
+                    mcp_result = asyncio.run(server.call_tool("list_plans", {"include_terminal": True}))
+                    self.assertTrue(mcp_result.is_error)
+                    self.assertEqual(mcp_result.structured_content["error"]["code"], "limit_exceeded")
+                    self.assertEqual(pv_spy.call_count, 2)
+
+                export_path = f.directory / "export-unbounded.json"
+                admin.export_database(f.store, export_path)
+                exported = json.loads(export_path.read_text())
+                self.assertEqual(len(exported["plans"]), 5)
+
+
+class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
+    def _seed_submitted_with_review(self, f):
+        p = f.create(steps=(step("a", review_required=True), step("b", ("a",))))
+        pid = p.current_metadata.plan_id
+        a = f.assign(p, "a")
+        active = f.start(p, a)
+        cp = checkpoint()
+        f.submit(p, active, cp)
+        review_cmd = f.command("record_review", {"step_id": "a", "review": Review(
+            reviewer="reviewer-1", artifact=cp.artifact, verdict="passed",
+            findings=(), evidence=cp.evidence, verification_use_id=None,
+        )}, receipt=p)
+        rev_rec = f.service.execute(review_cmd)
+        return p, pid, active, cp, rev_rec.committed["review_id"]
+
+    def test_selected_review_fails_closed_on_malformed_or_non_object_earlier_event(self):
+        for bad_payload in ("{broken-json", "[1,2,3]", "123", "null"):
+            with self.subTest(bad_payload=bad_payload), make_service() as f:
+                p, pid, active, cp, _ = self._seed_submitted_with_review(f)
+                self.assertTrue(f.store.read(lambda db: reviews.review_satisfied(
+                    db, pid, "a", active.committed["attempt_id"], "v1", cp.artifact)))
+
+                # Insert malformed JSON on an unrelated heartbeat event.
+                f.store.write(lambda db: db.execute(
+                    "INSERT INTO events(plan_id, kind, actor, published_at, payload) "
+                    "VALUES(?, 'report_activity', 'worker-a', '2026-01-01T00:00:00Z', ?)",
+                    (pid, bad_payload),
+                ))
+                self.assertFalse(f.store.read(lambda db: reviews.review_satisfied(
+                    db, pid, "a", active.committed["attempt_id"], "v1", cp.artifact)))
+
+    def test_non_review_event_mentioning_review_id_first_blocks_later_record_review(self):
+        with make_service() as f:
+            p = f.create(steps=(step("a", review_required=True),))
+            pid = p.current_metadata.plan_id
+            a = f.assign(p, "a")
+            active = f.start(p, a)
+            cp = checkpoint()
+            f.submit(p, active, cp)
+
+            # A non-review event mentions the review_id BEFORE the valid record_review event.
+            pre_id = "pre-mentioned-review"
+            bad_link_id = "pre-contradictory-review"
+            note_seq_box = [0]
+
+            def seed(db: sqlite3.Connection):
+                plan = plans._load_plan(db, pid)
+                target = reviews._resolve_review_target(db, plan, "a")
+                for rid in (pre_id, bad_link_id):
+                    db.execute(
+                        "INSERT INTO reviews(review_id,plan_id,attempt_id,step_id,reviewer,verdict,findings,evidence,artifact,created_at) "
+                        "VALUES(?,?,?,?,?,'passed','[]',?,?,?)",
+                        (rid, pid, active.committed["attempt_id"], "a", "reviewer-1",
+                         json.dumps(plans.to_jsonable(cp.evidence)),
+                         json.dumps(plans.to_jsonable(cp.artifact)), f.clock().isoformat()),
+                    )
+                # Case 1: First mention is generic_note without cycle (before an invalidation boundary).
+                plans._insert_event(db, pid, None, "generic_note", "owner", f.clock().isoformat(),
+                                    {"review_id": pre_id, "summary": "premature reference"})
+                note_seq_box[0] = plans._store_sequence(db)
+                # Case 2: First mention is generic_note with contradictory link.
+                plans._insert_event(db, pid, None, "generic_note", "owner", f.clock().isoformat(),
+                                    {"review_id": bad_link_id, "attempt_id": "foreign-attempt"})
+                # Later valid record_review events for both IDs must NOT override first-seen provenance!
+                for rid in (pre_id, bad_link_id):
+                    plans._insert_event(db, pid, None, "record_review", "owner", f.clock().isoformat(),
+                                        {**reviews._links(target), "review_id": rid, "reviewer": "reviewer-1",
+                                         "verification_use_id": None, "verdict": "passed"})
+            f.store.write(seed)
+
+            self.assertFalse(f.store.read(lambda db: reviews.review_satisfied(
+                db, pid, "a", active.committed["attempt_id"], "v1", cp.artifact)))
+            # After the note boundary, neither pre_id (first seen at note_seq) nor bad_link_id (contradictory first seen)
+            # may satisfy invalidation_review_satisfied.
+            self.assertFalse(f.store.read(lambda db: checkpoints.invalidation_review_satisfied(
+                db, pid, "a", active.committed["attempt_id"], "v1", cp.artifact, note_seq_box[0])))
+
+    def test_material_correction_classified_single_pass_detects_missing_or_duplicate_residual_holds(self):
+        with make_service() as f:
+            p = f.create(steps=(step("s0"), step("s1"), step("s2")))
+            pid = p.current_metadata.plan_id
+            a = f.assign(p, "s0")
+            active = f.start(p, a)
+            art = ArtifactRef("code", "s0.py", "v1", "d1", "s0")
+            ev_pass = Evidence("ok", art, None, "check s0", "passed", (), ())
+            ev_obs = Evidence("obs", art, None, "extra", "observation", (), ())
+            mat = Reassessment("change", ("f",), ("a",), "material", "affects s1, s2", ("s1", "s2"), False, None)
+            cp1 = f.submit(p, active, Checkpoint("passed", "check s0", (ev_pass, ev_obs), mat, "worker-a", None, art))
+            cp_id = cp1.committed["checkpoint_id"]
+            f.service.execute(f.command("resolve_reassessment", {
+                "checkpoint_id": cp_id, "decision": "hold", "reason": "hold s1, s2",
+                "draft": None, "affected_steps": ("s1", "s2"), "unbounded": False,
+            }, receipt=p))
+
+            self.assertTrue(f.store.read(lambda db: checkpoints._material_correction_classified(db, pid, int(cp_id))))
+
+            # Adding an extra hold for the same source/step breaks exact 1-to-1 residual classification.
+            f.store.write(lambda db: db.execute(
+                "INSERT INTO holds(hold_id,plan_id,reason,active,created_at) VALUES('dup-hold',?,?,1,'ts')",
+                (pid, json.dumps({"kind": "reassessment", "step_id": "s1", "source_id": cp_id, "reason": "dup"})),
+            ))
+            self.assertFalse(f.store.read(lambda db: checkpoints._material_correction_classified(db, pid, int(cp_id))))
+
+            # Removing the duplicate restores True; clearing one legitimate hold breaks it.
+            f.store.write(lambda db: db.execute("DELETE FROM holds WHERE hold_id='dup-hold'"))
+            self.assertTrue(f.store.read(lambda db: checkpoints._material_correction_classified(db, pid, int(cp_id))))
+            f.store.write(lambda db: db.execute(
+                "UPDATE holds SET active=0 WHERE plan_id=? AND rowid=(SELECT MAX(rowid) FROM holds WHERE plan_id=? AND active=1)",
+                (pid, pid),
+            ))
+            self.assertFalse(f.store.read(lambda db: checkpoints._material_correction_classified(db, pid, int(cp_id))))
+
+    def test_multiple_invalidations_require_revalidation_and_fresh_review_after_latest(self):
+        with make_service() as f:
+            p = f.create(steps=(step("a", review_required=True), step("c", ("a",))))
+            pid = p.current_metadata.plan_id
+            a = f.assign(p, "a")
+            active = f.start(p, a)
+            cp = checkpoint()
+            f.submit(p, active, cp)
+            f.service.execute(f.command("record_review", {"step_id": "a", "review": Review(
+                "reviewer-1", cp.artifact, "passed", (), cp.evidence, None)}, receipt=p))
+            acc = f.accept(p, active, cp)
+            rv = acc.committed["result_version"]
+
+            # First invalidation, review, and producer revalidation.
+            inv1 = f.service.execute(f.command("invalidate_result", {
+                "step_id": "a", "result_version": rv, "reason": "inv 1", "evidence": cp.evidence,
+            }, receipt=p)).committed["invalidation_id"]
+            f.service.execute(f.command("record_review", {"step_id": "a", "review": Review(
+                "reviewer-2", cp.artifact, "passed", (), cp.evidence, None)}, receipt=p))
+            f.service.execute(f.command("resolve_invalidation", {
+                "invalidation_id": inv1, "affected_step_id": "a", "disposition": "revalidated",
+                "corrective_step_id": None, "corrected_result_version": rv,
+                "evidence": cp.evidence, "reason": "reval 1",
+            }, receipt=p))
+            self.assertEqual(
+                f.store.read(lambda db: attempts._accepted_output(db, plans._load_plan(db, pid), "a", rv)),
+                cp.artifact,
+            )
+
+            # Second invalidation: review from inv1 is BEFORE inv2, so even if resolve_invalidation exists
+            # without a fresh post-inv2 review, _accepted_output must fail closed with held.
+            inv2 = f.service.execute(f.command("invalidate_result", {
+                "step_id": "a", "result_version": rv, "reason": "inv 2", "evidence": cp.evidence,
+            }, receipt=p)).committed["invalidation_id"]
+            with self.assertRaises(DomainError) as ctx:
+                f.store.read(lambda db: attempts._accepted_output(db, plans._load_plan(db, pid), "a", rv))
+            self.assertEqual(ctx.exception.code, "held")
+
+            # Producer a sees inv1 (still holding consumer c) and inv2 as open; once c's inv1 hold clears, only inv2 is open.
+            def check_open(expected_open):
+                def run(db: sqlite3.Connection):
+                    plan = plans._load_plan(db, pid)
+                    hist = attempts._accepted_history(db, plan, "a", rv)
+                    cycle, open_ids = reviews._accepted_cycle(db, plan, "a", hist[1], hist[2], rv)
+                    self.assertEqual(open_ids, expected_open)
+                    self.assertEqual(len(cycle["invalidations"]), 2)
+                f.store.read(run)
+
+            check_open([inv1, inv2])
+            f.store.write(lambda db: db.execute(
+                "UPDATE holds SET active=0 WHERE plan_id=? AND json_extract(reason, '$.source_id')=?",
+                (pid, inv1),
+            ))
+            check_open([inv2])
+
+            # Post-inv2 review + revalidation makes accepted output valid again.
+            f.service.execute(f.command("record_review", {"step_id": "a", "review": Review(
+                "reviewer-3", cp.artifact, "passed", (), cp.evidence, None)}, receipt=p))
+            f.service.execute(f.command("resolve_invalidation", {
+                "invalidation_id": inv2, "affected_step_id": "a", "disposition": "revalidated",
+                "corrective_step_id": None, "corrected_result_version": rv,
+                "evidence": cp.evidence, "reason": "reval 2",
+            }, receipt=p))
+            self.assertEqual(
+                f.store.read(lambda db: attempts._accepted_output(db, plans._load_plan(db, pid), "a", rv)),
+                cp.artifact,
+            )
+
+            # Duplicate invalidation_id in events must fail closed in _accepted_cycle.
+            def duplicate_inv(db: sqlite3.Connection):
+                raw = db.execute(
+                    "SELECT payload FROM events WHERE plan_id=? AND kind='invalidate_result' ORDER BY sequence DESC LIMIT 1",
+                    (pid,),
+                ).fetchone()[0]
+                plans._insert_event(db, pid, None, "invalidate_result", "owner", f.clock().isoformat(), json.loads(raw))
+            f.store.write(duplicate_inv)
+            with self.assertRaises(DomainError) as ctx:
+                f.store.read(lambda db: reviews._accepted_cycle(
+                    db, plans._load_plan(db, pid), "a",
+                    attempts._accepted_history(db, plans._load_plan(db, pid), "a", rv)[1],
+                    attempts._accepted_history(db, plans._load_plan(db, pid), "a", rv)[2],
+                    rv,
+                ))
+            self.assertEqual(ctx.exception.code, "invalid")
+
+    def test_read_coordination_batch_hydration_preserves_order_and_kinds(self):
+        with make_service() as f:
+            p = f.create(steps=(step("a", review_required=True), step("b", ("a",))))
+            pid = p.current_metadata.plan_id
+            a = f.assign(p, "a")
+            active = f.start(p, a)
+            cp = checkpoint()
+            f.submit(p, active, cp)
+            f.service.execute(f.command("record_review", {"step_id": "a", "review": Review(
+                "reviewer-1", cp.artifact, "passed", (), cp.evidence, None)}, receipt=p))
+            acc = f.accept(p, active, cp)
+            rv = acc.committed["result_version"]
+            f.service.execute(f.command("invalidate_result", {
+                "step_id": "a", "result_version": rv, "reason": "check coord", "evidence": cp.evidence,
+            }, receipt=p))
+
+            # Full page in one shot must match stepping one item at a time.
+            full = f.service.read_coordination(pid, limit=500)
+            self.assertIsNone(full.next_cursor)
+            kinds = {item.kind for item in full.items}
+            self.assertTrue({"attempt", "hold", "review", "invalidation"} <= kinds)
+
+            stepped = []
+            cursor = None
+            while True:
+                page = f.service.read_coordination(pid, after=cursor, limit=1)
+                stepped.extend(page.items)
+                if page.next_cursor is None:
+                    break
+                cursor = page.next_cursor
+            self.assertEqual(stepped, list(full.items))
+
+
+if __name__ == "__main__":
+    unittest.main()

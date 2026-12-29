@@ -928,7 +928,7 @@ def select_orphan_stop(connection,use_id,resource_ids):
     return work,[member[0] for member in work['remaining']]
 
 
-def reservation_projections(connection, plan_id):
+def reservation_projections(connection, plan_id, *, get_registry=None):
     """One coherent verifier anchor or conservative physical fallback, shared by counts and pages."""
     rows = tuple(connection.execute(
         "SELECT u.use_id,u.resource_id,u.plan_id,u.attempt_id,u.absent_work_id,u.scope,u.status,u.created_at,u.rowid,"
@@ -937,7 +937,8 @@ def reservation_projections(connection, plan_id):
     decoded, failed = {}, set()
     # Keep this lazy and local. Legacy rows may not need a registry, and even
     # the same transaction can change identities between projections.
-    get_registry = cache(lambda: _Registry(connection))
+    if get_registry is None:
+        get_registry = cache(lambda: _Registry(connection))
     for row in rows:
         if row[2] is not None and row[3] not in decoded and row[3] not in failed:
             try:
