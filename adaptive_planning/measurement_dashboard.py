@@ -547,7 +547,7 @@ def _trace(plans):
 def _prefix_path(base_path: str, path: str) -> str:
     prefix = base_path.rstrip("/") if base_path else ""
     if prefix and prefix.startswith("/") and not prefix.startswith("//"):
-        return prefix + path
+        return quote(prefix, safe="/") + path
     return path
 
 
