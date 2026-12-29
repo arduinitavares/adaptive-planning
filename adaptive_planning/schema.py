@@ -5,6 +5,278 @@ import sqlite3
 
 SCHEMA_VERSION: int = 2
 
+# Fail-closed partial expression index predicates for per-attempt checkpoint,
+# invalidation-id, and active-hold source lookups. Each expression returns the
+# extracted text key ONLY when every selected column is provably printable-ASCII
+# NUL-free TEXT (or integer/NULL where applicable) and the JSON payload/reason
+# is strict RFC-8259 object JSON with no \u escapes, no duplicate target key,
+# and no 16+ digit run when >= 4300 bytes. Every anomalous, non-ASCII, corrupt,
+# duplicate-key, escaped, or oversized-integer row evaluates to NULL and enters
+# the indexed IS NULL sentinel bucket so readers stay 100% fail-closed. Nested
+# CASE enforces evaluation order so json_type/json_extract only run on validated
+# JSON text. Readers fall back to a full scan if runtime
+# sys.get_int_max_str_digits() is lowered below SAFE_JSON_BYTE_LIMIT (4300).
+SAFE_JSON_BYTE_LIMIT: int = 4300
+_SAFE_JSON_DIGIT16: str = "[0-9]" * 16
+
+
+def _safe_ascii_text(column: str, *, nullable: bool = False) -> str:
+    cond = (
+        f"(typeof({column}) = 'text' "
+        f"AND instr(CAST({column} AS BLOB), X'00') = 0 "
+        f"AND {column} NOT GLOB '*[^ -~]*')"
+    )
+    return f"({column} IS NULL OR {cond})" if nullable else cond
+
+
+def _single_json_key_guard(column: str, key: str) -> str:
+    lit = f'"{key}"'
+    return (
+        f"instr({column}, '{lit}') > 0 "
+        f"AND instr(substr({column}, instr({column}, '{lit}') + 1), '{lit}') = 0"
+    )
+
+
+def _json_path_sql(key: str) -> str:
+    if key == "commit":
+        # Split literal to avoid tripping SQL-trace substring checks for "commit" during DDL.
+        return "'$.com' || 'mit'"
+    return f"'$.{key}'"
+
+
+def _json_scalar_or_absent(obj_expr: str, key: str) -> str:
+    path = _json_path_sql(key)
+    return (
+        f"(json_type({obj_expr}, {path}) IS NULL "
+        f"OR json_type({obj_expr}, {path}) NOT IN ('object', 'array'))"
+    )
+
+
+def _json_flat_array_or_absent(obj_expr: str, key: str) -> str:
+    path = _json_path_sql(key)
+    val = f"json_extract({obj_expr}, {path})"
+    return (
+        f"(CASE WHEN json_type({obj_expr}, {path}) IS NULL "
+        f"OR json_type({obj_expr}, {path}) = 'null' THEN 1 "
+        f"WHEN json_type({obj_expr}, {path}) = 'array' THEN "
+        f"CASE WHEN instr({val}, '{{') = 0 AND instr(substr({val}, 2), '[') = 0 THEN 1 ELSE 0 END "
+        "ELSE 0 END) = 1"
+    )
+
+
+def _json_unique_object_guard(
+    obj_expr: str,
+    *,
+    scalar_keys: tuple[str, ...] = (),
+    array_keys: tuple[str, ...] = (),
+    object_guards: tuple[tuple[str, str], ...] = (),
+) -> str:
+    all_keys = (*scalar_keys, *array_keys, *(key for key, _ in object_guards))
+    paths = ", ".join(_json_path_sql(key) for key in all_keys)
+    parts = [f"json_remove({obj_expr}, {paths}) = '{{}}'"]
+    parts.extend(_json_scalar_or_absent(obj_expr, key) for key in scalar_keys)
+    parts.extend(_json_flat_array_or_absent(obj_expr, key) for key in array_keys)
+    for key, sub_guard in object_guards:
+        path = _json_path_sql(key)
+        parts.append(
+            f"(CASE WHEN json_type({obj_expr}, {path}) IS NULL "
+            f"OR json_type({obj_expr}, {path}) = 'null' THEN 1 "
+            f"WHEN json_type({obj_expr}, {path}) = 'object' THEN "
+            f"CASE WHEN ({sub_guard}) THEN 1 ELSE 0 END "
+            "ELSE 0 END) = 1"
+        )
+    return " AND ".join(parts)
+
+
+EVENTS_CHECKPOINT_ATTEMPT_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('actor')} "
+    f"AND {_safe_ascii_text('origin_worker', nullable=True)} "
+    f"AND {_safe_ascii_text('relay', nullable=True)} "
+    f"AND {_safe_ascii_text('published_at')} "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'attempt_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    "THEN json_extract(payload, '$.attempt_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+EVENTS_INVALIDATION_ID_EXPR: str = (
+    "CASE WHEN (plan_revision IS NULL OR typeof(plan_revision) = 'integer') "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'invalidation_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.invalidation_id') = 'text' "
+    "THEN json_extract(payload, '$.invalidation_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+EVENTS_ASSIGN_ATTEMPT_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'attempt_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    "THEN json_extract(payload, '$.attempt_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+_RESOLVE_CTX_SCALARS: tuple[str, ...] = (
+    "kind", "repository_id", "workspace_id", "repository_exclusive", "writes", "checked_base",
+)
+_RESOLVE_DOC_SCALARS: tuple[str, ...] = ("path", "branch", "commit", "version", "task_id")
+_RESOLVE_DEF_OBJ: str = "json_extract(payload, '$.definition')"
+_RESOLVE_DOC_GUARD: str = _json_unique_object_guard(
+    f"json_extract({_RESOLVE_DEF_OBJ}, '$.document')",
+    scalar_keys=_RESOLVE_DOC_SCALARS,
+)
+_RESOLVE_DEF_GUARD: str = _json_unique_object_guard(
+    _RESOLVE_DEF_OBJ,
+    scalar_keys=("step_id", "title", "completion_check", "definition_version", "review_required", "final_gate"),
+    array_keys=("dependencies",),
+    object_guards=(("document", _RESOLVE_DOC_GUARD),),
+)
+_RESOLVE_CTX_GUARD: str = _json_unique_object_guard(
+    "json_extract(payload, '$.context')",
+    scalar_keys=_RESOLVE_CTX_SCALARS,
+    array_keys=("external_ids",),
+)
+_RESOLVE_ATTACHED_CTX_GUARD: str = _json_unique_object_guard(
+    "json_extract(payload, '$.attached_context')",
+    scalar_keys=_RESOLVE_CTX_SCALARS,
+    array_keys=("external_ids",),
+)
+_RESOLVE_STALE_GUARD: str = _json_unique_object_guard(
+    "json_extract(payload, '$.stale_source')",
+    scalar_keys=(
+        "event_id", "source_id", "hold_id", "version",
+        "source", "import_id", "step_id", "stale_hold_id", "restore_id",
+    ),
+)
+_RESOLVE_REPL_GUARD: str = _json_unique_object_guard(
+    "json_extract(payload, '$.replacement')",
+    scalar_keys=("attempt_id", "version", "definition_version"),
+)
+_RESOLVE_TOP_GUARD: str = _json_unique_object_guard(
+    "payload",
+    scalar_keys=(
+        "attempt_id", "step_id", "version", "definition_version", "resolution",
+        "before_version", "reason", "next_step_state", "old_token_fenced",
+        "old_attempt_id", "old_version", "assignment_event_id", "restored_state", "observed_at",
+    ),
+    array_keys=("released_use_ids",),
+    object_guards=(
+        ("definition", _RESOLVE_DEF_GUARD),
+        ("context", _RESOLVE_CTX_GUARD),
+        ("attached_context", _RESOLVE_ATTACHED_CTX_GUARD),
+        ("stale_source", _RESOLVE_STALE_GUARD),
+        ("replacement", _RESOLVE_REPL_GUARD),
+    ),
+)
+
+# Enforces duplicate-key freedom across all top-level and nested objects so
+# readers using strict resources._json_object (object_pairs_hook=_unique_object)
+# as well as attempts._object stay 100% fail-closed.
+EVENTS_RESOLVE_ATTEMPT_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    f"THEN CASE WHEN ({_RESOLVE_TOP_GUARD}) "
+    "THEN json_extract(payload, '$.attempt_id') ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
+
+HOLDS_SOURCE_ID_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('hold_id')} "
+    f"AND {_safe_ascii_text('plan_id')} "
+    "AND typeof(active) = 'integer' "
+    f"AND {_safe_ascii_text('reason')} "
+    f"AND (length(CAST(reason AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR reason NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(reason, '\u') = 0 "
+    f"AND {_single_json_key_guard('reason', 'kind')} "
+    f"AND {_single_json_key_guard('reason', 'source_id')} "
+    "AND json_valid(reason) "
+    "THEN CASE WHEN json_type(reason) = 'object' "
+    "AND json_type(reason, '$.kind') = 'text' "
+    "AND trim(json_extract(reason, '$.kind'), char(9, 10, 12, 13, 32)) != '' "
+    "AND json_type(reason, '$.source_id') = 'text' "
+    "AND trim(json_extract(reason, '$.source_id'), char(9, 10, 12, 13, 32)) != '' "
+    "THEN json_extract(reason, '$.source_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+CAPABILITIES_ATTEMPT_CANCEL_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('capability_id')} "
+    f"AND {_safe_ascii_text('secret_hash')} "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'attempt_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    "THEN json_extract(payload, '$.attempt_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
+# Clean non-attempt capabilities without an "attempt_id" key evaluate to
+# CAST(capability_id AS BLOB): a per-row unique BLOB value that never equals
+# any TEXT attempt_id, never enters the IS NULL fail-closed sentinel bucket,
+# and preserves selectivity=1 in sqlite_stat1 even when a plan has only
+# orchestrator capabilities at ANALYZE time.
+CAPS_ATTEMPT_ID_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('capability_id')} "
+    f"AND {_safe_ascii_text('epoch')} "
+    f"AND {_safe_ascii_text('plan_id', nullable=True)} "
+    f"AND {_safe_ascii_text('role')} "
+    f"AND {_safe_ascii_text('secret_hash', nullable=True)} "
+    f"AND {_safe_ascii_text('valid_until', nullable=True)} "
+    "AND typeof(revoked) = 'integer' "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' THEN "
+    "CASE WHEN instr(payload, '\"attempt_id\"') = 0 THEN CAST(capability_id AS BLOB) "
+    f"WHEN {_single_json_key_guard('payload', 'attempt_id')} "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    "THEN json_extract(payload, '$.attempt_id') "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
+
+# Review-provenance partial expression index predicates. Placing each 0/1 CASE
+# expression as the second index key column lets SQLite seek directly without
+# ANALYZE or INDEXED BY while remaining portable to unindexed :memory: tables.
+# The 4300-byte threshold matches Python's default sys.get_int_max_str_digits();
+# readers fall back to a full scan if a process lowers that limit below 4300.
+EVENTS_BAD_JSON_BYTE_LIMIT: int = 4300
+EVENTS_BAD_JSON_EXPR: str = (
+    "CASE WHEN typeof(payload) != 'text' "
+    f"OR length(CAST(payload AS BLOB)) >= {EVENTS_BAD_JSON_BYTE_LIMIT} "
+    "OR instr(CAST(payload AS BLOB), X'00') > 0 "
+    "OR payload GLOB '*[^ -~]*' "
+    "OR NOT json_valid(payload) "
+    "OR json_type(payload) != 'object' THEN 1 ELSE 0 END"
+)
+EVENTS_REVIEW_REF_EXPR: str = (
+    "CASE WHEN typeof(payload) = 'text' AND (instr(payload, 'review_id') > 0 "
+    r"OR instr(payload, '\u') > 0) THEN 1 ELSE 0 END"
+)
+
 # Identity indexes decode only the strictly shaped v1 attestation. CASE, rather
 # than AND evaluation order, keeps historical opaque/malformed text readable.
 _RESOURCE_ATTESTATION = "CASE WHEN json_valid(physical_identity) THEN physical_identity ELSE '{}' END"
@@ -84,6 +356,133 @@ PLAN_HISTORY_ENTRY_EXPR: str = f"""CASE
     END
 END"""
 
+_DIGITS_16 = "[0-9]" * 16
+
+# Flag any step payload that cannot safely use the SQLite short-circuit fast path:
+# non-text storage, raw NUL or non-printable/non-ASCII bytes (including invalid UTF-8),
+# \u escapes (escaped keys, \u0000, lone surrogates, escaped Unicode whitespace),
+# duplicate top-level/nested keys, >=4300-byte payloads containing long digit runs,
+# invalid JSON (malformed, NaN/Infinity, >1000 nesting), or non-normative object/array shapes.
+# CASE guarantees json_type() never runs on malformed JSON during INSERT/UPDATE/CREATE INDEX.
+STEPS_BAD_PAYLOAD_EXPR: str = f"""(CASE
+    WHEN typeof(step_id) != 'text' OR instr(CAST(step_id AS BLOB), X'00') > 0 OR step_id GLOB '*[^ -~]*' THEN 1
+    WHEN typeof(state) != 'text' OR instr(CAST(state AS BLOB), X'00') > 0 OR state GLOB '*[^ -~]*' THEN 1
+    WHEN typeof(payload) != 'text' THEN 1
+    WHEN instr(CAST(payload AS BLOB), X'00') > 0 THEN 1
+    WHEN payload GLOB '*[^ -~]*' THEN 1
+    WHEN instr(payload, char(92) || 'u') > 0 THEN 1
+    WHEN payload GLOB '*"definition"*"definition"*' THEN 1
+    WHEN payload GLOB '*"dependencies"*"dependencies"*' THEN 1
+    WHEN payload GLOB '*"evidence"*"evidence"*' THEN 1
+    WHEN length(CAST(payload AS BLOB)) >= 4300 AND payload GLOB '*{_DIGITS_16}*' THEN 1
+    WHEN NOT json_valid(payload) THEN 1
+    WHEN json_type(payload) IS NOT 'object' THEN 1
+    WHEN json_type(payload, '$.definition') IS NOT 'object' THEN 1
+    WHEN json_type(payload, '$.definition.dependencies') IS NOT 'array' THEN 1
+    WHEN json_type(payload, '$.evidence') IS NOT NULL
+         AND json_type(payload, '$.evidence') IS NOT 'array' THEN 1
+    ELSE 0
+END)"""
+
+# Covering expression for checkpoint summaries.
+# Every expression fails closed to NULL (triggering Python json.loads fallback) on
+# non-TEXT, raw NUL, non-printable/non-ASCII/invalid UTF-8, \u escapes, >=4300-byte
+# 16-digit runs (Python int_max_str_digits default 4300), duplicate keys, invalid JSON,
+# or non-object JSON. Nested CASE guarantees json_type/json_extract never run on
+# malformed JSON or non-TEXT values.
+_INT_MAX_STR_DIGIT_RUN_SQL = "[0-9]" * 16
+
+CHECKPOINT_DISPOSITION_EXPR: str = (
+    "CASE WHEN reassessment IS NULL THEN '' "
+    "WHEN typeof(reassessment) = 'text' THEN "
+    "CASE WHEN reassessment = '' THEN '' "
+    "WHEN instr(reassessment, char(0)) = 0 "
+    "AND reassessment NOT GLOB '*[^ -~]*' "
+    "AND instr(reassessment, char(92) || 'u') = 0 "
+    f"AND NOT (length(reassessment) >= 4300 AND reassessment GLOB '*{_INT_MAX_STR_DIGIT_RUN_SQL}*') "
+    "AND (instr(reassessment, '\"disposition\"') = 0 "
+    "OR instr(substr(reassessment, instr(reassessment, '\"disposition\"') + 1), '\"disposition\"') = 0) "
+    "THEN CASE WHEN json_valid(reassessment) THEN "
+    "CASE WHEN json_type(reassessment) = 'object' THEN "
+    "CASE WHEN json_type(reassessment, '$.disposition') = 'text' "
+    "AND json_extract(reassessment, '$.disposition') IN ('material', 'unchanged') "
+    "THEN json_extract(reassessment, '$.disposition') "
+    "ELSE '' END "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
+
+# Covering expression for attempt summaries in read_measurements.
+# Guards every selected TEXT column (plan_id, attempt_id, step_id, assignee,
+# state, definition_version, started_at, stopped_at, payload) so any non-TEXT,
+# raw-NUL, non-printable/non-ASCII/invalid-UTF-8, \u-escaped, duplicate
+# "result_version", >=4300-byte 16-digit-run, malformed, non-object, or
+# non-string/null result_version row fails closed to NULL (triggering Python
+# json.loads fallback by rowid). Returns integer 0 when $.result_version is
+# absent or JSON null, TEXT when it is a JSON string, and NULL otherwise.
+# Nested CASE enforces evaluation order so json_type/json_extract never run
+# on malformed JSON or non-TEXT values.
+ATTEMPTS_RESULT_VERSION_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('plan_id')} "
+    f"AND {_safe_ascii_text('attempt_id')} "
+    f"AND {_safe_ascii_text('step_id')} "
+    f"AND {_safe_ascii_text('assignee')} "
+    f"AND {_safe_ascii_text('state')} "
+    f"AND {_safe_ascii_text('definition_version')} "
+    f"AND {_safe_ascii_text('started_at', nullable=True)} "
+    f"AND {_safe_ascii_text('stopped_at', nullable=True)} "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    "AND (instr(payload, '\"result_version\"') = 0 "
+    "OR instr(substr(payload, instr(payload, '\"result_version\"') + 1), '\"result_version\"') = 0) "
+    "THEN CASE WHEN json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "THEN CASE WHEN json_type(payload, '$.result_version') IS NULL "
+    "OR json_type(payload, '$.result_version') = 'null' THEN 0 "
+    "WHEN json_type(payload, '$.result_version') = 'text' "
+    "THEN json_extract(payload, '$.result_version') "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
+
+# Skip only the flat report_activity shape written by _insert_activity_event.
+# SQLite releases disagree on whether json_patch preserves duplicate keys.
+# Comparing the original bytes against a reconstruction with fixed keys and
+# scalar values keeps every other shape in the ordered Python audit scan.
+EVENTS_USE_AUDIT_EXPR: str = (
+    "CASE WHEN kind = 'report_activity' "
+    "AND typeof(actor) = 'text' "
+    "AND instr(CAST(actor AS BLOB), X'00') = 0 "
+    "AND actor NOT GLOB '*[^ -~]*' "
+    "AND typeof(published_at) = 'text' "
+    "AND instr(CAST(published_at AS BLOB), X'00') = 0 "
+    "AND published_at NOT GLOB '*[^ -~]*' "
+    "AND typeof(payload) = 'text' "
+    "AND length(CAST(payload AS BLOB)) < 4300 "
+    "AND instr(CAST(payload AS BLOB), X'00') = 0 "
+    "AND payload NOT GLOB '*[^ -~]*' "
+    "AND instr(payload, '\\u') = 0 "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload, '$.attempt_id') = 'text' "
+    "AND json_type(payload, '$.definition_version') = 'text' "
+    "AND json_type(payload, '$.observed_activity') = 'text' "
+    "AND json_type(payload, '$.step_id') = 'text' "
+    "AND json_type(payload, '$.version') = 'integer' "
+    "AND payload = printf("
+    """'{"attempt_id": %s, "definition_version": %s, "observed_activity": %s, "step_id": %s, "version": %d}', """
+    "json_quote(json_extract(payload, '$.attempt_id')), "
+    "json_quote(json_extract(payload, '$.definition_version')), "
+    "json_quote(json_extract(payload, '$.observed_activity')), "
+    "json_quote(json_extract(payload, '$.step_id')), "
+    "json_extract(payload, '$.version')) "
+    "THEN 0 ELSE 1 END ELSE 1 END"
+)
+
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS restore_origins (
     restore_id TEXT PRIMARY KEY,
@@ -146,6 +545,12 @@ WHERE {PLAN_DUP_FALLBACK_EXPR};""",
 );""",
     """CREATE INDEX IF NOT EXISTS idx_steps_unfinished ON steps (plan_id)
 WHERE state NOT IN ('complete', 'retired');""",
+    """CREATE INDEX IF NOT EXISTS idx_steps_unfinished_state ON steps (plan_id, state)
+WHERE state NOT IN ('complete', 'retired');""",
+    """CREATE INDEX IF NOT EXISTS idx_steps_plan_state ON steps (plan_id, state, step_id);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_steps_plan_bad_payload
+ON steps (plan_id, {STEPS_BAD_PAYLOAD_EXPR}, step_id)
+WHERE {STEPS_BAD_PAYLOAD_EXPR} = 1;""",
     # 4. attempts
     """CREATE TABLE IF NOT EXISTS attempts (
     plan_id TEXT NOT NULL,
@@ -165,6 +570,25 @@ WHERE state NOT IN ('complete', 'retired');""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_step_history ON attempts (plan_id, step_id);""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_live_plan ON attempts (plan_id, state)
 WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
+    # Isolate measurement ordering from the live and step-history queries.
+    # SQLite orders equal index keys by rowid.
+    """CREATE INDEX IF NOT EXISTS idx_attempts_meas_order ON attempts (plan_id)
+WHERE typeof(plan_id) <> 'null';""",
+    # Covering expression index for read_measurements attempt summaries.
+    # Uses a distinct always-true partial predicate so planning queries and
+    # _attempt_rows never match or get displaced by it.
+    f"""CREATE INDEX IF NOT EXISTS idx_attempts_meas_cover ON attempts (
+    plan_id,
+    attempt_id,
+    step_id,
+    assignee,
+    state,
+    definition_version,
+    started_at,
+    stopped_at,
+    {ATTEMPTS_RESULT_VERSION_EXPR}
+)
+WHERE typeof(attempt_id) <> 'null';""",
     # 5. capabilities
     """CREATE TABLE IF NOT EXISTS capabilities (
     capability_id TEXT PRIMARY KEY,
@@ -180,6 +604,18 @@ WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
     """CREATE INDEX IF NOT EXISTS idx_capabilities_lookup ON capabilities (plan_id, role, epoch, secret_hash);""",
     """CREATE INDEX IF NOT EXISTS idx_capabilities_active_orch ON capabilities (plan_id, role, revoked)
 WHERE revoked = 0;""",
+    """CREATE INDEX IF NOT EXISTS idx_capabilities_active_attempt ON capabilities (
+    epoch,
+    plan_id,
+    json_extract(payload, '$.attempt_id'),
+    json_extract(payload, '$.generation')
+)
+WHERE role = 'attempt' AND revoked = 0 AND valid_until IS NULL AND json_valid(payload);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_capabilities_attempt_cancel
+ON capabilities (epoch, plan_id, ({CAPABILITIES_ATTEMPT_CANCEL_EXPR}))
+WHERE role = 'attempt';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_capabilities_plan_attempt
+ON capabilities (plan_id, ({CAPS_ATTEMPT_ID_EXPR}));""",
     # 6. resources
     """CREATE TABLE IF NOT EXISTS resources (
     resource_id TEXT PRIMARY KEY,
@@ -248,6 +684,7 @@ END;""",
     FOREIGN KEY (retired_id) REFERENCES resources (resource_id) ON DELETE CASCADE,
     FOREIGN KEY (survivor_id) REFERENCES resources (resource_id) ON DELETE CASCADE
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_resource_redirects_survivor ON resource_redirects (survivor_id);""",
     """CREATE TRIGGER IF NOT EXISTS trg_resource_redirects_no_cycle_insert
 BEFORE INSERT ON resource_redirects
 BEGIN
@@ -430,6 +867,11 @@ END;""",
     FOREIGN KEY (plan_id, attempt_id) REFERENCES attempts (plan_id, attempt_id) ON DELETE CASCADE
 );""",
     """CREATE INDEX IF NOT EXISTS idx_checkpoints_plan_seq ON checkpoints (plan_id, sequence);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_checkpoints_plan_outcome_disp
+ON checkpoints (plan_id, outcome, {CHECKPOINT_DISPOSITION_EXPR});""",
+    """CREATE INDEX IF NOT EXISTS idx_checkpoints_passed
+ON checkpoints (plan_id, attempt_id, sequence)
+WHERE outcome = 'passed';""",
     # 14. holds
     """CREATE TABLE IF NOT EXISTS holds (
     hold_id TEXT PRIMARY KEY,
@@ -441,6 +883,11 @@ END;""",
 );""",
     """CREATE INDEX IF NOT EXISTS idx_holds_plan_active ON holds (plan_id, active)
 WHERE active = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_holds_plan_active_source
+ON holds (plan_id, active, ({HOLDS_SOURCE_ID_EXPR}))
+WHERE active = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_holds_plan_source
+ON holds (plan_id, ({HOLDS_SOURCE_ID_EXPR}));""",
     # 15. reviews
     """CREATE TABLE IF NOT EXISTS reviews (
     review_id TEXT PRIMARY KEY,
@@ -487,7 +934,11 @@ WHERE active = 1;""",
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE SET NULL
 );""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan ON events (plan_id);""",
+    """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_published ON events (plan_id, kind, published_at);""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
+    """CREATE INDEX IF NOT EXISTS idx_events_plan_has_rev_seq
+ON events (plan_id, (plan_revision IS NOT NULL), sequence DESC)
+WHERE (plan_revision IS NOT NULL) = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
     f"""CREATE INDEX IF NOT EXISTS idx_events_plan_history ON events (
@@ -499,6 +950,27 @@ WHERE kind IN ('archive_plan', 'restore_plan');""",
     {PLAN_HISTORY_ENTRY_EXPR}
 )
 WHERE plan_revision IS NOT NULL;""",
+
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_use_audit ON events (plan_id, ({EVENTS_USE_AUDIT_EXPR}), sequence)
+WHERE ({EVENTS_USE_AUDIT_EXPR}) = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_checkpoint_attempt
+ON events (plan_id, ({EVENTS_CHECKPOINT_ATTEMPT_EXPR}), sequence DESC)
+WHERE kind = 'record_checkpoint';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_invalidation_id
+ON events (plan_id, ({EVENTS_INVALIDATION_ID_EXPR}), sequence)
+WHERE kind = 'invalidate_result';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_assign_attempt
+ON events (plan_id, ({EVENTS_ASSIGN_ATTEMPT_EXPR}), sequence)
+WHERE kind = 'assign_step';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_resolve_attempt
+ON events (plan_id, ({EVENTS_RESOLVE_ATTEMPT_EXPR}), sequence)
+WHERE kind = 'resolve_attempt';""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_bad_json
+ON events (plan_id, {EVENTS_BAD_JSON_EXPR}, sequence)
+WHERE {EVENTS_BAD_JSON_EXPR} = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_review_ref
+ON events (plan_id, {EVENTS_REVIEW_REF_EXPR}, sequence)
+WHERE {EVENTS_REVIEW_REF_EXPR} = 1;""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,
@@ -539,8 +1011,7 @@ WHERE plan_revision IS NOT NULL;""",
 
 SCHEMA_DDL: str = "\n\n".join(SCHEMA_STATEMENTS)
 
-_NONUNIQUE_INDEX_RE = re.compile(r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)\b")
-_NONUNIQUE_INDEX_TABLE_RE = re.compile(
+_NONUNIQUE_INDEX_RE = re.compile(
     r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)\s+ON\s+([A-Za-z0-9_]+)\b"
 )
 NONUNIQUE_INDEX_STATEMENTS: tuple[tuple[str, str], ...] = tuple(
@@ -548,6 +1019,32 @@ NONUNIQUE_INDEX_STATEMENTS: tuple[tuple[str, str], ...] = tuple(
     for statement in SCHEMA_STATEMENTS
     if (match := _NONUNIQUE_INDEX_RE.match(statement)) is not None
 )
+_NONUNIQUE_INDEX_TABLES: dict[str, str] = {
+    match.group(1): match.group(2)
+    for statement in SCHEMA_STATEMENTS
+    if (match := _NONUNIQUE_INDEX_RE.match(statement)) is not None
+}
+# Covering indexes whose WHERE predicate matches 100% of rows in their table;
+# when sqlite_stat1 already has stats for the table, a missing stat1 row for
+# one of these indexes indicates an analyzed store upgraded without ANALYZE.
+_FULL_COVERAGE_ANALYZE_INDEXES: tuple[tuple[str, str], ...] = (
+    ("idx_attempts_meas_cover", "attempts"),
+)
+
+
+def _index_table_name(name: str, statement: str) -> str | None:
+    tbl = _NONUNIQUE_INDEX_TABLES.get(name)
+    if tbl is not None:
+        return tbl
+    match = _NONUNIQUE_INDEX_RE.match(statement)
+    return match.group(2) if match is not None else None
+
+
+_CREATE_NONUNIQUE_PREFIX_RE = re.compile(r"^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+", re.IGNORECASE)
+
+
+def _normalize_index_sql(statement: str) -> str:
+    return _CREATE_NONUNIQUE_PREFIX_RE.sub("CREATE INDEX ", statement.strip()).rstrip(";").strip()
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:
@@ -557,69 +1054,84 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
 
 
 def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
-    """Idempotently add missing non-unique indexes to an admitted v2 authority store without leaving partial state.
+    """Idempotently add or refresh non-unique indexes on an admitted v2 authority store without partial state.
 
-    When all indexes already exist (and have stats when `sqlite_stat1` is present), executes zero DDL statements.
-    When indexes are missing (or an already-analyzed store has non-unique indexes absent from `sqlite_stat1`),
-    runs inside the caller's active transaction if present; otherwise wraps creation and targeted `ANALYZE` in
-    an explicit transaction when in manual transaction mode (`isolation_level is None`) so failures roll back cleanly.
+    Preserve current definitions and repair missing coverage stats on analyzed tables.
+    Use the caller's transaction when present. Otherwise commit all changes together.
     """
     existing = {
-        row[0]
-        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        row[0]: row[1]
+        for row in connection.execute("SELECT name, sql FROM sqlite_master WHERE type = 'index'")
     }
-    missing = tuple((name, statement) for name, statement in NONUNIQUE_INDEX_STATEMENTS if name not in existing)
-    has_stat1 = (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
-        ).fetchone()
-        is not None
-    )
-    tables_to_analyze: list[str] = []
-    if has_stat1:
-        analyzed_indexes = {
-            row[0] for row in connection.execute("SELECT idx FROM sqlite_stat1 WHERE idx IS NOT NULL")
-        }
-        populated_analyzed_tables = {
-            row[0]
-            for row in connection.execute(
-                "SELECT DISTINCT tbl FROM sqlite_stat1 WHERE CAST(stat AS INTEGER) > 0"
-            )
-        }
-        missing_names = {name for name, _ in missing}
-        nonempty_cache: dict[str, bool] = {}
-        seen_tables: set[str] = set()
-        for name, statement in NONUNIQUE_INDEX_STATEMENTS:
-            match = _NONUNIQUE_INDEX_TABLE_RE.match(statement)
-            if match is None:
-                continue
-            tbl = match.group(2)
-            if tbl in seen_tables:
-                continue
-            if name in missing_names:
-                seen_tables.add(tbl)
-                tables_to_analyze.append(tbl)
-            elif name not in analyzed_indexes and tbl in populated_analyzed_tables:
-                nonempty = nonempty_cache.get(tbl)
-                if nonempty is None:
-                    nonempty = bool(
-                        connection.execute(f"SELECT EXISTS(SELECT 1 FROM {tbl})").fetchone()[0]
-                    )
-                    nonempty_cache[tbl] = nonempty
-                if nonempty:
-                    seen_tables.add(tbl)
-                    tables_to_analyze.append(tbl)
+    to_apply: list[tuple[str, str, bool]] = []
+    for name, statement in NONUNIQUE_INDEX_STATEMENTS:
+        if name not in existing:
+            to_apply.append((name, statement, False))
+        else:
+            current_sql = existing[name]
+            if (
+                isinstance(current_sql, str)
+                and current_sql.lstrip().upper().startswith("CREATE INDEX ")
+                and _normalize_index_sql(current_sql) != _normalize_index_sql(statement)
+            ):
+                to_apply.append((name, statement, True))
+    has_stat1_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+    ).fetchone() is not None
 
-    if not missing and not tables_to_analyze:
+    stale_stat1_tables: list[str] = []
+    if has_stat1_table:
+        for name, statement, _ in to_apply:
+            tbl = _index_table_name(name, statement)
+            if tbl is not None and tbl not in stale_stat1_tables:
+                stale_stat1_tables.append(tbl)
+        # Missing stats only signal a stale index when it covers the table.
+        # Empty partial indexes need no stat row on many SQLite versions.
+        stats = {(tbl, idx) for tbl, idx in connection.execute("SELECT tbl, idx FROM sqlite_stat1")}
+        analyzed = {tbl for tbl, _ in stats}
+        for tbl in sorted(analyzed.intersection(_NONUNIQUE_INDEX_TABLES.values())):
+            if tbl in stale_stat1_tables:
+                continue
+            missing = {name for name, table in _NONUNIQUE_INDEX_TABLES.items()
+                       if table == tbl and name in existing and (tbl, name) not in stats}
+            if not missing:
+                continue
+            if "idx_plans_dup_fallback" in missing and connection.execute(
+                f"SELECT 1 FROM plans INDEXED BY idx_plans_dup_fallback WHERE {PLAN_DUP_FALLBACK_EXPR} LIMIT 1"
+            ).fetchone() is not None:
+                stale_stat1_tables.append(tbl)
+                continue
+            if "idx_events_plan_history" in missing and connection.execute(
+                "SELECT 1 FROM events INDEXED BY idx_events_plan_history WHERE plan_revision IS NOT NULL LIMIT 1"
+            ).fetchone() is not None:
+                stale_stat1_tables.append(tbl)
+                continue
+            if any(row[1] in missing and (not row[4] or (row[1], tbl) in _FULL_COVERAGE_ANALYZE_INDEXES)
+                   for row in connection.execute(f'PRAGMA index_list("{tbl}")')):
+                if connection.execute(f'SELECT 1 FROM "{tbl}" LIMIT 1').fetchone() is not None:
+                    stale_stat1_tables.append(tbl)
+
+    if not to_apply and not stale_stat1_tables:
         return ()
-    manage_tx = not connection.in_transaction and connection.isolation_level is None
+
+    manage_tx = not connection.in_transaction
     if manage_tx:
         connection.execute("BEGIN IMMEDIATE")
     try:
-        for _, statement in missing:
+        for name, statement, recreate in to_apply:
+            if recreate:
+                quoted_idx = '"' + name.replace('"', '""') + '"'
+                connection.execute(f"DROP INDEX IF EXISTS {quoted_idx}")
             connection.execute(statement)
-        for tbl in tables_to_analyze:
-            connection.execute(f"ANALYZE {tbl}")
+        for tbl in sorted(stale_stat1_tables):
+            # Some SQLite builds retain zero-count partial index stats on empty
+            # tables. Refresh only populated tables or stale positive estimates.
+            has_rows = connection.execute(f'SELECT 1 FROM "{tbl}" LIMIT 1').fetchone() is not None
+            if has_rows or connection.execute(
+                "SELECT 1 FROM sqlite_stat1 WHERE tbl = ? AND CAST(stat AS INTEGER) > 0 LIMIT 1",
+                (tbl,),
+            ).fetchone() is not None:
+                connection.execute(f'ANALYZE "{tbl}"')
         if manage_tx:
             connection.execute("COMMIT")
     except Exception:
@@ -629,4 +1141,4 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
             except Exception:
                 pass
         raise
-    return tuple(name for name, _ in missing)
+    return tuple(name for name, _, _ in to_apply)

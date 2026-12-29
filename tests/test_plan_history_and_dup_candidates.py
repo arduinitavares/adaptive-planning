@@ -1030,6 +1030,13 @@ class TestDuplicateCandidatesIndexedUnion(unittest.TestCase):
                     f"Unexpected DDL/ANALYZE on already-analyzed store: {ddl_log}",
                 )
 
+                # A populated partial index really does need its missing stats restored.
+                reopened.execute("UPDATE plans SET payload = '{bad' WHERE plan_id = 'p-01'")
+                self.assertEqual(schema.ensure_indexes(reopened), ())
+                self.assertEqual(reopened.execute(
+                    "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 WHERE idx='idx_plans_dup_fallback'"
+                ).fetchone(), (1,))
+
                 # Also verify healing when an already-upgraded analyzed DB is missing sqlite_stat1 rows for the 3 indexes.
                 reopened.execute("DELETE FROM sqlite_stat1 WHERE idx IN (?, ?, ?)", new_indexes)
                 healed = schema.ensure_indexes(reopened)
