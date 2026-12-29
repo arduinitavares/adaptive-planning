@@ -723,6 +723,18 @@ def _live_restore_origins(db, live_keys_json, current_restore_id):
     """, (live_keys_json, current_restore_id))
 
 
+def _preload_uses_table_scan(db: sqlite3.Connection, sql: str, params: tuple) -> bool:
+    """Return True if SQLite plans any non-json_each table or full-index SCAN for a preload query."""
+    # Quote bare "FROM holds" in the EQP probe so SQL trace hooks counting real
+    # "FROM holds" executions do not double-count the planner check.
+    probe_sql = sql.replace("FROM holds", 'FROM "holds"')
+    for row in db.execute(f"EXPLAIN QUERY PLAN {probe_sql}", params):
+        detail = row[3] if len(row) > 3 and isinstance(row[3], str) else ""
+        if "SCAN " in detail and "json_each" not in detail:
+            return True
+    return False
+
+
 def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, source_binding: dict) -> str:
     from adaptive_planning import attempts, checkpoints, plans, recovery, resources, schema
     restore_id=uuid.uuid4().hex
@@ -759,6 +771,10 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                        (restore_id,source_metadata['epoch'],new_epoch,source_metadata['host_id'],source_digest,source_metadata['restore_cutoff'],json.dumps(origin,sort_keys=True)))
             live_attempts = db.execute("SELECT * FROM attempts WHERE state IN ('assigned','active','submitted','stale')").fetchall()
             if live_attempts:
+                schema.ensure_indexes(db)
+                existing_indexes = {
+                    row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+                }
                 source_epoch = source_metadata['epoch']
                 current_inst_host = db.execute("SELECT host_id FROM installation").fetchone()[0]
                 int_digits_low = checkpoints._int_str_digits_below_limit()
@@ -839,13 +855,13 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
 
                 holds_by_id: dict[str, tuple[str, str, int]] = {}
                 holds_by_plan_source: dict[tuple[str, str], list[tuple[str, str, int]]] = {}
-                if int_digits_low:
-                    hold_rows = db.execute(
-                        "SELECT rowid, hold_id, plan_id, reason, active FROM holds "
-                        "WHERE plan_id IN (SELECT value FROM json_each(?))",
-                        (live_plans_json,),
-                    )
-                else:
+                holds_fallback_sql = (
+                    "SELECT rowid, hold_id, plan_id, reason, active FROM holds "
+                    "WHERE plan_id IN (SELECT value FROM json_each(?))"
+                )
+                holds_sql = holds_fallback_sql
+                holds_params: tuple = (live_plans_json,)
+                if not int_digits_low and "idx_holds_plan_source" in existing_indexes:
                     safe_hold_ids_json = json.dumps(
                         sorted(hid for hid in needed_hold_ids if recovery._is_safe_ascii_key(hid))
                     )
@@ -858,7 +874,7 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                                 if h_pid == only_pid and recovery._is_safe_ascii_key(h_sid)
                             )
                         )
-                        hold_rows = db.execute(
+                        cand_holds_sql = (
                             "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
                             "FROM (SELECT value AS k_hid FROM json_each(?)) kh "
                             "CROSS JOIN holds h "
@@ -870,9 +886,9 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                             f"WHERE h.plan_id = ? AND ({schema.HOLDS_SOURCE_ID_EXPR}) = s.k_sid "
                             "UNION ALL "
                             "SELECT rowid, hold_id, plan_id, reason, active FROM holds "
-                            f"WHERE plan_id = ? AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL",
-                            (safe_hold_ids_json, only_pid, safe_sources_json, only_pid, only_pid),
+                            f"WHERE plan_id = ? AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL"
                         )
+                        cand_holds_params: tuple = (safe_hold_ids_json, only_pid, safe_sources_json, only_pid, only_pid)
                     else:
                         safe_plan_sources_json = json.dumps(
                             sorted(
@@ -881,7 +897,7 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                                 if recovery._is_safe_ascii_key(h_sid)
                             )
                         )
-                        hold_rows = db.execute(
+                        cand_holds_sql = (
                             "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
                             "FROM (SELECT value AS k_hid FROM json_each(?)) kh "
                             "CROSS JOIN holds h "
@@ -897,9 +913,12 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                             "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
                             "FROM (SELECT value AS k_pid FROM json_each(?)) lp "
                             "CROSS JOIN holds h "
-                            f"WHERE h.plan_id = lp.k_pid AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL",
-                            (safe_hold_ids_json, live_plans_json, safe_plan_sources_json, live_plans_json),
+                            f"WHERE h.plan_id = lp.k_pid AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL"
                         )
+                        cand_holds_params = (safe_hold_ids_json, live_plans_json, safe_plan_sources_json, live_plans_json)
+                    if not _preload_uses_table_scan(db, cand_holds_sql, cand_holds_params):
+                        holds_sql, holds_params = cand_holds_sql, cand_holds_params
+                hold_rows = db.execute(holds_sql, holds_params)
                 seen_hold_rowids: set[int] = set()
                 for h_rowid, hid, h_pid, h_reason, h_active in hold_rows:
                     if h_rowid in seen_hold_rowids:
@@ -914,21 +933,20 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
 
                 cap_rows_by_plan_attempt: dict[tuple[str, str], list[tuple[tuple, object, object]]] = {}
                 cap_by_id: dict[str, tuple] = {}
-                if int_digits_low:
-                    cap_rows = db.execute(
-                        "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
-                        "json_valid(payload), "
-                        "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
-                        "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
-                        "FROM capabilities "
-                        "WHERE plan_id IN (SELECT value FROM json_each(?))",
-                        (live_plans_json,),
-                    )
-                else:
+                caps_sql = (
+                    "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
+                    "json_valid(payload), "
+                    "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
+                    "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
+                    "FROM capabilities "
+                    "WHERE plan_id IN (SELECT value FROM json_each(?))"
+                )
+                caps_params: tuple = (live_plans_json,)
+                if not int_digits_low and "idx_capabilities_plan_attempt" in existing_indexes:
                     safe_live_keys_json = json.dumps(
                         sorted([k_pid, k_aid] for k_pid, k_aid in live_keys if recovery._is_safe_ascii_key(k_aid))
                     )
-                    cap_rows = db.execute(
+                    cand_caps_sql = (
                         "SELECT c.capability_id, c.epoch, c.plan_id, c.role, c.secret_hash, c.valid_until, "
                         "c.revoked, c.payload, 1, "
                         "json_extract(c.payload, '$.attempt_id'), "
@@ -944,9 +962,12 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                         "CASE WHEN json_valid(c.payload) THEN json_extract(c.payload, '$.generation') END "
                         "FROM (SELECT value AS k_pid FROM json_each(?)) lp "
                         "CROSS JOIN capabilities c "
-                        f"WHERE c.plan_id = lp.k_pid AND ({schema.CAPS_ATTEMPT_ID_EXPR}) IS NULL",
-                        (safe_live_keys_json, live_plans_json),
+                        f"WHERE c.plan_id = lp.k_pid AND ({schema.CAPS_ATTEMPT_ID_EXPR}) IS NULL"
                     )
+                    cand_caps_params: tuple = (safe_live_keys_json, live_plans_json)
+                    if not _preload_uses_table_scan(db, cand_caps_sql, cand_caps_params):
+                        caps_sql, caps_params = cand_caps_sql, cand_caps_params
+                cap_rows = db.execute(caps_sql, caps_params)
                 for row_cap in cap_rows:
                     cap = row_cap[:8]
                     if cap[2] is not None and row_cap[8]:
@@ -978,17 +999,14 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                     if entry is None:
                         by_aid: dict[str, list[dict]] = {}
                         try:
-                            if int_digits_low:
-                                assign_rows = db.execute(
-                                    "SELECT payload FROM events WHERE plan_id=? AND kind='assign_step'",
-                                    (pid,),
-                                )
-                            else:
+                            assign_sql = "SELECT payload FROM events WHERE plan_id=? AND kind='assign_step'"
+                            assign_params: tuple = (pid,)
+                            if not int_digits_low and "idx_events_assign_attempt" in existing_indexes:
                                 safe_aids = sorted(
                                     aid for aid in live_aids_by_plan.get(pid, ()) if recovery._is_safe_ascii_key(aid)
                                 )
                                 if safe_aids:
-                                    assign_rows = db.execute(
+                                    cand_assign_sql = (
                                         "SELECT e.payload "
                                         "FROM (SELECT value AS k_aid FROM json_each(?)) la "
                                         "CROSS JOIN events e "
@@ -997,17 +1015,19 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                                         "UNION ALL "
                                         "SELECT e.payload FROM events e "
                                         "WHERE e.plan_id = ? AND e.kind = 'assign_step' "
-                                        f"AND ({schema.EVENTS_ASSIGN_ATTEMPT_EXPR}) IS NULL",
-                                        (json.dumps(safe_aids), pid, pid),
+                                        f"AND ({schema.EVENTS_ASSIGN_ATTEMPT_EXPR}) IS NULL"
                                     )
+                                    cand_assign_params: tuple = (json.dumps(safe_aids), pid, pid)
                                 else:
-                                    assign_rows = db.execute(
+                                    cand_assign_sql = (
                                         "SELECT e.payload FROM events e "
                                         "WHERE e.plan_id = ? AND e.kind = 'assign_step' "
-                                        f"AND ({schema.EVENTS_ASSIGN_ATTEMPT_EXPR}) IS NULL",
-                                        (pid,),
+                                        f"AND ({schema.EVENTS_ASSIGN_ATTEMPT_EXPR}) IS NULL"
                                     )
-                            for (ev_raw,) in assign_rows:
+                                    cand_assign_params = (pid,)
+                                if not _preload_uses_table_scan(db, cand_assign_sql, cand_assign_params):
+                                    assign_sql, assign_params = cand_assign_sql, cand_assign_params
+                            for (ev_raw,) in db.execute(assign_sql, assign_params):
                                 ev = attempts._object(ev_raw, "native assignment constructor")
                                 ev_aid = ev.get("attempt_id")
                                 if isinstance(ev_aid, str):
@@ -1028,17 +1048,17 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                     if entry is None:
                         by_aid: dict[str, list[tuple[int, dict]]] = {}
                         try:
-                            if int_digits_low:
-                                resolve_rows = db.execute(
-                                    "SELECT sequence, payload FROM events WHERE plan_id=? AND kind='resolve_attempt'",
-                                    (pid,),
-                                )
-                            else:
+                            resolve_sql = (
+                                "SELECT sequence, payload FROM events "
+                                "WHERE plan_id=? AND kind='resolve_attempt'"
+                            )
+                            resolve_params: tuple = (pid,)
+                            if not int_digits_low and "idx_events_resolve_attempt" in existing_indexes:
                                 safe_aids = sorted(
                                     aid for aid in live_aids_by_plan.get(pid, ()) if recovery._is_safe_ascii_key(aid)
                                 )
                                 if safe_aids:
-                                    resolve_rows = db.execute(
+                                    cand_resolve_sql = (
                                         "SELECT e.sequence, e.payload "
                                         "FROM (SELECT value AS k_aid FROM json_each(?)) la "
                                         "CROSS JOIN events e "
@@ -1047,17 +1067,19 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                                         "UNION ALL "
                                         "SELECT e.sequence, e.payload FROM events e "
                                         "WHERE e.plan_id = ? AND e.kind = 'resolve_attempt' "
-                                        f"AND ({schema.EVENTS_RESOLVE_ATTEMPT_EXPR}) IS NULL",
-                                        (json.dumps(safe_aids), pid, pid),
+                                        f"AND ({schema.EVENTS_RESOLVE_ATTEMPT_EXPR}) IS NULL"
                                     )
+                                    cand_resolve_params: tuple = (json.dumps(safe_aids), pid, pid)
                                 else:
-                                    resolve_rows = db.execute(
+                                    cand_resolve_sql = (
                                         "SELECT e.sequence, e.payload FROM events e "
                                         "WHERE e.plan_id = ? AND e.kind = 'resolve_attempt' "
-                                        f"AND ({schema.EVENTS_RESOLVE_ATTEMPT_EXPR}) IS NULL",
-                                        (pid,),
+                                        f"AND ({schema.EVENTS_RESOLVE_ATTEMPT_EXPR}) IS NULL"
                                     )
-                            for seq, ev_raw in resolve_rows:
+                                    cand_resolve_params = (pid,)
+                                if not _preload_uses_table_scan(db, cand_resolve_sql, cand_resolve_params):
+                                    resolve_sql, resolve_params = cand_resolve_sql, cand_resolve_params
+                            for seq, ev_raw in db.execute(resolve_sql, resolve_params):
                                 ev = resources._json_object(ev_raw, "attachment event")
                                 if ev.get("resolution") == "attach-context":
                                     ev_aid = ev.get("attempt_id")

@@ -1278,6 +1278,214 @@ class TestRecoveryAndRestoreDifferentialParity(unittest.TestCase):
                     admin._restore_stage(stage_dup, src_meta, src_digest, src_binding)
                 self.assertEqual(err.exception.code, "invalid")
 
+    def test_restore_stage_base_v2_backup_installs_indexes_and_avoids_quadratic_scans(self):
+        new_indexes = TestIndexEQPAndEnsureIndexesAnalyze.NEW_INDEXES
+        n_live = 60
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            with make_service(directory) as f:
+                p = f.create(steps=tuple(step(f"s{i}") for i in range(n_live + 1)))
+                pid = p.current_metadata.plan_id
+                ws_id = f.register(workspace("/synthetic/base-v2-ws", 9101), p)
+                live_aids = []
+                for i in range(n_live):
+                    a = f.service.execute(f.command("assign_step", {
+                        "step_id": f"s{i}", "assignee": f"w-{i}", "context": context(ws_id, writes=False),
+                    }, receipt=p))
+                    live_aids.append(a.committed["attempt_id"])
+                ts = f.clock().isoformat()
+                f.store.write(lambda db: (
+                    db.executemany(
+                        "INSERT INTO events(plan_id,kind,actor,published_at,payload) VALUES(?,'assign_step','owner',?,?)",
+                        [(pid, ts, json.dumps({"attempt_id": f"hist-{i}", "step_id": f"s{n_live}", "assignee": "w", "version": 1}))
+                         for i in range(220)],
+                    ),
+                    db.executemany(
+                        "INSERT INTO events(plan_id,kind,actor,published_at,payload) VALUES(?,'resolve_attempt','owner',?,?)",
+                        [(pid, ts, json.dumps({
+                            "attempt_id": f"hist-{i}", "step_id": f"s{n_live}", "version": 2,
+                            "definition_version": "v1", "resolution": "release", "before_version": 1,
+                            "reason": "done", "next_step_state": "pending", "old_token_fenced": True,
+                            "released_use_ids": [], "stale_source": {}, "context": None,
+                        })) for i in range(220)],
+                    ),
+                    db.executemany(
+                        "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,valid_until,revoked,payload) "
+                        "VALUES(?,?,?,'attempt',?,NULL,1,?)",
+                        [(f"hcap-{i}", f.epoch, pid, f"{i:064x}",
+                          json.dumps({"attempt_id": f"hist-{i}", "generation": p.current_metadata.generation}))
+                         for i in range(220)],
+                    ),
+                    db.executemany(
+                        "INSERT INTO holds(hold_id,plan_id,reason,active,created_at) VALUES(?,?,?,?,?)",
+                        [(f"hhold-{i}", pid, json.dumps({
+                            "kind": "stale", "step_id": f"s{n_live}", "source_id": f"hsrc-{i}", "reason": "r",
+                        }), 0, ts) for i in range(220)],
+                    ),
+                ))
+                bkp = directory / "base-v2-bkp.sqlite"
+                admin.backup_database(f.store, bkp)
+
+            # Simulate a backup created by shipped main (missing the 4 new expression indexes).
+            with closing(sqlite3.connect(bkp)) as raw:
+                for idx in new_indexes:
+                    raw.execute(f"DROP INDEX IF EXISTS {idx}")
+                raw.commit()
+                raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            meta = inspect_image(directory / "planning.sqlite")
+            with admitted_image(bkp, versions=(1, 2), authority_kind="backup", host_id=meta["host_id"]) as (clone, src_meta, src_digest, src_binding):
+                stage_auto = directory / "stage-auto.sqlite"
+                stage_fallback = directory / "stage-fallback.sqlite"
+                for st in (stage_auto, stage_fallback):
+                    with closing(sqlite3.connect(clone)) as db:
+                        admin._copy(db, st, retain_cutoff=True, verify=False)
+
+                real_connect = admin.sqlite3.connect
+                quadratic_scans: list[tuple[str, list[str]]] = []
+
+                class _ScanWatcherConn:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def execute(self, sql, params=()):
+                        if "CROSS JOIN" in sql and not sql.lstrip().upper().startswith("EXPLAIN"):
+                            eqp = [r[3] for r in self._inner.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+                            if any("SCAN " in d and "json_each" not in d for d in eqp):
+                                quadratic_scans.append((sql[:120], eqp))
+                        return self._inner.execute(sql, params)
+
+                    def close(self):
+                        return self._inner.close()
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                # 1) Normal _restore_stage installs missing indexes before preloads -> zero quadratic CROSS JOIN scans.
+                with mock.patch.object(admin.sqlite3, "connect", side_effect=lambda *a, **kw: _ScanWatcherConn(real_connect(*a, **kw))):
+                    admin._restore_stage(stage_auto, src_meta, src_digest, src_binding)
+                self.assertEqual(quadratic_scans, [])
+
+                with closing(sqlite3.connect(stage_auto)) as db:
+                    present = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                    for idx in new_indexes:
+                        self.assertIn(idx, present)
+                    self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM capabilities WHERE revoked = 0").fetchone()[0], 0)
+                    for aid in (live_aids[0], live_aids[n_live // 2], live_aids[-1]):
+                        _, _, _, _, kind = recovery.restored_proof(db, pid, aid)
+                        self.assertEqual(kind, "native")
+
+                # 2) Even if ensure_indexes were absent/skipped, single-pass fallback prevents quadratic scans and matches output.
+                with mock.patch.object(schema, "ensure_indexes", return_value=()), \
+                        mock.patch.object(admin.sqlite3, "connect", side_effect=lambda *a, **kw: _ScanWatcherConn(real_connect(*a, **kw))):
+                    admin._restore_stage(stage_fallback, src_meta, src_digest, src_binding)
+                self.assertEqual(quadratic_scans, [])
+
+                with closing(sqlite3.connect(stage_auto)) as db_a, closing(sqlite3.connect(stage_fallback)) as db_f:
+                    q_state = "SELECT plan_id, attempt_id, step_id, state, version FROM attempts ORDER BY attempt_id"
+                    self.assertEqual(db_a.execute(q_state).fetchall(), db_f.execute(q_state).fetchall())
+                    self.assertEqual(
+                        db_a.execute("SELECT COUNT(*) FROM restore_attempt_origins").fetchone()[0],
+                        db_f.execute("SELECT COUNT(*) FROM restore_attempt_origins").fetchone()[0],
+                    )
+
+    def test_restore_stage_stale_stat1_after_1plan_growth_falls_back_without_quadratic_scan(self):
+        new_indexes = TestIndexEQPAndEnsureIndexesAnalyze.NEW_INDEXES
+        n_assigns = 75
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            clock = FakeClock()
+            with make_service(directory, clock=clock) as f:
+                p = f.create(steps=tuple(step(f"s{i}") for i in range(n_assigns)))
+                pid = p.current_metadata.plan_id
+                # Analyze 1-plan store (capabilities has 1 orchestrator row) BEFORE upgrade.
+                f.store.write(lambda db: (
+                    *[db.execute(f"DROP INDEX IF EXISTS {idx}") for idx in new_indexes],
+                    db.execute("ANALYZE"),
+                ))
+
+            # Reopen -> ensure_indexes upgrades and analyzes 1-row capabilities -> then grow by 75 assignments without ANALYZE.
+            with make_service(directory, clock=clock) as f:
+                ws_id = f.register(workspace("/synthetic/stale-stat1-ws", 9201), p)
+                aids = []
+                for i in range(n_assigns):
+                    a = f.service.execute(f.command("assign_step", {
+                        "step_id": f"s{i}", "assignee": f"w-{i}", "context": context(ws_id, writes=False),
+                    }, receipt=p))
+                    aids.append(a.committed["attempt_id"])
+                bkp = directory / "stale-stat1-bkp.sqlite"
+                admin.backup_database(f.store, bkp)
+
+            meta = inspect_image(directory / "planning.sqlite")
+            with admitted_image(bkp, versions=(1, 2), authority_kind="backup", host_id=meta["host_id"]) as (clone, src_meta, src_digest, src_binding):
+                stage_stale = directory / "stage-stale.sqlite"
+                stage_fresh = directory / "stage-fresh.sqlite"
+                for st in (stage_stale, stage_fresh):
+                    with closing(sqlite3.connect(clone)) as db:
+                        admin._copy(db, st, retain_cutoff=True, verify=False)
+                with closing(sqlite3.connect(stage_fresh)) as db, db:
+                    db.execute("ANALYZE")
+
+                # Confirm the stale-stat1 DB genuinely causes SQLite to plan SCAN c on the indexed CROSS JOIN caps preload.
+                with closing(sqlite3.connect(stage_stale)) as db:
+                    cand_caps_sql = (
+                        "SELECT c.capability_id "
+                        "FROM (SELECT json_extract(value, '$[0]') AS k_pid, json_extract(value, '$[1]') AS k_aid "
+                        "      FROM json_each(?)) la "
+                        "CROSS JOIN capabilities c "
+                        f"WHERE c.plan_id = la.k_pid AND ({schema.CAPS_ATTEMPT_ID_EXPR}) = la.k_aid "
+                        "UNION ALL "
+                        "SELECT c.capability_id "
+                        "FROM (SELECT value AS k_pid FROM json_each(?)) lp "
+                        "CROSS JOIN capabilities c "
+                        f"WHERE c.plan_id = lp.k_pid AND ({schema.CAPS_ATTEMPT_ID_EXPR}) IS NULL"
+                    )
+                    self.assertTrue(admin._preload_uses_table_scan(
+                        db, cand_caps_sql, (json.dumps([[pid, aids[0]]]), json.dumps([pid])),
+                    ))
+
+                real_connect = admin.sqlite3.connect
+                quadratic_scans: list[tuple[str, list[str]]] = []
+                executed_caps_sqls: list[str] = []
+
+                class _StaleWatcherConn:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def execute(self, sql, params=()):
+                        if not sql.lstrip().upper().startswith("EXPLAIN"):
+                            if "FROM capabilities" in sql or "CROSS JOIN capabilities" in sql:
+                                executed_caps_sqls.append(sql)
+                            if "CROSS JOIN" in sql:
+                                eqp = [r[3] for r in self._inner.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+                                if any("SCAN " in d and "json_each" not in d for d in eqp):
+                                    quadratic_scans.append((sql[:120], eqp))
+                        return self._inner.execute(sql, params)
+
+                    def close(self):
+                        return self._inner.close()
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                with mock.patch.object(admin.sqlite3, "connect", side_effect=lambda *a, **kw: _StaleWatcherConn(real_connect(*a, **kw))):
+                    admin._restore_stage(stage_stale, src_meta, src_digest, src_binding)
+                self.assertEqual(quadratic_scans, [])
+                # Capabilities preload fell back to the single-pass scan (no CROSS JOIN capabilities executed).
+                self.assertTrue(any("FROM capabilities" in s for s in executed_caps_sqls), executed_caps_sqls)
+                self.assertFalse(any("CROSS JOIN capabilities" in s for s in executed_caps_sqls), executed_caps_sqls)
+
+                admin._restore_stage(stage_fresh, src_meta, src_digest, src_binding)
+                with closing(sqlite3.connect(stage_stale)) as db_s, closing(sqlite3.connect(stage_fresh)) as db_f:
+                    q_state = "SELECT plan_id, attempt_id, step_id, state, version FROM attempts ORDER BY attempt_id"
+                    self.assertEqual(db_s.execute(q_state).fetchall(), db_f.execute(q_state).fetchall())
+                    self.assertEqual(db_s.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    for aid in (aids[0], aids[n_assigns // 2], aids[-1]):
+                        _, _, _, _, kind = recovery.restored_proof(db_s, pid, aid)
+                        self.assertEqual(kind, "native")
+
 
 class TestImportsBatchAndNoWireParity(unittest.TestCase):
     def test_resolve_context_claims_shares_one_registry_and_matches_sequential_parity(self):
