@@ -48,6 +48,8 @@ _DIGITS_16 = "[0-9]" * 16
 # invalid JSON (malformed, NaN/Infinity, >1000 nesting), or non-normative object/array shapes.
 # CASE guarantees json_type() never runs on malformed JSON during INSERT/UPDATE/CREATE INDEX.
 STEPS_BAD_PAYLOAD_EXPR: str = f"""(CASE
+    WHEN typeof(step_id) != 'text' OR instr(CAST(step_id AS BLOB), X'00') > 0 OR step_id GLOB '*[^ -~]*' THEN 1
+    WHEN typeof(state) != 'text' OR instr(CAST(state AS BLOB), X'00') > 0 OR state GLOB '*[^ -~]*' THEN 1
     WHEN typeof(payload) != 'text' THEN 1
     WHEN instr(CAST(payload AS BLOB), X'00') > 0 THEN 1
     WHEN payload GLOB '*[^ -~]*' THEN 1

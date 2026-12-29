@@ -92,6 +92,13 @@ class TestPlanIndexCoveringIndexAndShortCircuit(unittest.TestCase):
                     store.write(seed)
 
                     def verify_eqp(db: sqlite3.Connection) -> None:
+                        # Normal ASCII steps must produce zero entries in idx_steps_plan_bad_payload.
+                        self.assertEqual(
+                            db.execute(
+                                f"SELECT COUNT(*) FROM steps WHERE {schema.STEPS_BAD_PAYLOAD_EXPR} = 1"
+                            ).fetchone()[0],
+                            0,
+                        )
                         for phase in ("before_analyze", "after_analyze"):
                             if phase == "after_analyze":
                                 db.execute("ANALYZE")
@@ -739,6 +746,42 @@ class TestPlanIndexShortCircuitParity(unittest.TestCase):
                         f.service._run_read(lambda db, p=pid: plans._plan_summary(db, p))
                     with self.assertRaises(sqlite3.OperationalError):
                         f.service._run_read(lambda db, p=pid: plans._plan_summaries(db, [p]))
+
+        # Invalid UTF-8 stored as TEXT in sibling step_id (CAST(X'FF' AS TEXT)) must also fail closed
+        # identically to base even when another pending step is genuinely ready.
+        with make_service() as f:
+            pid = f.create(
+                creation_id="utf8-bad-sibling-step-id",
+                steps=(step("a"), step("b", ("a",))),
+            ).current_metadata.plan_id
+            set_step_state(f.store, pid, "a", "complete", ("ok",))
+            # Verify 0 normal ASCII steps enter idx_steps_plan_bad_payload before injecting the bad step_id.
+            self.assertEqual(
+                f.store.read(lambda db: db.execute(
+                    f"SELECT COUNT(*) FROM steps WHERE plan_id = ? AND {schema.STEPS_BAD_PAYLOAD_EXPR} = 1",
+                    (pid,),
+                ).fetchone()[0]),
+                0,
+            )
+            f.store.write(
+                lambda db: db.execute(
+                    "INSERT INTO steps(plan_id,step_id,title,state,definition_version,payload) "
+                    "VALUES(?, CAST(X'FF' AS TEXT), 'bad', 'retired', 'v1', ?)",
+                    (pid, _step_json("bad", (), ())),
+                )
+            )
+            self.assertEqual(f.store.read(lambda db: db.execute("PRAGMA integrity_check").fetchall()), [("ok",)])
+            self.assertEqual(
+                f.store.read(lambda db: db.execute(
+                    f"SELECT COUNT(*) FROM steps WHERE plan_id = ? AND {schema.STEPS_BAD_PAYLOAD_EXPR} = 1",
+                    (pid,),
+                ).fetchone()[0]),
+                1,
+            )
+            with self.assertRaises(sqlite3.OperationalError):
+                f.service._run_read(lambda db: plans._plan_summary(db, pid))
+            with self.assertRaises(sqlite3.OperationalError):
+                f.service._run_read(lambda db: plans._plan_summaries(db, [pid]))
 
     def test_step_id_evaluation_order_and_lone_surrogate_dependency_parity(self):
         with make_service() as f:
