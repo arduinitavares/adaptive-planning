@@ -252,6 +252,131 @@ def _store_sequence(connection: sqlite3.Connection) -> int:
     return connection.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone()[0]
 
 
+def _scoped_resource_redirects(
+    connection: sqlite3.Connection, plan_uses: list[tuple[Any, ...]], orphan_uses: list[tuple[Any, ...]],
+) -> tuple[Any, ...]:
+    """Read only resource redirects and statuses transitively reachable from this plan's or orphan uses.
+
+    Walks forward along PK-indexed `resources(resource_id)` parent links and
+    `resource_redirects(retired_id)` chains in bounded batches to avoid full-table scans.
+    """
+    frontier = sorted({row[1] for row in plan_uses} | {row[1] for row in orphan_uses})
+    if not frontier:
+        return ()
+    visited: set[str] = set()
+    rows: list[tuple[Any, ...]] = []
+    while frontier:
+        batch = list(dict.fromkeys(rid for rid in frontier if rid not in visited))
+        if not batch:
+            break
+        visited.update(batch)
+        next_frontier: list[str] = []
+        for offset in range(0, len(batch), 200):
+            chunk = batch[offset:offset + 200]
+            placeholders = ",".join("?" * len(chunk))
+            for rid, status, repo_id, phys, path in connection.execute(
+                f"SELECT resource_id, status, repository_id, physical_identity, canonical_path "
+                f"FROM resources WHERE resource_id IN ({placeholders})",
+                chunk,
+            ):
+                rows.append(("resource", rid, status, repo_id, phys, path))
+                if repo_id and repo_id not in visited:
+                    next_frontier.append(repo_id)
+            for retired_id, survivor_id in connection.execute(
+                f"SELECT retired_id, survivor_id "
+                f"FROM resource_redirects WHERE retired_id IN ({placeholders})",
+                chunk,
+            ):
+                rows.append(("redirect", retired_id, survivor_id))
+                if survivor_id not in visited:
+                    next_frontier.append(survivor_id)
+        frontier = next_frontier
+    rows.sort(key=lambda item: (item[0], item[1]))
+    return tuple(rows)
+
+
+def plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> str:
+    """Compute a fast, plan-scoped state watermark immune to unrelated plan writes.
+
+    Covers installation epoch/hold state, this plan's row/steps/attempts/holds/reviews/
+    result_versions/capabilities/events, global (plan_id IS NULL) events, orphan
+    resource_uses/absent_host_work, and only resource_redirects reachable from this
+    plan's or orphan resource uses. Raises not_found if missing.
+    """
+    plan_row = connection.execute(
+        "SELECT generation, revision, ownership_version, status, updated_at, payload "
+        "FROM plans WHERE plan_id = ?", (plan_id,)).fetchone()
+    if plan_row is None:
+        raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
+    install = connection.execute(
+        "SELECT epoch, store_hold, restore_cutoff, "
+        "EXISTS(SELECT 1 FROM store_hold_reasons WHERE resolved = 0) "
+        "FROM installation WHERE id = 1").fetchone()
+    plan_uses = connection.execute(
+        "SELECT rowid, resource_id, attempt_id, scope, status FROM resource_uses "
+        "WHERE plan_id = ? ORDER BY rowid", (plan_id,)).fetchall()
+    orphan_uses = connection.execute(
+        "SELECT rowid, resource_id, absent_work_id, scope, status FROM resource_uses "
+        "WHERE plan_id IS NULL ORDER BY rowid").fetchall()
+    hasher = hashlib.sha256()
+    hasher.update(plan_row[5].encode("utf-8", "surrogatepass"))
+    hasher.update(b"\x00")
+    state = (
+        install,
+        plan_row[:5],
+        connection.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE plan_id = ?", (plan_id,)).fetchone(),
+        connection.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE plan_id IS NULL").fetchone(),
+        connection.execute(
+            "SELECT COUNT(*), COALESCE(SUM(plen), 0), COALESCE(GROUP_CONCAT(entry, '\x1f'), '') FROM ("
+            "SELECT length(payload) AS plen, step_id || ':' || state || ':' || definition_version AS entry "
+            "FROM steps WHERE plan_id = ? ORDER BY step_id)", (plan_id,)).fetchone(),
+        connection.execute(
+            f"SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(version), 0), "
+            f"COALESCE(SUM(length(payload)), 0), COALESCE(SUM(state IN ({_LIVE_SQL})), 0), "
+            "COALESCE(SUM(started_at IS NOT NULL), 0) FROM attempts WHERE plan_id = ?",
+            (plan_id,)).fetchone(),
+        connection.execute(
+            f"SELECT rowid, attempt_id, step_id, assignee, state, version, definition_version, "
+            f"started_at, payload FROM attempts WHERE plan_id = ? AND state IN ({_LIVE_SQL}) ORDER BY rowid",
+            (plan_id,)).fetchall(),
+        connection.execute(
+            "SELECT rowid, hold_id, active, reason FROM holds WHERE plan_id = ? ORDER BY rowid",
+            (plan_id,)).fetchall(),
+        connection.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM reviews WHERE plan_id = ?", (plan_id,)).fetchone(),
+        connection.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM result_versions WHERE plan_id = ?", (plan_id,)).fetchone(),
+        plan_uses,
+        orphan_uses,
+        connection.execute(
+            "SELECT rowid, status, anchor_use_id FROM absent_host_work ORDER BY rowid").fetchall(),
+        connection.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM host_work_declarations").fetchone(),
+        _scoped_resource_redirects(connection, plan_uses, orphan_uses),
+        connection.execute(
+            "SELECT capability_id, revoked, payload FROM capabilities "
+            "WHERE plan_id = ? AND role = 'orchestrator' ORDER BY rowid", (plan_id,)).fetchall(),
+    )
+    hasher.update(repr(state).encode("utf-8", "surrogatepass"))
+    return hasher.hexdigest()[:32]
+
+
+def plan_index_watermark(connection: sqlite3.Connection) -> str:
+    """Read the published event version and installation state in this snapshot.
+
+    Service mutations append an event in the same transaction. Restores rotate
+    the epoch. A conditional poll needs neither plan rows nor history counts.
+    """
+    installation = connection.execute(
+        "SELECT epoch, store_hold, restore_cutoff, "
+        "EXISTS(SELECT 1 FROM store_hold_reasons WHERE resolved = 0) "
+        "FROM installation WHERE id = 1").fetchone()
+    state = (installation, _store_sequence(connection))
+    return hashlib.sha256(repr(state).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
 def _load_plan(connection: sqlite3.Connection, plan_id: PlanId) -> _Plan:
     row = connection.execute(
         "SELECT generation, revision, ownership_version, created_at, updated_at, payload "
@@ -846,20 +971,34 @@ def _open_kind_cursor(connection: sqlite3.Connection, kind: str, rids: list[int]
     )
 
 
-def encode_cursor(epoch: str, plan_id: str, revision: int, sequence: int, key: tuple[int, int, int]) -> str:
-    raw = json.dumps({"e": epoch, "p": plan_id, "r": revision, "s": sequence, "k": list(key)},
-                     sort_keys=True, separators=(",", ":")).encode("utf-8")
+def encode_cursor(
+    epoch: str, plan_id: str, revision: int, sequence: int, key: tuple[int, int, int], *, fence: str | None = None,
+) -> str:
+    payload: dict[str, Any] = {"e": epoch, "p": plan_id, "r": revision, "k": list(key)}
+    if fence is not None:
+        payload["f"] = fence
+    else:
+        payload["s"] = sequence
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def decode_cursor(cursor: str) -> dict[str, Any]:
+def decode_cursor(cursor: str, *, allow_fence: bool = False) -> dict[str, Any]:
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8"))
     except (binascii.Error, ValueError, UnicodeError):
         raise DomainError("invalid", "Malformed coordination cursor") from None
     key = data.get("k") if isinstance(data, dict) else None
-    if (not isinstance(data, dict) or set(data) != {"e", "p", "r", "s", "k"} or not isinstance(key, list)
-            or len(key) != 3 or not all(type(v) is int for v in key + [data["r"], data["s"]])
+    if not isinstance(data, dict) or not isinstance(key, list) or len(key) != 3:
+        raise DomainError("invalid", "Malformed coordination cursor")
+    keys = set(data)
+    if keys == {"e", "p", "r", "s", "k"}:
+        valid_fence = type(data["s"]) is int
+    elif allow_fence and keys == {"e", "p", "r", "f", "k"}:
+        valid_fence = isinstance(data["f"], str) and bool(data["f"])
+    else:
+        valid_fence = False
+    if (not valid_fence or not all(type(v) is int for v in key + [data["r"]])
             or not isinstance(data["e"], str) or not isinstance(data["p"], str)):
         raise DomainError("invalid", "Malformed coordination cursor")
     return data
@@ -868,7 +1007,7 @@ def decode_cursor(cursor: str) -> dict[str, Any]:
 def _coordination_page_with_size(
     connection: sqlite3.Connection, plan: _Plan, key: tuple[int, int, int], limit: int, base_size: int,
     *, agg: _Aggregates, strict: bool, per_kind_arrays: bool,
-    epoch: str | None = None, sequence: int | None = None,
+    epoch: str | None = None, sequence: int | None = None, fence: str | None = None,
 ) -> tuple[list[CoordinationItem], str | None, int]:
     """Collect priority-ordered rows after `key` so the whole serialized response stays within MAX_PAGE_BYTES.
 
@@ -888,7 +1027,7 @@ def _coordination_page_with_size(
     step_ids = {s.step_id for s in plan.steps}
 
     def cursor_for(position: tuple[int, int, int]) -> str:
-        return encode_cursor(epoch, plan.plan_id, plan.revision, sequence, position)
+        return encode_cursor(epoch, plan.plan_id, plan.revision, sequence, position, fence=fence)
 
     max_cursor_growth = len(cursor_for((1, 4, 9223372036854775807))) - 2
     resolutions = _page_resolutions(connection, plan.plan_id, page_rows)
@@ -996,15 +1135,23 @@ def _coordination_view(
 
 def read_coordination_page(
     connection: sqlite3.Connection, plan_id: PlanId, after: str | None, limit: int,
+    *, plan_scoped_fence: bool = False, fence: str | None = None,
 ) -> CoordinationPage:
     if type(limit) is not int or not 1 <= limit <= COORDINATION_PAGE_MAX:
         raise DomainError("invalid", f"limit must be an integer between 1 and {COORDINATION_PAGE_MAX}")
-    cursor = decode_cursor(after) if after is not None else None
+    cursor = decode_cursor(after, allow_fence=plan_scoped_fence) if after is not None else None
     plan = _load_plan(connection, plan_id)
     epoch, sequence = _installation_epoch(connection), _store_sequence(connection)
+    current_fence = (fence if fence is not None else plan_fence(connection, plan_id)) if plan_scoped_fence else None
     key = _START_KEY
     if cursor is not None:
-        if (cursor["e"], cursor["p"], cursor["r"], cursor["s"]) != (epoch, plan_id, plan.revision, sequence):
+        if "f" in cursor:
+            matched = (cursor["e"], cursor["p"], cursor["r"], cursor["f"]) == (
+                epoch, plan_id, plan.revision, current_fence)
+        else:
+            matched = (cursor["e"], cursor["p"], cursor["r"], cursor["s"]) == (
+                epoch, plan_id, plan.revision, sequence)
+        if not matched:
             raise DomainError("conflict", "Coordination cursor no longer matches the plan; restart from read_plan",
                               _metadata(connection, plan_id))
         key = tuple(cursor["k"])  # type: ignore[assignment]
@@ -1016,20 +1163,23 @@ def read_coordination_page(
         raise DomainError("limit_exceeded", "The coordination page envelope exceeds the 10MB response limit")
     items, next_cursor, _ = _coordination_page_with_size(
         connection, plan, key, limit, base_size, agg=agg, strict=True, per_kind_arrays=False,
-        epoch=epoch, sequence=sequence)
+        epoch=epoch, sequence=sequence, fence=current_fence)
     return dataclasses.replace(empty, items=tuple(items), next_cursor=next_cursor)
 
 
 # --------------------------------------------------------------------------------------
 # Projection and reads
 # --------------------------------------------------------------------------------------
-def _project(connection: sqlite3.Connection, plan: _Plan, agg: _Aggregates, *, extra_bytes: int = 0) -> PlanView:
-    return _plan_view(connection, plan, agg, _derive_status(plan, agg), extra_bytes=extra_bytes)
+def _project(
+    connection: sqlite3.Connection, plan: _Plan, agg: _Aggregates,
+    *, extra_bytes: int = 0, fence: str | None = None,
+) -> PlanView:
+    return _plan_view(connection, plan, agg, _derive_status(plan, agg), extra_bytes=extra_bytes, fence=fence)
 
 
 def _plan_view_with_size(
     connection: sqlite3.Connection, plan: _Plan, agg: _Aggregates, status: str,
-    *, extra_bytes: int = 0, epoch: str | None = None, store_sequence: int | None = None,
+    *, extra_bytes: int = 0, epoch: str | None = None, store_sequence: int | None = None, fence: str | None = None,
 ) -> tuple[PlanView, int]:
     plan_id = plan.plan_id
     if epoch is None:
@@ -1050,7 +1200,7 @@ def _plan_view_with_size(
         raise DomainError("limit_exceeded", "The plan view exceeds the 10MB response limit")
     items, next_cursor, final_size = _coordination_page_with_size(
         connection, plan, _START_KEY, COORDINATION_SUMMARY_LIMIT, base_size, agg=agg, strict=False,
-        per_kind_arrays=True, epoch=epoch, sequence=store_sequence)
+        per_kind_arrays=True, epoch=epoch, sequence=store_sequence, fence=fence)
     if not items and next_cursor is None:
         return view, final_size - extra_bytes
     populated = dataclasses.replace(
@@ -1065,8 +1215,8 @@ def _plan_view_with_size(
 
 
 def _plan_view(connection: sqlite3.Connection, plan: _Plan, agg: _Aggregates, status: str,
-               *, extra_bytes: int = 0) -> PlanView:
-    return _plan_view_with_size(connection, plan, agg, status, extra_bytes=extra_bytes)[0]
+               *, extra_bytes: int = 0, fence: str | None = None) -> PlanView:
+    return _plan_view_with_size(connection, plan, agg, status, extra_bytes=extra_bytes, fence=fence)[0]
 
 
 def check_plan_shell(connection: sqlite3.Connection, plan_id: PlanId) -> PlanId:
@@ -1108,14 +1258,15 @@ def project_plan(connection: sqlite3.Connection, plan_id: PlanId) -> PlanView:
     return _project(connection, plan, _aggregates(connection, plan))
 
 
-def dashboard_plan(connection: sqlite3.Connection, plan_id: PlanId) -> dict:
+def dashboard_plan(connection: sqlite3.Connection, plan_id: PlanId, *, fence: str | None = None) -> dict:
     """Read the plan and advisory readiness from the very same store snapshot."""
     from adaptive_planning.lifecycle import is_archived
     plan = _load_plan(connection, plan_id)
+    current_fence = fence if fence is not None else plan_fence(connection, plan_id)
     agg = _aggregates(connection, plan)
     extra = {"ready_step_ids": [] if is_archived(connection, plan_id) else list(agg.ready_step_ids)}
     # Reserve space for the extra field and comma before paging coordination.
-    view = _project(connection, plan, agg, extra_bytes=len(canonical_bytes(extra)) - 1)
+    view = _project(connection, plan, agg, extra_bytes=len(canonical_bytes(extra)) - 1, fence=current_fence)
     return {**vars(view), **extra}
 
 
