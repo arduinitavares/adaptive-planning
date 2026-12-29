@@ -250,20 +250,41 @@ def _bounded_json(value, *, extra_headers: dict[str, str] | None = None) -> JSON
     return response
 
 
-def _make_etag(*parts) -> str:
+_ETAG_TOKEN = re.compile(r'\s*(?:W/)?("(?:[\x21\x23-\x7e\x80-\xff]*)")\s*(?:,|$)')
+
+
+def _make_etag(*parts, weak: bool = False) -> str:
     digest = hashlib.sha256(repr(parts).encode("utf-8", "surrogatepass")).hexdigest()[:32]
-    return f'"{digest}"'
+    return f'W/"{digest}"' if weak else f'"{digest}"'
 
 
-def _etag_matches(request, etag: str) -> bool:
+def _parse_if_none_match(request) -> tuple[bool, tuple[str, ...]]:
+    """Parse RFC 9110 §13.1.2 If-None-Match headers without splitting inside quoted entity-tags."""
+    wildcard = False
+    tags: list[str] = []
     for header in request.headers.getlist("if-none-match"):
-        for raw_tag in header.split(","):
-            tag = raw_tag.strip()
-            if tag.startswith("W/"):
-                tag = tag[2:].strip()
-            if tag == etag:
-                return True
-    return False
+        if header.strip() == "*":
+            wildcard = True
+            continue
+        pos = 0
+        length = len(header)
+        while pos < length:
+            while pos < length and header[pos] in " \t,":
+                pos += 1
+            if pos >= length:
+                break
+            match = _ETAG_TOKEN.match(header, pos)
+            if match is None:
+                break
+            tags.append(match.group(1))
+            pos = match.end()
+    return wildcard, tuple(tags)
+
+
+def _concrete_etag_matches(tags: tuple[str, ...], etag: str) -> bool:
+    """RFC 9110 §8.8.3.2 weak comparison over normalized opaque-tag strings."""
+    opaque = etag[2:] if etag.startswith("W/") else etag
+    return opaque in tags
 
 
 def _not_modified(etag: str, *, fence: str | None = None) -> Response:
@@ -386,16 +407,22 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def api_plans(request):
         def read():
             _query(request, set())
+            wildcard, tags = _parse_if_none_match(request)
             def run(db):
                 wm = projections.plan_index_watermark(db)
                 etag = _make_etag("plans", wm, service._base_url, projections.MAX_PAGE_BYTES)
-                if _etag_matches(request, etag):
+                if _concrete_etag_matches(tags, etag):
                     return None, etag
                 return {"plans": projections.list_plans(db, include_terminal=True)}, etag
             data, etag = service._run_read(run)
             if data is None:
                 return _not_modified(etag)
-            return _bounded_json(data, extra_headers={"ETag": etag})
+            response = _bounded_json(data, extra_headers={"ETag": etag})
+            if wildcard:
+                return _not_modified(etag)
+            if request.method == "HEAD":
+                return Response(headers=dict(response.headers))
+            return response
         return _public_read(read)
 
     def api_plan_index(request):
@@ -412,11 +439,12 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
                 projections._decode_plan_index_cursor(after, "after")
             elif before is not None:
                 projections._decode_plan_index_cursor(before, "before")
+            wildcard, tags = _parse_if_none_match(request)
             def run(db):
                 wm = projections.plan_index_watermark(db)
                 etag = _make_etag("plan-index", tab if has_tab else None, after, before, limit, wm,
                                   service._base_url, projections.MAX_PAGE_BYTES)
-                if _etag_matches(request, etag):
+                if _concrete_etag_matches(tags, etag):
                     return None, etag
                 page = (read_tab(db, tab, after, before, limit) if has_tab
                         else projections.read_plan_index(db, after, before, limit))
@@ -424,7 +452,12 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             data, etag = service._run_read(run)
             if data is None:
                 return _not_modified(etag)
-            return _bounded_json(data, extra_headers={"ETag": etag})
+            response = _bounded_json(data, extra_headers={"ETag": etag})
+            if wildcard:
+                return _not_modified(etag)
+            if request.method == "HEAD":
+                return Response(headers=dict(response.headers))
+            return response
         return _public_read(read)
 
     def api_plan(request):
@@ -436,11 +469,18 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
                 if values["readiness"] != "1":
                     raise DomainError("invalid", "Unknown readiness option")
                 readiness = True
+            wildcard, tags = _parse_if_none_match(request)
             def run(db):
                 fence = projections.plan_fence(db, plan_id)
-                etag = _make_etag("plan", plan_id, readiness, fence, service._base_url,
-                                  projections.MAX_PAGE_BYTES, projections.COORDINATION_SUMMARY_LIMIT)
-                if _etag_matches(request, etag):
+                if readiness:
+                    etag = _make_etag("plan", plan_id, True, fence, service._base_url,
+                                      projections.MAX_PAGE_BYTES, projections.COORDINATION_SUMMARY_LIMIT,
+                                      weak=True)
+                else:
+                    etag = _make_etag("plan", plan_id, False, fence, projections._store_sequence(db),
+                                      service._base_url, projections.MAX_PAGE_BYTES,
+                                      projections.COORDINATION_SUMMARY_LIMIT)
+                if _concrete_etag_matches(tags, etag):
                     return None, etag, fence
                 data = (projections.dashboard_plan(db, plan_id, fence=fence) if readiness
                         else projections.project_plan(db, plan_id))
@@ -448,7 +488,12 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             data, etag, fence = service._run_read(run)
             if data is None:
                 return _not_modified(etag, fence=fence)
-            return _bounded_json(data, extra_headers={"ETag": etag, "X-Plan-Fence": fence})
+            response = _bounded_json(data, extra_headers={"ETag": etag, "X-Plan-Fence": fence})
+            if wildcard:
+                return _not_modified(etag, fence=fence)
+            if request.method == "HEAD":
+                return Response(headers=dict(response.headers))
+            return response
         return _public_read(read)
 
     def api_coordination(request):
@@ -461,7 +506,7 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
                 if type(limit) is not int or not 1 <= limit <= projections.COORDINATION_PAGE_MAX:
                     raise DomainError("invalid", f"limit must be an integer between 1 and {projections.COORDINATION_PAGE_MAX}")
                 if after is not None:
-                    projections.decode_cursor(after)
+                    projections.decode_cursor(after, allow_fence=True)
                 fence = projections.plan_fence(db, plan_id)
                 page = projections.read_coordination_page(db, plan_id, after, limit, plan_scoped_fence=True, fence=fence)
                 return page, fence

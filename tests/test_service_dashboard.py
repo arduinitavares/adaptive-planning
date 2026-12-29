@@ -974,11 +974,12 @@ class TestService(unittest.TestCase):
         self.assertEqual(hdrs["cache-control"], "no-store")
         etag = hdrs["etag"]
         fence = hdrs["x-plan-fence"]
-        self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+        self.assertTrue(etag.startswith('W/"') and etag.endswith('"'))
         self.assertTrue(fence)
 
-        # Matching strong, weak, and multi-tag If-None-Match return 304 with no-store and empty body.
-        for inm in (etag, "W/" + etag, f'"other-tag", {etag}'):
+        # Matching weak, strong, quoted-comma list, and multi-tag If-None-Match return 304 with no-store.
+        opaque = etag[2:]
+        for inm in (etag, opaque, f'"other,with,comma", {etag}', f'"other-tag", {opaque}'):
             with self.subTest(if_none_match=inm):
                 st, h304, b304 = self.request(path, query=b"readiness=1",
                                               extra=(("if-none-match", inm.encode()),))
@@ -989,12 +990,20 @@ class TestService(unittest.TestCase):
                 self.assertEqual(hmap["x-plan-fence"], fence)
                 self.assertIn("content-security-policy", hmap)
 
-        # Bare /api/plans/{id} has a distinct ETag from ?readiness=1.
+        # Lowercase w/ and malformed quoted tags must not falsely match.
+        for bad_inm in ("w/" + opaque, f'"fake,\\{opaque}"'):
+            with self.subTest(bad_if_none_match=bad_inm):
+                self.assertEqual(self.request(path, query=b"readiness=1",
+                                              extra=(("if-none-match", bad_inm.encode()),))[0], 200)
+
+        # Bare /api/plans/{id} emits a strong ETag distinct from ?readiness=1.
         st_bare, h_bare, _ = self.request(path, extra=(("if-none-match", etag.encode()),))
         self.assertEqual(st_bare, 200)
         bare_etag = dict(h_bare)["etag"]
+        self.assertTrue(bare_etag.startswith('"') and bare_etag.endswith('"'))
         self.assertNotEqual(bare_etag, etag)
         self.assertEqual(self.request(path, extra=(("if-none-match", bare_etag.encode()),))[0], 304)
+        self.assertEqual(self.request(path, extra=(("if-none-match", ("W/" + bare_etag).encode()),))[0], 304)
 
         # Invalid query and missing plan still fail with 400/404 even when If-None-Match is supplied.
         self.assertEqual(self.request(path, query=b"readiness=2",
@@ -1130,6 +1139,227 @@ class TestService(unittest.TestCase):
         foreign_orphan_release(self.f.store)
         self.assertEqual(self.request(coord_path, query=urlencode({"after": orphan_cursor, "limit": 1}).encode())[0], 409)
         self.assertNotEqual(dict(self.request(plan_path, query=b"readiness=1")[1])["x-plan-fence"], orphan_fence)
+
+    def test_strong_bare_etag_vs_weak_readiness_etag_with_paged_summary_cursor(self):
+        # Exceed COORDINATION_SUMMARY_LIMIT (50) so both endpoints emit non-null next_cursor.
+        for i in range(51):
+            insert_attempt(self.f.store, self.plan_id, f"att-{i:02d}", "a", "active")
+        plan_path = "/api/plans/" + self.plan_id
+        coord_path = plan_path + "/coordination"
+
+        st_bare1, h_bare1, b_bare1 = self.request(plan_path)
+        self.assertEqual(st_bare1, 200)
+        bare_etag1 = dict(h_bare1)["etag"]
+        self.assertTrue(bare_etag1.startswith('"') and not bare_etag1.startswith('W/'))
+        bare_body1 = json.loads(b_bare1)
+        bare_cursor1 = bare_body1["coordination"]["next_cursor"]
+        self.assertTrue(bare_cursor1)
+        self.assertIn("s", plans.decode_cursor(bare_cursor1))
+
+        st_dash1, h_dash1, b_dash1 = self.request(plan_path, query=b"readiness=1")
+        self.assertEqual(st_dash1, 200)
+        dash_etag1 = dict(h_dash1)["etag"]
+        self.assertTrue(dash_etag1.startswith('W/"') and dash_etag1.endswith('"'))
+        dash_body1 = json.loads(b_dash1)
+        dash_cursor1 = dash_body1["coordination"]["next_cursor"]
+        self.assertTrue(dash_cursor1)
+        self.assertIn("f", plans.decode_cursor(dash_cursor1, allow_fence=True))
+
+        # Creating Plan B advances global store_sequence from N -> N+1.
+        self.f.create(creation_id="etag-strong-vs-weak-plan-b")
+
+        # Bare /api/plans/A MUST NOT return 304 (its strong ETag binds store_sequence & "s" cursor).
+        st_bare2, h_bare2, b_bare2 = self.request(plan_path, extra=(("if-none-match", bare_etag1.encode()),))
+        self.assertEqual(st_bare2, 200)
+        bare_etag2 = dict(h_bare2)["etag"]
+        self.assertNotEqual(bare_etag2, bare_etag1)
+        bare_body2 = json.loads(b_bare2)
+        self.assertGreater(bare_body2["coordination"]["store_sequence"], bare_body1["coordination"]["store_sequence"])
+        bare_cursor2 = bare_body2["coordination"]["next_cursor"]
+        self.assertEqual(self.request(coord_path, query=urlencode({"after": bare_cursor2}).encode())[0], 200)
+        self.assertEqual(len(self.f.service.read_coordination(self.plan_id, after=bare_cursor2).items), 1)
+
+        # Dashboard /api/plans/A?readiness=1 returns 304 Not Modified on its weak ETag, and its cached "f" cursor works!
+        st_dash2, h_dash2, b_dash2 = self.request(plan_path, query=b"readiness=1",
+                                                  extra=(("if-none-match", dash_etag1.encode()),))
+        self.assertEqual((st_dash2, b_dash2), (304, b""))
+        self.assertEqual(dict(h_dash2)["etag"], dash_etag1)
+        self.assertEqual(dict(h_dash2)["cache-control"], "no-store")
+        st_c, _, b_c = self.request(coord_path, query=urlencode({"after": dash_cursor1}).encode())
+        self.assertEqual(st_c, 200)
+        self.assertEqual(len(json.loads(b_c)["items"]), 1)
+
+    def test_if_none_match_wildcard_returns_304_after_preserving_error_statuses(self):
+        self.f.create(creation_id="wildcard-second")
+        plan_path = "/api/plans/" + self.plan_id
+        star = (("if-none-match", b"*"),)
+
+        # Both GET and HEAD return 304 Not Modified with ETag, no-store, CSP (and X-Plan-Fence on plan routes).
+        for endpoint, query, has_fence in (
+            ("/api/plans", b"", False),
+            ("/api/plan-index", b"", False),
+            ("/api/plan-index", b"tab=open&limit=1", False),
+            (plan_path, b"", True),
+            (plan_path, b"readiness=1", True),
+        ):
+            for method in ("GET", "HEAD"):
+                with self.subTest(endpoint=endpoint, query=query, method=method):
+                    st, hdrs, body = self.request(endpoint, query=query, method=method, extra=star)
+                    self.assertEqual((st, body), (304, b""))
+                    hmap = dict(hdrs)
+                    self.assertEqual(hmap["cache-control"], "no-store")
+                    self.assertIn("content-security-policy", hmap)
+                    self.assertTrue(hmap.get("etag"))
+                    if has_fence:
+                        self.assertTrue(hmap.get("x-plan-fence"))
+
+        # Error statuses 400, 404, 409, and 413 are preserved even when If-None-Match: * is sent.
+        self.assertEqual(self.request(plan_path, query=b"readiness=2", extra=star)[0], 400)
+        self.assertEqual(self.request("/api/plan-index", query=b"after=not-a-cursor", extra=star)[0], 400)
+        self.assertEqual(self.request("/api/plans/missing", extra=star)[0], 404)
+
+        st_p1, _, b_p1 = self.request("/api/plan-index", query=b"limit=1")
+        self.assertEqual(st_p1, 200)
+        stale_cursor = json.loads(b_p1)["next_cursor"]
+        self.f.create(creation_id="wildcard-third")
+        self.assertEqual(self.request("/api/plan-index",
+                                      query=urlencode({"after": stale_cursor, "limit": 1}).encode(),
+                                      extra=star)[0], 409)
+
+        one = plans.canonical_bytes(self.f.service.read_plan(self.plan_id))
+        with mock.patch("adaptive_planning.plans.MAX_PAGE_BYTES", len(one) + 8):
+            self.assertEqual(self.request("/api/plans", extra=star)[0], 413)
+
+    def test_cursor_policy_enforced_between_service_and_dashboard_callers(self):
+        from adaptive_planning.types import DomainError
+
+        insert_attempt(self.f.store, self.plan_id, "att-1", "a", "active")
+        insert_attempt(self.f.store, self.plan_id, "att-2", "b", "active")
+
+        # Direct plans.dashboard_plan(db, plan_id) with default fence=None MUST emit an "f" cursor.
+        with mock.patch("adaptive_planning.plans.COORDINATION_SUMMARY_LIMIT", 1):
+            dash = self.f.service._run_read(lambda db: plans.dashboard_plan(db, self.plan_id))
+        dash_cursor = dash["coordination"].next_cursor
+        self.assertTrue(dash_cursor)
+        self.assertIn("f", plans.decode_cursor(dash_cursor, allow_fence=True))
+        with self.assertRaises(DomainError) as ctx:
+            plans.decode_cursor(dash_cursor)
+        self.assertEqual(ctx.exception.code, "invalid")
+
+        # HTTP /coordination emits an "f" cursor accepted by HTTP /coordination, rejected by service.read_coordination.
+        coord_path = "/api/plans/" + self.plan_id + "/coordination"
+        st, _, body = self.request(coord_path, query=b"limit=1")
+        self.assertEqual(st, 200)
+        http_cursor = json.loads(body)["next_cursor"]
+        self.assertIn("f", plans.decode_cursor(http_cursor, allow_fence=True))
+
+        with self.assertRaises(DomainError) as ctx:
+            self.f.service.read_coordination(self.plan_id, after=http_cursor, limit=1)
+        self.assertEqual(ctx.exception.code, "invalid")
+        with self.assertRaises(DomainError) as ctx:
+            self.f.service.read_coordination(self.plan_id, after=dash_cursor, limit=1)
+        self.assertEqual(ctx.exception.code, "invalid")
+
+        # Unrelated Plan B write does not break HTTP /coordination with either "f" cursor.
+        self.f.create(creation_id="cursor-policy-plan-b")
+        self.assertEqual(self.request(coord_path, query=urlencode({"after": http_cursor, "limit": 1}).encode())[0], 200)
+        self.assertEqual(self.request(coord_path, query=urlencode({"after": dash_cursor, "limit": 1}).encode())[0], 200)
+
+    def test_scoped_resource_redirects_keep_unrelated_plan_fence_stable_and_rotate_referenced_plans(self):
+        from adaptive_planning.types import ResourceClaim
+        from tests.service_fixtures import context as make_context
+        from tests.test_service_plans import insert_orphan_use
+
+        # Plan A has no resource_uses; give it 2 attempts for multi-page coordination cursor testing.
+        insert_attempt(self.f.store, self.plan_id, "att-a1", "a", "active")
+        insert_attempt(self.f.store, self.plan_id, "att-a2", "b", "active")
+
+        # Plan B registers and reconciles two resources belonging exclusively to Plan B.
+        plan_b = self.f.create(creation_id="redirect-scope-plan-b")
+        claim_b1 = ResourceClaim("synthetic-host", "workspace", None, None, "/synthetic/plan-b/ws1", False, None, None)
+        claim_b2 = ResourceClaim("synthetic-host", "workspace", 7, 9001, "/synthetic/plan-b/ws2", False, None, None)
+        r_b1 = self.f.register(claim_b1, plan_b)
+        r_b2 = self.f.register(claim_b2, plan_b)
+
+        plan_a_path = "/api/plans/" + self.plan_id
+        coord_a_path = plan_a_path + "/coordination"
+        st1, h1, _ = self.request(plan_a_path, query=b"readiness=1")
+        self.assertEqual(st1, 200)
+        etag_a = dict(h1)["etag"]
+        fence_a = dict(h1)["x-plan-fence"]
+        cursor_a = json.loads(self.request(coord_a_path, query=b"limit=1")[2])["next_cursor"]
+
+        # Reconcile Plan B's two resources (creating a resource_redirects row).
+        canon_b = ResourceClaim("synthetic-host", "workspace", 7, 9001, "/synthetic/plan-b/ws2", False, None, None)
+        self.f.service.execute(self.f.command("reconcile_resources", {
+            "resource_ids": (r_b1, r_b2), "canonical_claim": canon_b,
+            "reason": "reconcile plan B workspaces", "device_correction": None,
+        }, receipt=plan_b))
+
+        # Resource-free Plan A's fence, weak ETag, and multi-page coordination cursor MUST stay valid (304 / 200)!
+        st_a304, h_a304, b_a304 = self.request(plan_a_path, query=b"readiness=1",
+                                               extra=(("if-none-match", etag_a.encode()),))
+        self.assertEqual((st_a304, b_a304), (304, b""))
+        self.assertEqual(dict(h_a304)["x-plan-fence"], fence_a)
+        st_c2, h_c2, b_c2 = self.request(coord_a_path, query=urlencode({"after": cursor_a, "limit": 1}).encode())
+        self.assertEqual(st_c2, 200)
+        self.assertEqual(dict(h_c2)["x-plan-fence"], fence_a)
+        self.assertEqual(json.loads(b_c2)["items"][0]["value"]["attempt_id"], "att-a2")
+
+        # Now give Plan C an active write attempt referencing r_c1, and reconcile r_c1 with r_c2 via Plan B!
+        plan_c = self.f.create(creation_id="redirect-scope-plan-c")
+        claim_c1 = ResourceClaim("synthetic-host", "workspace", None, None, "/synthetic/plan-c/ws1", False, None, None)
+        claim_c2 = ResourceClaim("synthetic-host", "workspace", 7, 9002, "/synthetic/plan-c/ws2", False, None, None)
+        r_c1 = self.f.register(claim_c1, plan_c)
+        r_c2 = self.f.register(claim_c2, plan_c)
+        self.f.service.execute(self.f.command("assign_step", {
+            "step_id": "a", "assignee": "worker-a", "context": make_context(r_c1),
+        }, receipt=plan_c))
+        self.f.assign(plan_c, "b")
+
+        plan_c_path = "/api/plans/" + plan_c.current_metadata.plan_id
+        coord_c_path = plan_c_path + "/coordination"
+        _, hc1, _ = self.request(plan_c_path, query=b"readiness=1")
+        etag_c = dict(hc1)["etag"]
+        fence_c = dict(hc1)["x-plan-fence"]
+        cursor_c = json.loads(self.request(coord_c_path, query=b"limit=1")[2])["next_cursor"]
+
+        # Reconcile Plan C's resource r_c1 with r_c2 from Plan B (Plan C itself gets no events).
+        self.f.service.execute(self.f.command("reconcile_resources", {
+            "resource_ids": (r_c1, r_c2), "canonical_claim": claim_c2,
+            "reason": "reconcile resource referenced by plan C", "device_correction": None,
+        }, receipt=plan_b))
+
+        # Plan C references r_c1, so Plan C's fence & ETag MUST rotate (200) and its cursor MUST conflict (409)!
+        st_c_after, hc2, _ = self.request(plan_c_path, query=b"readiness=1",
+                                          extra=(("if-none-match", etag_c.encode()),))
+        self.assertEqual(st_c_after, 200)
+        self.assertNotEqual(dict(hc2)["etag"], etag_c)
+        self.assertNotEqual(dict(hc2)["x-plan-fence"], fence_c)
+        self.assertEqual(self.request(coord_c_path, query=urlencode({"after": cursor_c, "limit": 1}).encode())[0], 409)
+        # Meanwhile resource-free Plan A is STILL completely unaffected by reconciling Plan C's resources!
+        self.assertEqual(self.request(plan_a_path, query=b"readiness=1",
+                                      extra=(("if-none-match", etag_a.encode()),))[0], 304)
+
+        # Finally, reconciling a resource referenced by an orphan use MUST rotate Plan A's fence too!
+        insert_orphan_use(self.f.store)  # references resource_id='res-1'
+        _, ha_orph, _ = self.request(plan_a_path, query=b"readiness=1")
+        etag_a_orph = dict(ha_orph)["etag"]
+        fence_a_orph = dict(ha_orph)["x-plan-fence"]
+        cursor_a_orph = json.loads(self.request(coord_a_path, query=b"limit=1")[2])["next_cursor"]
+        self.f.store.write(lambda db: (
+            db.execute("INSERT INTO resources (resource_id, host_id, kind, status, created_at) "
+                       "VALUES ('res-1-survivor', 'synthetic-host', 'workspace', 'active', 'ts')"),
+            db.execute("UPDATE resources SET status = 'retired' WHERE resource_id = 'res-1'"),
+            db.execute("INSERT INTO resource_redirects (retired_id, survivor_id, created_at) "
+                       "VALUES ('res-1', 'res-1-survivor', 'ts')"),
+        ))
+        st_orph2, ha_orph2, _ = self.request(plan_a_path, query=b"readiness=1",
+                                             extra=(("if-none-match", etag_a_orph.encode()),))
+        self.assertEqual(st_orph2, 200)
+        self.assertNotEqual(dict(ha_orph2)["x-plan-fence"], fence_a_orph)
+        self.assertEqual(self.request(coord_a_path,
+                                      query=urlencode({"after": cursor_a_orph, "limit": 1}).encode())[0], 409)
 
 
 if __name__ == "__main__":

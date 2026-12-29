@@ -1989,7 +1989,7 @@ async function testEtag304IdleAndPureTimeWarnings() {
     attempts: 1, reservations: 0, holds: 0, reviews: 0, invalidations: 0, orphan_uses: 0,
     recorded_nonstale_live_attempts: 1
   };
-  let etag = '"plan-etag-v1"';
+  let etag = 'W/"plan-etag-v1"';
   let fence = 'plan-fence-v1';
   let items = [attempt('att-live', 'a', 'active')];
   let events = [event(1), event(2)];
@@ -2045,7 +2045,7 @@ async function testEtag304IdleAndPureTimeWarnings() {
   assert.match(h.el('recovery-warnings').textContent, /1 overdue/);
 
   // Transition plan to 0 non-stale live attempts (new ETag -> 200), then idle poll sends ONLY 1 single 304!
-  etag = '"plan-etag-v2"';
+  etag = 'W/"plan-etag-v2"';
   fence = 'plan-fence-v2';
   items = [attempt('att-live', 'a', 'accepted')];
   view.coordination.total_counts.recorded_nonstale_live_attempts = 0;
@@ -2404,6 +2404,99 @@ async function testIncrementalRenderAndKeyedIndex() {
   console.log('Incremental renderServiceState and keyed renderServiceIndex regressions passed');
 }
 
+async function testIndexRelativeTimesRefreshOn304() {
+  let now = Date.parse(publishedAt);
+  class AdvancingClock extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  }
+
+  // 1. Compact plan index (/api/plan-index) refreshes data-pretty relative time across 304 Not Modified.
+  const compactUrl = '/api/plan-index?tab=open&limit=2';
+  const compactPage = {
+    plans: [{
+      plan_id: 'idx-time-1', objective: 'Indexed relative time plan', status: 'running', revision: 1,
+      published_at: publishedAt, dashboard_url: 'http://127.0.0.1:8790/plans/idx-time-1',
+      generation: 'g-time', ownership_version: 1, paused: false
+    }],
+    tab: 'open', counts: {open: 1, completed: 0, archived: 0},
+    next_cursor: null, previous_cursor: null, epoch: 'epoch-1',
+    collection_fence: {count: 1, max_rowid: 1}, store_sequence: 10
+  };
+  const compactEtag = '"compact-time-etag-1"';
+  let compact304s = 0;
+  const hc = serviceHarness((url, _, options) => {
+    assert.equal(url, compactUrl);
+    if (options.headers && options.headers['If-None-Match'] === compactEtag) {
+      compact304s++;
+      return response(null, 304, {etag: compactEtag});
+    }
+    return response(compactPage, 200, {etag: compactEtag});
+  }, {
+    plansUrl: compactUrl,
+    date: AdvancingClock,
+    setup: ({el, body}) => {
+      body.dataset.planTab = 'open';
+      const header = new Element('header');
+      header.appendChild(el('reconnect-banner'));
+      body.appendChild(header);
+      body.appendChild(el('plan-list'));
+    }
+  });
+  await hc.settle();
+  const compactCard = hc.el('plan-list').children[0];
+  const compactTime = compactCard.querySelector('time');
+  assert.match(compactTime.getAttribute('data-pretty'), /just now$/);
+  assert.equal(compactTime.textContent, publishedAt);
+
+  // Instrument querySelector on compactCard to prove 304 relative-time refresh does 0 querySelector calls.
+  let compactQSel = 0;
+  const origCompactQSel = compactCard.querySelector.bind(compactCard);
+  compactCard.querySelector = sel => { compactQSel++; return origCompactQSel(sel); };
+
+  now += 120_000; // +120 seconds -> "2m ago"
+  await hc.tick();
+  assert.equal(compact304s, 1);
+  assert.equal(compactQSel, 0, '304 compact index relative-time refresh must use cached refs without querySelector');
+  assert.strictEqual(hc.el('plan-list').children[0], compactCard);
+  assert.match(compactTime.getAttribute('data-pretty'), /2m ago$/);
+  assert.equal(compactTime.textContent, publishedAt);
+  assert.deepEqual(hc.errors, []);
+
+  // 2. Full service index (/api/plans) also refreshes data-pretty relative time across 304 Not Modified.
+  now = Date.parse(publishedAt);
+  const fullView = serviceView();
+  const fullEtag = '"full-index-time-etag-1"';
+  let full304s = 0;
+  const hf = serviceHarness((url, _, options) => {
+    assert.equal(url, '/api/plans');
+    if (options.headers && options.headers['If-None-Match'] === fullEtag) {
+      full304s++;
+      return response(null, 304, {etag: fullEtag});
+    }
+    return response({plans: [fullView]}, 200, {etag: fullEtag});
+  }, {index: true, date: AdvancingClock});
+  await hf.settle();
+  const fullCard = hf.el('plan-list').children[0];
+  const fullTime = fullCard.querySelector('time');
+  assert.match(fullTime.getAttribute('data-pretty'), /just now$/);
+  assert.equal(fullTime.textContent, publishedAt);
+
+  let fullQSel = 0;
+  const origFullQSel = fullCard.querySelector.bind(fullCard);
+  fullCard.querySelector = sel => { fullQSel++; return origFullQSel(sel); };
+
+  now += 120_000; // +120 seconds -> "2m ago"
+  await hf.tick();
+  assert.equal(full304s, 1);
+  assert.equal(fullQSel, 0, '304 full service index relative-time refresh must use cached refs without querySelector');
+  assert.strictEqual(hf.el('plan-list').children[0], fullCard);
+  assert.match(fullTime.getAttribute('data-pretty'), /2m ago$/);
+  assert.equal(fullTime.textContent, publishedAt);
+  assert.deepEqual(hf.errors, []);
+  console.log('Index relative publication time refresh on 304 regressions passed');
+}
+
 (async () => {
   if (process.argv[2] === '--case' && process.argv[3] === 'roadmap') {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
@@ -2470,4 +2563,5 @@ async function testIncrementalRenderAndKeyedIndex() {
   await testCrossPlanFenceNoLivelock();
   await testDroppedConnectionBackoffAndVisibility();
   await testIncrementalRenderAndKeyedIndex();
+  await testIndexRelativeTimesRefreshOn304();
 })().catch(error => {console.error(error); process.exitCode = 1;});

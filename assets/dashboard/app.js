@@ -1302,6 +1302,19 @@
       return parsed + (Math.floor(diffSec / 86400) + 1) * 86400000;
     }
 
+    function refreshIndexRelativeTimes(entries) {
+      const nowMs = Date.now();
+      for (const entry of entries) {
+        if (!entry || !entry.published_at || !entry.time) continue;
+        if (nowMs >= entry.prettyNextAt || nowMs < entry.prettyComputedAt) {
+          const pretty = formatCardTime(entry.published_at);
+          if (entry.time.getAttribute('data-pretty') !== pretty) entry.time.setAttribute('data-pretty', pretty);
+          entry.prettyComputedAt = nowMs;
+          entry.prettyNextAt = nextPrettyTimeMs(entry.published_at, nowMs);
+        }
+      }
+    }
+
     const serviceIndexCards = new Map();
     let serviceIndexEmptyNode = null;
 
@@ -1333,7 +1346,7 @@
           entry = {
             card, link, meta, time, code, workflowEl: null,
             objective: undefined, status: undefined, revision: undefined,
-            published_at: undefined, prettyNextAt: 0, workflowText: null
+            published_at: undefined, prettyComputedAt: 0, prettyNextAt: 0, workflowText: null
           };
         }
         const {card, link, meta, time} = entry;
@@ -1360,10 +1373,12 @@
           setText(time, view.published_at);
           time.setAttribute('datetime', view.published_at);
           time.setAttribute('data-pretty', formatCardTime(view.published_at));
+          entry.prettyComputedAt = nowMs;
           entry.prettyNextAt = nextPrettyTimeMs(view.published_at, nowMs);
-        } else if (nowMs >= entry.prettyNextAt) {
+        } else if (nowMs >= entry.prettyNextAt || nowMs < entry.prettyComputedAt) {
           const pretty = formatCardTime(view.published_at);
           if (time.getAttribute('data-pretty') !== pretty) time.setAttribute('data-pretty', pretty);
+          entry.prettyComputedAt = nowMs;
           entry.prettyNextAt = nextPrettyTimeMs(view.published_at, nowMs);
         }
         const workflowText = view.draft.workflow !== null && view.draft.workflow !== undefined
@@ -1531,6 +1546,7 @@
     }
 
     const compactCardCache = new WeakMap();
+    let renderedCompactCardRefs = [];
     let compactIndexEmptyNode = null;
     let planTabCountRefs = null;
 
@@ -1567,7 +1583,7 @@
           link, meta, published, time, code,
           objective: undefined, href: undefined, status: undefined,
           revision: undefined, paused: undefined, published_at: undefined,
-          plan_id: undefined, prettyNextAt: 0
+          plan_id: undefined, prettyComputedAt: 0, prettyNextAt: 0
         };
         compactCardCache.set(card, refs);
       }
@@ -1601,10 +1617,12 @@
         if (time.getAttribute('datetime') !== plan.published_at) time.setAttribute('datetime', plan.published_at);
         const pretty = formatCardTime(plan.published_at);
         if (time.getAttribute('data-pretty') !== pretty) time.setAttribute('data-pretty', pretty);
+        refs.prettyComputedAt = nowMs;
         refs.prettyNextAt = nextPrettyTimeMs(plan.published_at, nowMs);
-      } else if (nowMs >= refs.prettyNextAt) {
+      } else if (nowMs >= refs.prettyNextAt || nowMs < refs.prettyComputedAt) {
         const pretty = formatCardTime(plan.published_at);
         if (time.getAttribute('data-pretty') !== pretty) time.setAttribute('data-pretty', pretty);
+        refs.prettyComputedAt = nowMs;
         refs.prettyNextAt = nextPrettyTimeMs(plan.published_at, nowMs);
       }
       if (refs.plan_id !== plan.plan_id) {
@@ -1629,6 +1647,7 @@
         if (!cards.has(id)) cards.set(id, card);
       }
       const nodes = page.plans.map(item => compactIndexCard(cards.get(item.summary.plan_id), item.summary, item.href));
+      renderedCompactCardRefs = nodes.map(card => compactCardCache.get(card)).filter(Boolean);
       if (compactIndexTab !== null) {
         renderPlanTabCounts(page.counts);
         renderPlanIndexChart(page.plans);
@@ -2608,6 +2627,7 @@
           try {
             const page = await readCompactIndex();
             if (page !== null) renderCompactIndex(page);
+            else refreshIndexRelativeTimes(renderedCompactCardRefs);
             availabilityWarning = false;
             consistencyWarning = false;
             setTransportStatus('connected');
@@ -2665,8 +2685,10 @@
                 value.plans.forEach(serviceSnapshot);
                 renderServiceIndex(value.plans);
                 serviceIndexEtag = res.etag;
-              } else if (res.etag) {
-                serviceIndexEtag = res.etag;
+              } else {
+                if (serviceIndexEtag === null) throw new Error('Unexpected 304 without cached index');
+                if (res.etag) serviceIndexEtag = res.etag;
+                refreshIndexRelativeTimes(serviceIndexCards.values());
               }
             }
             availabilityWarning = false;

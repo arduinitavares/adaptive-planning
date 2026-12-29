@@ -210,12 +210,49 @@ def _store_sequence(connection: sqlite3.Connection) -> int:
     return connection.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone()[0]
 
 
+def _scoped_resource_redirects(
+    connection: sqlite3.Connection, plan_uses: list[tuple[Any, ...]], orphan_uses: list[tuple[Any, ...]],
+) -> tuple[Any, ...]:
+    """Read only resource redirects and statuses transitively reachable from this plan's or orphan uses."""
+    referenced = sorted({row[1] for row in plan_uses} | {row[1] for row in orphan_uses})
+    if not referenced:
+        return ()
+    return tuple(connection.execute(
+        """
+        WITH RECURSIVE seed(rid) AS (
+            SELECT value FROM json_each(?)
+        ), edges(src, dst) AS (
+            SELECT retired_id, survivor_id FROM resource_redirects
+            UNION ALL
+            SELECT survivor_id, retired_id FROM resource_redirects
+            UNION ALL
+            SELECT resource_id, repository_id FROM resources WHERE repository_id IS NOT NULL
+        ), related(rid) AS (
+            SELECT rid FROM seed
+            UNION
+            SELECT e.dst FROM edges e JOIN related r ON e.src = r.rid
+        )
+        SELECT 'redirect', d.retired_id, d.survivor_id
+          FROM resource_redirects d
+         WHERE d.retired_id IN (SELECT rid FROM related)
+            OR d.survivor_id IN (SELECT rid FROM related)
+        UNION ALL
+        SELECT 'resource', res.resource_id, res.status || ':' || COALESCE(res.repository_id, '')
+          FROM resources res
+         WHERE res.resource_id IN (SELECT rid FROM related)
+        ORDER BY 1, 2, 3
+        """,
+        (json.dumps(referenced),),
+    ).fetchall())
+
+
 def plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> str:
     """Compute a fast, plan-scoped state watermark immune to unrelated plan writes.
 
     Covers installation epoch/hold state, this plan's row/steps/attempts/holds/reviews/
     result_versions/capabilities/events, global (plan_id IS NULL) events, orphan
-    resource_uses/absent_host_work, and resource_redirects. Raises not_found if missing.
+    resource_uses/absent_host_work, and only resource_redirects reachable from this
+    plan's or orphan resource uses. Raises not_found if missing.
     """
     plan_row = connection.execute(
         "SELECT generation, revision, ownership_version, status, updated_at, payload "
@@ -226,6 +263,12 @@ def plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> str:
         "SELECT epoch, store_hold, restore_cutoff, "
         "EXISTS(SELECT 1 FROM store_hold_reasons WHERE resolved = 0) "
         "FROM installation WHERE id = 1").fetchone()
+    plan_uses = connection.execute(
+        "SELECT rowid, resource_id, attempt_id, scope, status FROM resource_uses "
+        "WHERE plan_id = ? ORDER BY rowid", (plan_id,)).fetchall()
+    orphan_uses = connection.execute(
+        "SELECT rowid, resource_id, absent_work_id, scope, status FROM resource_uses "
+        "WHERE plan_id IS NULL ORDER BY rowid").fetchall()
     hasher = hashlib.sha256()
     hasher.update(plan_row[5].encode("utf-8", "surrogatepass"))
     hasher.update(b"\x00")
@@ -256,18 +299,13 @@ def plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> str:
             "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM reviews WHERE plan_id = ?", (plan_id,)).fetchone(),
         connection.execute(
             "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM result_versions WHERE plan_id = ?", (plan_id,)).fetchone(),
-        connection.execute(
-            "SELECT rowid, resource_id, attempt_id, scope, status FROM resource_uses "
-            "WHERE plan_id = ? ORDER BY rowid", (plan_id,)).fetchall(),
-        connection.execute(
-            "SELECT rowid, resource_id, absent_work_id, scope, status FROM resource_uses "
-            "WHERE plan_id IS NULL ORDER BY rowid").fetchall(),
+        plan_uses,
+        orphan_uses,
         connection.execute(
             "SELECT rowid, status, anchor_use_id FROM absent_host_work ORDER BY rowid").fetchall(),
         connection.execute(
             "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM host_work_declarations").fetchone(),
-        connection.execute(
-            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM resource_redirects").fetchone(),
+        _scoped_resource_redirects(connection, plan_uses, orphan_uses),
         connection.execute(
             "SELECT capability_id, revoked, payload FROM capabilities "
             "WHERE plan_id = ? AND role = 'orchestrator' ORDER BY rowid", (plan_id,)).fetchall(),
@@ -722,7 +760,7 @@ def encode_cursor(
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def decode_cursor(cursor: str) -> dict[str, Any]:
+def decode_cursor(cursor: str, *, allow_fence: bool = False) -> dict[str, Any]:
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8"))
     except (binascii.Error, ValueError, UnicodeError):
@@ -733,7 +771,7 @@ def decode_cursor(cursor: str) -> dict[str, Any]:
     keys = set(data)
     if keys == {"e", "p", "r", "s", "k"}:
         valid_fence = type(data["s"]) is int
-    elif keys == {"e", "p", "r", "f", "k"}:
+    elif allow_fence and keys == {"e", "p", "r", "f", "k"}:
         valid_fence = isinstance(data["f"], str) and bool(data["f"])
     else:
         valid_fence = False
@@ -820,12 +858,10 @@ def read_coordination_page(
 ) -> CoordinationPage:
     if type(limit) is not int or not 1 <= limit <= COORDINATION_PAGE_MAX:
         raise DomainError("invalid", f"limit must be an integer between 1 and {COORDINATION_PAGE_MAX}")
-    cursor = decode_cursor(after) if after is not None else None
+    cursor = decode_cursor(after, allow_fence=plan_scoped_fence) if after is not None else None
     plan = _load_plan(connection, plan_id)
     epoch, sequence = _installation_epoch(connection), _store_sequence(connection)
-    current_fence = fence if fence is not None else (
-        plan_fence(connection, plan_id) if (plan_scoped_fence or (cursor is not None and "f" in cursor)) else None
-    )
+    current_fence = (fence if fence is not None else plan_fence(connection, plan_id)) if plan_scoped_fence else None
     key = _START_KEY
     if cursor is not None:
         if "f" in cursor:
@@ -887,10 +923,11 @@ def dashboard_plan(connection: sqlite3.Connection, plan_id: PlanId, *, fence: st
     """Read the plan and advisory readiness from the very same store snapshot."""
     from adaptive_planning.lifecycle import is_archived
     plan = _load_plan(connection, plan_id)
+    current_fence = fence if fence is not None else plan_fence(connection, plan_id)
     agg = _aggregates(connection, plan)
     extra = {"ready_step_ids": [] if is_archived(connection, plan_id) else list(agg.ready_step_ids)}
     # Reserve space for the extra field and comma before paging coordination.
-    view = _project(connection, plan, agg, extra_bytes=len(canonical_bytes(extra)) - 1, fence=fence)
+    view = _project(connection, plan, agg, extra_bytes=len(canonical_bytes(extra)) - 1, fence=current_fence)
     return {**vars(view), **extra}
 
 
