@@ -1083,7 +1083,7 @@ class TestSseAndFrontendDecision(unittest.TestCase):
         # 1. Initial plan event on connect
         ev1 = read_sse_event(resp)
         self.assertEqual(ev1["event"], "plan")
-        self.assertEqual(ev1["id"], "1")
+        self.assertTrue(ev1["id"].startswith("1:"))
         self.assertEqual(json.loads(ev1["data"]), res1)
 
         # 2. Corrupt state produces state-error
@@ -1135,7 +1135,8 @@ class TestSseAndFrontendDecision(unittest.TestCase):
 
         ev2 = read_sse_event(resp)
         self.assertEqual(ev2["event"], "plan")
-        self.assertEqual(ev2["id"], "1")
+        self.assertTrue(ev2["id"].startswith("1:"))
+        self.assertNotEqual(ev2["id"], ev1["id"])
         self.assertEqual(json.loads(ev2["data"]), res)
         self.assertNotEqual(ev1["data"], ev2["data"])
         conn.close()
@@ -1146,7 +1147,7 @@ class TestSseAndFrontendDecision(unittest.TestCase):
         resp2 = conn2.getresponse()
         ev_reconnect = read_sse_event(resp2)
         self.assertEqual(ev_reconnect["event"], "plan")
-        self.assertEqual(ev_reconnect["id"], "1")
+        self.assertEqual(ev_reconnect["id"], ev2["id"])
         self.assertEqual(ev_reconnect["data"], ev2["data"])
         conn2.close()
 
@@ -1670,7 +1671,7 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
 
                 ev1 = read_sse_event(resp, timeout=3.0)
                 self.assertEqual(ev1["event"], "plan")
-                self.assertEqual(ev1["id"], "1")
+                self.assertTrue(ev1["id"].startswith("1:"))
 
                 # Wait for multiple idle SSE ticks: poll_hook fires each tick, but read count stays 1!
                 self.assertTrue(tick_event.wait(timeout=3.0))
@@ -1769,7 +1770,7 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
         with open(self.canonical_path, "rb") as f:
             original_bytes = f.read()
 
-        # 1. Fresh server hasn't served rev 1 over SSE yet -> Last-Event-ID: 1 MUST NOT skip
+        # 1. Revision-only Last-Event-ID ("1") MUST replay the current snapshot and emit a digest-qualified ID
         conn0 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
             conn0.request(
@@ -1780,17 +1781,18 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
             resp0 = conn0.getresponse()
             ev0 = read_sse_event(resp0, timeout=3.0)
             self.assertEqual(ev0["event"], "plan")
-            self.assertEqual(ev0["id"], "1")
+            self.assertTrue(ev0["id"].startswith("1:"))
+            rev1_event_id = ev0["id"]
         finally:
             conn0.close()
 
-        # 2. Now that this server HAS cleanly served rev 1, reconnecting with Last-Event-ID: 1 skips initial send!
+        # 2. Reconnecting with matching content-digest Last-Event-ID skips re-sending the unchanged snapshot
         s = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
         try:
             s.sendall(
                 f"GET /events HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{self.port}\r\n"
-                f"Last-Event-ID: 1\r\n"
+                f"Last-Event-ID: {rev1_event_id}\r\n"
                 f"Accept-Encoding: gzip\r\n\r\n".encode("ascii")
             )
             s.settimeout(0.8)
@@ -1814,12 +1816,17 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
             upd = b""
             while b"event: plan" not in upd or not upd.endswith(b"\n\n"):
                 upd += s.recv(4096)
-            self.assertIn(b"id: 2\n", upd)
+            self.assertIn(b"id: 2:", upd)
             self.assertIn(res2["changeSummary"].encode("utf-8"), upd)
+            rev2_event_id = next(
+                line.decode("utf-8")[3:].strip()
+                for line in upd.splitlines()
+                if line.startswith(b"id:")
+            )
         finally:
             s.close()
 
-        # 4. After a state-error + restore to identical bytes, Last-Event-ID: 2 MUST NOT skip (clears browser availability warning)
+        # 4. After a state-error + restore to identical bytes, Last-Event-ID MUST NOT skip (clears browser availability warning)
         with open(self.canonical_path, "rb") as f:
             rev2_bytes = f.read()
         with open(self.canonical_path, "wb") as f:
@@ -1834,16 +1841,16 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
             conn_after_err.request(
                 "GET",
                 "/events",
-                headers={"Host": f"127.0.0.1:{self.port}", "Last-Event-ID": "2"},
+                headers={"Host": f"127.0.0.1:{self.port}", "Last-Event-ID": rev2_event_id},
             )
             resp_after_err = conn_after_err.getresponse()
             ev_rec = read_sse_event(resp_after_err, timeout=3.0)
             self.assertEqual(ev_rec["event"], "plan")
-            self.assertEqual(ev_rec["id"], "2")
+            self.assertEqual(ev_rec["id"], rev2_event_id)
         finally:
             conn_after_err.close()
 
-        # 5. Restoring rev 1 (rollback/generation reset) taints rev 1 too -> Last-Event-ID: 1 MUST NOT skip
+        # 5. Restoring rev 1 while client presents rev 2's ID replays rev 1 immediately
         with open(self.canonical_path, "wb") as f:
             f.write(original_bytes)
         conn_rollback = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -1851,12 +1858,12 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
             conn_rollback.request(
                 "GET",
                 "/events",
-                headers={"Host": f"127.0.0.1:{self.port}", "Last-Event-ID": "1"},
+                headers={"Host": f"127.0.0.1:{self.port}", "Last-Event-ID": rev2_event_id},
             )
             resp_rb = conn_rollback.getresponse()
             ev_rb = read_sse_event(resp_rb, timeout=3.0)
             self.assertEqual(ev_rb["event"], "plan")
-            self.assertEqual(ev_rb["id"], "1")
+            self.assertEqual(ev_rb["id"], rev1_event_id)
         finally:
             conn_rollback.close()
 
@@ -2268,6 +2275,152 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
         st_sse, h_sse, _ = self._request("GET", "/events", headers={"Accept-Encoding": "identity;q=0, *;q=1"})
         self.assertEqual(st_sse, 406)
         self.assertEqual(h_sse.get("vary"), "Accept-Encoding")
+
+    def test_sse_restart_same_revision_different_content_replays_immediately(self):
+        """Server B serving different rev-1 content must replay full plan when reconnecting with Server A's event ID."""
+        # Server A (self.server) emits plan A at revision 1
+        plan_a = self._publish_initial()
+        conn_a = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn_a.request("GET", "/events", headers={"Host": f"127.0.0.1:{self.port}"})
+            resp_a = conn_a.getresponse()
+            ev_a = read_sse_event(resp_a, timeout=3.0)
+            self.assertEqual(ev_a["event"], "plan")
+            self.assertEqual(json.loads(ev_a["data"]), plan_a)
+            event_id_a = ev_a["id"]
+        finally:
+            conn_a.close()
+
+        # Server B serves different plan contents at the exact same revision 1
+        state_dir_b = os.path.join(self.test_dir, "state_b")
+        os.makedirs(state_dir_b, exist_ok=True)
+        input_b = os.path.join(self.test_dir, "proposal_b.json")
+        prop_b = TestPlanValidationV2().valid_v2_proposal()
+        prop_b["objective"] = "Replacement plan B at revision 1 after restart"
+        with open(input_b, "w", encoding="utf-8") as f:
+            json.dump(prop_b, f)
+        plan_b = publish(state_dir_b, input_b, expected_revision=0, authorization_note="Init server B")
+
+        server_b = ThreadedHTTPServer(("127.0.0.1", 0), LivePlanRequestHandler, state_dir_b, self.assets_dir)
+        port_b = server_b.server_address[1]
+        thread_b = threading.Thread(target=server_b.serve_forever, daemon=True)
+        thread_b.start()
+        try:
+            # Fresh tab receives plan B first (priming Server B's cache/state)
+            conn_fresh = http.client.HTTPConnection("127.0.0.1", port_b, timeout=5)
+            try:
+                conn_fresh.request("GET", "/events", headers={"Host": f"127.0.0.1:{port_b}"})
+                resp_fresh = conn_fresh.getresponse()
+                ev_b = read_sse_event(resp_fresh, timeout=3.0)
+                self.assertEqual(ev_b["event"], "plan")
+                self.assertEqual(json.loads(ev_b["data"]), plan_b)
+                self.assertNotEqual(ev_b["id"], event_id_a)
+            finally:
+                conn_fresh.close()
+
+            # Old tab from Server A reconnects to Server B presenting A's event ID -> MUST get full plan B immediately
+            conn_re = http.client.HTTPConnection("127.0.0.1", port_b, timeout=5)
+            try:
+                conn_re.request(
+                    "GET",
+                    "/events",
+                    headers={"Host": f"127.0.0.1:{port_b}", "Last-Event-ID": event_id_a},
+                )
+                resp_re = conn_re.getresponse()
+                ev_re = read_sse_event(resp_re, timeout=3.0)
+                self.assertEqual(ev_re["event"], "plan")
+                self.assertEqual(ev_re["id"], ev_b["id"])
+                self.assertEqual(json.loads(ev_re["data"]), plan_b)
+            finally:
+                conn_re.close()
+
+            # Legacy revision-only Last-Event-ID ("1") also replays full plan B immediately
+            conn_rev = http.client.HTTPConnection("127.0.0.1", port_b, timeout=5)
+            try:
+                conn_rev.request(
+                    "GET",
+                    "/events",
+                    headers={"Host": f"127.0.0.1:{port_b}", "Last-Event-ID": "1"},
+                )
+                resp_rev = conn_rev.getresponse()
+                ev_rev = read_sse_event(resp_rev, timeout=3.0)
+                self.assertEqual(ev_rev["event"], "plan")
+                self.assertEqual(ev_rev["id"], ev_b["id"])
+                self.assertEqual(json.loads(ev_rev["data"]), plan_b)
+            finally:
+                conn_rev.close()
+        finally:
+            server_b.stop_event.set()
+            server_b.shutdown()
+            server_b.server_close()
+            thread_b.join(timeout=5)
+
+    def test_sse_tcp_half_close_continues_streaming_and_full_close_exits_promptly(self):
+        """Half-closed client (SHUT_WR only) keeps receiving updates; full close() still reaps threads promptly."""
+        res1 = self._publish_initial()
+
+        # 1. Half-close client write side only after sending GET /events
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+        try:
+            sock.sendall(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode("ascii"))
+            sock.shutdown(socket.SHUT_WR)
+            sock.settimeout(3.0)
+            stream = sock.makefile("rb")
+            try:
+                # Skip HTTP response headers
+                while True:
+                    line = stream.readline()
+                    self.assertTrue(line, "Unexpected EOF while reading SSE headers on half-closed socket")
+                    if line in (b"\r\n", b"\n"):
+                        break
+
+                class _RespProxy:
+                    fp = stream
+
+                ev1 = read_sse_event(_RespProxy(), timeout=3.0)
+                self.assertEqual(ev1["event"], "plan")
+                self.assertEqual(json.loads(ev1["data"]), res1)
+
+                # Allow at least one poll tick to run after read-EOF probe before publishing rev 2
+                time.sleep(0.15)
+                res2 = self._publish_update(res1, "Update delivered over TCP half-closed SSE connection")
+                ev2 = read_sse_event(_RespProxy(), timeout=3.0)
+                self.assertEqual(ev2["event"], "plan")
+                self.assertEqual(json.loads(ev2["data"]), res2)
+            finally:
+                stream.close()
+        finally:
+            sock.close()
+
+        # 2. Plain full close() (without SHUT_RDWR, matching real browsers/http.client) still reaps promptly (<1.0s)
+        time.sleep(0.05)
+        baseline_waiters = self.server._sse_waiters
+        conns = []
+        for _ in range(10):
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+            s.sendall(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode("ascii"))
+            s.settimeout(3.0)
+            buf = b""
+            while b"event: plan" not in buf or not buf.endswith(b"\n\n"):
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            conns.append(s)
+
+        for s in conns:
+            s.close()
+
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if self.server._sse_waiters <= baseline_waiters:
+                break
+            time.sleep(0.02)
+        self.assertLessEqual(
+            self.server._sse_waiters,
+            baseline_waiters,
+            f"Full-close SSE handlers lingered: {self.server._sse_waiters} > {baseline_waiters}",
+        )
 
 
 if __name__ == "__main__":

@@ -520,8 +520,10 @@ _STATE_ERROR_FRAME = (
 )
 _SSE_RETRY_FRAME = b"retry: 500\n\n"
 _SSE_HEARTBEAT_FRAME = b": heartbeat\n\n"
+_SSE_PROBE_FRAME = b":\n\n"
 _SSE_POLL_INTERVAL_S = 0.5
 _SSE_HEARTBEAT_INTERVAL_S = 15.0
+_SSE_HALF_CLOSED_PROBE_INTERVAL_S = 2.0
 _NO_STORE_CACHE_CONTROL = "no-store, no-cache, must-revalidate"
 _STATIC_ASSET_CACHE_CONTROL = "no-cache"
 _MIN_GZIP_BYTES = 256
@@ -662,8 +664,9 @@ def _build_cached_snapshot(
     content: bytes,
 ) -> _CachedSnapshot:
     content_sha256 = hashlib.sha256(content).digest()
+    digest_hex = content_sha256.hex()[:32]
     revision = int(data["revision"])
-    event_id = str(revision)
+    event_id = f"{revision}:{digest_hex}"
     payload = b"\n".join(b"data: " + line for line in content.splitlines())
     sse_frame = f"event: plan\nid: {event_id}\n".encode("utf-8") + payload + b"\n\n"
     return _CachedSnapshot(
@@ -675,7 +678,7 @@ def _build_cached_snapshot(
         revision=revision,
         event_id=event_id,
         sse_frame=sse_frame,
-        etag_identity=f'"{content_sha256.hex()[:32]}"',
+        etag_identity=f'"{digest_hex}"',
     )
 
 
@@ -753,11 +756,9 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._snapshot_lock = threading.Lock()
         self._snapshot_cache: _CachedSnapshot | None = None
         self._snapshot_gz_cache: tuple[bytes, bytes, str] | None = None
-        self._max_observed_rev = 0
-        self._max_observed_hash: bytes | None = None
-        self._sse_served_rev = 0
-        self._sse_served_hash: bytes | None = None
-        self._tainted_through_rev = 0
+        self._last_observed_event_id: str | None = None
+        self._tainted_event_ids: set[str] = set()
+        self._taint_all_resumes = False
         self._asset_lock = threading.Lock()
         self._asset_cache: dict[tuple[str, str], _CachedAsset] = {}
         super().__init__(server_address, RequestHandlerClass)
@@ -803,30 +804,20 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 close_fn()
         super().server_close()
 
-    def _record_snapshot_error_locked(self) -> None:
-        self._tainted_through_rev = max(
-            self._tainted_through_rev,
-            self._max_observed_rev,
-            self._sse_served_rev,
-        )
-        self._sse_served_hash = None
-
-    def _record_snapshot_valid_locked(self, snapshot: _CachedSnapshot) -> None:
-        rev = snapshot.revision
-        digest = snapshot.content_sha256
-        if rev < self._max_observed_rev:
-            self._tainted_through_rev = max(self._tainted_through_rev, self._max_observed_rev)
-            self._max_observed_rev = rev
-            self._max_observed_hash = digest
-            self._sse_served_hash = None
-        elif rev == self._max_observed_rev:
-            if self._max_observed_hash is not None and digest != self._max_observed_hash:
-                self._tainted_through_rev = max(self._tainted_through_rev, rev)
-                self._max_observed_hash = digest
-                self._sse_served_hash = None
+    def _taint_event_id_locked(self, event_id: str) -> None:
+        if len(self._tainted_event_ids) >= 1024:
+            self._taint_all_resumes = True
         else:
-            self._max_observed_rev = rev
-            self._max_observed_hash = digest
+            self._tainted_event_ids.add(event_id)
+
+    def _record_snapshot_error_locked(self) -> None:
+        if self._last_observed_event_id is not None:
+            self._taint_event_id_locked(self._last_observed_event_id)
+
+    def taint_sse_event_id(self, event_id: str) -> None:
+        """Prevent Last-Event-ID skipping for a snapshot that experienced state-error."""
+        with self._snapshot_lock:
+            self._taint_event_id_locked(event_id)
 
     def _lstat_regular_snapshot(self, canonical_path: str) -> tuple[int, int, int, int, int, int]:
         st = os.lstat(canonical_path)
@@ -890,7 +881,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 self._snapshot_cache = None
             if self._snapshot_gz_cache is not None and self._snapshot_gz_cache[0] != snapshot.content_sha256:
                 self._snapshot_gz_cache = None
-            self._record_snapshot_valid_locked(snapshot)
+            self._last_observed_event_id = snapshot.event_id
             return snapshot
 
     def get_snapshot_gzip(self, snapshot: _CachedSnapshot) -> tuple[bytes, str]:
@@ -907,25 +898,14 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self._snapshot_gz_cache = (snapshot.content_sha256, gz_bytes, etag_gzip)
             return gz_bytes, etag_gzip
 
-    def mark_sse_snapshot_sent(self, snapshot: _CachedSnapshot) -> None:
-        """Record that this server instance cleanly emitted this revision over SSE."""
-        with self._snapshot_lock:
-            if (
-                snapshot.revision > self._tainted_through_rev
-                and snapshot.revision == self._max_observed_rev
-                and snapshot.content_sha256 == self._max_observed_hash
-            ):
-                self._sse_served_rev = snapshot.revision
-                self._sse_served_hash = snapshot.content_sha256
-
     def can_skip_sse_initial(self, last_event_id: str, snapshot: _CachedSnapshot) -> bool:
-        """Return True iff Last-Event-ID unambiguously matches this server's last served snapshot."""
+        """Return True iff Last-Event-ID matches this snapshot's content-digest ID without error taint."""
         with self._snapshot_lock:
+            if self._taint_all_resumes:
+                return False
             return (
                 last_event_id == snapshot.event_id
-                and snapshot.revision > self._tainted_through_rev
-                and snapshot.revision == self._sse_served_rev
-                and snapshot.content_sha256 == self._sse_served_hash
+                and snapshot.event_id not in self._tainted_event_ids
             )
 
     def get_cached_asset(
@@ -1267,8 +1247,8 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
             send_body=send_body,
         )
 
-    def _peek_client_disconnected(self) -> bool:
-        """Return True if the SSE client closed/reset the socket; drain bounded unexpected data."""
+    def _peek_client_status(self) -> str:
+        """Classify client socket readability: 'closed', 'eof', 'data', or 'alive'."""
         sock = self.connection
         dontwait = getattr(socket, "MSG_DONTWAIT", 0)
         peek_flags = socket.MSG_PEEK | dontwait
@@ -1280,9 +1260,9 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                 sock.settimeout(0.0)
             data = sock.recv(1, peek_flags)
         except (BlockingIOError, TimeoutError):
-            return False
+            return "alive"
         except OSError:
-            return True
+            return "closed"
         finally:
             if need_restore:
                 try:
@@ -1290,7 +1270,7 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     pass
         if data == b"":
-            return True
+            return "eof"
 
         try:
             if need_restore:
@@ -1298,56 +1278,104 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                 sock.settimeout(0.0)
             drained = sock.recv(4096, dontwait)
             if drained == b"":
-                return True
+                return "eof"
         except (BlockingIOError, TimeoutError):
-            return False
+            return "alive"
         except OSError:
-            return True
+            return "closed"
         finally:
             if need_restore:
                 try:
                     sock.settimeout(old_timeout)
                 except OSError:
                     pass
-        return False
+        return "data"
+
+    def _socket_has_error(self) -> bool:
+        try:
+            return self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0
+        except OSError:
+            return True
+
+    def _probe_peer_alive_after_eof(self) -> bool:
+        """Distinguish TCP half-close (read side open) from full close (RST on write probe)."""
+        try:
+            self.wfile.write(_SSE_PROBE_FRAME)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            return False
+        for delay_s in (0.005, 0.02):
+            if self.server.stop_event.wait(delay_s):
+                return False
+            if self._socket_has_error():
+                return False
+        return True
 
     def _wait_for_poll_or_disconnect(
         self,
         timeout: float,
         selector: selectors.BaseSelector | None,
         has_wakeup: bool,
-    ) -> bool:
-        """Wait up to timeout seconds; return False immediately on client EOF/RST or server stop."""
+        client_read_eof: bool,
+    ) -> tuple[bool, bool, bool]:
+        """Wait up to timeout seconds.
+
+        Returns (should_continue, client_read_eof, sent_probe).
+        Exits immediately on peer RST/close or server stop; keeps streaming on genuine TCP half-close.
+        """
         if self.server.stop_event.is_set():
-            return False
+            return False, client_read_eof, False
+        if client_read_eof and self._socket_has_error():
+            return False, True, False
         if selector is None:
-            return not self.server.stop_event.wait(timeout)
+            return not self.server.stop_event.wait(timeout), client_read_eof, False
 
         deadline = time.monotonic() + timeout
         drained_unexpected = False
+        sent_probe = False
         while not self.server.stop_event.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return True
+                if client_read_eof and self._socket_has_error():
+                    return False, True, sent_probe
+                return True, client_read_eof, sent_probe
+            if client_read_eof and not has_wakeup:
+                if self.server.stop_event.wait(remaining):
+                    return False, True, sent_probe
+                if self._socket_has_error():
+                    return False, True, sent_probe
+                return True, True, sent_probe
             wait_s = remaining if has_wakeup else min(remaining, 0.05)
             try:
                 ready = selector.select(timeout=wait_s)
             except (OSError, ValueError):
-                return not self.server.stop_event.is_set()
+                return not self.server.stop_event.is_set(), client_read_eof, sent_probe
             if not ready:
                 continue
             for key, _ in ready:
                 if key.data == "wakeup":
                     if self.server.stop_event.is_set():
-                        return False
-                    return not self.server.stop_event.wait(max(0.0, deadline - time.monotonic()))
+                        return False, client_read_eof, sent_probe
+                    return not self.server.stop_event.wait(max(0.0, deadline - time.monotonic())), client_read_eof, sent_probe
                 if key.data == "client":
-                    if self._peek_client_disconnected():
-                        return False
-                    if drained_unexpected:
-                        return not self.server.stop_event.wait(max(0.0, deadline - time.monotonic()))
-                    drained_unexpected = True
-        return False
+                    status = self._peek_client_status()
+                    if status == "closed":
+                        return False, client_read_eof, sent_probe
+                    if status == "eof":
+                        try:
+                            selector.unregister(self.connection)
+                        except (KeyError, ValueError, OSError):
+                            pass
+                        client_read_eof = True
+                        sent_probe = True
+                        if not self._probe_peer_alive_after_eof():
+                            return False, True, True
+                        break
+                    if status == "data":
+                        if drained_unexpected:
+                            return not self.server.stop_event.wait(max(0.0, deadline - time.monotonic())), client_read_eof, sent_probe
+                        drained_unexpected = True
+        return False, client_read_eof, sent_probe
 
     def _serve_events(self, send_body: bool) -> None:
         if _negotiate_encoding(self.headers.get_all("Accept-Encoding"), gzip_available=False) is None:
@@ -1393,8 +1421,12 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
             raw_last_event_id = self.headers.get("Last-Event-ID")
             pending_last_event_id = raw_last_event_id.strip() if raw_last_event_id else None
             last_sent_bytes: bytes | None = None
+            last_sent_event_id: str | None = None
             state_unavailable = False
-            last_heartbeat = time.monotonic()
+            client_read_eof = False
+            now = time.monotonic()
+            last_heartbeat = now
+            last_write_at = now
 
             self.wfile.write(_SSE_RETRY_FRAME)
             self.wfile.flush()
@@ -1422,10 +1454,15 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                 try:
                     snapshot = self.server.get_published_snapshot()
                 except (PlanValidationError, OSError):
-                    pending_last_event_id = None
+                    if pending_last_event_id is not None:
+                        self.server.taint_sse_event_id(pending_last_event_id)
+                        pending_last_event_id = None
+                    if last_sent_event_id is not None:
+                        self.server.taint_sse_event_id(last_sent_event_id)
                     if not state_unavailable:
                         self.wfile.write(_STATE_ERROR_FRAME)
                         self.wfile.flush()
+                        last_write_at = time.monotonic()
                         state_unavailable = True
                 else:
                     resume_id = pending_last_event_id
@@ -1436,11 +1473,13 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                         and self.server.can_skip_sse_initial(resume_id, snapshot)
                     ):
                         last_sent_bytes = snapshot.content
+                        last_sent_event_id = snapshot.event_id
                     elif state_unavailable or snapshot.content != last_sent_bytes:
                         self.wfile.write(snapshot.sse_frame)
                         self.wfile.flush()
-                        self.server.mark_sse_snapshot_sent(snapshot)
+                        last_write_at = time.monotonic()
                         last_sent_bytes = snapshot.content
+                        last_sent_event_id = snapshot.event_id
                         state_unavailable = False
 
                 now = time.monotonic()
@@ -1448,8 +1487,21 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(_SSE_HEARTBEAT_FRAME)
                     self.wfile.flush()
                     last_heartbeat = now
+                    last_write_at = now
+                elif client_read_eof and now - last_write_at >= _SSE_HALF_CLOSED_PROBE_INTERVAL_S:
+                    self.wfile.write(_SSE_PROBE_FRAME)
+                    self.wfile.flush()
+                    last_write_at = now
 
-                if not self._wait_for_poll_or_disconnect(_SSE_POLL_INTERVAL_S, selector, has_wakeup):
+                should_continue, client_read_eof, sent_probe = self._wait_for_poll_or_disconnect(
+                    _SSE_POLL_INTERVAL_S,
+                    selector,
+                    has_wakeup,
+                    client_read_eof,
+                )
+                if sent_probe:
+                    last_write_at = time.monotonic()
+                if not should_continue:
                     break
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
             pass
