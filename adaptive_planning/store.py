@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import os
+import random
 import shutil
 import sqlite3
 import stat
 import threading
 import uuid
 import time
+import weakref
 import fcntl
 import hashlib
 import json
@@ -15,7 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable, TypeVar
 
-from adaptive_planning.schema import SCHEMA_VERSION, initialize_schema
+from adaptive_planning.schema import SCHEMA_VERSION, ensure_indexes, initialize_schema
 from adaptive_planning.types import Clock, DomainError, Epoch
 
 T = TypeVar("T")
@@ -47,16 +49,35 @@ def _descriptor(path: Path, *, directory: bool = False) -> int:
         raise DomainError("invalid", "Installation coordination is unavailable") from error
 
 
+_FLOCK_BACKOFF_BASE = 0.00015
+_FLOCK_BACKOFF_FACTOR = 1.5
+_FLOCK_BACKOFF_CAP = 0.002
+_FLOCK_BACKOFF_LONG_WAIT = 0.04
+_FLOCK_BACKOFF_LONG_CAP = 0.01
+
+
 def _flock(descriptor: int, mode: int, seconds: float = LOCK_SECONDS) -> None:
-    deadline = time.monotonic() + seconds
+    start = time.monotonic()
+    deadline = start + seconds
+    delay = _FLOCK_BACKOFF_BASE
+    rng: random.Random | None = None
     while True:
         try:
             fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
             return
         except BlockingIOError as error:
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
                 raise DomainError("busy", "Installation coordination is busy") from error
-            time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+            if rng is None:
+                rng = random.Random(os.urandom(8))
+            time.sleep(min(delay * rng.uniform(0.5, 1.0), remaining))
+            after = time.monotonic()
+            if after >= deadline:
+                raise DomainError("busy", "Installation coordination is busy") from error
+            cap = _FLOCK_BACKOFF_CAP if (after - start) < _FLOCK_BACKOFF_LONG_WAIT else _FLOCK_BACKOFF_LONG_CAP
+            delay = min(cap, delay * _FLOCK_BACKOFF_FACTOR)
         except OSError as error:
             raise DomainError("unsupported_filesystem", "Filesystem does not support required flock coordination") from error
 
@@ -179,6 +200,39 @@ def inspect_image(path: Path, *, versions: tuple[int, ...] = (SCHEMA_VERSION,),
     """Inspect a disposable quiesced clone; never open SQLite on the source."""
     with admitted_image(path, versions=versions, authority_kind=authority_kind, host_id=host_id) as (_, metadata, _, _):
         return metadata
+
+
+class _OperationConnection(sqlite3.Connection):
+    """Finish outstanding statements before SQLite releases this operation's WAL locks."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cursors = weakref.WeakSet()
+
+    def cursor(self, *args, **kwargs):
+        cursor = super().cursor(*args, **kwargs)
+        self._cursors.add(cursor)
+        return cursor
+
+    # The C convenience methods otherwise construct their own untracked cursors.
+    def execute(self, *args, **kwargs):
+        return self.cursor().execute(*args, **kwargs)
+
+    def executemany(self, *args, **kwargs):
+        return self.cursor().executemany(*args, **kwargs)
+
+    def executescript(self, *args, **kwargs):
+        return self.cursor().executescript(*args, **kwargs)
+
+    def close(self):
+        # A traceback can keep a partially consumed statement alive past close_v2.
+        # Finalizing it after a fork could then unlink a fresh writer's WAL.
+        try:
+            for cursor in list(self._cursors):
+                cursor.close()
+        finally:
+            self._cursors.clear()
+            super().close()
 
 
 class Store:
@@ -411,7 +465,8 @@ class Store:
             old_umask = os.umask(0o077)
             try:
                 target = self.path.as_uri() + "?mode=rw" if self._require_existing else str(self.path)
-                conn = sqlite3.connect(target, uri=self._require_existing, timeout=2.0, isolation_level=None)
+                conn = sqlite3.connect(target, uri=self._require_existing, timeout=2.0,
+                                       isolation_level=None, factory=_OperationConnection)
                 if self._require_existing and conn.execute("SELECT 1 FROM installation WHERE id=1").fetchone() is None:
                     raise DomainError("not_initialized", "An existing authority singleton is required")
                 conn.execute("PRAGMA foreign_keys = ON")
@@ -484,6 +539,13 @@ class Store:
                         "invalid",
                         f"Host ID mismatch: stored {stored_host_id!r} != requested {self._requested_host_id!r}",
                     )
+                if schema_ver == SCHEMA_VERSION and authority_kind == "authority":
+                    try:
+                        ensure_indexes(conn)
+                    except sqlite3.OperationalError as e:
+                        if "locked" in str(e).lower() or "busy" in str(e).lower():
+                            raise DomainError("busy", f"Database is busy during index initialization: {e}") from e
+                        raise
                 self._enforce_file_permissions()
                 conn.execute("COMMIT")
                 committed = True

@@ -20,9 +20,10 @@ from urllib.parse import quote, urlencode
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from adaptive_planning import plans as projections
+from adaptive_planning import plans as projections, recovery
 from adaptive_planning.types import DomainError, PlanView
 from adaptive_planning.plan_tabs import TABS, read_tab
+from adaptive_planning.workers import workers_for
 
 if TYPE_CHECKING:
     from adaptive_planning.app import PlanningService
@@ -208,27 +209,95 @@ _CAVEMAN_STOP = {
     "on", "at", "is", "are", "be", "been", "this", "that", "its", "their", "current",
     "future", "optional", "authorized", "remaining", "work", "system", "initial",
 }
-_CAVEMAN_SUBS = (
-    (r"\bwithout\s+(\w+)ing\b", r"no-\1"),
-    (r"\bwithout\b", "no"),
-    (r"\barchitecture\b", "arch"),
-    (r"\bconfiguration\b", "config"),
-    (r"\bcomputer vision\b", "CV"),
-    (r"\bcalibration\b", "calib"),
-    (r"\bcontinuation\b", "cont"),
-    (r"\bpersistence\b", "persist"),
-    (r"\bacceptance\b", "accept"),
-    (r"\bsynchronization\b", "sync"),
-    (r"\binspection\b", "inspect"),
-    (r"\bcontainer-specific\b", "container"),
-    (r"\bzero-downtime\b", "0-downtime"),
+_CAVEMAN_WITHOUT = re.compile(r"\bwithout\b", re.IGNORECASE)
+_CAVEMAN_WS = re.compile(r"\s+")
+_CAVEMAN_WORD = re.compile(r"\w+")
+_CAVEMAN_ING_END = re.compile(r"ing\Z", re.IGNORECASE)
+_CAVEMAN_SUBS = tuple(
+    (re.compile(pat, re.IGNORECASE), rep)
+    for pat, rep in (
+        (r"\bwithout\b", "no"),
+        (r"\barchitecture\b", "arch"),
+        (r"\bconfiguration\b", "config"),
+        (r"\bcomputer vision\b", "CV"),
+        (r"\bcalibration\b", "calib"),
+        (r"\bcontinuation\b", "cont"),
+        (r"\bpersistence\b", "persist"),
+        (r"\bacceptance\b", "accept"),
+        (r"\bsynchronization\b", "sync"),
+        (r"\binspection\b", "inspect"),
+        (r"\bcontainer-specific\b", "container"),
+        (r"\bzero-downtime\b", "0-downtime"),
+    )
 )
 
 
+def _strip_caveman_parens(text: str) -> str:
+    """Linear O(L) equivalent of re.sub(r'\\s*\\([^)]*\\)', '', text)."""
+    open_idx = text.find("(")
+    if open_idx == -1:
+        return text
+    close_idx = text.find(")", open_idx + 1)
+    if close_idx == -1:
+        return text
+    parts: list[str] = []
+    pos = 0
+    while True:
+        ws_start = open_idx
+        while ws_start > pos and text[ws_start - 1].isspace():
+            ws_start -= 1
+        if ws_start > pos:
+            parts.append(text[pos:ws_start])
+        pos = close_idx + 1
+        open_idx = text.find("(", pos)
+        if open_idx == -1:
+            break
+        close_idx = text.find(")", open_idx + 1)
+        if close_idx == -1:
+            break
+    if pos < len(text):
+        parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _replace_without_ing(text: str) -> str:
+    """Linear O(L) equivalent of re.sub(r'\\bwithout\\s+(\\w+)ing\\b', r'no-\\1', text, flags=re.IGNORECASE)."""
+    emit_pos = 0
+    search_pos = 0
+    parts: list[str] | None = None
+    while True:
+        match = _CAVEMAN_WITHOUT.search(text, search_pos)
+        if match is None:
+            if parts is None:
+                return text
+            parts.append(text[emit_pos:])
+            return "".join(parts)
+        ws_match = _CAVEMAN_WS.match(text, match.end())
+        if ws_match is None:
+            search_pos = match.end()
+            continue
+        word_match = _CAVEMAN_WORD.match(text, ws_match.end())
+        if word_match is not None:
+            word = word_match.group(0)
+            if len(word) > 3 and _CAVEMAN_ING_END.match(word, len(word) - 3) is not None:
+                if parts is None:
+                    parts = []
+                parts.append(text[emit_pos:match.start()])
+                parts.append("no-")
+                parts.append(word[:-3])
+                emit_pos = word_match.end()
+                search_pos = emit_pos
+                continue
+            search_pos = ws_match.end() if len(word) == 7 else word_match.end()
+        else:
+            search_pos = ws_match.end()
+
+
 def _caveman_ultra(text: str, max_words: int = 7) -> str:
-    cleaned = re.sub(r"\s*\([^)]*\)", "", str(text).strip()).rstrip(".")
+    cleaned = _strip_caveman_parens(str(text).strip()).rstrip(".")
+    cleaned = _replace_without_ing(cleaned)
     for pat, rep in _CAVEMAN_SUBS:
-        cleaned = re.sub(pat, rep, cleaned, flags=re.IGNORECASE)
+        cleaned = pat.sub(rep, cleaned)
     words = [w.strip(",;:") for w in cleaned.split()]
     kept: list[str] = []
     seen: set[str] = set()
@@ -409,11 +478,57 @@ def render_plan_index_restart(tab: str, limit: int | None = None, cursor: tuple[
                            _index_navigation([("first", "First", _index_target("/", limit, tab=tab))]), tab=tab, limit=limit)
 
 
-def _bounded_json(value) -> JSONResponse:
-    response = JSONResponse(projections.to_jsonable(value), headers=HEADERS)
+def _bounded_json(value, *, extra_headers: dict[str, str] | None = None) -> JSONResponse:
+    headers = HEADERS if not extra_headers else {**HEADERS, **extra_headers}
+    response = JSONResponse(projections.to_jsonable(value), headers=headers)
     if len(response.body) > projections.MAX_PAGE_BYTES:
         raise DomainError("limit_exceeded", "The public result exceeds the response limit")
     return response
+
+
+_ETAG_TOKEN = re.compile(r'\s*(?:W/)?("(?:[\x21\x23-\x7e\x80-\xff]*)")\s*(?:,|$)')
+
+
+def _make_etag(request, *parts, weak: bool = False) -> str:
+    # Use the same validator on a 304 or HEAD as on a gzip-capable GET,
+    # before we know whether compressing the body will save bytes.
+    weak = weak or accepts_gzip(request.headers.getlist("accept-encoding"))
+    digest = hashlib.sha256(repr(parts).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return f'W/"{digest}"' if weak else f'"{digest}"'
+
+
+def _parse_if_none_match(request) -> tuple[bool, tuple[str, ...]]:
+    """Parse RFC 9110 §13.1.2 If-None-Match headers without splitting inside quoted entity-tags."""
+    wildcard = False
+    tags: list[str] = []
+    for header in request.headers.getlist("if-none-match"):
+        if header.strip() == "*":
+            wildcard = True
+            continue
+        pos = 0
+        length = len(header)
+        while pos < length:
+            while pos < length and header[pos] in " \t,":
+                pos += 1
+            if pos >= length:
+                break
+            match = _ETAG_TOKEN.match(header, pos)
+            if match is None:
+                break
+            tags.append(match.group(1))
+            pos = match.end()
+    return wildcard, tuple(tags)
+
+
+def _concrete_etag_matches(tags: tuple[str, ...], etag: str) -> bool:
+    """RFC 9110 §8.8.3.2 weak comparison over normalized opaque-tag strings."""
+    opaque = etag[2:] if etag.startswith("W/") else etag
+    return opaque in tags
+
+
+def _not_modified(etag: str, *, extra_headers: dict[str, str] | None = None) -> Response:
+    headers = {**HEADERS, "ETag": etag, "Vary": "Accept-Encoding", **(extra_headers or {})}
+    return Response(status_code=304, headers=headers)
 
 
 def _public_read(operation):
@@ -517,7 +632,9 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
         def read():
             plan_id = service.check_plan_shell(request.path_params["plan_id"])
             base = "/api/plans/" + quote(plan_id, safe="")
+            bundle_url = base + "/bundle"
             attrs = {"mode": "service", "plan-id": plan_id, "plan-url": base + "?readiness=1",
+                     "bundle-url": bundle_url,
                      "coordination-url": base + "/coordination", "events-url": base + "/events",
                      "recovery-warnings-url": base + "/recovery-warnings"}
             body = "<body " + " ".join(f'data-{key}="{escape(value, quote=True)}"'
@@ -525,6 +642,13 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             template = _asset("index.html").decode("utf-8")
             report = "/measurements?" + urlencode({"plan_id": plan_id})
             template = template.replace('href="/measurements"', f'href="{escape(report, quote=True)}"', 1)
+            if "</head>" not in template:
+                raise RuntimeError("Packaged dashboard head marker is missing")
+            preload = (
+                f'  <link rel="preload" as="fetch" href="{escape(bundle_url, quote=True)}" '
+                'crossorigin="anonymous">\n</head>'
+            )
+            template = template.replace("</head>", preload, 1)
             if '<body data-mode="legacy">' not in template:
                 raise RuntimeError("Packaged dashboard body marker is missing")
             marker = '<p id="recovery-state"></p>'
@@ -538,34 +662,156 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def api_plans(request):
         def read():
             _query(request, set())
-            return _bounded_json({"plans": service.list_plans(include_terminal=True)})
+            wildcard, tags = _parse_if_none_match(request)
+            def run(db):
+                wm = projections.plan_index_watermark(db)
+                etag = _make_etag(request, "plans", wm, service._base_url, projections.MAX_PAGE_BYTES)
+                if _concrete_etag_matches(tags, etag):
+                    return None, etag
+                page = projections.list_plans(db, include_terminal=True, max_bytes=projections.MAX_PAGE_BYTES)
+                return {"plans": page}, etag
+            data, etag = service._run_read(run)
+            if data is None:
+                return _not_modified(etag)
+            response = _bounded_json(data, extra_headers={"ETag": etag})
+            if wildcard:
+                return _not_modified(etag)
+            if request.method == "HEAD":
+                return Response(headers=dict(response.headers))
+            return response
         return _public_read(read)
 
     def api_plan_index(request):
         def read():
             values = _query(request, {"limit", "after", "before", "tab"})
             after, before, limit = _plan_index_arguments(values)
-            if "tab" in values:
-                return _bounded_json(tab_page(values["tab"], after, before, limit))
-            return _bounded_json(service.read_plan_index(after=after, before=before, limit=limit))
+            has_tab = "tab" in values
+            tab = values.get("tab")
+            if has_tab and tab not in TABS:
+                raise DomainError("invalid", "Unknown plan tab or invalid page size")
+            if type(limit) is not int or not 1 <= limit <= projections.PLAN_INDEX_MAX:
+                raise DomainError("invalid", f"limit must be an integer between 1 and {projections.PLAN_INDEX_MAX}")
+            if after is not None:
+                projections._decode_plan_index_cursor(after, "after")
+            elif before is not None:
+                projections._decode_plan_index_cursor(before, "before")
+            wildcard, tags = _parse_if_none_match(request)
+            def run(db):
+                wm = projections.plan_index_watermark(db)
+                etag = _make_etag(request, "plan-index", tab if has_tab else None, after, before, limit, wm,
+                                  service._base_url, projections.MAX_PAGE_BYTES)
+                if _concrete_etag_matches(tags, etag):
+                    return None, etag
+                page = (read_tab(db, tab, after, before, limit) if has_tab
+                        else projections.read_plan_index(db, after, before, limit))
+                return page, etag
+            data, etag = service._run_read(run)
+            if data is None:
+                return _not_modified(etag)
+            response = _bounded_json(data, extra_headers={"ETag": etag})
+            if wildcard:
+                return _not_modified(etag)
+            if request.method == "HEAD":
+                return Response(headers=dict(response.headers))
+            return response
         return _public_read(read)
 
     def api_plan(request):
         def read():
             plan_id = request.path_params["plan_id"]
             values = _query(request, {"readiness"})
-            if not values:
-                return _bounded_json(service.read_plan(plan_id))
-            if values["readiness"] != "1":
-                raise DomainError("invalid", "Unknown readiness option")
-            return _bounded_json(service._run_read(lambda db: projections.dashboard_plan(db, plan_id)))
+            readiness = False
+            if values:
+                if values["readiness"] != "1":
+                    raise DomainError("invalid", "Unknown readiness option")
+                readiness = True
+            wildcard, tags = _parse_if_none_match(request)
+            def run(db):
+                fence = projections.plan_fence(db, plan_id)
+                # The JSON includes the global sequence. Only the paging fence
+                # remains stable when an unrelated plan publishes an event.
+                etag = _make_etag(request, "plan", plan_id, readiness, fence, projections._store_sequence(db),
+                                  service._base_url, projections.MAX_PAGE_BYTES,
+                                  projections.COORDINATION_SUMMARY_LIMIT, weak=readiness)
+                if _concrete_etag_matches(tags, etag):
+                    return None, etag, fence
+                data = (projections.dashboard_plan(db, plan_id, fence=fence) if readiness
+                        else projections.project_plan(db, plan_id))
+                return data, etag, fence
+            data, etag, fence = service._run_read(run)
+            headers = {"X-Plan-Fence": fence}
+            if data is None:
+                return _not_modified(etag, extra_headers=headers)
+            response = _bounded_json(data, extra_headers={"ETag": etag, **headers})
+            if wildcard:
+                return _not_modified(etag, extra_headers=headers)
+            if request.method == "HEAD":
+                return Response(headers=dict(response.headers))
+            return response
+        return _public_read(read)
+
+    def api_plan_bundle(request):
+        def read():
+            plan_id = request.path_params["plan_id"]
+            poll_fields = {"after", "epoch", "generation"}
+            validators = {"known_fence", "known_sequence"}
+            values = _query(request, poll_fields | validators | {"coordination_limit", "events_limit", "fence"})
+            if "fence" in values and values != {"fence": "1"}:
+                raise DomainError("invalid", "Unknown fence option")
+            if (poll_fields | validators) & values.keys() and not all(values.get(k) for k in poll_fields):
+                raise DomainError("invalid", "An event watermark requires an epoch and generation")
+            after = _integer(values, "after", 0)
+            if not 0 <= after <= 2**63 - 1:
+                raise DomainError("invalid", "Invalid event watermark")
+            known_sequence = _integer(values, "known_sequence", -1)
+            if "known_sequence" in values and (not values.get("known_fence") or not after <= known_sequence <= 2**63 - 1):
+                raise DomainError("invalid", "Invalid cached publication")
+            coord_limit = _integer(values, "coordination_limit", projections.COORDINATION_PAGE_MAX)
+            events_limit = _integer(values, "events_limit", projections.EVENTS_LIMIT_MAX)
+
+            def run(db):
+                fence = projections.plan_fence(db, plan_id)
+                if "fence" in values:
+                    return projections.dashboard_plan_fence(db, plan_id), fence
+                return projections.dashboard_plan_bundle(
+                    db, plan_id, fence=fence, coordination_limit=coord_limit, events_limit=events_limit,
+                    stale_seconds=service._stale_seconds, after=after, epoch=values.get("epoch"),
+                    generation=values.get("generation"), known_fence=values.get("known_fence"),
+                ), fence
+
+            data, fence = service._run_read(run)
+            headers = {**HEADERS, "X-Plan-Fence": fence}
+            if data.get("unchanged") and data["store_sequence"] == known_sequence:
+                return Response(status_code=204, headers=headers)
+            encoded = json.dumps(
+                data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
+            if len(encoded) > projections.MAX_PAGE_BYTES:
+                raise DomainError("limit_exceeded", "The public result exceeds the response limit")
+            if request.method == "HEAD":
+                return Response(
+                    media_type="application/json",
+                    headers={**headers, "Content-Length": str(len(encoded))},
+                )
+            return Response(content=encoded, media_type="application/json", headers=headers)
         return _public_read(read)
 
     def api_coordination(request):
         def read():
+            plan_id = request.path_params["plan_id"]
             values = _query(request, {"after", "limit"})
-            return _bounded_json(service.read_coordination(request.path_params["plan_id"],
-                                 after=values.get("after"), limit=_integer(values, "limit", 100)))
+            after = values.get("after")
+            limit = _integer(values, "limit", 100)
+            def run(db):
+                if type(limit) is not int or not 1 <= limit <= projections.COORDINATION_PAGE_MAX:
+                    raise DomainError("invalid", f"limit must be an integer between 1 and {projections.COORDINATION_PAGE_MAX}")
+                if after is not None:
+                    projections.decode_cursor(after, allow_fence=True)
+                fence = projections.plan_fence(db, plan_id)
+                page = projections.read_coordination_page(db, plan_id, after, limit, plan_scoped_fence=True, fence=fence)
+                return page, fence
+            page, fence = service._run_read(run)
+            return _bounded_json(page, extra_headers={"X-Plan-Fence": fence})
         return _public_read(read)
 
     def api_events(request):
@@ -577,8 +823,14 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
 
     def api_recovery_warnings(request):
         def read():
+            plan_id = request.path_params["plan_id"]
             _query(request, set())
-            response = _bounded_json(service.read_recovery_warnings(request.path_params["plan_id"]))
+            def run(db):
+                data = recovery.recovery_warnings(db, plan_id, service._clock(), service._stale_seconds)
+                fence = projections.plan_fence(db, plan_id)
+                return data, fence
+            data, fence = service._run_read(run)
+            response = _bounded_json(data, extra_headers={"X-Plan-Fence": fence})
             if request.method == "HEAD":
                 return Response(headers=dict(response.headers))
             return response
@@ -593,17 +845,23 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def measurements_stylesheet(request):
         return _static_response(request, "measurements.css", "text/css")
 
-    return [Route("/", index, methods=["GET", "HEAD"]),
+    def read_route(path, endpoint):
+        async def serve(request):
+            return await workers_for(service).run(endpoint, request)
+        return Route(path, serve, methods=["GET", "HEAD"], name=endpoint.__name__)
+
+    return [read_route("/", index),
             Route("/api/plan-actions", action_endpoint(service), methods=["POST"]),
-            Route("/measurements", measurements_page, methods=["GET", "HEAD"]),
-            Route("/api/measurements", measurements_page, methods=["GET", "HEAD"]),
-            Route("/plans/{plan_id}", plan_page, methods=["GET", "HEAD"]),
-            Route("/api/plans", api_plans, methods=["GET", "HEAD"]),
-            Route("/api/plan-index", api_plan_index, methods=["GET", "HEAD"]),
-            Route("/api/plans/{plan_id}", api_plan, methods=["GET", "HEAD"]),
-            Route("/api/plans/{plan_id}/coordination", api_coordination, methods=["GET", "HEAD"]),
-            Route("/api/plans/{plan_id}/events", api_events, methods=["GET", "HEAD"]),
-            Route("/api/plans/{plan_id}/recovery-warnings", api_recovery_warnings, methods=["GET", "HEAD"]),
-            Route("/app.js", script, methods=["GET", "HEAD"]),
-            Route("/measurements.css", measurements_stylesheet, methods=["GET", "HEAD"]),
-            Route("/style.css", stylesheet, methods=["GET", "HEAD"])]
+            read_route("/measurements", measurements_page),
+            read_route("/api/measurements", measurements_page),
+            read_route("/plans/{plan_id}", plan_page),
+            read_route("/api/plans", api_plans),
+            read_route("/api/plan-index", api_plan_index),
+            read_route("/api/plans/{plan_id}", api_plan),
+            read_route("/api/plans/{plan_id}/bundle", api_plan_bundle),
+            read_route("/api/plans/{plan_id}/coordination", api_coordination),
+            read_route("/api/plans/{plan_id}/events", api_events),
+            read_route("/api/plans/{plan_id}/recovery-warnings", api_recovery_warnings),
+            read_route("/app.js", script),
+            read_route("/measurements.css", measurements_stylesheet),
+            read_route("/style.css", stylesheet)]

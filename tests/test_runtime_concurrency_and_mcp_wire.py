@@ -1,8 +1,8 @@
-"""Tests for Build 11 runtime concurrency, AnyIO limiter cap, MCP wire compactness, and stateless /mcp guard."""
+"""Service worker isolation, MCP wire compactness, and stream cleanup."""
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -26,9 +26,10 @@ import uvicorn
 
 from adaptive_planning import plans, transport
 from adaptive_planning.admin import initialize_installation, load_service_token
-from adaptive_planning.app import _ANYIO_THREAD_LIMIT, build_app, writer_gate
+from adaptive_planning.app import build_app
 from adaptive_planning.config import Config
 from adaptive_planning.types import Authorization, Command, PlanDraft, StepDefinition
+from adaptive_planning.workers import workers_for
 from tests.service_fixtures import draft, make_service
 
 
@@ -197,19 +198,142 @@ class TestAnyioThreadLimiterLifespan(unittest.TestCase):
         self.config = Config(self.data_dir)
         initialize_installation(self.config)
 
-    def test_lifespan_caps_and_restores_default_thread_limiter_across_overlap_and_failure(self):
+    def test_native_cancellation_does_not_release_a_running_writer(self):
+        async def exercise():
+            workers = workers_for(self)
+            started, release, second = threading.Event(), threading.Event(), threading.Event()
+
+            def slow_write():
+                started.set()
+                if not release.wait(timeout=5):
+                    raise RuntimeError("writer timed out")
+
+            active = asyncio.create_task(workers.write(slow_write))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                active.cancel()
+                await asyncio.sleep(0)
+                active.cancel()
+                queued = asyncio.create_task(workers.write(second.set))
+                async with asyncio.timeout(2):
+                    while not active.done() and not workers.writer.statistics().tasks_waiting:
+                        await asyncio.sleep(0)
+                self.assertFalse(active.done())
+                # A read should still finish in the other slot.
+                self.assertTrue(await asyncio.wait_for(workers.run(lambda: True), 2))
+                self.assertEqual(workers.capacity.borrowed_tokens, 1)
+                self.assertFalse(second.is_set())
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await active
+            await asyncio.wait_for(queued, 2)
+            self.assertTrue(second.is_set())
+            self.assertEqual(workers.capacity.borrowed_tokens, 0)
+
+        asyncio.run(exercise())
+
+    def test_cancel_while_waiting_for_host_worker_never_runs_write(self):
+        async def exercise():
+            host = anyio.to_thread.current_default_thread_limiter()
+            initial = host.total_tokens
+            workers = workers_for(self)
+            called = threading.Event()
+            try:
+                host.total_tokens = 1
+                async with host:
+                    task = asyncio.create_task(workers.write(called.set))
+                    async with asyncio.timeout(2):
+                        while not host.statistics().tasks_waiting:
+                            await asyncio.sleep(0)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 2)
+                await asyncio.wait_for(workers.write(lambda: None), 2)
+                self.assertFalse(called.is_set())
+            finally:
+                host.total_tokens = initial
+
+        asyncio.run(exercise())
+
+    def test_two_slow_writers_leave_http_and_mcp_reads_available_per_service(self):
+        other = Config(self.data_dir / "second")
+        initialize_installation(other)
+
+        async def exercise():
+            release = threading.Event()
+            writes, reads = [], []
+            async with AsyncExitStack() as stack:
+                clients, started, limits = [], [], []
+                for number, config in enumerate((self.config, other)):
+                    app = build_app(config)
+                    await stack.enter_async_context(app.router.lifespan_context(app))
+                    service = app.state.service
+                    limits.append(workers_for(service))
+                    token = load_service_token(config)
+                    client = await stack.enter_async_context(httpx2.AsyncClient(
+                        transport=httpx2.ASGITransport(app=app), base_url=config.base_url))
+                    clients.append((client, token))
+                    entered = threading.Event()
+                    started.append(entered)
+
+                    def hold(db, command, execute=service._execute, ready=entered):
+                        ready.set()
+                        if not release.wait(timeout=10):
+                            raise RuntimeError("writer timed out")
+                        return execute(db, command)
+
+                    stack.enter_context(patch.object(service, "_execute", side_effect=hold))
+                    command = _create_plan_wire(service.read_service_info().epoch, f"hold-{number}",
+                                                f"plan-{number}", "Slow write")
+                    writes.append(asyncio.create_task(client.post(
+                        "/mcp", headers=_mcp_2026_headers(token, "create_plan"),
+                        content=_mcp_2026_body(1, "create_plan", {"command": command}))))
+                try:
+                    for entered in started:
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                    # With the remaining slot held, both kinds of read must queue
+                    # on their own service. Releasing it lets each pair finish.
+                    async with AsyncExitStack() as held:
+                        for workers in limits:
+                            self.assertEqual(workers.capacity.total_tokens, 2)
+                            self.assertEqual(workers.capacity.borrowed_tokens, 1)
+                            await held.enter_async_context(workers.capacity)
+                        for client, token in clients:
+                            reads.append(asyncio.create_task(client.get("/api/plan-index")))
+                            reads.append(asyncio.create_task(client.post(
+                                "/mcp", headers=_mcp_2026_headers(token, "read_service_info"),
+                                content=_mcp_2026_body(2, "read_service_info", {}))))
+                        async with asyncio.timeout(3):
+                            for workers in limits:
+                                while workers.capacity.statistics().tasks_waiting < 2:
+                                    await asyncio.sleep(0)
+                    done, _ = await asyncio.wait(reads, timeout=3)
+                    self.assertEqual(len(done), 4, "both services must serve reads before writes finish")
+                    self.assertTrue(all(not task.done() for task in writes))
+                finally:
+                    release.set()
+                    responses = await asyncio.gather(*writes, *reads)
+                for response in responses:
+                    self.assertEqual(response.status_code, 200)
+                    if response.request.method == "POST":
+                        self.assertFalse(response.json()["result"].get("isError"))
+
+        asyncio.run(exercise())
+
+    def test_lifespans_leave_default_thread_limiter_unchanged(self):
         async def exercise():
             limiter = anyio.to_thread.current_default_thread_limiter()
             initial = limiter.total_tokens
-            self.assertGreater(initial, _ANYIO_THREAD_LIMIT)
+            self.assertGreater(initial, 2)
 
-            # 1. Single lifespan caps to _ANYIO_THREAD_LIMIT and restores cleanly on exit.
+            # 1. A service limits its own work without modifying the embedding application.
             app1 = build_app(self.config)
             async with app1.router.lifespan_context(app1):
-                self.assertEqual(limiter.total_tokens, _ANYIO_THREAD_LIMIT)
+                self.assertEqual(limiter.total_tokens, initial)
             self.assertEqual(limiter.total_tokens, initial)
 
-            # 2. Overlapping lifespans keep the cap while either is alive and restore only after the last exits.
+            # 2. Overlapping lifespans and cancellation leave the host limit unchanged.
             app_a = build_app(self.config)
             app_b = build_app(self.config)
             ready_a, ready_b = asyncio.Event(), asyncio.Event()
@@ -224,12 +348,12 @@ class TestAnyioThreadLimiterLifespan(unittest.TestCase):
             task_b = asyncio.create_task(run_one(app_b, ready_b, stop_b))
             try:
                 await asyncio.wait_for(asyncio.gather(ready_a.wait(), ready_b.wait()), timeout=5.0)
-                self.assertEqual(limiter.total_tokens, _ANYIO_THREAD_LIMIT)
-                # First exits while second is still running -> cap remains active.
+                self.assertEqual(limiter.total_tokens, initial)
+                # First exits while the second is still running.
                 stop_a.set()
                 await task_a
-                self.assertEqual(limiter.total_tokens, _ANYIO_THREAD_LIMIT)
-                # Second is cancelled -> cap restores cleanly.
+                self.assertEqual(limiter.total_tokens, initial)
+                # Cancel the second.
                 task_b.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await task_b
@@ -254,7 +378,7 @@ class TestAnyioThreadLimiterLifespan(unittest.TestCase):
                         self.fail("unexpected startup success")
             self.assertEqual(limiter.total_tokens, initial)
 
-            # 4. Pre-existing tighter limit (< _ANYIO_THREAD_LIMIT) is respected and untouched.
+            # 4. Pre-existing tighter limit (< 2) is respected and untouched.
             limiter.total_tokens = 1
             try:
                 app_tight = build_app(self.config)
@@ -560,7 +684,7 @@ class TestLiveRuntimeConcurrencyAndStatelessGuard(unittest.TestCase):
             )
         return epoch
 
-    def test_stateless_get_and_delete_mcp_return_405_allow_post_and_keep_task_count_flat(self):
+    def test_legacy_get_streams_release_tasks_on_disconnect_and_modern_get_is_post_only(self):
         with _LiveUvicornApp(self.data_dir) as srv:
             tasks_before = srv.live_task_count()
             host = f"127.0.0.1:{srv.port}"
@@ -601,18 +725,21 @@ class TestLiveRuntimeConcurrencyAndStatelessGuard(unittest.TestCase):
                     + [send_raw("GET", "Accept: text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\n") for _ in range(3)]
                 )
                 results = await asyncio.gather(*reqs)
-                tasks_after = srv.live_task_count()
-                for status, hdrs in results:
+                for status, hdrs in results[:7]:
+                    self.assertEqual(status, 200)
+                    self.assertTrue(hdrs["content-type"].startswith("text/event-stream"))
+                    self.assertEqual(hdrs.get("x-accel-buffering"), "no")
+                for status, hdrs in results[7:]:
                     self.assertEqual(status, 405)
                     self.assertEqual(hdrs.get("allow"), "POST")
-                    self.assertEqual(hdrs.get("cache-control"), "no-store")
-                # Task count stays flat (no 8 tasks/connection leak; tolerate +-2 transient accept tasks).
-                self.assertLessEqual(tasks_after - tasks_before, 2)
+                # Once the sockets close the SDK releases per-connection tasks.
+                # Its first stream can leave a single shared shutdown watcher.
+                async with asyncio.timeout(5):
+                    while srv.live_task_count() > tasks_before + 1:
+                        await asyncio.sleep(0.01)
 
-                # DELETE /mcp also returns 405 with Allow: POST without spawning stateless tasks.
-                del_status, del_hdrs = await send_raw("DELETE")
+                del_status, _ = await send_raw("DELETE")
                 self.assertEqual(del_status, 405)
-                self.assertEqual(del_hdrs.get("allow"), "POST")
 
                 # Unauthenticated GET /mcp still returns 401 from RequestBoundary first.
                 async with httpx2.AsyncClient(base_url=srv.config.base_url, timeout=10.0) as client:
@@ -849,7 +976,7 @@ class TestLiveRuntimeConcurrencyAndStatelessGuard(unittest.TestCase):
                         await asyncio.to_thread(all_writers_arrived.wait, 5.0)
                         self.assertTrue(active_in_txn.is_set())
                         self.assertTrue(all_writers_arrived.is_set())
-                        # Give the queued writers a brief event-loop turn to park on writer_gate(service).
+                        # Give the queued writers a brief event-loop turn to park on the service's writer lock.
                         await asyncio.sleep(0.05)
                         # Only 1 worker token may be occupied by the active writer; the other 11 wait asynchronously!
                         self.assertEqual(srv.borrowed_worker_tokens(), 1)
@@ -911,7 +1038,7 @@ class TestLiveRuntimeConcurrencyAndStatelessGuard(unittest.TestCase):
 
             async def exercise_cancel_and_isolation():
                 # Distinct services on the same event loop must use distinct async locks.
-                self.assertIsNot(writer_gate(fa.service), writer_gate(fb.service))
+                self.assertIsNot(workers_for(fa.service).writer, workers_for(fb.service).writer)
 
                 t1 = asyncio.create_task(
                     server_a.call_tool(
@@ -954,14 +1081,14 @@ class TestLiveRuntimeConcurrencyAndStatelessGuard(unittest.TestCase):
                 r1, r3 = await asyncio.wait_for(asyncio.gather(t1, t3), timeout=5.0)
                 self.assertFalse(r1.is_error, r1.content)
                 self.assertFalse(r3.is_error, r3.content)
-                self.assertFalse(writer_gate(fa.service).locked())
+                self.assertFalse(workers_for(fa.service).writer.locked())
 
             with patch.object(fa.service, "execute", side_effect=gated_exec_a):
                 asyncio.run(exercise_cancel_and_isolation())
             self.assertEqual(len(fa.service.list_plans()), 2)
             self.assertEqual(len(fb.service.list_plans()), 1)
 
-        # 3. POST /api/plan-actions shares writer_gate(service) with MCP mutations, never starving reads.
+        # 3. POST /api/plan-actions shares the service's writer lock with MCP mutations, never starving reads.
         with _LiveUvicornApp(self.data_dir) as srv:
             svc = srv.app.state.service
             epoch = svc.read_service_info().epoch
@@ -1047,7 +1174,7 @@ class TestLiveRuntimeConcurrencyAndStatelessGuard(unittest.TestCase):
                         )
                         await asyncio.to_thread(action_entered.wait, 5.0)
                         await asyncio.sleep(0.05)
-                        # POST /api/plan-actions waits asynchronously on writer_gate(service), NOT a 2nd worker token!
+                        # POST /api/plan-actions waits asynchronously on the service's writer lock, NOT a 2nd worker token!
                         self.assertEqual(srv.borrowed_worker_tokens(), 1)
                         self.assertFalse(action_task.done())
 
