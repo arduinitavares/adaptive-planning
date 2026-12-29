@@ -201,6 +201,23 @@ Workers must report observable progress at least once every five minutes
 15 minutes reaches the stale threshold, requiring explicit administrative
 sweep and recovery before new progress can occur.
 
+### Waiting for work
+
+When a worker or check can notify you on completion, use that notification
+instead of sleeping and repeatedly fetching its status. Continue independent
+eligible work while it runs. If you must wait without notifications, use a
+bounded wait that respects the next activity or recovery deadline. Verify
+the actual result and required evidence when the worker or check finishes.
+
+For incremental progress on the same bound plan, call `read_events` with
+`after` set to the last event sequence you processed. Start at zero when
+you have no reliable position. Process pages in order and advance only
+through events you actually consumed. Keep the position private and tied
+to the connection, host, epoch and plan. Discard it on a binding or epoch
+change and follow the recovery rules above. An empty page says nothing
+about store-wide holds or resources. Keep all required fresh reads,
+activity reports, reviews and owner acceptance checks.
+
 ## Execution loop
 
 The framework-neutral instruction contract follows six generic stages:
