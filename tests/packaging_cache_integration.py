@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 
 
@@ -58,16 +59,24 @@ class PackagingCacheIntegration(unittest.TestCase):
                     raise AssertionError(f"uv command failed ({proc.returncode}): {args!r}\n{proc.stdout}\n{proc.stderr}")
                 return proc
 
-            # Use only dependencies provisioned by CI. uv 0.10.12 rejects --offline
-            # alongside --refresh-package, so run the two local build steps separately.
+            # Use only the locked dependencies already provisioned by CI.
             run_uv("sync", "--frozen", "--no-dev", "--no-editable", "--no-install-project", "--compile-bytecode", "--offline",
                    "--python", sys.executable)
+            # uv rejects --offline with --refresh-package. Preinstall the
+            # backend from the same cache, then disable indexes for both builds.
+            # Keep these temporary build dependencies out of the product image.
+            backend = tomllib.loads((project / "pyproject.toml").read_text())["build-system"]["requires"]
+            run_uv("pip", "install", "--offline", *backend)
+            refresh = (
+                "sync", "--frozen", "--no-dev", "--no-editable", "--compile-bytecode",
+                "--refresh-package", "adaptive-planning", "--python", sys.executable,
+                "--no-index", "--no-build-isolation-package", "adaptive-planning", "--inexact",
+            )
             deps_only_venv = root / "deps-only-venv"
             shutil.copytree(project / ".venv", deps_only_venv, symlinks=True)
 
             # Build 1: install adaptive-planning into .venv and populate the warm uv wheel cache.
-            run_uv("sync", "--frozen", "--no-dev", "--no-editable", "--compile-bytecode",
-                   "--refresh-package", "adaptive-planning", "--python", sys.executable)
+            run_uv(*refresh)
 
             # Edit both a Python module and a dashboard static asset without touching pyproject.toml/uv.lock.
             py_sentinel = "B43_REFRESH_DASHBOARD_PY_SENTINEL"
@@ -89,10 +98,7 @@ class PackagingCacheIntegration(unittest.TestCase):
             third_party_init = next((project / ".venv").rglob("starlette/__init__.py"))
             before_dep_stat = third_party_init.stat()
 
-            rebuild = run_uv(
-                "sync", "--frozen", "--no-dev", "--no-editable", "--compile-bytecode",
-                "--refresh-package", "adaptive-planning", "--python", sys.executable,
-            )
+            rebuild = run_uv(*refresh)
             combined = rebuild.stdout + "\n" + rebuild.stderr
             self.assertIn("Built adaptive-planning", combined)
             self.assertIn("Installed 1 package", combined)
