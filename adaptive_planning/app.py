@@ -63,6 +63,10 @@ HANDLERS: dict[str, Callable[[sqlite3.Connection, Command], MutationReceipt]] = 
 }
 
 
+class _BatchRolledBack(Exception):
+    """SQLite aborted a batch inside the write callback, before Store could commit."""
+
+
 class PlanningService:
     def __init__(self, store: Store, *, base_url: str, clock: Callable[[], datetime],
                  stale_seconds: int = DEFAULT_STALE_SECONDS) -> None:
@@ -88,6 +92,43 @@ class PlanningService:
     def manage_plan(self, action: str, target: dict) -> dict:
         return self._run_write(lambda db: lifecycle.manage_plan(db, action, target))  # type: ignore[return-value]
 
+    def manage_plans(self, action: str, targets: list[dict]) -> list[dict]:
+        if not isinstance(action, str) or action not in lifecycle._SUMMARIES:
+            raise DomainError("invalid", "Unknown plan management action")
+        if not isinstance(targets, (list, tuple)):
+            raise DomainError("invalid", "Plan management targets must be a list")
+        if not targets:
+            self._store._check_open()
+            return []
+
+        def batch(db: sqlite3.Connection) -> list[dict]:
+            try:
+                return lifecycle.manage_plans(db, action, targets)
+            except Exception as error:
+                # Store owns COMMIT and hasn't reached it yet. A lost transaction
+                # here means rollback, even for SQLITE_NOMEM (Python MemoryError).
+                if db.in_transaction or getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                    raise
+                raise _BatchRolledBack from error
+
+        try:
+            return self._run_write(batch)  # type: ignore[return-value]
+        except _BatchRolledBack:
+            # Release the failed batch's traceback before allocating more memory.
+            pass
+
+        # Recheck every grant and revision with the original request key, once.
+        results = []
+        for target in targets:
+            plan_id = lifecycle.target_plan_id(target)
+            try:
+                results.append(self.manage_plan(action, target))
+            except DomainError as error:
+                results.append(lifecycle.domain_failure(plan_id, error))
+            except Exception:
+                results.append(lifecycle.item_error(plan_id, "internal_error"))
+        return results
+
     def _execute(self, db: sqlite3.Connection, command: Command) -> MutationReceipt:
         epoch = db.execute("SELECT epoch FROM installation WHERE id = 1").fetchone()[0]
         if command.epoch != epoch:
@@ -99,8 +140,9 @@ class PlanningService:
         # The matrix leaves the orchestrator token only on orchestrator and relayed commands. Authentication
         # of the current owner, epoch and generation precedes exact replay, which precedes new-command checks.
         try:
+            authenticated_attempt = None
             if command.kind in WORKER_KINDS:
-                attempts.require_attempt(db, command)
+                authenticated_attempt = attempts.require_attempt(db, command)
             elif command.orchestrator_token is not None:
                 require_orchestrator(db, command)
             replayed = plans.replay_request(db, command)
@@ -109,7 +151,11 @@ class PlanningService:
                 return recovery.replacement_replay(db, command, replayed)
             if command.plan_id is not None and command.kind != "takeover" and lifecycle.is_archived(db, command.plan_id):
                 raise DomainError("held", "Restore the archived plan first")
-            receipt = HANDLERS[command.kind](db, command)
+            if authenticated_attempt is not None:
+                with attempts._authenticated_attempt(db, command, authenticated_attempt):
+                    receipt = HANDLERS[command.kind](db, command)
+            else:
+                receipt = HANDLERS[command.kind](db, command)
         except DomainError as error:
             if error.current_metadata is None and error.code in ("stale", "conflict") and command.plan_id:
                 try:
@@ -136,8 +182,8 @@ class PlanningService:
                                     restore_cutoff=cutoff)
         return self._run_read(run)  # type: ignore[return-value]
 
-    def list_plans(self, include_terminal: bool = False) -> tuple[PlanView, ...]:
-        return self._run_read(lambda db: plans.list_plans(db, include_terminal))  # type: ignore[return-value]
+    def list_plans(self, include_terminal: bool = False, *, max_bytes: int | None = None) -> tuple[PlanView, ...]:
+        return self._run_read(lambda db: plans.list_plans(db, include_terminal, max_bytes=max_bytes))  # type: ignore[return-value]
 
     def read_plan(self, plan_id: PlanId) -> PlanView:
         return self._run_read(lambda db: plans.project_plan(db, plan_id))  # type: ignore[return-value]

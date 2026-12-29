@@ -1,8 +1,10 @@
 """Attributed safe-boundary checkpoints and provisional reassessment holds."""
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
+from itertools import zip_longest
 import json
 import re
 import sqlite3
@@ -212,6 +214,18 @@ def _linked_checkpoint(connection: sqlite3.Connection, plan_id: PlanId, checkpoi
     if event is None or event[0] != "record_checkpoint" or len(rows) != 1:
         raise DomainError("invalid", "Checkpoint ID has no coherent scoped checkpoint event and row")
     row = rows[0]
+    payload = attempts._object(event[5], "checkpoint event")
+    target = _checkpoint_target(row[9:])
+    return _validated_checkpoint(checkpoint_id, row, event[1:5], payload, target), event[4]
+
+
+def _checkpoint_target(row):
+    step_id, assignee, version, raw = row
+    return step_id, assignee, version, attempts._object(raw, "checkpoint attempt").get("definition")
+
+
+def _validated_checkpoint(checkpoint_id, row, attribution, payload, target) -> Checkpoint:
+    """Check the same durable contents and audit links for direct and sequential reads."""
     try:
         value = _to_checkpoint({"outcome": row[1], "check": row[2], "evidence": json.loads(row[3]),
                                 "origin_worker": row[4], "relay": row[5],
@@ -219,17 +233,14 @@ def _linked_checkpoint(connection: sqlite3.Connection, plan_id: PlanId, checkpoi
                                 "reassessment": json.loads(row[7])})
     except (ValueError, TypeError):
         raise DomainError("invalid", "The durable checkpoint is malformed") from None
-    payload = attempts._object(event[5], "checkpoint event")
-    attempt = attempts._object(row[12], "checkpoint attempt")
-    links = {"checkpoint_id": checkpoint_id, "attempt_id": row[0], "step_id": row[9],
-             "definition_version": row[11], "definition": attempt.get("definition"),
-             "checkpoint": plans.to_jsonable(value)}
+    step_id, assignee, version, definition = target
+    links = {"checkpoint_id": checkpoint_id, "attempt_id": row[0], "step_id": step_id,
+             "definition_version": version, "definition": definition, "checkpoint": plans.to_jsonable(value)}
     if (any(payload.get(key) != expected for key, expected in links.items())
-            or (event[1], event[2], event[3], event[4]) != (value.relay or value.origin_worker,
-                                                              value.origin_worker, value.relay, row[8])
-            or value.origin_worker != row[10]):
+            or attribution != (value.relay or value.origin_worker, value.origin_worker, value.relay, row[8])
+            or value.origin_worker != assignee):
         raise DomainError("invalid", "Checkpoint audit links or attribution contradict durable history")
-    return value, event[4]
+    return value
 
 
 def install_holds(connection: sqlite3.Connection, plan_id: PlanId, checkpoint_id: str,
@@ -247,8 +258,7 @@ def install_holds(connection: sqlite3.Connection, plan_id: PlanId, checkpoint_id
         if reassessment.affected_steps or reassessment.unbounded:
             raise DomainError("invalid", "Unchanged reassessment cannot declare affected or unbounded effects")
         return
-    plan = plans._load_plan(connection, plan_id)
-    closure = _validate_reassessment(_graph(plan), reassessment)
+    closure = _validate_reassessment(_graph(plans._load_plan(connection, plan_id)), reassessment)
     targets = (None,) if reassessment.unbounded else closure
     rows = [
         (
@@ -308,10 +318,15 @@ def _material_correction_classified(connection, plan_id, sequence) -> bool:
                 or any(not attempts._nonblank(sid) for sid in residual)
                 or len(set(residual)) != len(residual)):
             return False
-        holds = _source_holds(connection, plan_id, "reassessment", source)
-        return (len(holds) == len(residual)
-                and all(len(_source_holds(connection, plan_id, "reassessment", source, sid)) == 1
-                        for sid in residual))
+        counts: dict[str | None, int] = {}
+        total = 0
+        for hold_id, hold_raw in connection.execute(
+                "SELECT hold_id,reason FROM holds WHERE plan_id=? AND active=1 ORDER BY rowid", (plan_id,)):
+            hold = plans._hold_view(hold_id, hold_raw)
+            if hold.kind == "reassessment" and hold.source_id == source:
+                total += 1
+                counts[hold.step_id] = counts.get(hold.step_id, 0) + 1
+        return total == len(residual) and all(counts.get(sid) == 1 for sid in residual)
     return False
 
 
@@ -350,85 +365,76 @@ def _exact_reopen(connection, plan_id, sequence, active_target) -> bool:
             and 0 < versions[0] <= versions[1] < versions[2] <= versions[3])
 
 
+def _attempt_publications(events, attempt_id):
+    # Use the same JSON decoder as _linked_checkpoint, including for escaped keys.
+    for event in events:
+        payload = attempts._object(event[5], "checkpoint publication")
+        if payload.get("attempt_id") == attempt_id:
+            yield event, payload
+
+
+def _previous_artifact(connection, plan_id, attempt_id):
+    """Walk both sides of the audit link newest first, stopping at the first explicit artifact."""
+    # An inner join would silently skip a missing event or checkpoint. Both cursors
+    # are ordered by existing indexes. Only one pair and the attempt need to be kept.
+    events_sql = (
+        "SELECT sequence,actor,origin_worker,relay,published_at,payload FROM events "
+        "WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence DESC"
+    )
+    rows_sql = (
+        "SELECT c.sequence,c.attempt_id,c.outcome,c.check_name,c.evidence,c.origin_worker,c.relay,"
+        "c.artifact,c.reassessment,c.created_at,"
+        "EXISTS (SELECT 1 FROM checkpoints other WHERE other.plan_id=c.plan_id "
+        "AND other.sequence=c.sequence AND other.rowid<>c.rowid) "
+        "FROM checkpoints c WHERE c.plan_id=? AND c.attempt_id=? ORDER BY c.sequence DESC"
+    )
+    with (
+        closing(connection.execute(events_sql, (plan_id,))) as events,
+        closing(connection.execute(rows_sql, (plan_id, attempt_id))) as rows,
+    ):
+        target = None
+        pairs = zip_longest(_attempt_publications(events, attempt_id), rows)
+        for index, (publication, row) in enumerate(pairs):
+            if publication is None or row is None:
+                raise DomainError("invalid", "Checkpoint ID has no coherent scoped checkpoint event and row")
+            event, payload = publication
+            sequence = event[0]
+            if row[0] != sequence or row[-1]:
+                raise DomainError("invalid", "Checkpoint ID has no coherent scoped checkpoint event and row")
+            if sequence < 1:
+                raise DomainError("invalid", "Checkpoint ID must be a canonical positive event sequence")
+            if target is None:
+                attempt = connection.execute(
+                    "SELECT step_id,assignee,definition_version,payload FROM attempts WHERE plan_id=? AND attempt_id=?",
+                    (plan_id, attempt_id)).fetchone()
+                if attempt is None:
+                    raise DomainError("invalid", "Checkpoint ID has no coherent scoped checkpoint event and row")
+                target = _checkpoint_target(attempt)
+            value = _validated_checkpoint(str(sequence), row[1:-1], event[1:5], payload, target)
+            if value.artifact is not None:
+                return sequence, value, index == 0
+    return None
+
+
 def _require_new_artifact_version(connection, plan_id, attempt_id, artifact, *, checkpoint=None, active_target=None):
     """Change explicit versions, except an exact reopened evidence classification correction."""
     if artifact is None:
         return
-    from adaptive_planning.reviews import _checkpoint_sequences
-    sequences = _checkpoint_sequences(connection, plan_id, attempt_id)
-    if not sequences:
+    prior = _previous_artifact(connection, plan_id, attempt_id)
+    if prior is None:
         return
-    latest_seq = sequences[-1]
-    previous, _ = _linked_checkpoint(connection, plan_id, str(latest_seq))
-    if previous.artifact is not None:
-        if attempts._artifact(previous.artifact).version == artifact.version:
-            if (checkpoint is not None and active_target is not None
-                    and _classification_only(previous, checkpoint, material_classified=(
-                        previous.reassessment.disposition == "material"
-                        and _material_correction_classified(connection, plan_id, latest_seq)))
-                    and _exact_reopen(connection, plan_id, latest_seq, active_target)):
-                attempts._require_execution_resources(connection, plan_id, attempt_id,
-                                                     _to_execution_context(active_target[1]["context"]))
-                return
-            raise DomainError("invalid", "A new explicit checkpoint artifact must change its previous explicit version")
+    sequence, previous, latest = prior
+    if attempts._artifact(previous.artifact).version != artifact.version:
         return
-    remaining = sequences[:-1]
-    if not remaining:
+    if (latest and checkpoint is not None and active_target is not None
+            and _classification_only(previous, checkpoint, material_classified=(
+                previous.reassessment.disposition == "material"
+                and _material_correction_classified(connection, plan_id, sequence)))
+            and _exact_reopen(connection, plan_id, sequence, active_target)):
+        attempts._require_execution_resources(connection, plan_id, attempt_id,
+                                             _to_execution_context(active_target[1]["context"]))
         return
-    valid_remaining = [seq for seq in remaining if type(seq) is int and 1 <= seq <= 2**63 - 1]
-    events_by_seq: dict[int, tuple] = {}
-    rows_by_seq: dict[int, list[tuple]] = {}
-    if valid_remaining:
-        seq_json = json.dumps(valid_remaining)
-        for ev_row in connection.execute(
-                "SELECT sequence,kind,actor,origin_worker,relay,published_at,payload "
-                "FROM events WHERE plan_id=? AND sequence IN (SELECT value FROM json_each(?))",
-                (plan_id, seq_json)):
-            events_by_seq[ev_row[0]] = ev_row[1:]
-        for cp_row in connection.execute(
-                "SELECT c.sequence,c.attempt_id,c.outcome,c.check_name,c.evidence,c.origin_worker,c.relay,"
-                "c.artifact,c.reassessment,c.created_at,a.step_id,a.assignee,a.definition_version,a.payload "
-                "FROM checkpoints c "
-                "JOIN attempts a ON a.plan_id=c.plan_id AND a.attempt_id=c.attempt_id "
-                "WHERE c.plan_id=? AND c.sequence IN (SELECT value FROM json_each(?))",
-                (plan_id, seq_json)):
-            rows_by_seq.setdefault(cp_row[0], []).append(cp_row[1:])
-    parsed_attempts: dict[tuple[str, object], dict] = {}
-    for sequence in reversed(remaining):
-        checkpoint_id = str(sequence)
-        if (re.fullmatch(r"[1-9][0-9]*", checkpoint_id) is None
-                or len(checkpoint_id) > 19 or int(checkpoint_id) > 2**63 - 1):
-            raise DomainError("invalid", "Checkpoint ID must be a canonical positive event sequence")
-        event = events_by_seq.get(sequence)
-        rows = rows_by_seq.get(sequence, ())
-        if event is None or event[0] != "record_checkpoint" or len(rows) != 1:
-            raise DomainError("invalid", "Checkpoint ID has no coherent scoped checkpoint event and row")
-        row = rows[0]
-        try:
-            value = _to_checkpoint({"outcome": row[1], "check": row[2], "evidence": json.loads(row[3]),
-                                    "origin_worker": row[4], "relay": row[5],
-                                    "artifact": None if row[6] is None else json.loads(row[6]),
-                                    "reassessment": json.loads(row[7])})
-        except (ValueError, TypeError):
-            raise DomainError("invalid", "The durable checkpoint is malformed") from None
-        payload = attempts._object(event[5], "checkpoint event")
-        attempt_key = (row[0], row[12])
-        attempt = parsed_attempts.get(attempt_key)
-        if attempt is None:
-            attempt = attempts._object(row[12], "checkpoint attempt")
-            parsed_attempts[attempt_key] = attempt
-        links = {"checkpoint_id": checkpoint_id, "attempt_id": row[0], "step_id": row[9],
-                 "definition_version": row[11], "definition": attempt.get("definition"),
-                 "checkpoint": plans.to_jsonable(value)}
-        if (any(payload.get(key) != expected for key, expected in links.items())
-                or (event[1], event[2], event[3], event[4]) != (value.relay or value.origin_worker,
-                                                                  value.origin_worker, value.relay, row[8])
-                or value.origin_worker != row[10]):
-            raise DomainError("invalid", "Checkpoint audit links or attribution contradict durable history")
-        if value.artifact is not None:
-            if attempts._artifact(value.artifact).version == artifact.version:
-                raise DomainError("invalid", "A new explicit checkpoint artifact must change its previous explicit version")
-            return
+    raise DomainError("invalid", "A new explicit checkpoint artifact must change its previous explicit version")
 
 
 def record_checkpoint(connection: sqlite3.Connection, command: Command) -> MutationReceipt:
@@ -440,9 +446,9 @@ def record_checkpoint(connection: sqlite3.Connection, command: Command) -> Mutat
     if target is not None and target[3] == "stale":
         return _recovery_checkpoint(connection, command)
     plan, row, data, step = _active_target(connection, command)
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     value = _to_checkpoint(command.payload["checkpoint"])
-    evidence = _validate_checkpoint(value, previous.legacy_snapshot, step.evidence)
+    evidence = _validate_checkpoint(value, previous, step.evidence)
     _require_new_artifact_version(connection, plan.plan_id, row[0], value.artifact,
                                   checkpoint=value, active_target=(row, data, step))
     _require_consistent_checkpoint_reassessment(value.reassessment)
@@ -487,9 +493,9 @@ def _recovery_checkpoint(connection, command):
     if command.payload["checkpoint"].relay is not None:
         plans._check_preconditions(plan, command)
     row, data, step, marker = swept_target(connection, plan, command)
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     value = _to_checkpoint(command.payload["checkpoint"])
-    _validate_checkpoint(value, previous.legacy_snapshot, [])
+    _validate_checkpoint(value, previous, [])
     version, revision, ts = row[4] + 1, plan.revision + 1, plans._timestamp(plan.updated_at)
     committed = {"attempt_id": row[0], "step_id": row[1], "version": version, "definition_version": row[5],
                  "recovery_only": True}
@@ -632,7 +638,7 @@ def resolve_reassessment(connection: sqlite3.Connection, command: Command) -> Mu
             raise DomainError("invalid", "Applying reassessment requires an actual revised graph")
     elif decision not in ("reject", "hold") or draft is not None:
         raise DomainError("invalid", "Rejecting or holding reassessment cannot apply a draft")
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     before_definitions = {s.step_id: s.definition for s in plan.steps}
     if draft is not None:
         plans._apply_revision_draft(connection, plan, draft)
@@ -657,6 +663,8 @@ def resolve_reassessment(connection: sqlite3.Connection, command: Command) -> Mu
     _event_limits(event)
     plans._insert_event(connection, plan.plan_id, revision, command.kind, command.actor, ts, event)
     view = plans._commit_projection(connection, plan.plan_id, previous)
+    if draft is not None:
+        view.draft
     committed = {"checkpoint_id": payload["checkpoint_id"], "decision": decision,
                  "affected_steps": list(closure), "unbounded": payload["unbounded"]}
     return MutationReceipt(committed, view.metadata, view.metadata, False, None)
@@ -681,16 +689,28 @@ def invalidation_review_satisfied(connection: sqlite3.Connection, plan_id: PlanI
     if after_sequence is not None and (type(after_sequence) is not int or after_sequence < 1):
         return False
     reviews = {}
+    artifact_ok: dict[str, bool] = {}
     for identity, reviewer, verdict, raw_artifact, raw_evidence in connection.execute(
             "SELECT review_id,reviewer,verdict,artifact,evidence FROM reviews "
             "WHERE plan_id=? AND step_id=? AND attempt_id=?", (plan_id, step_id, attempt_id)):
-        try:
-            supplied = attempts._artifact(json.loads(raw_artifact))
-            evidence = json.loads(raw_evidence)
-        except (ValueError, TypeError, DomainError):
+        if verdict not in ("passed", "failed") or not attempts._nonblank(reviewer):
             continue
-        if supplied == artifact and verdict in ("passed", "failed") and attempts._nonblank(reviewer):
-            reviews[identity] = (verdict, reviewer, evidence)
+        ok = artifact_ok.get(raw_artifact)
+        if ok is None:
+            try:
+                ok = attempts._artifact(json.loads(raw_artifact)) == artifact
+            except (ValueError, TypeError, DomainError):
+                ok = False
+            artifact_ok[raw_artifact] = ok
+        if not ok:
+            continue
+        try:
+            evidence = json.loads(raw_evidence)
+        except (ValueError, TypeError):
+            continue
+        reviews[identity] = (verdict, reviewer, evidence)
+    if not reviews:
+        return False
     links = dict(step_id=step_id, attempt_id=attempt_id, result_version=data.get("result_version"),
                  artifact=artifact, definition=definition)
     seen, latest = set(), None
@@ -735,7 +755,7 @@ def apply_result_invalidation(connection: sqlite3.Connection, plan_id: PlanId, s
 
 def invalidate_result(connection: sqlite3.Connection, command: Command) -> MutationReceipt:
     plan = _owner_target(connection, command, "invalidate_result")
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     payload = command.payload
     identity = apply_result_invalidation(connection, plan.plan_id, payload["step_id"], payload["result_version"],
                                          payload["reason"], payload["evidence"])
@@ -903,7 +923,7 @@ def resolve_invalidation(connection: sqlite3.Connection, command: Command) -> Mu
         proof = {"step_id": source, "attempt_id": attempt_id, "result_version": version,
                  "definition_version": definition["definition_version"], "definition": definition,
                  "artifact": plans.to_jsonable(artifact)}
-    previous = plans.project_plan(connection, plan.plan_id)
+    previous = plans._snapshot_proposal(plan)
     ts, revision = plans._timestamp(plan.updated_at), plan.revision + 1
     event = {**plans.to_jsonable(payload), **proof, "summary": payload["reason"]}
     _event_limits(event)

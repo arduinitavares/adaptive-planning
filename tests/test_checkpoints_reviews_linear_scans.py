@@ -410,7 +410,62 @@ class TestRequireNewArtifactVersionParity(unittest.TestCase):
 
         return self.f.store.write(op)
 
-    def test_artifactless_streak_batches_sql_queries_and_enforces_version(self):
+    def test_recent_artifact_does_not_fetch_older_history(self):
+        self._seed_artifactless_streak(300)
+        self.f.submit(self.p, self.a, checkpoint("passed", artifact_version="v1"))
+        self._seed_artifactless_streak(1)
+
+        def run(db):
+            fetched = 0
+
+            def count_row(cursor, row):
+                nonlocal fetched
+                fetched += 1
+                return row
+
+            previous = db.row_factory
+            db.row_factory = count_row
+            try:
+                checkpoints._require_new_artifact_version(db, self.plan_id, self.attempt_id, self.v2)
+            finally:
+                db.row_factory = previous
+            return fetched
+
+        # Only the latest two linked publications and their attempt are relevant.
+        self.assertLessEqual(self.f.store.read(run), 8)
+        with self.assertRaisesRegex(DomainError, "must change"):
+            self.f.store.read(lambda db: checkpoints._require_new_artifact_version(
+                db, self.plan_id, self.attempt_id, self.v1))
+
+    def test_interleaved_other_attempt_is_skipped_but_duplicate_link_is_rejected(self):
+        plan = self.f.create(steps=(step("x"), step("y")), creation_id="interleaved")
+        pid = plan.current_metadata.plan_id
+        first = self.f.start(plan, self.f.assign(plan, "x"))
+        other = self.f.start(plan, self.f.assign(plan, "y"))
+        original = self.f.submit(plan, first, checkpoint("passed", artifact_version="v1"))
+        self.f.submit(plan, other, checkpoint("passed", artifact_version="v2"))
+
+        def validate(db):
+            checkpoints._require_new_artifact_version(db, pid, first.committed["attempt_id"], self.v2)
+
+        self.f.store.read(validate)
+        self.f.store.write(lambda db: db.execute(
+            "UPDATE checkpoints SET sequence=? WHERE plan_id=? AND attempt_id=?",
+            (int(original.committed["checkpoint_id"]), pid, other.committed["attempt_id"]),
+        ))
+        with self.assertRaisesRegex(DomainError, "no coherent scoped checkpoint"):
+            self.f.store.read(validate)
+
+    def test_missing_publication_in_artifactless_streak_is_rejected(self):
+        self.f.submit(self.p, self.a, checkpoint("passed", artifact_version="v1"))
+        sequences = self._seed_artifactless_streak(3)
+        self.f.store.write(lambda db: db.execute(
+            "DELETE FROM events WHERE plan_id=? AND sequence=?", (self.plan_id, sequences[1])))
+        with self.assertRaisesRegex(DomainError, "no coherent scoped checkpoint"):
+            self.f.store.read(lambda db: checkpoints._require_new_artifact_version(
+                db, self.plan_id, self.attempt_id, self.v2))
+
+    def test_artifactless_streak_streams_sql_results_and_enforces_version(self):
         self.f.submit(self.p, self.a, checkpoint("passed", artifact_version="v1"))
         self._seed_artifactless_streak(40)
 
@@ -424,7 +479,7 @@ class TestRequireNewArtifactVersionParity(unittest.TestCase):
             return statements
 
         statements = self.f.store.read(run_traced)
-        # 2 queries in _checkpoint_sequences + 2 in _linked_checkpoint(latest) + 2 batched queries = 6 SQL queries total
+        # The number of queries must stay bounded across the entire streak.
         self.assertLessEqual(len(statements), 8)
 
         with self.assertRaises(DomainError) as err:
@@ -445,7 +500,7 @@ class TestRequireNewArtifactVersionParity(unittest.TestCase):
         """
         self.f.submit(self.p, self.a, checkpoint("passed", artifact_version="v1"))
         seqs = self._seed_artifactless_streak(5)
-        # Target an interior artifactless row (traversed via the batched loop, not just latest_seq)
+        # Target an interior artifactless row between the latest entry and the last artifact.
         mid_seq = seqs[2]
         orig_event_payload = self.f.store.read(
             lambda db: db.execute("SELECT payload FROM events WHERE sequence=?", (mid_seq,)).fetchone()[0]
