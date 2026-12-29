@@ -123,6 +123,16 @@ def _dump_tables_normalized(path: Path) -> dict[str, list[tuple]]:
 
 
 class TestStreamingLogicalIdentity(unittest.TestCase):
+    def _symlink(self, link, target, *, directory=False):
+        try:
+            link.symlink_to(target, target_is_directory=directory)
+        except (PermissionError, NotImplementedError) as exc:
+            self.skipTest(f"Cannot create symlink on this system ({exc})")
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest(f"Symlink privilege unavailable ({exc})")
+            raise
+
     def test_v1_and_v2_bit_for_bit_parity_with_and_without_original_metadata(self):
         v1_fixture = Path(__file__).parent / "fixtures/service_v1.sqlite"
         with TemporaryDirectory() as td:
@@ -181,9 +191,10 @@ class TestStreamingLogicalIdentity(unittest.TestCase):
         with TemporaryDirectory() as td:
             root = Path(td)
             # Special URI characters in directory and filename
-            tricky_dir = root / "dir with space#1?q=%20"
+            question = "" if os.name == "nt" else "?"
+            tricky_dir = root / f"dir with space#1{question}q=%20"
             tricky_dir.mkdir()
-            tricky_db = tricky_dir / "plan#db?x=1%20.sqlite"
+            tricky_db = tricky_dir / f"plan#db{question}x=1%20.sqlite"
             shutil.copyfile(Path(__file__).parent / "fixtures/service_v1.sqlite", tricky_db)
             self.assertEqual(admin._logical_identity(tricky_db), _reference_logical_identity(tricky_db))
 
@@ -217,9 +228,16 @@ os._exit(0)
                 self.assertEqual(admin._logical_identity(tricky_db), expected_tricky)
             self.assertEqual(clone_spy.call_count, 0)
 
-            # Symlinked parent directory resolves cleanly via realpath without mmap_size or file creation
+    def test_identity_through_symlinked_parent(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            tricky_dir = root / "dir with space#1%20"
+            tricky_dir.mkdir()
+            tricky_db = tricky_dir / "plan#db%20.sqlite"
+            shutil.copyfile(Path(__file__).parent / "fixtures/service_v1.sqlite", tricky_db)
+            expected_tricky = _reference_logical_identity(tricky_db)
             parent_alias = root / "parent-alias"
-            parent_alias.symlink_to(tricky_dir, target_is_directory=True)
+            self._symlink(parent_alias, tricky_dir, directory=True)
             aliased_db = parent_alias / tricky_db.name
             sql_seen: list[str] = []
             real_connect = admin.sqlite3.connect
@@ -318,12 +336,14 @@ os._exit(0)
             with self.assertRaises(sqlite3.OperationalError):
                 admin._logical_identity(view_inst, original_metadata={"restore_cutoff": None})
 
-            # Symlinks refused for main and every sidecar
+    def test_symlinks_refused_for_main_and_every_sidecar(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
             for suffix in ("", "-wal", "-shm", "-journal"):
                 target_db = root / f"sym_{suffix or 'main'}.sqlite"
                 if suffix:
-                    shutil.copyfile(db_path, target_db)
-                Path(str(target_db) + suffix).symlink_to(root / "nonexistent-target")
+                    shutil.copyfile(Path(__file__).parent / "fixtures/service_v1.sqlite", target_db)
+                self._symlink(Path(str(target_db) + suffix), root / "nonexistent-target")
                 with self.assertRaises(DomainError) as err:
                     admin._logical_identity(target_db)
                 self.assertEqual(err.exception.code, "invalid")
@@ -358,6 +378,53 @@ os._exit(0)
 
 
 class TestLinearMigrateStage(unittest.TestCase):
+    def test_migration_uses_disk_journal_for_table_rebuild(self):
+        modes = []
+
+        class JournalProbe(sqlite3.Connection):
+            def execute(self, sql, *args, **kwargs):
+                if sql.startswith("BEGIN IMMEDIATE"):
+                    modes.append(super().execute("PRAGMA journal_mode").fetchone()[0])
+                return super().execute(sql, *args, **kwargs)
+
+        with TemporaryDirectory() as td:
+            stage = Path(td) / "stage.sqlite"
+            self._seed_v1_orphans(stage, 1, 3)
+            meta = inspect_image(stage, versions=(1, 2))
+            connect = sqlite3.connect
+            with patch.object(admin.sqlite3, "connect", side_effect=lambda *a, **kw: connect(*a, factory=JournalProbe, **kw)):
+                admin._migrate_stage(stage, meta)
+            self.assertEqual(modes, ["delete"])
+
+    def test_migration_memory_tracks_the_cohort_not_the_whole_registry(self):
+        def migrate(stage, count):
+            self._seed_v1_orphans(stage, 1, 3)
+            with closing(sqlite3.connect(stage)) as db:
+                host = db.execute("SELECT host_id FROM installation").fetchone()[0]
+                db.executemany(
+                    "INSERT INTO resources(resource_id,host_id,kind,canonical_path,status,created_at) "
+                    "VALUES(?,?,'workspace',?,'active','t')",
+                    ((f"other-{i}", host, f"/unused/{i}") for i in range(count)),
+                )
+                db.commit()
+            meta = inspect_image(stage, versions=(1, 2))
+            tracemalloc.start()
+            try:
+                admin._migrate_stage(stage, meta)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            with closing(sqlite3.connect(stage)) as db:
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+                members = db.execute("SELECT * FROM absent_host_work_members ORDER BY rowid").fetchall()
+            return peak, members
+
+        with TemporaryDirectory() as td:
+            small, expected = migrate(Path(td) / "small.sqlite", 0)
+            large, actual = migrate(Path(td) / "large.sqlite", 6000)
+            self.assertEqual(actual, expected)
+            self.assertLess(large - small, 1024 * 1024)
+
     def _seed_v1_orphans(self, path: Path, n_orphans: int, uses_per_orphan: int) -> None:
         shutil.copyfile(Path(__file__).parent / "fixtures/service_v1.sqlite", path)
         with closing(sqlite3.connect(path)) as db:
@@ -645,6 +712,34 @@ class TestLinearMigrateStage(unittest.TestCase):
 
 
 class TestCopyColdBackupAndPR55Preservation(unittest.TestCase):
+    def test_cold_backup_stops_mid_copy_on_a_slow_destination(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            auth = root / "planning.sqlite"
+            dest = root / "backup.sqlite"
+            shutil.copyfile(Path(__file__).parent / "fixtures/service_v1.sqlite", auth)
+            with closing(sqlite3.connect(auth)) as db:
+                db.execute("INSERT INTO events(kind,actor,published_at,payload) "
+                           "VALUES('large','a','t',json_quote(hex(zeroblob(6000000))))")
+                db.commit()
+            sizes = []
+
+            def now():
+                # The deadline passes as soon as the first batch reaches disk.
+                size = next(root.glob(".planning-backup-*")).stat().st_size
+                sizes.append(size)
+                return admin.BACKUP_SECONDS + 1 if size else 0
+
+            with patch.object(admin, "time") as clock:
+                clock.monotonic.side_effect = now
+                with self.assertRaises(DomainError) as error:
+                    admin._cold_backup(auth, dest)
+            self.assertEqual(error.exception.code, "busy")
+            self.assertGreater(max(sizes), 0)
+            self.assertLess(max(sizes), auth.stat().st_size)
+            self.assertFalse(dest.exists())
+            self.assertFalse(list(root.glob(".planning-backup-*")))
+
     def test_cold_backup_zero_sidecar_and_wal_fallback_paths_and_deadline(self):
         with TemporaryDirectory() as td:
             root = Path(td)

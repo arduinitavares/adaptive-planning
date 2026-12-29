@@ -274,8 +274,9 @@ def _stream_logical_identity(db: sqlite3.Connection, *, original_metadata: dict 
     return hasher.hexdigest()
 
 
-def _logical_identity(path: Path, *, original_metadata: dict | None = None) -> str:
-    """Bind a quiesced main/WAL image across SQLite journal normalization."""
+@contextmanager
+def _open_cold_image(path: Path):
+    """Read a quiesced image directly, or replay its sidecars on a private copy."""
     path = Path(path)
     if _has_no_sidecars_regular(path):
         resolved = Path(os.path.realpath(path.parent)) / path.name
@@ -283,8 +284,15 @@ def _logical_identity(path: Path, *, original_metadata: dict | None = None) -> s
             raise DomainError("invalid", "Installation image or sidecar cannot be a symlink")
         uri = resolved.as_uri() + "?mode=ro&immutable=1"
         with closing(sqlite3.connect(uri, uri=True)) as db:
-            return _stream_logical_identity(db, original_metadata=original_metadata)
-    with _clone_image(path) as clone, closing(sqlite3.connect(clone)) as db:
+            yield db
+    else:
+        with _clone_image(path) as clone, closing(sqlite3.connect(clone)) as db:
+            yield db
+
+
+def _logical_identity(path: Path, *, original_metadata: dict | None = None) -> str:
+    """Bind a quiesced main/WAL image across SQLite journal normalization."""
+    with _open_cold_image(path) as db:
         return _stream_logical_identity(db, original_metadata=original_metadata)
 
 
@@ -476,34 +484,11 @@ def _copy(source, stage: Path, *, retain_cutoff: bool = False, verify: bool = Tr
 
 def _cold_backup(authority: Path, destination: Path) -> str:
     """Bind the completed backup before an operator can overwrite its destination."""
-    from adaptive_planning.store import inspect_image
     destination = _destination(authority, destination)
-    no_sidecars = _has_no_sidecars_regular(authority)
     stage = _stage(destination.parent, ".planning-backup-")
     try:
-        if no_sidecars:
-            deadline = time.monotonic() + BACKUP_SECONDS
-            if time.monotonic() >= deadline:
-                raise DomainError("busy", "Coherent backup deadline expired")
-            shutil.copyfile(authority, stage)
-            if time.monotonic() >= deadline:
-                raise DomainError("busy", "Coherent backup deadline expired")
-            with closing(sqlite3.connect(stage)) as target:
-                target.execute("PRAGMA synchronous=OFF")
-                target.execute("PRAGMA journal_mode=DELETE")
-                target.execute("PRAGMA journal_mode=MEMORY")
-                epoch, sequence, _ = target.execute(
-                    "SELECT epoch,(SELECT coalesce(max(sequence),0) FROM events),restore_cutoff FROM installation"
-                ).fetchone()
-                cutoff = f"{epoch}:{sequence}:{uuid.uuid4().hex}"
-                target.execute("UPDATE installation SET authority_kind='backup',restore_cutoff=?", (cutoff,))
-                target.commit()
-                target.execute("PRAGMA journal_mode=DELETE")
-            inspect_image(stage, versions=(1, 2), authority_kind="backup")
-        else:
-            with _clone_image(authority) as clone:
-                with closing(sqlite3.connect(clone)) as db:
-                    _copy(db, stage)
+        with _open_cold_image(authority) as db:
+            _copy(db, stage)
         digest = _digest(stage)
         _publish(stage, destination)
         return digest
@@ -562,9 +547,8 @@ def _migrate_stage(stage: Path, metadata: dict) -> None:
     with closing(sqlite3.connect(stage, isolation_level=None)) as db:
         db.execute("PRAGMA foreign_keys=OFF")
         db.execute("PRAGMA synchronous=OFF")
-        db.execute("PRAGMA journal_mode=MEMORY")
-        db.execute("PRAGMA temp_store=MEMORY")
-        db.execute("PRAGMA cache_size=-65536")
+        # Rebuilding work tables can journal most of the original image.
+        db.execute("PRAGMA journal_mode=DELETE")
         db.execute("BEGIN IMMEDIATE")
         try:
             parents = db.execute("SELECT rowid,* FROM absent_host_work ORDER BY rowid").fetchall()
@@ -588,11 +572,22 @@ def _migrate_stage(stage: Path, metadata: dict) -> None:
                         raise DomainError("invalid", "Legacy orphan declaration cannot prove its cohort")
                     if inst_host is None:
                         inst_host = db.execute("SELECT host_id FROM installation WHERE id=1").fetchone()[0]
-                        redirects = dict(db.execute("SELECT retired_id, survivor_id FROM resource_redirects"))
+                        # Only load the cohort and reachable redirect chains. UNION
+                        # terminates on cycles, leaving error ordering to resolve().
                         resource_info = {
-                            rid: (r_host, r_kind, r_status, redirects.get(rid))
-                            for rid, r_host, r_kind, r_status in db.execute(
-                                "SELECT resource_id, host_id, kind, status FROM resources"
+                            rid: (r_host, r_kind, r_status, target)
+                            for rid, r_host, r_kind, r_status, target in db.execute(
+                                """SELECT r.resource_id, r.host_id, r.kind, r.status, d.survivor_id
+                                   FROM resources r LEFT JOIN resource_redirects d ON d.retired_id=r.resource_id
+                                   WHERE r.resource_id IN (
+                                       WITH RECURSIVE cohort(id) AS (
+                                           SELECT resource_id FROM absent_host_work
+                                           UNION SELECT resource_id FROM resource_uses WHERE absent_work_id IS NOT NULL
+                                           UNION SELECT d.survivor_id FROM resource_redirects d
+                                                 JOIN cohort c ON d.retired_id=c.id
+                                       )
+                                       SELECT id FROM cohort
+                                   )"""
                             )
                         }
                     original = resolve(resource)
