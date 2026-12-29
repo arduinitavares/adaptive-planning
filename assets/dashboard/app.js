@@ -463,7 +463,7 @@
     let roadmapChangeScannedLen = 0;
     let roadmapChangeLastEvent = null;
     let roadmapChangeRevision = null;
-    let oldestRevealedSequence = null;
+    let oldestRevealedSequence = Infinity;
     const serviceEventRowMap = new Map(); // event.sequence -> { li, details, summary, pre, event }
     let serviceEventsLoadMoreRow = null; // { li, btn }
     let serviceEventsLastRender = null;
@@ -3252,46 +3252,20 @@
         btn.type = 'button';
         btn.setAttribute('aria-controls', 'service-events');
         btn.addEventListener('click', () => {
-          if (!serviceEventsLastRender?.startIndex) return;
+          if (!serviceEventsLastRender) return;
           const { events, sequence, identityPrefix, startIndex } = serviceEventsLastRender;
-          oldestRevealedSequence = events[Math.max(0, startIndex - SERVICE_EVENTS_WINDOW_SIZE)].sequence;
+          let remaining = SERVICE_EVENTS_WINDOW_SIZE;
+          for (let i = startIndex - 1; i >= 0 && remaining; i--) {
+            if (serviceEventRowMap.has(events[i].sequence)) continue;
+            oldestRevealedSequence = events[i].sequence;
+            remaining--;
+          }
           renderServiceEventsList(events, sequence, identityPrefix);
         });
         li.appendChild(btn);
         serviceEventsLoadMoreRow = { li, btn };
       }
       return serviceEventsLoadMoreRow;
-    }
-
-    function nearestVisibleEventSummary(events, startIndex, focusedSeq) {
-      let target = null;
-      if (Number.isFinite(focusedSeq)) {
-        for (let i = startIndex; i < events.length; i++) {
-          if (events[i].sequence >= focusedSeq) {
-            target = serviceEventRowMap.get(events[i].sequence);
-            break;
-          }
-        }
-        if (!target && events.length > startIndex) {
-          target = serviceEventRowMap.get(events[events.length - 1].sequence);
-        }
-      } else if (events.length > startIndex) {
-        target = serviceEventRowMap.get(events[startIndex].sequence);
-      }
-      return target ? target.summary : null;
-    }
-
-    function firstVisibleEventIndex(events) {
-      if (events.length <= SERVICE_EVENTS_WINDOW_THRESHOLD) return 0;
-      // Keep one continuous range from the earliest event the reader needs.
-      // Opening a payload extends it only while that disclosure is open.
-      let earliest = oldestRevealedSequence ?? Infinity;
-      for (const [seq, row] of serviceEventRowMap) {
-        if (row.details.open && seq < earliest) earliest = seq;
-      }
-      let start = events.length - SERVICE_EVENTS_WINDOW_SIZE;
-      while (start > 0 && events[start - 1].sequence >= earliest) start--;
-      return start;
     }
 
     function renderServiceEventsList(events, sequence, identityPrefix) {
@@ -3303,7 +3277,7 @@
       const focusedLoadMore = Boolean(
         focusInsideEventList && serviceEventsLoadMoreRow && activeEl === serviceEventsLoadMoreRow.btn
       );
-      let focusedSeq = NaN;
+      let focusedSeq = -Infinity;
       if (focusInsideEventList && !focusedLoadMore && typeof activeEl.closest === 'function') {
         const focusedRow = activeEl.closest('.event-item');
         if (focusedRow && focusedRow.dataset && focusedRow.dataset.eventSequence != null) {
@@ -3312,18 +3286,26 @@
       }
 
       if (serviceEventsLastRender?.identityPrefix !== identityPrefix) {
-        oldestRevealedSequence = null;
+        oldestRevealedSequence = Infinity;
         serviceEventRowMap.clear();
       }
 
       const totalCount = events.length;
-      const startIndex = firstVisibleEventIndex(events);
+      // Only an explicit "Show older" expands the range. An open disclosure
+      // keeps its own row, never the closed rows between it and that range.
+      let startIndex = totalCount > SERVICE_EVENTS_WINDOW_THRESHOLD ? totalCount - SERVICE_EVENTS_WINDOW_SIZE : 0;
+      while (startIndex > 0 && events[startIndex - 1].sequence >= oldestRevealedSequence) startIndex--;
       serviceEventsLastRender = { events, sequence, identityPrefix, startIndex };
-      const visibleCount = totalCount - startIndex;
-      const hiddenCount = startIndex;
+      const olderOpen = startIndex && Array.from(serviceEventRowMap.values()).some(
+        row => row.details.open && row.event.sequence < events[startIndex].sequence
+      );
+      const visible = olderOpen
+        ? events.filter((event, i) => i >= startIndex || serviceEventRowMap.get(event.sequence)?.details.open)
+        : events.slice(startIndex);
+      const hiddenCount = totalCount - visible.length;
 
       const summaryText = hiddenCount > 0
-        ? `${totalCount} committed events · showing latest ${visibleCount} (${hiddenCount} older hidden) · last plan event sequence ${sequence}. All pages consumed for this published state.`
+        ? `${totalCount} committed events · showing ${olderOpen ? '' : 'latest '}${visible.length} (${hiddenCount} older hidden) · last plan event sequence ${sequence}. All pages consumed for this published state.`
         : `${totalCount} committed events · last plan event sequence ${sequence}. All pages consumed for this published state.`;
       setText(document.getElementById('events-summary'), summaryText);
 
@@ -3337,8 +3319,7 @@
         desiredNodes.push(control.li);
       }
 
-      for (let i = startIndex; i < totalCount; i++) {
-        const event = events[i];
+      for (const event of visible) {
         visibleSequences.add(event.sequence);
         const existed = serviceEventRowMap.has(event.sequence);
         const rec = ensureServiceEventRow(event, identityPrefix);
@@ -3366,7 +3347,8 @@
         } else if (focusedLoadMore && firstNewlyRevealedSummary) {
           fallbackFocus = firstNewlyRevealedSummary;
         } else {
-          fallbackFocus = nearestVisibleEventSummary(events, startIndex, focusedSeq) || firstNewlyRevealedSummary;
+          const target = visible.find(event => event.sequence >= focusedSeq) || visible[visible.length - 1];
+          fallbackFocus = target && serviceEventRowMap.get(target.sequence).summary;
         }
         if (fallbackFocus && typeof fallbackFocus.focus === 'function') {
           fallbackFocus.focus({ preventScroll: true });

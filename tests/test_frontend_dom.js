@@ -3431,7 +3431,7 @@ async function testServiceEventsWindowingAndReuse() {
     return {h, state, droppedFocus: () => droppedFocus, resetDroppedFocus: () => { droppedFocus = null; }};
   }
 
-  // Reading an open event temporarily extends the default window.
+  // Reading an open event keeps that payload visible until it closes.
   {
     const {h, state, droppedFocus} = focusDropEventsFixture(600);
     await h.settle();
@@ -3456,6 +3456,42 @@ async function testServiceEventsWindowingAndReuse() {
     assert.equal(list.children[1].dataset.eventSequence, '503');
     assert.equal(list.children[100].dataset.eventSequence, '602');
     assert.equal(h.context.document.activeElement, list.querySelector('button'));
+    assert.deepEqual(h.errors, []);
+  }
+
+  // A long-lived open payload must not pin the closed events that follow it.
+  {
+    const {h, state, droppedFocus} = focusDropEventsFixture(600);
+    await h.settle();
+    const list = h.el('service-events');
+    const button = list.querySelector('button');
+    const first = eventDetails(h, 501);
+    first.open = true;
+    const summary = first.querySelector('summary');
+    summary.focus();
+    state.eventCount = state.view.coordination.store_sequence = 900;
+    await h.tick();
+    assert.equal(list.children.length, 102, 'Only the control, open event and latest 100 belong in the list');
+    assert.equal(list.children[1].dataset.eventSequence, '501');
+    assert.equal(list.children[2].dataset.eventSequence, '801');
+    assert.equal(list.children[101].dataset.eventSequence, '900');
+    assert.equal(button.textContent, 'Show older events (799 remaining)');
+    assert.equal(eventDetails(h, 501), first);
+    assert.equal(first.open, true);
+    assert.equal(h.context.document.activeElement, summary);
+    assert.equal(droppedFocus(), null);
+    button.listeners.click();
+    assert.equal(list.children.length, 202);
+    assert.equal(list.children[2].dataset.eventSequence, '701');
+    assert.equal(button.textContent, 'Show older events (699 remaining)');
+    button.listeners.click();
+    button.listeners.click();
+    assert.equal(button.textContent, 'Show older events (499 remaining)');
+    assert.equal(list.children[1].dataset.eventSequence, '500', 'A page reveals 100 hidden events, skipping open ones');
+    assert.equal(eventDetails(h, 501), first);
+    assert.equal(first.open, true);
+    assert.equal(h.context.document.activeElement, summary);
+    assert.equal(droppedFocus(), null);
     assert.deepEqual(h.errors, []);
   }
 
