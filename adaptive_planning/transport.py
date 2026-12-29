@@ -7,11 +7,11 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import is_dataclass
-import functools
 import json
 import logging
 import math
 import os
+import threading
 import time
 from threading import Lock, RLock
 from types import FunctionType
@@ -19,6 +19,7 @@ from typing import Annotated, Any, Literal, NamedTuple, TYPE_CHECKING
 import weakref
 
 import anyio
+import anyio.from_thread
 import anyio.lowlevel
 import anyio.to_thread
 import pydantic_core
@@ -1215,28 +1216,37 @@ def _wrap_read_tool(handler: Callable) -> Callable:
 
 
 class _WriterGate:
-    """Per-(event-loop, service) async lock held before worker-thread offload.
+    """Per-(event-loop, service) async gate held before worker-thread offload.
 
-    Retains `service` only while callers hold or await this gate so `id(service)`
-    cannot be recycled underneath an active lock, while allowing unhashable or
-    non-weakrefable service doubles without pinning them once idle.
+    Uses a 1-permit AnyIO semaphore so ownership can be safely released from an
+    event-loop callback when a cancelled caller exits early while its worker
+    thread is still finishing. Retains `service` only while callers hold or
+    await this gate so `id(service)` cannot be recycled underneath an active
+    lock, while allowing unhashable or non-weakrefable service doubles without
+    pinning them once idle.
     """
 
     def __init__(self, service: object, held: set[_WriterGate]) -> None:
         self._service = service
         self._held = held
-        self._lock = anyio.Lock()
+        self._lock = anyio.Semaphore(1, max_value=1)
 
     async def acquire(self) -> None:
-        await self._lock.acquire()
+        try:
+            await self._lock.acquire()
+        except BaseException:
+            if self._lock.value > 0:
+                self._held.discard(self)
+            raise
         self._held.add(self)
 
     def release(self) -> None:
         self._lock.release()
-        self._held.discard(self)
+        if self._lock.value > 0:
+            self._held.discard(self)
 
     def locked(self) -> bool:
-        return self._lock.locked()
+        return self._lock.value == 0
 
     async def __aenter__(self) -> _WriterGate:
         await self.acquire()
@@ -1266,11 +1276,77 @@ def writer_gate(service: object) -> _WriterGate:
     return gate
 
 
+async def run_gated_write(service: object, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Serialize a blocking write per (event-loop, service) without dropping gate ownership on cancellation.
+
+    - Checks cancellation after acquiring the gate and again inside the worker
+      thread (via `anyio.from_thread.check_cancelled()`) before calling `fn`,
+      preventing unintended commits when an AnyIO cancel scope cancels between
+      default thread-limiter admission and worker entry.
+    - If repeated native `Task.cancel()` breaks out of `anyio.to_thread.run_sync`
+      after the worker has already entered `fn`, keeps the writer gate held until
+      the worker thread finishes and releases it via `loop.call_soon_threadsafe`.
+    """
+    gate = writer_gate(service)
+    await gate.acquire()
+    gate_released = False
+
+    def release_gate() -> None:
+        nonlocal gate_released
+        if not gate_released:
+            gate_released = True
+            gate.release()
+
+    try:
+        await anyio.lowlevel.checkpoint()
+    except BaseException:
+        release_gate()
+        raise
+
+    state_lock = threading.Lock()
+    started = False
+    cancelled = False
+    finished = False
+    loop = asyncio.get_running_loop()
+
+    def _worker() -> Any:
+        nonlocal started, finished
+        with state_lock:
+            if cancelled:
+                return None
+            anyio.from_thread.check_cancelled()
+            started = True
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            with state_lock:
+                finished = True
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(release_gate)
+                except RuntimeError:
+                    pass
+
+    try:
+        result = await anyio.to_thread.run_sync(_worker)
+    except BaseException:
+        with state_lock:
+            if not started:
+                cancelled = True
+                release_now = True
+            else:
+                release_now = finished
+        if release_now:
+            release_gate()
+        raise
+    release_gate()
+    return result
+
+
 def _wrap_write_tool(handler: Callable, service: PlanningService) -> Callable:
     """Serialize write tools per (event-loop, service) before acquiring a default AnyIO worker thread."""
     async def wrapped(**kwargs: Any) -> Any:
-        async with writer_gate(service):
-            return await anyio.to_thread.run_sync(functools.partial(handler, **kwargs))
+        return await run_gated_write(service, handler, **kwargs)
 
     return wrapped
 

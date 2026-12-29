@@ -6,7 +6,6 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
-from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 
@@ -124,7 +123,7 @@ def _sanitize_batch_item(plan_id: str, action: str, item: object) -> dict:
 
 
 def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[JSONResponse]]:
-    from adaptive_planning.transport import writer_gate
+    from adaptive_planning.transport import run_gated_write
 
     async def endpoint(request: Request) -> JSONResponse:
         if request.scope.get("owner_controls") is not True:
@@ -158,8 +157,7 @@ def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[J
                     runnable_targets.append(target)
             if runnable_targets:
                 try:
-                    async with writer_gate(service):
-                        batch_results = await run_in_threadpool(manage_plans, action, runnable_targets)
+                    batch_results = await run_gated_write(service, manage_plans, action, runnable_targets)
                 except DomainError as error:
                     for idx, target in zip(runnable_indices, runnable_targets):
                         results[idx] = _domain_failure(target["plan_id"], error)
@@ -182,8 +180,7 @@ def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[J
                 results.append(_item_error(plan_id, "forbidden"))
                 continue
             try:
-                async with writer_gate(service):
-                    receipt = await run_in_threadpool(service.manage_plan, action, target)
+                receipt = await run_gated_write(service, service.manage_plan, action, target)
                 result = _item_success(plan_id, action, receipt)
             except DomainError as error:
                 result = _domain_failure(plan_id, error)

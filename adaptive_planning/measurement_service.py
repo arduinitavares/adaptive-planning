@@ -7,6 +7,7 @@ import json
 import logging
 import sqlite3
 import threading
+import weakref
 
 from adaptive_planning import measurements
 from adaptive_planning.ownership import hash_token, _require_attempt_capability
@@ -48,7 +49,19 @@ def ledger(service):
             if existing is not None:
                 return existing
             version = measurements.fingerprint()
-            led = measurements.Ledger(service._store.path.parent / "measurements.sqlite")
+            try:
+                service_ref = weakref.ref(service)
+
+                def _on_background_drop(count: int) -> None:
+                    svc = service_ref()
+                    if svc is not None:
+                        record_drop(svc, count)
+            except TypeError:
+                _on_background_drop = None
+            led = measurements.Ledger(
+                service._store.path.parent / "measurements.sqlite",
+                on_background_drop=_on_background_drop,
+            )
             try:
                 _register_on_store(service._store, led)
             except BaseException:
@@ -258,9 +271,11 @@ def read(service, plan_id=None, after=0, limit=100):
         raise DomainError("busy", "Measurement ledger unavailable") from None
 
 
-def record_drop(service) -> None:
+def record_drop(service, count: int = 1) -> None:
+    if count <= 0:
+        return
     with _DROPS_LOCK:
-        service._measurement_drops = getattr(service, "_measurement_drops", 0) + 1
+        service._measurement_drops = getattr(service, "_measurement_drops", 0) + count
     logging.getLogger(__name__).warning("MCP measurement trace could not be retained")
 
 
