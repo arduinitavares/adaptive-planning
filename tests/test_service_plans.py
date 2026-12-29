@@ -519,6 +519,21 @@ class TestRevisionsAndRetries(PlanServiceTestCase):
 
 
 class TestProjection(PlanServiceTestCase):
+    def test_public_reads_materialize_each_plan_and_reservation_set_only_once(self):
+        from adaptive_planning import resources
+
+        for name, operation in (
+            ("index", self.f.service.read_plan_index),
+            ("plan", lambda: self.f.service.read_plan(self.plan_id)),
+            ("coordination", lambda: self.f.service.read_coordination(self.plan_id)),
+            ("dashboard", lambda: self.f.service._run_read(lambda db: plans.dashboard_plan(db, self.plan_id))),
+        ):
+            with self.subTest(name), mock.patch.object(plans, "_load_plan", wraps=plans._load_plan) as load, \
+                    mock.patch.object(resources, "reservation_projections", wraps=resources.reservation_projections) as uses:
+                operation()
+                self.assertEqual(load.call_count, 1)
+                self.assertEqual(uses.call_count, 1)
+
     def test_legacy_snapshot_projection_and_strict_publication(self):
         view = self.f.service.read_plan(self.plan_id)
         snapshot = view.legacy_snapshot
