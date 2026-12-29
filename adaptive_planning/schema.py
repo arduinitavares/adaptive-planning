@@ -575,7 +575,7 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
         ).fetchone()
         is not None
     )
-    to_analyze: list[str] = []
+    tables_to_analyze: list[str] = []
     if has_stat1:
         analyzed_indexes = {
             row[0] for row in connection.execute("SELECT idx FROM sqlite_stat1 WHERE idx IS NOT NULL")
@@ -588,24 +588,29 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
         }
         missing_names = {name for name, _ in missing}
         nonempty_cache: dict[str, bool] = {}
+        seen_tables: set[str] = set()
         for name, statement in NONUNIQUE_INDEX_STATEMENTS:
+            match = _NONUNIQUE_INDEX_TABLE_RE.match(statement)
+            if match is None:
+                continue
+            tbl = match.group(2)
+            if tbl in seen_tables:
+                continue
             if name in missing_names:
-                to_analyze.append(name)
-            elif name not in analyzed_indexes:
-                match = _NONUNIQUE_INDEX_TABLE_RE.match(statement)
-                if match is not None:
-                    tbl = match.group(2)
-                    if tbl in populated_analyzed_tables:
-                        nonempty = nonempty_cache.get(tbl)
-                        if nonempty is None:
-                            nonempty = bool(
-                                connection.execute(f"SELECT EXISTS(SELECT 1 FROM {tbl})").fetchone()[0]
-                            )
-                            nonempty_cache[tbl] = nonempty
-                        if nonempty:
-                            to_analyze.append(name)
+                seen_tables.add(tbl)
+                tables_to_analyze.append(tbl)
+            elif name not in analyzed_indexes and tbl in populated_analyzed_tables:
+                nonempty = nonempty_cache.get(tbl)
+                if nonempty is None:
+                    nonempty = bool(
+                        connection.execute(f"SELECT EXISTS(SELECT 1 FROM {tbl})").fetchone()[0]
+                    )
+                    nonempty_cache[tbl] = nonempty
+                if nonempty:
+                    seen_tables.add(tbl)
+                    tables_to_analyze.append(tbl)
 
-    if not missing and not to_analyze:
+    if not missing and not tables_to_analyze:
         return ()
     manage_tx = not connection.in_transaction and connection.isolation_level is None
     if manage_tx:
@@ -613,8 +618,8 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
     try:
         for _, statement in missing:
             connection.execute(statement)
-        for name in to_analyze:
-            connection.execute(f"ANALYZE {name}")
+        for tbl in tables_to_analyze:
+            connection.execute(f"ANALYZE {tbl}")
         if manage_tx:
             connection.execute("COMMIT")
     except Exception:

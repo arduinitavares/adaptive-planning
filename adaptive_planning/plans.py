@@ -2405,7 +2405,8 @@ def _snapshot_upper_bound(
             or (next_step_id is not None and type(next_step_id) is not str)):
         return None
 
-    chunks: list[str] = [plan.generation, plan.updated_at, plan.plan_id, obj, status, raw_auth["mode"]]
+    mode = raw_auth["mode"]
+    chunks: list[str] = [plan.generation, plan.updated_at, plan.plan_id, obj, status, mode, mode]
     append_chunk = chunks.append
     extend_chunks = chunks.extend
     if raw_auth.get("claimed") is not None:

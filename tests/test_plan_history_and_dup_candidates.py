@@ -1033,6 +1033,102 @@ class TestDuplicateCandidatesIndexedUnion(unittest.TestCase):
                 self.assertEqual(healed, ())
                 assert_all_plans_optimal(reopened)
 
+    def test_ensure_indexes_refreshes_table_stats_after_stale_analyzed_growth(self) -> None:
+        # Reproduce Astra's exact growth skew: analyze at 10 plans, grow by 990 more plans (1,000 total),
+        # then upgrade via ensure_indexes() and verify consistent table-level stats across 2 reopens.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "stale-growth-analyzed.sqlite"
+            ts = "2026-10-06T12:00:00+00:00"
+            new_indexes = ("idx_plans_dup_obj", "idx_plans_dup_fallback", "idx_events_plan_history")
+            pagination_queries = (
+                ("first_page", "SELECT rowid, plan_id FROM plans ORDER BY rowid DESC LIMIT 26", ()),
+                ("after_page", "SELECT rowid, plan_id FROM plans WHERE rowid < ? ORDER BY rowid DESC LIMIT 26", (500,)),
+                ("before_page", "SELECT rowid, plan_id FROM plans WHERE rowid > ? ORDER BY rowid LIMIT 26", (500,)),
+            )
+
+            def insert_batch(conn: sqlite3.Connection, start: int, end: int) -> None:
+                plan_rows = []
+                event_rows = []
+                for i in range(start, end):
+                    pid = f"p-{i:04d}"
+                    obj = f"Growth objective {i:04d}"
+                    payload = json.dumps({"draft": {"objective": obj, "workspace_refs": ["ws-1"]}})
+                    plan_rows.append((pid, f"g-{i:04d}", 1, "planning", obj, 1, ts, ts, payload))
+                    event_rows.append((pid, 1, "create_plan", "orch", ts, json.dumps({"summary": "Plan created"})))
+                conn.executemany(
+                    "INSERT INTO plans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", plan_rows
+                )
+                conn.executemany(
+                    "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+                    "VALUES (?, ?, ?, ?, ?, ?)", event_rows
+                )
+
+            def assert_optimal_plans(conn: sqlite3.Connection) -> None:
+                for label, sql, params in pagination_queries:
+                    lines = _eqp_lines(conn, sql, params)
+                    for line in lines:
+                        self.assertNotIn("USE TEMP B-TREE", line, f"{label} temp sort:\n{lines}")
+                        self.assertNotIn("sqlite_autoindex_plans", line, f"{label} wrong index:\n{lines}")
+                        self.assertNotIn("idx_plans_dup", line, f"{label} wrong index:\n{lines}")
+
+                dup_lines = _eqp_lines(conn, plans._DUP_CANDIDATES_SQL, ("Growth objective 0500",))
+                dup_joined = "\n".join(dup_lines)
+                self.assertIn("MERGE (UNION)", dup_joined)
+                self.assertIn("idx_plans_dup_obj", dup_joined)
+                self.assertIn("idx_plans_dup_fallback", dup_joined)
+                _assert_no_full_table_scan(self, dup_lines, "plans")
+
+                for label, sql in (
+                    ("history_for", plans._HISTORY_COVERING_SQL),
+                    ("latest_summary", plans._LATEST_SUMMARY_COVERING_SQL),
+                ):
+                    lines = _eqp_lines(conn, sql, ("p-0500", 1))
+                    self.assertIn("USING COVERING INDEX idx_events_plan_history", "\n".join(lines), f"{label}:\n{lines}")
+                    _assert_no_full_table_scan(self, lines, "events")
+
+            with closing(sqlite3.connect(db_path, isolation_level=None)) as con:
+                schema.initialize_schema(con)
+                for idx_name in new_indexes:
+                    con.execute(f"DROP INDEX {idx_name}")
+                con.execute(
+                    "INSERT INTO installation VALUES (1, 'ep-1', 2, 'host-1', 'authority', 'http://127.0.0.1:8790', 0, NULL, ?)",
+                    (ts,),
+                )
+                insert_batch(con, 0, 10)
+                con.execute("ANALYZE")
+                insert_batch(con, 10, 1000)
+
+                created = schema.ensure_indexes(con)
+                self.assertEqual(set(created), set(new_indexes))
+                # Table-level ANALYZE must refresh old indexes too (all plans/events stats reflect 1,000 rows).
+                stat_rows = dict(
+                    con.execute(
+                        "SELECT idx, CAST(stat AS INTEGER) FROM sqlite_stat1 "
+                        "WHERE tbl IN ('plans', 'events') AND idx IS NOT NULL"
+                    ).fetchall()
+                )
+                self.assertEqual(stat_rows["idx_events_plan"], 1000)
+                self.assertEqual(stat_rows["idx_events_plan_history"], 1000)
+                self.assertEqual(stat_rows["idx_plans_dup_obj"], 1000)
+                self.assertEqual(stat_rows["idx_plans_dup_fallback"], 0)
+                assert_optimal_plans(con)
+
+            # Verify optimal plans persist across 2 close/reopen cycles with zero steady-state DDL/ANALYZE.
+            for reopen_idx in range(2):
+                with self.subTest(reopen=reopen_idx + 1), closing(sqlite3.connect(db_path, isolation_level=None)) as conn:
+                    assert_optimal_plans(conn)
+                    ddl_log: list[str] = []
+                    conn.set_trace_callback(ddl_log.append)
+                    try:
+                        again = schema.ensure_indexes(conn)
+                    finally:
+                        conn.set_trace_callback(None)
+                    self.assertEqual(again, ())
+                    self.assertFalse(
+                        any("CREATE INDEX" in sql or sql.startswith("ANALYZE") for sql in ddl_log),
+                        f"Unexpected DDL/ANALYZE on reopen #{reopen_idx + 1}: {ddl_log}",
+                    )
+
 
 class TestFastPublication(unittest.TestCase):
     @staticmethod
