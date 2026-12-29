@@ -24,6 +24,7 @@ Coverage targets below; run with unittest discovery from the repository root:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import copy
 from datetime import datetime, timezone
 import gzip
@@ -1509,16 +1510,22 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
         self.canonical_path = os.path.join(self.state_dir, "live_plan.json")
         self.input_file = os.path.join(self.test_dir, "proposal.json")
         self.assets_dir = os.path.join(REPO_ROOT, "assets", "dashboard")
+        self._start_server()
+
+    def _start_server(self):
         self.server = ThreadedHTTPServer(("127.0.0.1", 0), LivePlanRequestHandler, self.state_dir, self.assets_dir)
         self.port = self.server.server_address[1]
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
 
-    def tearDown(self):
+    def _stop_server(self):
         self.server.stop_event.set()
         self.server.shutdown()
         self.server.server_close()
         self.server_thread.join(timeout=5)
+
+    def tearDown(self):
+        self._stop_server()
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
     def _publish_initial(self) -> dict:
@@ -1765,7 +1772,7 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
             time.sleep(0.02)
         self.assertLessEqual(threading.active_count(), baseline_threads)
 
-    def test_sse_last_event_id_skips_unchanged_and_delivers_updates_and_taints_on_error(self):
+    def test_sse_last_event_id_skips_unchanged_and_resets_on_error_across_restart(self):
         res1 = self._publish_initial()
         with open(self.canonical_path, "rb") as f:
             original_bytes = f.read()
@@ -1826,29 +1833,33 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
         finally:
             s.close()
 
-        # 4. After a state-error + restore to identical bytes, Last-Event-ID MUST NOT skip (clears browser availability warning)
+        # 4. A state-error clears the browser's cached ID, even across a server restart.
         with open(self.canonical_path, "rb") as f:
             rev2_bytes = f.read()
-        with open(self.canonical_path, "wb") as f:
-            f.write(b"{corrupt")
-        status, _, _ = self._request("GET", "/api/plan")
-        self.assertEqual(status, 500)
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
+            conn.request("GET", "/events", headers={"Host": f"127.0.0.1:{self.port}"})
+            with conn.getresponse() as response:
+                event = read_sse_event(response)
+                self.assertEqual(event["id"], rev2_event_id)
+                with open(self.canonical_path, "wb") as f:
+                    f.write(b"{corrupt")
+                error = read_sse_event(response)
+                self.assertEqual(error["event"], "state-error")
+                # A missing field would leave EventSource's previous ID intact.
+                self.assertEqual(error["id"], "")
+
+        self._stop_server()
         with open(self.canonical_path, "wb") as f:
             f.write(rev2_bytes)
-
-        conn_after_err = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        try:
-            conn_after_err.request(
-                "GET",
-                "/events",
-                headers={"Host": f"127.0.0.1:{self.port}", "Last-Event-ID": rev2_event_id},
-            )
-            resp_after_err = conn_after_err.getresponse()
-            ev_rec = read_sse_event(resp_after_err, timeout=3.0)
-            self.assertEqual(ev_rec["event"], "plan")
-            self.assertEqual(ev_rec["id"], rev2_event_id)
-        finally:
-            conn_after_err.close()
+        self._start_server()
+        headers = {"Host": f"127.0.0.1:{self.port}"}
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
+            conn.request("GET", "/events", headers=headers)
+            with conn.getresponse() as response:
+                restored = read_sse_event(response)
+                self.assertEqual(restored["event"], "plan")
+                self.assertEqual(restored["id"], rev2_event_id)
+                self.assertEqual(json.loads(restored["data"]), res2)
 
         # 5. Restoring rev 1 while client presents rev 2's ID replays rev 1 immediately
         with open(self.canonical_path, "wb") as f:

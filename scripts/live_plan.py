@@ -514,8 +514,10 @@ def recover(
         return recovered_state
 
 
+# Clear EventSource's resume ID so even a restarted server replays a restored snapshot.
 _STATE_ERROR_FRAME = (
     b'event: state-error\n'
+    b'id:\n'
     b'data: {"message":"Published plan unavailable or invalid; retaining last valid snapshot."}\n\n'
 )
 _SSE_RETRY_FRAME = b"retry: 500\n\n"
@@ -756,9 +758,6 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._snapshot_lock = threading.Lock()
         self._snapshot_cache: _CachedSnapshot | None = None
         self._snapshot_gz_cache: tuple[bytes, bytes, str] | None = None
-        self._last_observed_event_id: str | None = None
-        self._tainted_event_ids: set[str] = set()
-        self._taint_all_resumes = False
         self._asset_lock = threading.Lock()
         self._asset_cache: dict[tuple[str, str], _CachedAsset] = {}
         super().__init__(server_address, RequestHandlerClass)
@@ -804,21 +803,6 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 close_fn()
         super().server_close()
 
-    def _taint_event_id_locked(self, event_id: str) -> None:
-        if len(self._tainted_event_ids) >= 1024:
-            self._taint_all_resumes = True
-        else:
-            self._tainted_event_ids.add(event_id)
-
-    def _record_snapshot_error_locked(self) -> None:
-        if self._last_observed_event_id is not None:
-            self._taint_event_id_locked(self._last_observed_event_id)
-
-    def taint_sse_event_id(self, event_id: str) -> None:
-        """Prevent Last-Event-ID skipping for a snapshot that experienced state-error."""
-        with self._snapshot_lock:
-            self._taint_event_id_locked(event_id)
-
     def _lstat_regular_snapshot(self, canonical_path: str) -> tuple[int, int, int, int, int, int]:
         st = os.lstat(canonical_path)
         if stat.S_ISLNK(st.st_mode):
@@ -836,7 +820,6 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             with self._snapshot_lock:
                 self._snapshot_cache = None
                 self._snapshot_gz_cache = None
-                self._record_snapshot_error_locked()
             raise
 
         cached = self._snapshot_cache
@@ -849,7 +832,6 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             except (PlanValidationError, OSError):
                 self._snapshot_cache = None
                 self._snapshot_gz_cache = None
-                self._record_snapshot_error_locked()
                 raise
 
             cached = self._snapshot_cache
@@ -861,7 +843,6 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             except (PlanValidationError, OSError):
                 self._snapshot_cache = None
                 self._snapshot_gz_cache = None
-                self._record_snapshot_error_locked()
                 raise
 
             snapshot = _build_cached_snapshot(canonical_path, key_now, data, content)
@@ -870,7 +851,6 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             except PermissionError:
                 self._snapshot_cache = None
                 self._snapshot_gz_cache = None
-                self._record_snapshot_error_locked()
                 raise
             except (PlanValidationError, OSError):
                 key_after = None
@@ -881,7 +861,6 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 self._snapshot_cache = None
             if self._snapshot_gz_cache is not None and self._snapshot_gz_cache[0] != snapshot.content_sha256:
                 self._snapshot_gz_cache = None
-            self._last_observed_event_id = snapshot.event_id
             return snapshot
 
     def get_snapshot_gzip(self, snapshot: _CachedSnapshot) -> tuple[bytes, str]:
@@ -897,16 +876,6 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             etag_gzip = _strong_etag(gz_bytes)
             self._snapshot_gz_cache = (snapshot.content_sha256, gz_bytes, etag_gzip)
             return gz_bytes, etag_gzip
-
-    def can_skip_sse_initial(self, last_event_id: str, snapshot: _CachedSnapshot) -> bool:
-        """Return True iff Last-Event-ID matches this snapshot's content-digest ID without error taint."""
-        with self._snapshot_lock:
-            if self._taint_all_resumes:
-                return False
-            return (
-                last_event_id == snapshot.event_id
-                and snapshot.event_id not in self._tainted_event_ids
-            )
 
     def get_cached_asset(
         self,
@@ -1421,7 +1390,6 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
             raw_last_event_id = self.headers.get("Last-Event-ID")
             pending_last_event_id = raw_last_event_id.strip() if raw_last_event_id else None
             last_sent_bytes: bytes | None = None
-            last_sent_event_id: str | None = None
             state_unavailable = False
             client_read_eof = False
             now = time.monotonic()
@@ -1454,11 +1422,7 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                 try:
                     snapshot = self.server.get_published_snapshot()
                 except (PlanValidationError, OSError):
-                    if pending_last_event_id is not None:
-                        self.server.taint_sse_event_id(pending_last_event_id)
-                        pending_last_event_id = None
-                    if last_sent_event_id is not None:
-                        self.server.taint_sse_event_id(last_sent_event_id)
+                    pending_last_event_id = None
                     if not state_unavailable:
                         self.wfile.write(_STATE_ERROR_FRAME)
                         self.wfile.flush()
@@ -1467,19 +1431,13 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     resume_id = pending_last_event_id
                     pending_last_event_id = None
-                    if (
-                        resume_id is not None
-                        and not state_unavailable
-                        and self.server.can_skip_sse_initial(resume_id, snapshot)
-                    ):
+                    if resume_id == snapshot.event_id:
                         last_sent_bytes = snapshot.content
-                        last_sent_event_id = snapshot.event_id
                     elif state_unavailable or snapshot.content != last_sent_bytes:
                         self.wfile.write(snapshot.sse_frame)
                         self.wfile.flush()
                         last_write_at = time.monotonic()
                         last_sent_bytes = snapshot.content
-                        last_sent_event_id = snapshot.event_id
                         state_unavailable = False
 
                 now = time.monotonic()
