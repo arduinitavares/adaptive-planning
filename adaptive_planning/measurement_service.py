@@ -174,7 +174,7 @@ def read(service, plan_id=None, after=0, limit=100):
             rv_created[(pid, rv)] = created
             rv_meta[(pid, sid, rv)] = (kind, ident, summ, dig)
 
-        from adaptive_planning.measurement_lifecycle import _LIVE_STATES, _span, derive_batch
+        from adaptive_planning.measurement_lifecycle import _LIVE_STATES, _attempt_rows, _span, derive_batch
 
         latest_attempt: dict[tuple[str, str], tuple[str, str | None]] = {}
         attempt_count: dict[str, int] = defaultdict(int)
@@ -182,11 +182,7 @@ def read(service, plan_id=None, after=0, limit=100):
         live_steps: set[tuple[str, str]] = set()
         accepted_attempt_raw: dict[tuple[str, str], list[tuple[str, str, str, str]]] = defaultdict(list)
 
-        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in db.execute(
-            f"SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
-            f"FROM attempts WHERE plan_id IN ({in_plans}) ORDER BY plan_id, rowid",
-            plan_ids,
-        ):
+        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in _attempt_rows(db, plan_ids):
             data = json.loads(raw)
             rv = data.get("result_version") if isinstance(data, dict) else None
             latest_attempt[(pid, sid)] = (aid, rv)

@@ -4,15 +4,17 @@ from __future__ import annotations
 from collections import defaultdict
 import json
 import sqlite3
+import sys
 from typing import Any
 
-from adaptive_planning import plans
+from adaptive_planning import plans, schema
 from adaptive_planning.measurements import timestamp
 from adaptive_planning.types import DomainError
 
 _LIVE_STATES = frozenset(plans.LIVE_ATTEMPT_STATES)
 _EVENT_CHUNK = 500
 _PROOF_PLAN_CHUNK = 10
+_INDEX_INT_STR_DIGITS_FLOOR = 4300
 _ARTIFACT_KEYS = frozenset({"kind", "identity", "version", "digest", "summary"})
 _ARTIFACT_KINDS = frozenset({"code", "document", "data", "observation"})
 _EVIDENCE_KEYS = frozenset({"summary", "artifact", "workspace_id", "check", "result", "limitations", "blockers"})
@@ -81,6 +83,22 @@ def _in_clause(count: int) -> str:
     return ",".join("?" * count)
 
 
+def _can_use_json_index_expr() -> bool:
+    limit = sys.get_int_max_str_digits()
+    return limit == 0 or limit >= _INDEX_INT_STR_DIGITS_FLOOR
+
+
+def _attempt_rows(db: sqlite3.Connection, plan_ids: list[str]) -> sqlite3.Cursor:
+    # The partial index supplies rowid order within each plan without sorting
+    # payloads. Old snapshots can still use the same query without the index.
+    return db.execute(
+        "SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
+        f"FROM attempts WHERE plan_id IN ({_in_clause(len(plan_ids))}) AND typeof(plan_id) <> 'null' "
+        "ORDER BY plan_id, rowid",
+        plan_ids,
+    )
+
+
 def _fetch_events_by_seq(db: sqlite3.Connection, seqs: set[int], target: dict[tuple[str, int], tuple[str, str]]) -> None:
     if not seqs:
         return
@@ -144,11 +162,20 @@ def _validate_plan_chunk(
     checkpoints_by_attempt: dict[tuple[str, str], list[tuple]] = defaultdict(list)
     reviews_by_key: dict[tuple[str, str, str], list[tuple]] = defaultdict(list)
     if producers:
-        pairs = json.dumps([(pid, item[0]) for (pid, _), item in producers.items()])
+        pairs = json.dumps(list(dict.fromkeys((pid, item[0]) for (pid, _), item in producers.items())))
         bound = "(plan_id, attempt_id) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))"
+        # Resolve matching rowids via partial covering index idx_checkpoints_passed first so SQLite
+        # skips failed/blocked checkpoints both pre- and post-ANALYZE while validating every passed checkpoint.
         for row in db.execute(
             "SELECT plan_id,attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
-            f"FROM checkpoints WHERE outcome='passed' AND {bound}", (pairs,),
+            "FROM checkpoints WHERE rowid IN ("
+            "  SELECT c.rowid FROM json_each(?) j "
+            "  CROSS JOIN checkpoints c "
+            "    ON c.plan_id = json_extract(j.value, '$[0]') "
+            "   AND c.attempt_id = json_extract(j.value, '$[1]') "
+            "  WHERE c.outcome = 'passed'"
+            ")",
+            (pairs,),
         ):
             checkpoints_by_attempt[(row[0], row[1])].append(row[2:])
             if type(row[2]) is int and row[2] >= 1:
@@ -381,11 +408,7 @@ def derive_batch(db: sqlite3.Connection, cases: list[dict[str, Any]], *,
         closed_by_plan = defaultdict(list)
         live_steps = set()
         accepted_attempt_raw = defaultdict(list)
-        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in db.execute(
-            f"SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
-            f"FROM attempts WHERE plan_id IN ({in_plans}) ORDER BY plan_id, rowid",
-            plan_ids,
-        ):
+        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in _attempt_rows(db, plan_ids):
             data = json.loads(raw)
             rv = data.get("result_version") if isinstance(data, dict) else None
             attempt_count[pid] += 1
@@ -414,53 +437,65 @@ def derive_batch(db: sqlite3.Connection, cases: list[dict[str, Any]], *,
         if max_ts is not None and (pid not in last_at or last_at[pid] is None or max_ts > last_at[pid]):
             last_at[pid] = max_ts
 
-    # 3. Latest 40 trace events per plan (parsed via Python json.loads for exact key semantics)
+    # 3. Latest 40 trace events per plan via reverse idx_events_plan seeks (zero temp B-trees)
     traces: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    if len(plan_ids) == 1:
-        trace_cursor = db.execute(
-            "SELECT plan_id,sequence,kind,published_at,payload FROM events WHERE plan_id=? ORDER BY sequence DESC LIMIT 40",
-            (plan_ids[0],),
-        )
-    else:
-        # Rank only (plan_id, sequence) via covering index idx_events_plan, then fetch
-        # payloads solely for the <=40 newest events per plan.
-        trace_cursor = db.execute(
-            "SELECT e.plan_id,e.sequence,e.kind,e.published_at,e.payload FROM ("
-            "  SELECT sequence FROM ("
-            "    SELECT plan_id,sequence,"
-            "           ROW_NUMBER() OVER (PARTITION BY plan_id ORDER BY sequence DESC) AS rn "
-            f"    FROM events WHERE plan_id IN ({in_plans})"
-            "  ) WHERE rn <= 40"
-            ") top JOIN events e ON e.sequence = top.sequence "
-            "ORDER BY e.plan_id, e.sequence DESC",
-            plan_ids,
-        )
-    for pid, seq, kind, at, raw in trace_cursor:
-        value = json.loads(raw)
-        cp = value.get("checkpoint", value)
-        reassessment = cp.get("reassessment") or {}
-        traces[pid].append({
-            "sequence": seq, "kind": kind, "at": at, "step_id": value.get("step_id"),
-            "outcome": cp.get("outcome"), "disposition": reassessment.get("disposition"),
-        })
+    for target_pid in sorted(dict.fromkeys(plan_ids)):
+        for pid, seq, kind, at, raw in db.execute(
+            "SELECT plan_id,sequence,kind,published_at,payload "
+            "FROM events WHERE plan_id=? ORDER BY sequence DESC LIMIT 40",
+            (target_pid,),
+        ):
+            value = json.loads(raw)
+            cp = value.get("checkpoint", value)
+            reassessment = cp.get("reassessment") or {}
+            traces[pid].append({
+                "sequence": seq, "kind": kind, "at": at, "step_id": value.get("step_id"),
+                "outcome": cp.get("outcome"), "disposition": reassessment.get("disposition"),
+            })
 
-    # 4. Checkpoint outcome & reassessment counts (parsed via Python json.loads for exact key semantics)
+    # 4. Checkpoint outcome & reassessment counts (covering index fast path with strict Python fallback)
     outcomes_by_plan: dict[str, dict[str, int]] = {
         pid: {"passed": 0, "failed": 0, "blocked": 0} for pid in plan_ids
     }
     reassessments_by_plan: dict[str, dict[str, int]] = {
         pid: {"material": 0, "unchanged": 0} for pid in plan_ids
     }
-    for pid, outcome, raw_reassessment in db.execute(
-        f"SELECT plan_id,outcome,reassessment FROM checkpoints WHERE plan_id IN ({in_plans})",
-        plan_ids,
-    ):
-        plan_outcomes = outcomes_by_plan[pid]
-        plan_outcomes[outcome] = plan_outcomes.get(outcome, 0) + 1
-        value = json.loads(raw_reassessment) if raw_reassessment else {}
-        disposition = value.get("disposition") if isinstance(value, dict) else None
-        if disposition in ("material", "unchanged"):
-            reassessments_by_plan[pid][disposition] += 1
+    if _can_use_json_index_expr():
+        cp_expr = schema.CHECKPOINT_DISPOSITION_EXPR
+        fallback_groups: list[tuple[str, str]] = []
+        for pid, outcome, disp, cnt in db.execute(
+            f"SELECT plan_id,outcome,MIN({cp_expr}),COUNT(*) "
+            f"FROM checkpoints WHERE plan_id IN ({in_plans}) "
+            f"GROUP BY plan_id, outcome, {cp_expr}",
+            plan_ids,
+        ):
+            plan_outcomes = outcomes_by_plan[pid]
+            plan_outcomes[outcome] = plan_outcomes.get(outcome, 0) + cnt
+            if disp is None:
+                fallback_groups.append((pid, outcome))
+            elif disp in ("material", "unchanged"):
+                reassessments_by_plan[pid][disp] += cnt
+        for pid, outcome in fallback_groups:
+            for (raw_reassessment,) in db.execute(
+                f"SELECT reassessment FROM checkpoints "
+                f"WHERE plan_id=? AND outcome=? AND ({cp_expr}) IS NULL",
+                (pid, outcome),
+            ):
+                value = json.loads(raw_reassessment) if raw_reassessment else {}
+                disposition = value.get("disposition") if isinstance(value, dict) else None
+                if disposition in ("material", "unchanged"):
+                    reassessments_by_plan[pid][disposition] += 1
+    else:
+        for pid, outcome, raw_reassessment in db.execute(
+            f"SELECT plan_id,outcome,reassessment FROM checkpoints WHERE plan_id IN ({in_plans})",
+            plan_ids,
+        ):
+            plan_outcomes = outcomes_by_plan[pid]
+            plan_outcomes[outcome] = plan_outcomes.get(outcome, 0) + 1
+            value = json.loads(raw_reassessment) if raw_reassessment else {}
+            disposition = value.get("disposition") if isinstance(value, dict) else None
+            if disposition in ("material", "unchanged"):
+                reassessments_by_plan[pid][disposition] += 1
 
     # 5. Active holds per plan (single scan across all selected plans)
     active_holds: dict[str, int] = dict(db.execute(

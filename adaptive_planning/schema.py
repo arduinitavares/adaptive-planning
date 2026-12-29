@@ -163,6 +163,36 @@ STEPS_BAD_PAYLOAD_EXPR: str = f"""(CASE
     ELSE 0
 END)"""
 
+# Covering expression for checkpoint summaries.
+# Every expression fails closed to NULL (triggering Python json.loads fallback) on
+# non-TEXT, raw NUL, non-printable/non-ASCII/invalid UTF-8, \u escapes, >=4300-byte
+# 16-digit runs (Python int_max_str_digits default 4300), duplicate keys, invalid JSON,
+# or non-object JSON. Nested CASE guarantees json_type/json_extract never run on
+# malformed JSON or non-TEXT values.
+_INT_MAX_STR_DIGIT_RUN_SQL = "[0-9]" * 16
+
+CHECKPOINT_DISPOSITION_EXPR: str = (
+    "CASE WHEN reassessment IS NULL THEN '' "
+    "WHEN typeof(reassessment) = 'text' THEN "
+    "CASE WHEN reassessment = '' THEN '' "
+    "WHEN instr(reassessment, char(0)) = 0 "
+    "AND reassessment NOT GLOB '*[^ -~]*' "
+    "AND instr(reassessment, char(92) || 'u') = 0 "
+    f"AND NOT (length(reassessment) >= 4300 AND reassessment GLOB '*{_INT_MAX_STR_DIGIT_RUN_SQL}*') "
+    "AND (instr(reassessment, '\"disposition\"') = 0 "
+    "OR instr(substr(reassessment, instr(reassessment, '\"disposition\"') + 1), '\"disposition\"') = 0) "
+    "THEN CASE WHEN json_valid(reassessment) THEN "
+    "CASE WHEN json_type(reassessment) = 'object' THEN "
+    "CASE WHEN json_type(reassessment, '$.disposition') = 'text' "
+    "AND json_extract(reassessment, '$.disposition') IN ('material', 'unchanged') "
+    "THEN json_extract(reassessment, '$.disposition') "
+    "ELSE '' END "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
+
 # Skip only the flat report_activity shape written by _insert_activity_event.
 # SQLite releases disagree on whether json_patch preserves duplicate keys.
 # Comparing the original bytes against a reconstruction with fixed keys and
@@ -277,6 +307,10 @@ WHERE {STEPS_BAD_PAYLOAD_EXPR} = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_step_history ON attempts (plan_id, step_id);""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_live_plan ON attempts (plan_id, state)
 WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
+    # Isolate measurement ordering from the live and step-history queries.
+    # SQLite orders equal index keys by rowid.
+    """CREATE INDEX IF NOT EXISTS idx_attempts_meas_order ON attempts (plan_id)
+WHERE typeof(plan_id) <> 'null';""",
     # 5. capabilities
     """CREATE TABLE IF NOT EXISTS capabilities (
     capability_id TEXT PRIMARY KEY,
@@ -549,6 +583,11 @@ END;""",
     FOREIGN KEY (plan_id, attempt_id) REFERENCES attempts (plan_id, attempt_id) ON DELETE CASCADE
 );""",
     """CREATE INDEX IF NOT EXISTS idx_checkpoints_plan_seq ON checkpoints (plan_id, sequence);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_checkpoints_plan_outcome_disp
+ON checkpoints (plan_id, outcome, {CHECKPOINT_DISPOSITION_EXPR});""",
+    """CREATE INDEX IF NOT EXISTS idx_checkpoints_passed
+ON checkpoints (plan_id, attempt_id, sequence)
+WHERE outcome = 'passed';""",
     # 14. holds
     """CREATE TABLE IF NOT EXISTS holds (
     hold_id TEXT PRIMARY KEY,
