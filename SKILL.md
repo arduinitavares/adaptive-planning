@@ -213,17 +213,17 @@ has reached its stale threshold, have the authorized owner run
 `sweep_stale` before recovery. Follow the recovery rules below before
 resuming work. On completion, verify the result and required evidence.
 
-Save the last processed sequence with the plan’s private binding. Call
-`read_events` with `after` set to that sequence or zero on a fresh start.
-After each read, call `read_service_info` through the same connection
-before using the page, even if it is empty.
+Keep the last processed event sequence with the private plan binding
+(connection, `host_id`, `epoch`, `plan_id`). For `read_events`, set `after`
+to zero unless you have a saved sequence for the same binding and have
+verified it. A new epoch always starts at zero.
 
-If you cannot confirm the same `host_id`, `epoch` and plan binding,
-discard the page and saved sequence. Follow the identity and recovery
-rules above and restart at zero only when safe to resume. Otherwise,
-process events in order and advance only through those you consumed.
-An empty page says nothing about store-wide holds or resources. Keep all
-required fresh reads, activity reports, reviews and owner acceptance checks.
+After each read, confirm the host and epoch with `read_service_info` on
+the bound connection before using even an empty page. If verification fails,
+discard only the page. Follow the identity, outage and recovery rules
+before resuming. Advance the sequence only through events processed in
+order. An empty page cannot establish readiness. Keep all required fresh
+reads, activity reports, reviews and owner acceptance checks.
 
 ## Execution loop
 
