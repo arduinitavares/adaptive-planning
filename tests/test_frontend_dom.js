@@ -18,6 +18,12 @@ class Element {
     };
   }
   get children() { return this.childNodes.filter(child => child.nodeType === 1); }
+  get firstElementChild() { return this.children[0] || null; }
+  get nextElementSibling() {
+    if (!this.parent) return null;
+    const siblings = this.parent.children;
+    return siblings[siblings.indexOf(this) + 1] || null;
+  }
   get firstChild() { return this.childNodes[0] || null; }
   set textContent(value) {
     const text = value == null ? '' : String(value);
@@ -3074,6 +3080,39 @@ function testIncrementalHistoryAndDetails() {
 }
 
 async function testKeyedRoadmapNodeIdentityAndFocus() {
+  {
+    const view = serviceView();
+    const a = roadmapStep('a', 'First', 'complete');
+    const b = roadmapStep('b', 'Second', 'complete');
+    const c = roadmapStep('c', 'Third', 'pending');
+    view.ready_step_ids = ['c'];
+    roadmapScope(view, [a, b, c], [], 'c');
+    const {h, state} = roadmapFixture(view);
+    await h.settle();
+    h.el('roadmap-completed').open = true;
+    const completed = h.el('roadmap-completed-list');
+    const [first, second] = completed.children;
+    const button = second.querySelector('button');
+    button.focus();
+    let interrupted = false;
+    const remove = completed.removeChild.bind(completed);
+    completed.removeChild = child => {
+      if (child.contains(h.context.document.activeElement)) {
+        h.context.document.activeElement = h.body;
+        interrupted = true;
+      }
+      return remove(child);
+    };
+    state.view.metadata.revision = state.view.legacy_snapshot.revision = state.view.coordination.store_sequence = 2;
+    roadmapScope(state.view, [{...a, status: 'in-progress'}, b, c], [], 'a');
+    await h.tick();
+    assert.equal(h.el('roadmap-list').children[0], first);
+    assert.equal(completed.children[0], second);
+    assert.equal(interrupted, false, 'Reopening a sibling must not detach a focused completed row');
+    assert.equal(h.context.document.activeElement, button);
+    assert.deepEqual(h.errors, []);
+  }
+
   const initial = serviceView();
   initial.status = initial.legacy_snapshot.status = 'running';
   const s1 = roadmapStep('s1', 'Stage one', 'in-progress');
@@ -3392,7 +3431,33 @@ async function testServiceEventsWindowingAndReuse() {
     return {h, state, droppedFocus: () => droppedFocus, resetDroppedFocus: () => { droppedFocus = null; }};
   }
 
-  // Case 3a: 300 -> 301 after expanding twice (event #1 focused & opened, then evicted by #301)
+  // A partially expanded window keeps its oldest event across a multi-page append.
+  {
+    const {h, state, droppedFocus} = focusDropEventsFixture(305);
+    await h.settle();
+    const list = h.el('service-events');
+    const button = list.querySelector('button');
+    button.listeners.click();
+    const edge = eventDetails(h, 106);
+    edge.open = true;
+    const summary = edge.querySelector('summary');
+    summary.focus();
+    state.eventCount = state.view.coordination.store_sequence = 410;
+    await h.tick();
+    assert.equal(button.textContent, 'Show older events (105 remaining)');
+    assert.equal(list.children[1].dataset.eventSequence, '106');
+    assert.equal(list.children[305].dataset.eventSequence, '410');
+    assert.equal(eventDetails(h, 106), edge);
+    assert.equal(edge.open, true);
+    assert.equal(droppedFocus(), null);
+    assert.equal(h.context.document.activeElement, summary);
+    button.listeners.click();
+    assert.equal(list.children[1].dataset.eventSequence, '6');
+    assert.equal(button.textContent, 'Show older events (5 remaining)');
+    assert.deepEqual(h.errors, []);
+  }
+
+  // Appending new events must preserve the history a reader explicitly revealed.
   {
     const {h, state, droppedFocus, resetDroppedFocus} = focusDropEventsFixture(300);
     await h.settle();
@@ -3412,21 +3477,19 @@ async function testServiceEventsWindowingAndReuse() {
     const summary1 = details1.querySelector('summary');
     assert.equal(h.context.document.activeElement, summary1, 'Final click focuses event #1 summary');
 
-    // Open event #1 and let event #301 arrive -> #1 is evicted, focus transfers to surviving load-more button
     details1.open = true;
     resetDroppedFocus();
     state.eventCount = 301;
     state.view.coordination.store_sequence = 301;
     await h.tick();
-    assert.equal(row1.parent, null, 'Evicted event #1 row stays strictly bounded and detached');
-    assert.equal(list.children.length, 301, 'Window stays bounded at 300 events + 1 load-more control');
-    assert.equal(list.querySelectorAll('details').length, 300);
-    assert.equal(droppedFocus(), summary1, 'Eviction of event #1 triggered native focus drop');
-    const restoredBtn = list.children[0].querySelector('button');
-    assert.equal(restoredBtn.textContent, 'Show older events (1 remaining)');
-    assert.equal(h.context.document.activeElement, restoredBtn,
-      'Focus transfers to surviving Show older events button instead of document.body');
-    assert.notEqual(h.context.document.activeElement, h.body);
+    assert.equal(list.children.length, 301);
+    assert.equal(list.children[0] === row1, true, 'The oldest revealed event must stay attached');
+    assert.equal(list.children[300].dataset.eventSequence, '301');
+    assert.equal(list.querySelector('button'), null);
+    assert.equal(eventDetails(h, 1), details1);
+    assert.equal(details1.open, true);
+    assert.equal(droppedFocus(), null);
+    assert.equal(h.context.document.activeElement, summary1);
     assert.deepEqual(h.errors, []);
   }
 

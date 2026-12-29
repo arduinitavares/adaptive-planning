@@ -464,10 +464,10 @@
     let roadmapChangeLastEvent = null;
     let roadmapChangeRevision = null;
     let serviceEventsWindowIdentity = null;
-    let serviceEventsVisibleLimit = SERVICE_EVENTS_WINDOW_SIZE;
+    let oldestRevealedSequence = null;
     const serviceEventRowMap = new Map(); // event.sequence -> { li, details, summary, pre, event }
     let serviceEventsLoadMoreRow = null; // { li, btn }
-    let serviceEventsLastRender = null; // { events, sequence, identityPrefix }
+    let serviceEventsLastRender = null;
     let detailsDom = null;
     let renderedDetailsEmptyState = null;
     let renderedHistoryEntries = []; // chronological [{ key, li, timeEl, ts }]
@@ -1998,8 +1998,8 @@
 
     function syncChildrenOrder(container, desired, options) {
       const removeUnmatched = !options || options.removeUnmatched !== false;
+      const keep = new Set(desired);
       if (removeUnmatched) {
-        const keep = new Set(desired);
         const existing = container.children;
         for (let i = existing.length - 1; i >= 0; i--) {
           const child = existing[i];
@@ -2039,35 +2039,13 @@
         }
         if (fastMatch) return;
       }
-      if ('firstElementChild' in container) {
-        let cursor = container.firstElementChild;
-        for (let i = 0; i < desired.length; i++) {
-          const node = desired[i];
-          if (node === cursor) {
-            cursor = cursor.nextElementSibling;
-            continue;
-          }
-          moveOrInsertChild(container, node, cursor);
-        }
-        return;
-      }
-      // Fallback for minimal fake DOMs without firstElementChild/nextElementSibling:
-      // maintain a live-synced array + set mirror so reconciliation stays O(N) without repeated .children scans.
-      const live = Array.from(current);
-      const liveSet = new Set(live);
-      for (let i = 0; i < desired.length; i++) {
-        const node = desired[i];
-        const ref = live[i] || null;
-        if (node === ref) continue;
-        if (liveSet.has(node)) {
-          const oldIdx = live.indexOf(node);
-          if (oldIdx >= 0) live.splice(oldIdx, 1);
-        } else {
-          liveSet.add(node);
-        }
-        if (ref) container.insertBefore(node, ref);
-        else container.appendChild(node);
-        live.splice(i, 0, node);
+      let cursor = container.firstElementChild;
+      for (const node of desired) {
+        // Leave departing completed rows attached for the active list to move.
+        // Moving a focused sibling with insertBefore would briefly drop focus.
+        while (cursor && !keep.has(cursor)) cursor = cursor.nextElementSibling;
+        if (node === cursor) cursor = cursor.nextElementSibling;
+        else moveOrInsertChild(container, node, cursor);
       }
     }
 
@@ -3275,9 +3253,9 @@
         btn.type = 'button';
         btn.setAttribute('aria-controls', 'service-events');
         btn.addEventListener('click', () => {
-          if (!serviceEventsLastRender) return;
-          serviceEventsVisibleLimit += SERVICE_EVENTS_WINDOW_SIZE;
-          const { events, sequence, identityPrefix } = serviceEventsLastRender;
+          if (!serviceEventsLastRender?.startIndex) return;
+          const { events, sequence, identityPrefix, startIndex } = serviceEventsLastRender;
+          oldestRevealedSequence = events[Math.max(0, startIndex - SERVICE_EVENTS_WINDOW_SIZE)].sequence;
           renderServiceEventsList(events, sequence, identityPrefix);
         });
         li.appendChild(btn);
@@ -3323,15 +3301,18 @@
 
       if (serviceEventsWindowIdentity !== identityPrefix) {
         serviceEventsWindowIdentity = identityPrefix;
-        serviceEventsVisibleLimit = SERVICE_EVENTS_WINDOW_SIZE;
+        oldestRevealedSequence = null;
         serviceEventRowMap.clear();
       }
-      serviceEventsLastRender = { events, sequence, identityPrefix };
 
       const totalCount = events.length;
-      const isWindowed = totalCount > SERVICE_EVENTS_WINDOW_THRESHOLD;
-      const visibleCount = isWindowed ? Math.min(totalCount, serviceEventsVisibleLimit) : totalCount;
-      const startIndex = totalCount - visibleCount;
+      let startIndex = totalCount > SERVICE_EVENTS_WINDOW_THRESHOLD ? totalCount - SERVICE_EVENTS_WINDOW_SIZE : 0;
+      // The default window slides. After expansion, keep the reader's place as events arrive.
+      if (oldestRevealedSequence !== null) {
+        while (startIndex > 0 && events[startIndex - 1].sequence >= oldestRevealedSequence) startIndex--;
+      }
+      serviceEventsLastRender = { events, sequence, identityPrefix, startIndex };
+      const visibleCount = totalCount - startIndex;
       const hiddenCount = startIndex;
 
       const summaryText = hiddenCount > 0
