@@ -221,6 +221,17 @@ def _create_cmd(
 
 
 class TestValidatePublishedSnapshotFastPath(unittest.TestCase):
+    def _assert_serialization_before_structure(self, snapshot: dict, structural_error: str) -> None:
+        # JSON nesting depth and integer conversion limits vary by interpreter and configuration.
+        try:
+            json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (RecursionError, ValueError):
+            expected = "cannot be serialized as valid UTF-8 JSON"
+        else:
+            expected = structural_error
+        with self.assertRaisesRegex(PlanValidationError, expected):
+            validate_published_snapshot(snapshot)
+
     def test_stopped_in_progress_fails_fast_without_json_dumps(self) -> None:
         snap = _v2_snapshot(num_steps=20, status="stopped", evidence_count=10, evidence_len=200)
         snap["steps"][0]["status"] = "in-progress"
@@ -330,12 +341,10 @@ class TestValidatePublishedSnapshotFastPath(unittest.TestCase):
         with self.assertRaisesRegex(PlanValidationError, "in-progress"):
             validate_published_snapshot(snap_int_key)
 
-        # Huge integer (> 4300 digits)
         snap_huge_int = _v2_snapshot(status="stopped")
         snap_huge_int["steps"][0]["status"] = "in-progress"
         snap_huge_int["steps"][1]["extra"] = 10**5000
-        with self.assertRaisesRegex(PlanValidationError, "cannot be serialized as valid UTF-8 JSON"):
-            validate_published_snapshot(snap_huge_int)
+        self._assert_serialization_before_structure(snap_huge_int, "in-progress")
 
         # Non-JSON object propagates TypeError identically to json.dumps
         snap_obj = _v2_snapshot(status="stopped")
@@ -440,21 +449,16 @@ class TestValidatePublishedSnapshotFastPath(unittest.TestCase):
     def test_huge_int_and_deep_nesting_in_evidence_and_deps_preserve_serialization_precedence(self) -> None:
         huge = 10**5000
         for version, maker in ((1, _v1_snapshot), (2, _v2_snapshot)):
-            # 10**5000 in evidence -> formatting error would raise ValueError unless caught & serialized first
             with self.subTest(version=version, field="evidence_huge_int"):
                 snap = maker(num_steps=2, status="planning")
                 snap["steps"][0]["evidence"] = [huge]
-                with self.assertRaisesRegex(PlanValidationError, "cannot be serialized as valid UTF-8 JSON"):
-                    validate_published_snapshot(snap)
+                self._assert_serialization_before_structure(snap, "non-string evidence item")
 
-            # 10**5000 in dependsOn -> formatting error would raise ValueError unless caught & serialized first
             with self.subTest(version=version, field="dependsOn_huge_int"):
                 snap = maker(num_steps=2, status="planning")
                 snap["steps"][0]["dependsOn"] = [huge]
-                with self.assertRaisesRegex(PlanValidationError, "cannot be serialized as valid UTF-8 JSON"):
-                    validate_published_snapshot(snap)
+                self._assert_serialization_before_structure(snap, "non-string dependency")
 
-            # Deeply nested evidence triggering real RecursionError in repr() and json.dumps()
             with self.subTest(version=version, field="evidence_deep_nesting"):
                 snap = maker(num_steps=2, status="planning")
                 deep: list = []
@@ -464,8 +468,7 @@ class TestValidatePublishedSnapshotFastPath(unittest.TestCase):
                     cur.append(nxt)
                     cur = nxt
                 snap["steps"][0]["evidence"] = [deep]
-                with self.assertRaisesRegex(PlanValidationError, "cannot be serialized as valid UTF-8 JSON"):
-                    validate_published_snapshot(snap)
+                self._assert_serialization_before_structure(snap, "non-string evidence item")
 
             # Moderately nested evidence exceeding max_file_bytes -> size error takes precedence
             with self.subTest(version=version, field="evidence_nested_oversize"):
