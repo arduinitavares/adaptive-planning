@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 from threading import Lock, RLock
 from types import FunctionType
@@ -20,6 +21,9 @@ from typing import Annotated, Any, Literal, NamedTuple, TYPE_CHECKING, get_args,
 import weakref
 
 import anyio
+import anyio.from_thread
+import anyio.lowlevel
+import anyio.to_thread
 import pydantic_core
 from mcp import MCPError
 from mcp.server import MCPServer, ServerRequestContext
@@ -1902,6 +1906,139 @@ def _wrap_read_tool(handler: Callable) -> Callable:
     return wrapped
 
 
+class _WriterGate:
+    """Per-(event-loop, service) async gate held before worker-thread offload.
+
+    Uses a 1-permit AnyIO semaphore so ownership can be safely released from an
+    event-loop callback when a cancelled caller exits early while its worker
+    thread is still finishing. Retains `service` only while callers hold or
+    await this gate so `id(service)` cannot be recycled underneath an active
+    lock, while allowing unhashable or non-weakrefable service doubles without
+    pinning them once idle.
+    """
+
+    def __init__(self, service: object, held: set[_WriterGate]) -> None:
+        self._service = service
+        self._held = held
+        self._lock = anyio.Semaphore(1, max_value=1)
+
+    async def acquire(self) -> None:
+        try:
+            await self._lock.acquire()
+        except BaseException:
+            if self._lock.value > 0:
+                self._held.discard(self)
+            raise
+        self._held.add(self)
+
+    def release(self) -> None:
+        self._lock.release()
+        if self._lock.value > 0:
+            self._held.discard(self)
+
+    def locked(self) -> bool:
+        return self._lock.value == 0
+
+    async def __aenter__(self) -> _WriterGate:
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.release()
+
+
+_WRITER_GATES: anyio.lowlevel.RunVar[
+    tuple[weakref.WeakValueDictionary[int, _WriterGate], set[_WriterGate]]
+] = anyio.lowlevel.RunVar("_adaptive_planning_writer_gates")
+
+
+def writer_gate(service: object) -> _WriterGate:
+    """Return the per-(event-loop, service) async writer lock held before acquiring a worker thread."""
+    state = _WRITER_GATES.get(None)
+    if state is None:
+        state = (weakref.WeakValueDictionary(), set())
+        _WRITER_GATES.set(state)
+    gates, held = state
+    key = id(service)
+    gate = gates.get(key)
+    if gate is None:
+        gate = _WriterGate(service, held)
+        gates[key] = gate
+    return gate
+
+
+async def run_gated_write(service: object, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Serialize a blocking write per (event-loop, service) without dropping gate ownership on cancellation.
+
+    - Checks cancellation after acquiring the gate and again inside the worker
+      thread (via `anyio.from_thread.check_cancelled()`) before calling `fn`,
+      preventing unintended commits when an AnyIO cancel scope cancels between
+      default thread-limiter admission and worker entry.
+    - If repeated native `Task.cancel()` breaks out of `anyio.to_thread.run_sync`
+      after the worker has already entered `fn`, keeps the writer gate held until
+      the worker thread finishes and releases it on the owning AnyIO loop.
+    """
+    gate = writer_gate(service)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # Trio's structured cancellation waits for an admitted worker by
+        # default. Only native asyncio Task.cancel can abandon it mid-write.
+        def checked_write() -> Any:
+            anyio.from_thread.check_cancelled()
+            return fn(*args, **kwargs)
+
+        async with gate:
+            return await anyio.to_thread.run_sync(checked_write)
+
+    state_lock = threading.Lock()
+    started = False
+    cancelled = False
+    finished = False
+
+    def _worker() -> Any:
+        nonlocal started, finished
+        with state_lock:
+            if cancelled:
+                return None
+            anyio.from_thread.check_cancelled()
+            started = True
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            with state_lock:
+                finished = True
+                release_from_worker = cancelled
+            if release_from_worker:
+                try:
+                    # Never wait for a stopped loop to dispatch the callback.
+                    loop.call_soon_threadsafe(gate.release)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
+
+    await gate.acquire()
+    try:
+        await anyio.lowlevel.checkpoint()
+        return await anyio.to_thread.run_sync(_worker)
+    finally:
+        # Transfer release to the worker only if it is still executing. A
+        # worker queued behind the thread limiter must never start a late write.
+        with state_lock:
+            cancelled = not finished
+            release_here = not started or finished
+        if release_here:
+            gate.release()
+
+
+def _wrap_write_tool(handler: Callable, service: PlanningService) -> Callable:
+    """Serialize write tools per (event-loop, service) before acquiring a default AnyIO worker thread."""
+    async def wrapped(**kwargs: Any) -> Any:
+        return await run_gated_write(service, handler, **kwargs)
+
+    return wrapped
+
+
 def _tool_spec(name: str, handler: Callable, annotations: ToolAnnotations) -> _ToolSpec:
     spec = _TOOL_SPECS.get(name)
     if spec is not None:
@@ -1951,7 +2088,12 @@ def build_mcp(service: PlanningService) -> MCPServer:
                        else ToolAnnotations(read_only_hint=False, idempotent_hint=True, open_world_hint=False))
         spec = _tool_spec(name, handler, annotations)
         any_x_mcp_header = any_x_mcp_header or spec.has_x_mcp_header
-        tool_fn = _wrap_read_tool(handler) if name in _READ_NAMES else handler
+        if name in _READ_NAMES:
+            tool_fn = _wrap_read_tool(handler)
+            is_async = spec.is_async
+        else:
+            tool_fn = _wrap_write_tool(handler, service)
+            is_async = True
         tool = Tool.model_construct(
             fn=tool_fn,
             name=name,
@@ -1959,7 +2101,7 @@ def build_mcp(service: PlanningService) -> MCPServer:
             description=handler.__doc__ or "",
             parameters={},
             fn_metadata=None,  # type: ignore[arg-type]
-            is_async=spec.is_async,
+            is_async=is_async,
             context_kwarg=spec.context_kwarg,
             resolved_params={},
             resolver_plans={},
