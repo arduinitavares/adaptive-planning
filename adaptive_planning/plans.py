@@ -264,7 +264,7 @@ def _eligibility_facts(connection: sqlite3.Connection, plan: _Plan):
     return holds, claims
 
 
-def _eligibility_reasons(plan: _Plan, step: _Step, store_hold: bool, holds, claims) -> list[str]:
+def _eligibility_reasons(plan: _Plan, step: _Step, store_hold: bool, holds, claims, nodes) -> list[str]:
     """Pure logical assignment predicates; no context, host proof, or latch mutation."""
     reasons = []
     if plan.draft_json.get("stop_reason"):
@@ -282,7 +282,6 @@ def _eligibility_reasons(plan: _Plan, step: _Step, store_hold: bool, holds, clai
     live_steps = {sid for sid, _ in claims}
     if step.step_id in live_steps:
         reasons.append("step already has a live attempt")
-    nodes = {s.step_id: s for s in plan.steps}
     for prerequisite in step.definition["dependencies"]:
         producer = nodes.get(prerequisite)
         if producer is None or producer.state != "complete":
@@ -302,6 +301,10 @@ def _eligibility_reasons(plan: _Plan, step: _Step, store_hold: bool, holds, clai
 
 @dataclasses.dataclass(frozen=True)
 class _Aggregates:
+    reservations: dict[int, ReservationView]
+    hidden_reservations: int
+    holds: tuple[HoldView, ...]
+    ready_step_ids: tuple[str, ...]
     has_live_attempts: bool
     has_stale_attempt: bool
     has_unresolved_uses: bool
@@ -312,20 +315,25 @@ class _Aggregates:
     counts: dict[str, int]
 
 
-def _aggregates(connection: sqlite3.Connection, plan_id: PlanId) -> _Aggregates:
+def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
+    """Collect facts for the already loaded plan in this transaction only."""
     from adaptive_planning.resources import reservation_projections
+    from adaptive_planning.store import store_is_held
+    plan_id = plan.plan_id
     def one(sql: str, *args: Any) -> int:
         return connection.execute(sql, args).fetchone()[0]
 
     install = connection.execute("SELECT store_hold, restore_cutoff FROM installation WHERE id = 1").fetchone()
-    from adaptive_planning.store import store_is_held
-    plan = _load_plan(connection, plan_id)
     holds, claims = _eligibility_facts(connection, plan)
     store_hold = store_is_held(connection)
+    nodes = {s.step_id: s for s in plan.steps}
+    ready = tuple(s.step_id for s in plan.steps if s.state == "pending"
+                  and not _eligibility_reasons(plan, s, store_hold, holds, claims, nodes))
+    reservations, hidden = reservation_projections(connection, plan_id)
     counts = {
         "attempts": one("SELECT COUNT(*) FROM attempts WHERE plan_id = ?", plan_id),
-        "reservations": sum(view.plan_id == plan_id for view in reservation_projections(connection, plan_id)[0].values()),
-        "holds": one("SELECT COUNT(*) FROM holds WHERE plan_id = ? AND active = 1", plan_id),
+        "reservations": sum(view.plan_id == plan_id for view in reservations.values()),
+        "holds": len(holds),
         "reviews": one("SELECT COUNT(*) FROM reviews WHERE plan_id = ?", plan_id),
         "invalidations": one(
             "SELECT COUNT(*) FROM events WHERE plan_id = ? AND kind = 'invalidate_result'", plan_id),
@@ -335,15 +343,13 @@ def _aggregates(connection: sqlite3.Connection, plan_id: PlanId) -> _Aggregates:
         "global_holds": sum(h.step_id is None for h in holds),
         "owned_nonreleased_uses": one("SELECT COUNT(*) FROM resource_uses WHERE plan_id=? AND status!='released'", plan_id),
         "recorded_started_attempts": one("SELECT COUNT(*) FROM attempts WHERE plan_id=? AND started_at IS NOT NULL", plan_id),
-        "logical_executable_pending_steps": sum(not _eligibility_reasons(plan, s, store_hold, holds, claims)
-                                                for s in plan.steps if s.state == "pending"),
+        "logical_executable_pending_steps": len(ready),
         "explicit_block_controls": int(bool(plan.draft_json.get("block_reason"))),
     }
     return _Aggregates(
-        has_live_attempts=bool(one(
-            f"SELECT EXISTS(SELECT 1 FROM attempts WHERE plan_id = ? AND state IN ({_LIVE_SQL}))", plan_id)),
-        has_stale_attempt=bool(one(
-            "SELECT EXISTS(SELECT 1 FROM attempts WHERE plan_id = ? AND state = 'stale')", plan_id)),
+        reservations=reservations, hidden_reservations=hidden, holds=holds, ready_step_ids=ready,
+        has_live_attempts=bool(claims),
+        has_stale_attempt=any(state == "stale" for _, state in claims),
         has_unresolved_uses=bool(one(
             "SELECT EXISTS(SELECT 1 FROM resource_uses WHERE plan_id = ? AND status = 'unresolved')", plan_id)),
         has_plan_holds=bool(counts["holds"]),
@@ -603,7 +609,7 @@ def decode_cursor(cursor: str) -> dict[str, Any]:
 
 def _coordination_page(
     connection: sqlite3.Connection, plan: _Plan, key: tuple[int, int, int], limit: int, base_size: int,
-    *, strict: bool, per_kind_arrays: bool,
+    *, agg: _Aggregates, strict: bool, per_kind_arrays: bool,
 ) -> tuple[list[CoordinationItem], str | None]:
     """Collect priority-ordered rows after `key` so the whole serialized response stays within MAX_PAGE_BYTES.
 
@@ -611,8 +617,7 @@ def _coordination_page(
     adds its own bytes, a separating comma when its array is already non-empty, and, when more rows follow, the
     growth of the cursor replacing `null`. Rows are never truncated.
     """
-    from adaptive_planning.resources import reservation_projections
-    reservations, hidden = reservation_projections(connection, plan.plan_id)
+    reservations, hidden = agg.reservations, agg.hidden_reservations
     physical = connection.execute(_PAGE_SQL, {
         "p": plan.plan_id, "a": key[0], "b": key[1], "c": key[2], "n": limit + 1 + hidden}).fetchall()
     rows = [row for row in physical if row[3] != "reservation" or row[2] in reservations]
@@ -686,23 +691,22 @@ def read_coordination_page(
             raise DomainError("conflict", "Coordination cursor no longer matches the plan; restart from read_plan",
                               _metadata(connection, plan_id))
         key = tuple(cursor["k"])  # type: ignore[assignment]
-    agg = _aggregates(connection, plan_id)
+    agg = _aggregates(connection, plan)
     empty = CoordinationPage(plan_id=plan_id, revision=plan.revision, store_sequence=sequence,
                              items=(), next_cursor=None, total_counts=dict(agg.counts))
     base_size = len(canonical_bytes(empty))
     if base_size > MAX_PAGE_BYTES:
         raise DomainError("limit_exceeded", "The coordination page envelope exceeds the 10MB response limit")
     items, next_cursor = _coordination_page(
-        connection, plan, key, limit, base_size, strict=True, per_kind_arrays=False)
+        connection, plan, key, limit, base_size, agg=agg, strict=True, per_kind_arrays=False)
     return dataclasses.replace(empty, items=tuple(items), next_cursor=next_cursor)
 
 
 # --------------------------------------------------------------------------------------
 # Projection and reads
 # --------------------------------------------------------------------------------------
-def _project(connection: sqlite3.Connection, plan_id: PlanId, *, extra_bytes: int = 0) -> PlanView:
-    plan = _load_plan(connection, plan_id)
-    agg = _aggregates(connection, plan_id)
+def _project(connection: sqlite3.Connection, plan: _Plan, agg: _Aggregates, *, extra_bytes: int = 0) -> PlanView:
+    plan_id = plan.plan_id
     status = _derive_status(plan, agg)
     snapshot = _snapshot(connection, plan, status)
     view = PlanView(
@@ -714,20 +718,23 @@ def _project(connection: sqlite3.Connection, plan_id: PlanId, *, extra_bytes: in
     if base_size > MAX_PAGE_BYTES:
         raise DomainError("limit_exceeded", "The plan view exceeds the 10MB response limit")
     items, next_cursor = _coordination_page(
-        connection, plan, _START_KEY, COORDINATION_SUMMARY_LIMIT, base_size, strict=False, per_kind_arrays=True)
+        connection, plan, _START_KEY, COORDINATION_SUMMARY_LIMIT, base_size, agg=agg, strict=False, per_kind_arrays=True)
     return dataclasses.replace(view, coordination=_coordination_view(connection, plan, agg, items, next_cursor))
 
 
 def project_plan(connection: sqlite3.Connection, plan_id: PlanId) -> PlanView:
-    return _project(connection, plan_id)
+    plan = _load_plan(connection, plan_id)
+    return _project(connection, plan, _aggregates(connection, plan))
 
 
 def dashboard_plan(connection: sqlite3.Connection, plan_id: PlanId) -> dict:
     """Read the plan and advisory readiness from the very same store snapshot."""
-    ready = [s.step_id for s in list_ready(connection, plan_id) if s.ready]
-    extra = {"ready_step_ids": ready}
+    from adaptive_planning.lifecycle import is_archived
+    plan = _load_plan(connection, plan_id)
+    agg = _aggregates(connection, plan)
+    extra = {"ready_step_ids": [] if is_archived(connection, plan_id) else list(agg.ready_step_ids)}
     # Reserve space for the extra field and comma before paging coordination.
-    view = _project(connection, plan_id, extra_bytes=len(canonical_bytes(extra)) - 1)
+    view = _project(connection, plan, agg, extra_bytes=len(canonical_bytes(extra)) - 1)
     return {**vars(view), **extra}
 
 
@@ -773,7 +780,7 @@ def _decode_plan_index_cursor(cursor: str, direction: str) -> dict[str, Any]:
 def _plan_summary(connection: sqlite3.Connection, plan_id: PlanId) -> dict[str, Any]:
     """Compact public summary from the canonical authority kernel; never builds a snapshot, history or page."""
     plan = _load_plan(connection, plan_id)
-    status = _derive_status(plan, _aggregates(connection, plan_id))
+    status = _derive_status(plan, _aggregates(connection, plan))
     objective = plan.draft_json.get("objective")
     if not isinstance(objective, str) or type(plan.revision) is not int or not isinstance(plan.updated_at, str):
         raise DomainError("invalid", "A plan summary requires a text objective, integer revision and publication time")
@@ -857,17 +864,19 @@ def read_events(connection: sqlite3.Connection, plan_id: PlanId, after: int, lim
 
 def list_ready(connection: sqlite3.Connection, plan_id: PlanId) -> tuple[ReadyStep, ...]:
     from adaptive_planning.lifecycle import is_archived
+    from adaptive_planning.store import store_is_held
 
     plan = _load_plan(connection, plan_id)
     if is_archived(connection, plan_id):
         return ()
-    agg = _aggregates(connection, plan_id)
+    store_hold = store_is_held(connection)
     holds, claims = _eligibility_facts(connection, plan)
+    nodes = {s.step_id: s for s in plan.steps}
     ready = []
     for step in plan.steps:
         if step.state in ("complete", "retired"):
             continue
-        reasons = _eligibility_reasons(plan, step, agg.store_hold, holds, claims)
+        reasons = _eligibility_reasons(plan, step, store_hold, holds, claims, nodes)
         ready.append(ReadyStep(step.step_id, not reasons, tuple(reasons)))
     return tuple(ready)
 
@@ -911,11 +920,10 @@ def _validation_coordination(connection: sqlite3.Connection, plan_id: PlanId) ->
     attempts = tuple(_attempt_view(row) for row in connection.execute(
         "SELECT attempt_id, step_id, assignee, state, version, definition_version, started_at, payload "
         f"FROM attempts WHERE plan_id = ? AND state IN ({_LIVE_SQL})", (plan_id,)))
-    holds, _ = _eligibility_facts(connection, _load_plan(connection, plan_id))
-    agg = _aggregates(connection, plan_id)
+    agg = _aggregates(connection, _load_plan(connection, plan_id))
     actor, version = current_ownership(connection, plan_id)
     return CoordinationView(
-        attempts=attempts, reservations=(), holds=holds, reviews=(), result_versions={},
+        attempts=attempts, reservations=(), holds=agg.holds, reviews=(), result_versions={},
         store_hold=agg.store_hold, restore_cutoff=agg.restore_cutoff, ownership_actor=actor,
         ownership_version=version, store_sequence=_store_sequence(connection), next_cursor=None,
         total_counts=dict(agg.counts), has_live_attempts=agg.has_live_attempts,
@@ -987,7 +995,7 @@ def _duplicate_candidates(connection: sqlite3.Connection, draft: PlanDraft) -> l
             continue
         existing = set(plan.draft_json["workspace_refs"])
         if (existing & refs or (not existing and not refs)) and _derive_status(
-                plan, _aggregates(connection, plan_id)) != "complete":
+                plan, _aggregates(connection, plan)) != "complete":
             found.append(plan_id)
     return found
 
@@ -1211,7 +1219,7 @@ def revise_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
     if len(retired_ids) != len(set(retired_ids)):
         raise DomainError("invalid", "Duplicate retirement requests")
 
-    previous = _project(connection, plan.plan_id)
+    previous = _project(connection, plan, _aggregates(connection, plan))
     revision = plan.revision + 1
     ts = _timestamp(plan.updated_at)
 

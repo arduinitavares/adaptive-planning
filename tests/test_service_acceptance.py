@@ -1282,7 +1282,7 @@ class TestService(unittest.TestCase):
         with mock.patch.object(plans, "project_plan", side_effect=AssertionError("projection recursion")), \
              mock.patch.object(plans, "list_ready", side_effect=AssertionError("readiness recursion")), \
              mock.patch.object(plans, "_validation_coordination", side_effect=AssertionError("validation recursion")):
-            agg = self.f.store.read(lambda db: plans._aggregates(db, p.current_metadata.plan_id))
+            agg = self.f.store.read(lambda db: plans._aggregates(db, plans._load_plan(db, p.current_metadata.plan_id)))
         self.assertEqual(agg.counts["logical_executable_pending_steps"], 2)
         self.assertEqual(self.authority(), snapshot)
 
