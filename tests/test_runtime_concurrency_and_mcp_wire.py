@@ -256,6 +256,71 @@ class TestAnyioThreadLimiterLifespan(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_cancel_at_host_permit_handoff_does_not_commit_queued_plan(self):
+        async def exercise(service):
+            server = transport.build_mcp(service)
+            epoch = service.read_service_info().epoch
+            host = anyio.to_thread.current_default_thread_limiter()
+            initial = host.total_tokens
+            try:
+                host.total_tokens = 1
+                async with host:
+                    task = asyncio.create_task(server.call_tool("create_plan", {
+                        "command": _create_plan_wire(epoch, "queued", "queued-id", "Cancelled"),
+                    }))
+                    async with asyncio.timeout(2):
+                        while not host.statistics().tasks_waiting:
+                            await asyncio.sleep(0)
+                # Release and cancel in the same turn, before the waiter resumes.
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+                self.assertEqual(len(service.list_plans()), 0)
+                result = await asyncio.wait_for(server.call_tool("create_plan", {
+                    "command": _create_plan_wire(epoch, "next", "next-id", "Next"),
+                }), 2)
+                self.assertFalse(result.is_error)
+                self.assertEqual(len(service.list_plans()), 1)
+                self.assertEqual(host.borrowed_tokens, 0)
+            finally:
+                host.total_tokens = initial
+
+        with make_service() as fixture:
+            asyncio.run(exercise(fixture.service))
+
+    def test_static_assets_are_available_while_both_data_workers_are_busy(self):
+        async def exercise():
+            app = build_app(self.config)
+            async with app.router.lifespan_context(app), httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url=self.config.base_url
+            ) as client:
+                service = app.state.service
+                read = service._run_read
+                entered = threading.Barrier(3)
+                release = threading.Event()
+
+                def hold(operation):
+                    entered.wait(timeout=5)
+                    if not release.wait(timeout=5):
+                        raise RuntimeError("read timed out")
+                    return read(operation)
+
+                with patch.object(service, "_run_read", side_effect=hold):
+                    reads = [asyncio.create_task(client.get("/api/plan-index")) for _ in range(2)]
+                    try:
+                        await asyncio.to_thread(entered.wait, 5)
+                        self.assertEqual(workers_for(service).capacity.borrowed_tokens, 2)
+                        paths = ("/app.js", "/style.css", "/measurements.css")
+                        assets = await asyncio.wait_for(asyncio.gather(*(client.get(p) for p in paths)), 2)
+                        self.assertTrue(all(r.status_code == 200 and r.content for r in assets))
+                        self.assertTrue(all(not task.done() for task in reads))
+                    finally:
+                        release.set()
+                        responses = await asyncio.gather(*reads)
+                    self.assertTrue(all(r.status_code == 200 for r in responses))
+
+        asyncio.run(exercise())
+
     def test_two_slow_writers_leave_http_and_mcp_reads_available_per_service(self):
         other = Config(self.data_dir / "second")
         initialize_installation(other)

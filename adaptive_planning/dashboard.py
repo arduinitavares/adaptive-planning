@@ -862,6 +862,6 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             read_route("/api/plans/{plan_id}/coordination", api_coordination),
             read_route("/api/plans/{plan_id}/events", api_events),
             read_route("/api/plans/{plan_id}/recovery-warnings", api_recovery_warnings),
-            read_route("/app.js", script),
-            read_route("/measurements.css", measurements_stylesheet),
-            read_route("/style.css", stylesheet)]
+            Route("/app.js", script, methods=["GET", "HEAD"]),
+            Route("/measurements.css", measurements_stylesheet, methods=["GET", "HEAD"]),
+            Route("/style.css", stylesheet, methods=["GET", "HEAD"])]

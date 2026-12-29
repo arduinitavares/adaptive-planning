@@ -17,21 +17,23 @@ class ServiceWorkers:
         self.writer = anyio.Lock()
 
     async def run(self, fn: Callable, *args):
-        # Native Task.cancel() can interrupt run_sync while its thread keeps
-        # running. A task group cancels a queued offload but joins an active
-        # one before we release the service slot and (for writes) the lock.
         result = None
         error = None
 
         async def offload():
             nonlocal result, error
             try:
-                result = await anyio.to_thread.run_sync(fn, *args)
+                # The request already owns a host token. A private limiter
+                # keeps run_sync from borrowing a second one.
+                result = await anyio.to_thread.run_sync(fn, *args, limiter=anyio.CapacityLimiter(1))
             except Exception as exc:
                 # Preserve handler errors without wrapping them in an ExceptionGroup.
                 error = exc
 
-        async with self.capacity:
+        # Keep both queues in the request task so cancellation wins a race
+        # with a permit handoff. Join an admitted worker before releasing
+        # either token or the writer lock, even on native Task.cancel().
+        async with self.capacity, anyio.to_thread.current_default_thread_limiter():
             async with anyio.create_task_group() as group:
                 group.start_soon(offload)
         if error is not None:
