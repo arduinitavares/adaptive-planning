@@ -203,11 +203,15 @@ sweep and recovery before new progress can occur.
 
 ### Waiting for work
 
-When a worker or check can notify you on completion, use that notification
-instead of sleeping and repeatedly fetching its status. Continue independent
-eligible work while it runs. If you must wait without notifications, use a
-bounded wait that respects the next activity or recovery deadline. Verify
-the actual result and required evidence when the worker or check finishes.
+Use completion notifications when available and continue independent
+eligible work while a worker or check runs. Bound every wait, including
+notification waits, by the next activity or recovery deadline. If a
+notification cannot wake you by then, set a timer or use a timed wait.
+
+At the deadline, check the worker’s recorded activity. If the attempt
+has reached its stale threshold, have the authorized owner run
+`sweep_stale` before recovery. Follow the recovery rules below before
+resuming work. On completion, verify the result and required evidence.
 
 For incremental progress on the same bound plan, call `read_events` with
 `after` set to the last event sequence you processed. Start at zero when
