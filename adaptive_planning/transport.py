@@ -52,8 +52,9 @@ from mcp.types import (
     ToolAnnotations,
 )
 from mcp_types import methods as _mcp_methods
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt, ValidationError, WithJsonSchema
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt, ValidationError
 from pydantic.fields import FieldInfo
+from starlette.routing import Match, Route, Router
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from adaptive_planning import plans, types as domain
@@ -969,12 +970,14 @@ class _FastToolsListASGI:
         app: ASGIApp,
         *,
         server: _PlanningMCPServer,
+        routing: tuple[Router, Route, ASGIApp],
         path: str,
         security_settings: TransportSecuritySettings | None,
         max_request_body_size: int,
     ) -> None:
         self.app = app
         self._server = server
+        self._router, self._route, self._endpoint_app = routing
         self._path = path
         self._security_settings = security_settings
         self._security = TransportSecurityMiddleware(security_settings) if security_settings is not None else None
@@ -984,6 +987,16 @@ class _FastToolsListASGI:
         if scope["type"] != "http" or scope.get("method") != "POST" or scope.get("path") != self._path:
             return False
         if scope.get("query_string"):
+            return False
+        # Only bypass routing for the original, still-first matching POST
+        # handler. Custom routes and mounts belong to Starlette.
+        if (
+            getattr(scope.get("app"), "router", None) is not self._router
+            or not self._router.routes
+            or self._router.routes[0] is not self._route
+            or self._route.app is not self._endpoint_app
+            or self._route.matches(scope)[0] is not Match.FULL
+        ):
             return False
         server = self._server
         if not server._can_use_static_catalog():
@@ -1095,7 +1108,8 @@ class _FastToolsListASGI:
                 return buffered.popleft()
             return await receive()
 
-        if not saw_eof or exceeded or not body_parts:
+        # Registry, middleware or routing may change while receive() yields.
+        if not saw_eof or exceeded or not body_parts or not self._can_attempt_fast_path(scope):
             await self.app(scope, replay_receive, send)
             return
 
@@ -1252,7 +1266,7 @@ class _PlanningMCPServer(MCPServer):
     async def _handle_list_tools(self, ctx: ServerRequestContext[Any, Any], params: Any) -> Any:
         if self._can_use_static_catalog():
             dumped_json, _ = self._build_catalog_entries()
-            return json.loads(dumped_json)
+            return ListToolsResult.model_validate_json(dumped_json)
         return await super()._handle_list_tools(ctx, params)
 
     def streamable_http_app(
@@ -1281,10 +1295,14 @@ class _PlanningMCPServer(MCPServer):
             transport_security=transport_security,
             host=host,
         )
-        if stateless_http and json_response and self.settings.auth is None and self._token_verifier is None:
+        if (
+            stateless_http and json_response and self.settings.auth is None and self._token_verifier is None
+            and len(app.routes) == 1 and isinstance(app.routes[0], Route)
+        ):
             app.add_middleware(
                 _FastToolsListASGI,
                 server=self,
+                routing=(app.router, app.routes[0], app.routes[0].app),
                 path=streamable_http_path,
                 security_settings=self.session_manager.security_settings,
                 max_request_body_size=max_request_body_size,
@@ -1593,7 +1611,7 @@ def _type_may_have_x_mcp_header(annotation: Any, visiting: set[int]) -> bool:
                 risk = True
             else:
                 for meta in args[1:]:
-                    if isinstance(meta, WithJsonSchema):
+                    if hasattr(meta, "__get_pydantic_json_schema__"):
                         risk = True
                         break
                     if isinstance(meta, FieldInfo) and meta.json_schema_extra is not None:
@@ -1615,7 +1633,7 @@ def _type_may_have_x_mcp_header(annotation: Any, visiting: set[int]) -> bool:
                         risk = True
                         break
                     for meta in field_info.metadata:
-                        if isinstance(meta, WithJsonSchema):
+                        if hasattr(meta, "__get_pydantic_json_schema__"):
                             risk = True
                             break
                         if isinstance(meta, FieldInfo) and meta.json_schema_extra is not None:
@@ -1647,7 +1665,7 @@ def _handler_may_have_x_mcp_header(handler: Callable[..., Any]) -> bool:
             if param.default.json_schema_extra is not None:
                 return True
             for meta in param.default.metadata:
-                if isinstance(meta, WithJsonSchema):
+                if hasattr(meta, "__get_pydantic_json_schema__"):
                     return True
                 if isinstance(meta, FieldInfo) and meta.json_schema_extra is not None:
                     return True

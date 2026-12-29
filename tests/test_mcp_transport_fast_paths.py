@@ -20,7 +20,8 @@ from mcp.types import ListToolsResult
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
 from starlette.applications import Starlette
 from starlette.requests import ClientDisconnect
-from starlette.routing import Router
+from starlette.responses import JSONResponse
+from starlette.routing import Route, Router
 
 from adaptive_planning import transport
 from adaptive_planning.admin import initialize_installation
@@ -31,6 +32,15 @@ from tests.test_service_http import bound_ephemeral_socket, call
 from tests.test_service_sdk import running_service
 
 EXPECTED_CATALOG_SHA256 = "b08b5f7ed81c406a71f1e1b1a315240e161a6f6f0ebede672f961906ef23a7fa"
+
+
+class _HeaderMetadata:
+    def __get_pydantic_json_schema__(self, schema, handler):
+        return {**handler(schema), "x-mcp-header": "Tenant"}
+
+
+class _HeaderProbe(BaseModel):
+    tenant: Annotated[str, _HeaderMetadata()]
 
 
 class _CleanProbeInput(BaseModel):
@@ -156,6 +166,18 @@ class TestLazyBuildMcpAndXHeaderParity(unittest.TestCase):
                 [t.model_dump(mode="json", by_alias=True) for t in tools2],
                 [t.model_dump(mode="json", by_alias=True) for t in tools],
             )
+
+    def test_cold_build_honors_custom_header_metadata(self):
+        handlers = transport.registered_handlers(self.f.service)
+        handlers["read_plan"].__annotations__["plan_id"] = Annotated[str, _HeaderMetadata()]
+        with patch.dict(transport._TOOL_SPECS, {}, clear=True), patch.object(
+            transport, "registered_handlers", return_value=handlers
+        ):
+            server = transport.build_mcp(self.f.service)
+            schema = server._lowlevel_server.get_tool_input_schema("read_plan")
+            self.assertIsNotNone(schema)
+            self.assertEqual(schema["properties"]["plan_id"]["x-mcp-header"], "Tenant")
+        self.assertTrue(transport._type_may_have_x_mcp_header(_HeaderProbe, set()))
 
     def test_x_mcp_header_static_detector_catches_annotations_models_and_field_defaults(self):
         def clean_fn(arg: _CleanProbeInput) -> dict[str, Any]:
@@ -514,6 +536,86 @@ class TestToolsListAsgiParityAndRegressions(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_custom_route_and_mid_request_handler_replacement_are_honored(self):
+        async def exercise():
+            for change in ("route", "handler", "removed"):
+                with self.subTest(change=change), make_service() as fx:
+                    server = transport.build_mcp(fx.service)
+                    app = server.streamable_http_app(stateless_http=True, json_response=True)
+                    scope = _make_mcp_scope([
+                        (b"host", b"127.0.0.1:8790"), (b"content-type", b"application/json"),
+                        (b"accept", b"application/json"), (b"mcp-protocol-version", b"2026-07-28"),
+                        (b"mcp-method", b"tools/list"),
+                    ])
+                    body = _modern_tools_list_body()
+                    seen, sent = [], []
+
+                    async def endpoint(request):
+                        seen.append(await request.body())
+                        return JSONResponse({"result": {"tools": []}})
+
+                    async def handler(ctx, params):
+                        seen.append(body)
+                        return ListToolsResult(tools=[])
+
+                    if change == "route":
+                        app.routes[:] = [Route("/mcp", endpoint, methods=["POST"])]
+                    elif change == "removed":
+                        app.routes.clear()
+
+                    chunks = [body[:8], body[8:]]
+                    async def receive():
+                        if not chunks:
+                            return {"type": "http.disconnect"}
+                        if len(chunks) == 1 and change == "handler":
+                            low = server._lowlevel_server
+                            old = low.get_request_handler("tools/list")
+                            low.add_request_handler("tools/list", old.params_type, handler)
+                        data = chunks.pop(0)
+                        return {"type": "http.request", "body": data, "more_body": bool(chunks)}
+
+                    async def send(message):
+                        sent.append(message)
+
+                    async with app.router.lifespan_context(app):
+                        await app(scope, receive, send)
+                    if change == "removed":
+                        self.assertEqual(sent[0]["status"], 404)
+                    else:
+                        self.assertEqual(sent[0]["status"], 200)
+                        self.assertEqual(seen, [body])
+                        self.assertEqual(json.loads(sent[1]["body"])["result"]["tools"], [])
+
+        asyncio.run(exercise())
+
+    def test_sdk_middleware_sees_same_legacy_catalog_as_uncached_handler(self):
+        async def exercise():
+            seen = []
+
+            async def inspect_result(ctx, call_next):
+                result = await call_next(ctx)
+                # The SDK serializes the typed handler result before middleware.
+                seen.append(len(result["tools"]))
+                return result
+
+            self.app.state.mcp._lowlevel_server.middleware.append(inspect_result)
+            scope = _make_mcp_scope(self._app_headers([
+                (b"content-type", b"application/json"), (b"accept", b"application/json"),
+                (b"mcp-protocol-version", b"2025-11-25"),
+            ]))
+            body = json.dumps({"jsonrpc":"2.0", "id":1, "method":"tools/list", "params":{}}).encode()
+            async with self.app.router.lifespan_context(self.app):
+                for cached in (True, False):
+                    self.app.state.mcp._static_catalog_valid = cached
+                    status, _, data = await _invoke_asgi(
+                        self.app, scope.copy(), [{"type": "http.request", "body": body, "more_body": False}]
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertEqual(len(json.loads(data)["result"]["tools"]), 32)
+            self.assertEqual(seen, [32, 32])
+
+        asyncio.run(exercise())
+
     def test_instance_level_list_tools_and_handle_list_tools_overrides_are_honored(self):
         # P2 #6b regression: instance overrides on server.list_tools / server._handle_list_tools
         # must bypass BOTH the ASGI fast path (2026-07-28) AND cached _handle_list_tools (2025-11-25).
@@ -674,15 +776,15 @@ class TestToolsListAsgiParityAndRegressions(unittest.TestCase):
                 # 1. Direct _handle_list_tools mutation while static catalog cache is active
                 self.assertTrue(server_a._can_use_static_catalog())
                 direct_first = await server_a._handle_list_tools(None, None)
-                self.assertIsInstance(direct_first, dict)
-                original_desc = direct_first["tools"][0]["description"]
+                self.assertIsInstance(direct_first, ListToolsResult)
+                original_desc = direct_first.tools[0].description
                 self.assertNotEqual(original_desc, "mutated-direct")
-                direct_first["tools"][0]["description"] = "mutated-direct"
-                direct_first["tools"][0]["inputSchema"].clear()
+                direct_first.tools[0].description = "mutated-direct"
+                direct_first.tools[0].input_schema.clear()
 
                 direct_second = await server_a._handle_list_tools(None, None)
-                self.assertEqual(direct_second["tools"][0]["description"], original_desc)
-                self.assertEqual(direct_second["tools"][0]["inputSchema"]["type"], "object")
+                self.assertEqual(direct_second.tools[0].description, original_desc)
+                self.assertEqual(direct_second.tools[0].input_schema["type"], "object")
 
                 # 2. Low-level wrapper on server A calling original handler and mutating tool 0
                 low_a = server_a._lowlevel_server
