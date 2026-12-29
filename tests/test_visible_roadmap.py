@@ -11,7 +11,7 @@ from adaptive_planning.admin import initialize_installation
 from adaptive_planning.app import build_app
 from adaptive_planning.config import Config
 from adaptive_planning.transport import build_mcp
-from adaptive_planning.types import DomainError, RoadmapStage
+from adaptive_planning.types import DomainError, RetirementRequest, RoadmapStage
 from tests.service_fixtures import checkpoint, draft, make_service, step
 from tests.test_service_http import call
 
@@ -155,6 +155,76 @@ class VisibleRoadmap(unittest.TestCase):
         self.assertEqual(next_view["ready_step_ids"], ["prototype"])
         self.assertEqual([s["stage_id"] for s in next_view["draft"]["roadmap"]], ["validate", "review"])
         self.assertEqual(next_view["draft"]["roadmap"][0]["dependencies"], ["prototype"])
+
+    def test_human_progress_survives_resume_without_granting_worker_access(self):
+        check = step("availability")
+        reserve = step("reserve", ("availability",))
+        verify = step("verify", ("reserve",))
+        self.create(replace(draft("plan-only", (check, reserve, verify)),
+                            facts=(), next_check="Check availability."))
+        initial = self.service.read_plan(self.plan_id)
+
+        def read_back(expected, next_id):
+            saved = self.service.read_plan(self.plan_id)
+            page = self.get(app=self.client())
+            self.assertEqual(page["metadata"]["revision"], saved.metadata.revision)
+            self.assertEqual(saved.draft, expected)
+            self.assertEqual(page["draft"], plans.to_jsonable(expected))
+            self.assertEqual(saved.draft.authorization, initial.draft.authorization)
+            self.assertFalse(saved.coordination.attempts)
+            self.assertFalse(saved.coordination.result_versions)
+            self.assertEqual(page["ready_step_ids"], [])
+            self.assertEqual(saved.legacy_snapshot["nextStepId"], next_id)
+            visible = [s for s in page["legacy_snapshot"]["steps"] if s["status"] != "retired"]
+            self.assertEqual(visible[0]["id"], next_id)
+            self.assertEqual(visible[0]["dependsOn"], [])
+            self.assertTrue(all(s["status"] == "pending" for s in visible))
+            return saved
+
+        # A listing alone does not prove capacity. Reading it again needs no revision.
+        partial = replace(initial.draft, facts=("The user found the workspace listing.",),
+                          next_check="Confirm an available slot.")
+        self.revise(partial, "The listing gives no slot count.")
+        first = read_back(partial, "availability")
+        self.assertEqual(read_back(partial, "availability").metadata, first.metadata)
+
+        available = "The user checked availability. The calendar confirms a free slot."
+        reserve = replace(reserve, dependencies=(), definition_version="v2")
+        second = replace(first.draft, facts=(*first.draft.facts, available),
+                         steps=(check, reserve, verify), next_check="Reserve the slot.")
+        self.service.execute(self.f.command("revise_plan", {
+            "draft": second, "reason": available, "authorization_change": None,
+            "retire_steps": (RetirementRequest("availability", available),),
+        }, receipt=self.owner))
+        read_back(second, "reserve")
+
+        # Resume from the saved draft and use the dashboard guide's owner revision.
+        with make_service(self.f.directory, self.f.clock) as resumed:
+            current = resumed.service.read_plan(self.plan_id)
+            self.assertEqual([e.kind for e in resumed.service.read_events(self.plan_id)],
+                             ["create_plan", "revise_plan", "revise_plan"])
+        guide = Path("references/live-dashboard.md").read_text()
+        section = guide.split("### Human progress between turns\n", 1)[1].split("\n### ", 1)[0]
+        fields = json.loads(section.split("```json\n", 1)[1].split("\n```", 1)[0])
+        final = replace(current.draft, facts=(*current.draft.facts, fields["reason"]),
+                        next_check="Verify the workspace.", steps=(
+                            *current.draft.steps[:2],
+                            replace(current.draft.steps[2], dependencies=(), definition_version="v2"),
+                        ))
+        stale = self.f.command("revise_plan", {"draft": final, **fields}, receipt=self.owner,
+                               expected_revision=first.metadata.revision)
+        with self.assertRaises(DomainError) as refused:
+            self.service.execute(stale)
+        self.assertEqual(refused.exception.code, "conflict")
+        read_back(second, "reserve")
+
+        self.service.execute(self.f.command("revise_plan", {"draft": final, **fields}, receipt=self.owner))
+        last = read_back(final, "verify")
+        self.assertEqual([s["status"] for s in last.legacy_snapshot["steps"]],
+                         ["retired", "retired", "pending"])
+        events = self.service.read_events(self.plan_id)
+        self.assertEqual([e.kind for e in events], ["create_plan", "revise_plan", "revise_plan", "revise_plan"])
+        self.assertEqual(events[-1].payload["retired_steps"], fields["retire_steps"])
 
     def test_plan_only_and_legacy_payloads_and_exact_replay(self):
         self.create(draft("plan-only", (step("inspect"),)))
