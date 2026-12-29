@@ -544,7 +544,17 @@ def _trace(plans):
             '<p class="footnote">Actual persisted activity. Event volume does not show improvement.</p></details></section>')
 
 
-def _versions(plans, data):
+def _prefix_path(base_path: str, path: str) -> str:
+    prefix = base_path.rstrip("/") if base_path else ""
+    if prefix and prefix.startswith("/") and not prefix.startswith("//"):
+        return quote(prefix, safe="/") + path
+    return path
+
+
+def _versions(plans, data, query=None, *, inline_raw: bool = True, base_path: str = ""):
+    query = query or {}
+    base_api_query = {key: value for key, value in query.items() if key in ("after", "limit")}
+    api_path = _prefix_path(base_path, "/api/measurements")
     rows = []
     missing = 0
     for plan in plans:
@@ -561,10 +571,20 @@ def _versions(plans, data):
                                             ("model_id", "Model"), ("provider", "Provider"), ("effort", "Effort")))
         raw_title = plan.get("title") or plan["plan_id"]
         caveman_title = _caveman_ultra(raw_title, 6)
+        if inline_raw:
+            contexts_body = _raw(versions)
+        else:
+            plan_href = _target(api_path, {"plan_id": plan["plan_id"], **base_api_query})
+            count = len(versions)
+            noun = "context receipt" if count == 1 else "context receipts"
+            contexts_body = (
+                f'<p>{_number(count)} {noun} omitted inline to keep this page responsive. '
+                f'<a href="{_e(plan_href)}">Open plan JSON</a>.</p>'
+            )
         rows.append(f'<details class="version-plan"><summary><span class="caveman-version-title">{_e(caveman_title)}</span></summary>'
                     f'<p class="version-full-title">{_e(raw_title)}</p>'
                     f'<dl class="version-values">{values}</dl><details><summary>All reported contexts</summary>'
-                    + _raw(versions) + '</details></details>')
+                    + contexts_body + '</details></details>')
     version = data.get("service_version") or {}
     return ('<section id="versions" class="version-section" aria-labelledby="versions-title">'
             '<div class="column-card-header"><h2 id="versions-title">Version evidence</h2>'
@@ -577,21 +597,66 @@ def _versions(plans, data):
             + _raw(version) + '</details></section>')
 
 
-def _details(data, query, cohort, plans):
+def _details(
+    data,
+    query,
+    cohort,
+    plans,
+    *,
+    compact_bytes: int | None = None,
+    inline_raw: bool | None = None,
+    base_path: str = "",
+):
     api_query = {key: value for key, value in query.items() if key in ("plan_id", "after", "limit")}
+    measurements_path = _prefix_path(base_path, "/measurements")
+    api_path = _prefix_path(base_path, "/api/measurements")
     next_link = ""
     if data.get("next_after") is not None:
         next_query = {**api_query, "after": str(data["next_after"]), "cohort": cohort}
-        next_link = f'<a href="{_e(_target("/measurements", next_query))}">Next receipt page</a>'
+        next_link = f'<a href="{_e(_target(measurements_path, next_query))}">Next receipt page</a>'
     calls = data.get("mcp_calls") or {}
-    intervals = [{"plan_id": plan["plan_id"], "measured_wall_seconds": _get(plan, "time", "measured_wall_seconds"),
-                  "person_time": {key: _get(plan, "resources", key) for key in ("worker_seconds", "human_seconds", "reviewer_seconds")},
-                  "estimated_resources": plan.get("estimated_resources")} for plan in plans]
-    api_href = _target("/api/measurements", api_query)
-    compact_bytes = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    if compact_bytes <= _INLINE_RAW_LIMIT:
+    observations = data.get("observations") or []
+    api_href = _target(api_path, api_query)
+    if compact_bytes is None:
+        compact_bytes = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if inline_raw is None:
+        inline_raw = compact_bytes <= _INLINE_RAW_LIMIT
+    if inline_raw:
+        intervals = [{"plan_id": plan["plan_id"], "measured_wall_seconds": _get(plan, "time", "measured_wall_seconds"),
+                      "person_time": {key: _get(plan, "resources", key) for key in ("worker_seconds", "human_seconds", "reviewer_seconds")},
+                      "estimated_resources": plan.get("estimated_resources")} for plan in plans]
+        intervals_body = _raw(intervals)
+        observations_body = _raw(observations)
+        calls_body = _raw(calls)
         raw_section = _raw(data)
     else:
+        with_wall = sum(
+            any(v is not None for v in (_get(plan, "time", "measured_wall_seconds") or {}).values())
+            for plan in plans
+        )
+        with_person = sum(
+            any(_get(plan, "resources", key, "known_sum") is not None
+                for key in ("worker_seconds", "human_seconds", "reviewer_seconds"))
+            for plan in plans
+        )
+        with_est = sum(bool(plan.get("estimated_resources")) for plan in plans)
+        intervals_body = (
+            f'<p>Per-plan interval details ({_number(len(plans))} plans: '
+            f'{_number(with_wall)} with measured wall intervals, '
+            f'{_number(with_person)} with person time, '
+            f'{_number(with_est)} with estimates) are omitted inline to keep this page responsive. '
+            f'<a href="{_e(api_href)}">Open full JSON report</a>.</p>'
+        )
+        observations_body = (
+            f'<p>{_number(len(observations))} receipt entries on this page are omitted inline '
+            f'to keep this page responsive. <a href="{_e(api_href)}">Open full JSON report</a>.</p>'
+        )
+        recent_calls = calls.get("recent") or []
+        calls_body = (
+            f'<p>{_number(calls.get("count"))} total calls ({_number(len(recent_calls))} recent entries) '
+            f'are omitted inline to keep this page responsive. '
+            f'<a href="{_e(api_href)}">Open full JSON report</a>.</p>'
+        )
         summary = {
             "measurement_schema": data.get("measurement_schema"),
             "epoch": data.get("epoch"),
@@ -610,12 +675,12 @@ def _details(data, query, cohort, plans):
             '<div class="section-heading"><h2 id="evidence-title">Source details</h2>'
             f'<a class="text-link" href="{_e(api_href)}">Open full JSON report</a></div>'
             '<details><summary>Measured intervals, person time and estimates</summary>'
-            '<p>Reported interval categories can overlap. Person time is distinct from calendar time.</p>' + _raw(intervals) + '</details>'
-            f'<details><summary>Receipt trace · {len(data.get("observations", []))} on this page</summary>'
+            '<p>Reported interval categories can overlap. Person time is distinct from calendar time.</p>' + intervals_body + '</details>'
+            f'<details><summary>Receipt trace · {len(observations)} on this page</summary>'
             '<p>Receipt pagination does not change the all-history KPI totals.</p>'
-            + _raw(data.get("observations", [])) + next_link + '</details>'
+            + observations_body + next_link + '</details>'
             f'<details><summary>Global server MCP calls · {_number(calls.get("count"))}</summary>'
-            '<p>Global across this server. Calls are not attributed to the selected cohort or plan.</p>' + _raw(calls) + '</details>'
+            '<p>Global across this server. Calls are not attributed to the selected cohort or plan.</p>' + calls_body + '</details>'
             '<details><summary>Collection health and interpretation</summary>'
             + _raw({"collection_health": data.get("collection_health"), "limitations": data.get("limitations")}) + '</details>'
             '<details><summary>Raw report · all cohorts in the report scope</summary>' + raw_section + '</details></section>')
@@ -644,11 +709,26 @@ def render_measurement_limit(selected: bool, tabs: tuple[str, ...]) -> str:
             f'<nav class="cohorts" aria-label="Plan views">{links}</nav></main></body></html>')
 
 
-def render_measurements(data: dict, cohort: str = "operational", query: dict[str, str] | None = None) -> str:
+def render_measurements(
+    data: dict,
+    cohort: str = "operational",
+    query: dict[str, str] | None = None,
+    *,
+    json_bytes: int | None = None,
+    base_path: str = "",
+) -> str:
     """Render an existing report. Only an explicit case_kind selects a cohort."""
     if cohort not in COHORTS:
         raise ValueError("Unknown cohort")
     query = query or {}
+    compact_bytes = (
+        json_bytes
+        if json_bytes is not None
+        else len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    )
+    inline_raw = compact_bytes <= _INLINE_RAW_LIMIT
+    measurements_path = _prefix_path(base_path, "/measurements")
+    api_path = _prefix_path(base_path, "/api/measurements")
     all_plans = data.get("plans", [])
     plans = [plan for plan in all_plans if cohort == "all" or plan.get("case_kind", "unknown") == cohort]
     counts = {kind: sum(plan.get("case_kind", "unknown") == kind for plan in all_plans)
@@ -657,26 +737,26 @@ def render_measurements(data: dict, cohort: str = "operational", query: dict[str
     cohort_links = []
     for key, label in COHORTS.items():
         values = {name: value for name, value in query.items() if name in ("plan_id", "limit")}
-        href = _target("/measurements", {**values, "cohort": key})
+        href = _target(measurements_path, {**values, "cohort": key})
         current = ' aria-current="page"' if cohort == key else ""
         cohort_links.append(f'<a href="{_e(href)}" data-cohort="{key}" data-count="{counts[key]}"{current}>'
                             f'{label}<span class="cohort-count">{counts[key]}</span></a>')
     api_query = {key: value for key, value in query.items() if key in ("plan_id", "after", "limit")}
     scope = 'Selected plan' if query.get("plan_id") else 'All plans'
-    scope_link = '<a href="/measurements">Clear plan selection</a>' if query.get("plan_id") else ""
+    scope_link = f'<a href="{_e(measurements_path)}">Clear plan selection</a>' if query.get("plan_id") else ""
     return (_PAGE_START +
             '<div class="top-command-bar">'
             '<div class="page-heading"><div><h1>Planning measurements</h1>'
             '<details class="caveman-details"><summary>Rich description</summary>'
             '<p>A clear view of progress, effort and the evidence behind them.</p></details></div>'
-            f'<a class="export-link" href="{_e(_target("/api/measurements", api_query))}">JSON report</a></div>'
+            f'<a class="export-link" href="{_e(_target(api_path, api_query))}">JSON report</a></div>'
             '<div class="scope-bar"><p><strong>All recorded history</strong><span>No date filter applied</span></p>'
             f'<p>{scope} · {len(all_plans)} in report {scope_link}</p>'
             f'<p>Canonical snapshot <strong>#{_e(data.get("canonical_store_sequence", "unknown"))}</strong></p></div>'
             '<nav class="cohorts" aria-label="Measurement cohorts">' + "".join(cohort_links) + '</nav>'
             '</div>'
             + _overview(plans, cohort) + _volume(plans) + _comparison(plans) + _kpis(plans)
-            + '<div class="evidence-columns">' + _trace(plans) + _versions(plans, data) + '</div>'
-            + _details(data, query, cohort, plans)
+            + '<div class="evidence-columns">' + _trace(plans) + _versions(plans, data, query, inline_raw=inline_raw, base_path=base_path) + '</div>'
+            + _details(data, query, cohort, plans, compact_bytes=compact_bytes, inline_raw=inline_raw, base_path=base_path)
             + '<footer>Read-only measurements · Missing means unknown · Partial sums are lower bounds</footer>'
             '</main></body></html>')
