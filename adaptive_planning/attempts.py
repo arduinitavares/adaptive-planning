@@ -96,11 +96,45 @@ def require_attempt(connection: sqlite3.Connection, command: Command) -> Attempt
     return plans._attempt_view(row)
 
 
+def _initial_execution_uses(
+    plan_id: PlanId,
+    attempt_id: AttemptId,
+    step_id: StepId,
+    assignee: str,
+    definition_version: str,
+    definition: dict,
+    epoch: str,
+    generation: str,
+    members: list[dict],
+) -> dict:
+    """Build the exact v1 execution_uses namespace for a newly created attempt without scanning prior events."""
+    if (not isinstance(definition, dict) or definition.get("step_id") != step_id
+            or definition.get("definition_version") != definition_version
+            or not all(isinstance(value, str) and value.strip() for value in (assignee, epoch, generation))):
+        raise DomainError("invalid", "Execution-use frozen source is malformed")
+    return {
+        "v": 1,
+        "source": {
+            "plan_id": plan_id,
+            "attempt_id": attempt_id,
+            "step_id": step_id,
+            "assignee": assignee,
+            "definition_version": definition_version,
+            "definition": definition,
+            "origin_epoch": epoch,
+            "origin_generation": generation,
+        },
+        "implementation": {"members": members, "writer": None},
+        "groups": {},
+    }
+
+
 def assign_step(connection: sqlite3.Connection, command: Command) -> MutationReceipt:
     """Atomically freeze one pending definition, its scope latch, resource reservations and private grant."""
     if command.kind != "assign_step":
         raise DomainError("invalid", "The command kind does not match assignment")
-    if command.epoch != plans._installation_epoch(connection):
+    epoch = plans._installation_epoch(connection)
+    if command.epoch != epoch:
         raise DomainError("stale_epoch", "The installation epoch has changed")
     require_kind_capabilities(command.kind, None, command.orchestrator_token, command.attempt_token)
     require_orchestrator(connection, command)
@@ -156,43 +190,66 @@ def assign_step(connection: sqlite3.Connection, command: Command) -> MutationRec
                                         for rid in execution.external_ids)))
     attempt_id, token = str(uuid.uuid4()), secrets.token_urlsafe(32)
     revision, ts = plan.revision + 1, plans._timestamp(plan.updated_at)
-    epoch = plans._installation_epoch(connection)
-    payload = {"epoch": epoch, "generation": plan.generation, "definition": definition.definition,
-               "context": plans.to_jsonable(execution), "last_activity": ts, "recovery_required": False}
+    definition_version = definition.definition["definition_version"]
+    assignee = command.payload["assignee"]
+    use_rows = []
+    members = []
+    if execution.writes:
+        for resource_id in resource_ids:
+            scope = registry.rows[resource_id].kind
+            use_id = str(uuid.uuid4())
+            use_rows.append((use_id, resource_id, plan.plan_id, attempt_id, scope, ts))
+            members.append({"use_id": use_id, "resource_id": resource_id, "scope": scope, "created_at": ts})
+    namespace = _initial_execution_uses(
+        plan.plan_id, attempt_id, step_id, assignee, definition_version,
+        definition.definition, epoch, plan.generation, members,
+    )
+    committed = {"attempt_id": attempt_id, "version": 1, "definition_version": definition_version}
+    transition = resources.writer_transition(
+        namespace, "implementation", None, "active", command, plan, 0, "Declared implementation assignment",
+    )
+    plans._insert_event(
+        connection, plan.plan_id, revision, "assign_step", command.actor, ts,
+        {**committed, "step_id": step_id, "assignee": assignee,
+         "definition": definition.definition, "execution_transitions": [transition]},
+    )
+    sequence = plans._store_sequence(connection)
+    namespace["implementation"]["writer"]["sequence"] = sequence
+    payload = {
+        "epoch": epoch,
+        "generation": plan.generation,
+        "definition": definition.definition,
+        "context": plans.to_jsonable(execution),
+        "last_activity": ts,
+        "recovery_required": False,
+        resources._USE_NAMESPACE: namespace,
+    }
+    payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    if (len(payload_json) * 4 > resources.MAX_FILE_BYTES
+            and len(plans.canonical_bytes(payload)) > resources.MAX_FILE_BYTES):
+        raise DomainError("limit_exceeded", "Execution-use history exceeds the 10MB content limit")
     connection.execute(
         "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
         "VALUES(?,?,?,?,'assigned',1,?,?)",
-        (plan.plan_id, attempt_id, step_id, command.payload["assignee"], definition.definition["definition_version"],
-         json.dumps(payload, sort_keys=True, ensure_ascii=False)))
+        (plan.plan_id, attempt_id, step_id, assignee, definition_version, payload_json),
+    )
     connection.execute(
         "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,payload) "
         "VALUES(?,?,?,'attempt',?,?)",
         (str(uuid.uuid4()), epoch, plan.plan_id, hash_token(token),
-         json.dumps({"attempt_id": attempt_id, "generation": plan.generation}, sort_keys=True)))
-    if execution.writes:
-        for resource_id in resource_ids:
-            scope = registry.rows[resource_id].kind
-            connection.execute(
-                "INSERT INTO resource_uses(use_id,resource_id,plan_id,attempt_id,scope,status,created_at) "
-                "VALUES(?,?,?,?,?,'active',?)",
-                (str(uuid.uuid4()), resource_id, plan.plan_id, attempt_id, scope, ts))
+         json.dumps({"attempt_id": attempt_id, "generation": plan.generation}, sort_keys=True)),
+    )
+    if use_rows:
+        connection.executemany(
+            "INSERT INTO resource_uses(use_id,resource_id,plan_id,attempt_id,scope,status,created_at) "
+            "VALUES(?,?,?,?,?,'active',?)",
+            use_rows,
+        )
     connection.execute(
         "UPDATE plans SET revision=?,updated_at=?,payload=? WHERE plan_id=?",
         (revision, ts, json.dumps({"draft": plans._draft_json(plan.draft(), authorization)},
-                                  sort_keys=True, ensure_ascii=False), plan.plan_id))
-    committed = {"attempt_id": attempt_id, "version": 1,
-                 "definition_version": definition.definition["definition_version"]}
-    plans._insert_event(connection, plan.plan_id, revision, "assign_step", command.actor, ts,
-                        {**committed, "step_id": step_id, "assignee": command.payload["assignee"]})
-    sequence = plans._store_sequence(connection)
-    namespace, _ = resources.execution_uses(connection, plan.plan_id, attempt_id, registry=registry)
-    transition = resources.writer_transition(namespace, "implementation", None, "active", command, plan, sequence,
-                                             "Declared implementation assignment")
-    connection.execute("UPDATE events SET payload=? WHERE plan_id=? AND sequence=?",
-                       (json.dumps({**committed, "step_id": step_id, "assignee": command.payload["assignee"],
-                                    "definition": definition.definition, "execution_transitions": [transition]},
-                                   sort_keys=True, ensure_ascii=False), plan.plan_id, sequence))
-    resources.save_execution_uses(connection, plan.plan_id, attempt_id, namespace)
+                                  sort_keys=True, ensure_ascii=False), plan.plan_id),
+    )
     view = plans._commit_projection(connection, plan.plan_id, previous)
     return MutationReceipt(committed, view.metadata, view.metadata, False, PrivateGrant(None, token))
 
