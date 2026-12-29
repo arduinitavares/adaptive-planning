@@ -40,14 +40,24 @@ _RESOURCE_V1 = f"""
 """
 
 # Partial expression index predicate for verifier-group provenance scans.
-# Returns 0 only for provably clean, printable-ASCII, duplicate-key-free,
-# array-free, use_id-free, NUL-free, <4300-byte JSON objects; every other row
-# (including raw non-ASCII or invalid UTF-8 stored as TEXT) returns 1 and
-# enters idx_events_plan_use_audit so scans stay strictly fail-closed.
-# Nested CASE enforces evaluation order so json_type/json_patch/json only run
-# on validated JSON text.
+# Returns 0 only when all selected text columns (kind, actor, published_at,
+# payload) are printable-ASCII NUL-free TEXT and payload is a provably clean,
+# duplicate-key-free, array-free, use_id-free, <4300-byte JSON object; every
+# other row (including raw non-ASCII, non-TEXT, NUL, or invalid UTF-8 in any
+# selected column) returns 1 and enters idx_events_plan_use_audit so scans
+# stay strictly fail-closed. Nested CASE enforces evaluation order so
+# json_type/json_patch/json only run on validated JSON text.
 EVENTS_USE_AUDIT_EXPR: str = (
-    "CASE WHEN typeof(payload) = 'text' "
+    "CASE WHEN typeof(kind) = 'text' "
+    "AND instr(CAST(kind AS BLOB), X'00') = 0 "
+    "AND kind NOT GLOB '*[^ -~]*' "
+    "AND typeof(actor) = 'text' "
+    "AND instr(CAST(actor AS BLOB), X'00') = 0 "
+    "AND actor NOT GLOB '*[^ -~]*' "
+    "AND typeof(published_at) = 'text' "
+    "AND instr(CAST(published_at AS BLOB), X'00') = 0 "
+    "AND published_at NOT GLOB '*[^ -~]*' "
+    "AND typeof(payload) = 'text' "
     "AND length(CAST(payload AS BLOB)) < 4300 "
     "AND instr(CAST(payload AS BLOB), X'00') = 0 "
     "AND payload NOT GLOB '*[^ -~]*' "

@@ -279,11 +279,21 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
         ns, _ = base_f.store.read(lambda db: resources.execution_uses(db, base_pid, base_aid))
         self.assertIn(base_anchor, ns["groups"])
 
-        # Also check NULL payload in a nullable test table evaluates predicate to 1 without SQLite error.
+        # Also check NULL / non-TEXT storage classes in a NONE-affinity table evaluate predicate to 1 without SQLite error.
         with closing(sqlite3.connect(":memory:")) as mem:
-            mem.execute("CREATE TABLE t (payload TEXT)")
-            mem.execute("INSERT INTO t VALUES (NULL)")
-            self.assertEqual(mem.execute(f"SELECT ({schema.EVENTS_USE_AUDIT_EXPR}) FROM t").fetchone()[0], 1)
+            mem.execute("CREATE TABLE t (kind, actor, published_at, payload)")
+            for row in (
+                ("report_activity", "worker-a", "2026-01-01T00:00:00Z", None),
+                (None, "worker-a", "2026-01-01T00:00:00Z", '{"a":1}'),
+                ("report_activity", None, "2026-01-01T00:00:00Z", '{"a":1}'),
+                ("report_activity", "worker-a", None, '{"a":1}'),
+                (42, "worker-a", "2026-01-01T00:00:00Z", '{"a":1}'),
+                ("report_activity", 42, "2026-01-01T00:00:00Z", '{"a":1}'),
+                ("report_activity", "worker-a", 3.14, '{"a":1}'),
+            ):
+                mem.execute("DELETE FROM t")
+                mem.execute("INSERT INTO t VALUES (?, ?, ?, ?)", row)
+                self.assertEqual(mem.execute(f"SELECT ({schema.EVENTS_USE_AUDIT_EXPR}) FROM t").fetchone()[0], 1)
 
     def test_safe_false_positives_enter_index_without_breaking_valid_proof(self):
         f, pid, aid, anchor = self._seed_verified_attempt()
@@ -464,6 +474,166 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
                         f.store.read(lambda db: resources.execution_uses(db, pid, aid0))
                     with self.assertRaises(sqlite3.OperationalError):
                         f.store.read(lambda db: resources.reservation_projections(db, pid))
+
+    def test_metadata_columns_invalid_utf8_nul_and_nontext_enter_index_and_fail_closed_on_accept_and_resolve(self):
+        # Verify invalid UTF-8, NUL bytes, and non-TEXT values in kind, actor, and published_at
+        # on a preceding heartbeat all enter idx_events_plan_use_audit, and invalid UTF-8 fails
+        # closed with OperationalError (preserving the attempt) identically to base on accept_step
+        # and resolve_attempt.
+        with make_service() as f:
+            p = f.create(steps=(step("a", review_required=False),))
+            pid = p.current_metadata.plan_id
+            imp_rid = f.register(workspace("/synthetic/meta-imp", 6261), p)
+            ver_rid = f.register(workspace("/synthetic/meta-ver", 6262), p)
+            a = f.service.execute(f.command(
+                "assign_step", {"step_id": "a", "assignee": "worker-a", "context": context(imp_rid)}, receipt=p,
+            ))
+            a_cur = replace(f.start(p, a), private=a.private)
+            f.service.execute(_worker_hb_command(f, p, a_cur, "hb-meta-target"))
+            cp = checkpoint()
+            f.submit(p, a_cur, cp)
+            v = f.service.execute(f.command(
+                "reserve_verification",
+                {"step_id": "a", "verifier": "reviewer-a", "context": context(ver_rid),
+                 "handoff_from": None, "stopped_reason": None},
+                receipt=p,
+            ))
+            aid, anchor = a.committed["attempt_id"], v.committed["use_id"]
+            hb_seq, orig_kind, orig_actor, orig_pub = f.store.read(lambda db: db.execute(
+                "SELECT sequence, kind, actor, published_at FROM events "
+                "WHERE plan_id=? AND kind='report_activity' ORDER BY sequence LIMIT 1",
+                (pid,),
+            ).fetchone())
+
+            def restore_hb():
+                f.store.write(lambda db: db.execute(
+                    "UPDATE events SET kind=?, actor=?, published_at=? WHERE sequence=?",
+                    (orig_kind, orig_actor, orig_pub, hb_seq),
+                ))
+
+            # 1) NUL bytes and non-TEXT BLOBs (which bypass SQLite TEXT affinity) plus invalid UTF-8 TEXT
+            #    in each metadata column MUST enter idx_events_plan_use_audit and match base full-scan behavior.
+            for col in ("kind", "actor", "published_at"):
+                for label, sql_expr, param in (
+                    ("nul_byte", "?", "val\x00tail"),
+                    ("ascii_blob", "?", b"ascii-blob"),
+                    ("non_utf8_blob", "?", b"\xff\xfe"),
+                    ("invalid_utf8_text", "CAST(X'FF' AS TEXT)", None),
+                ):
+                    with self.subTest(phase="predicate", col=col, kind=label):
+                        if param is None:
+                            f.store.write(lambda db, c=col, e=sql_expr: db.execute(
+                                f"UPDATE events SET {c} = {e} WHERE sequence=?", (hb_seq,),
+                            ))
+                        else:
+                            f.store.write(lambda db, c=col, v_arg=param: db.execute(
+                                f"UPDATE events SET {c} = ? WHERE sequence=?", (v_arg, hb_seq),
+                            ))
+                        idx_flag = f.store.read(lambda db: db.execute(
+                            f"SELECT ({schema.EVENTS_USE_AUDIT_EXPR}) FROM events WHERE sequence=?", (hb_seq,),
+                        ).fetchone()[0])
+                        self.assertEqual(idx_flag, 1, f"{col}={label} MUST enter idx_events_plan_use_audit")
+                        if label != "invalid_utf8_text":
+                            # Validly decodable NUL/non-TEXT values still return identical proof to base.
+                            ns_idx, _ = f.store.read(lambda db: resources.execution_uses(db, pid, aid))
+                            with mock.patch.object(resources, "_use_audit_query", return_value=resources._USE_AUDIT_FULL_SQL):
+                                ns_full, _ = f.store.read(lambda db: resources.execution_uses(db, pid, aid))
+                            self.assertEqual(ns_idx, ns_full)
+                        restore_hb()
+
+            # 2) Invalid UTF-8 in kind, actor, or published_at fails closed with OperationalError on accept_step
+            #    and preserves the submitted attempt identically to base full scan.
+            accept_cmd = f.command("accept_step", {
+                "step_id": "a", "artifact": cp.artifact,
+                "stopped_resource_ids": (), "stopped_reason": None,
+            }, receipt=p, attempt=a)
+            for col in ("kind", "actor", "published_at"):
+                f.store.write(lambda db, c=col: db.execute(
+                    f"UPDATE events SET {c} = CAST(X'FF' AS TEXT) WHERE sequence=?", (hb_seq,),
+                ))
+                for mode, query_sql in (("indexed", resources._USE_AUDIT_SQL), ("base_full", resources._USE_AUDIT_FULL_SQL)):
+                    with self.subTest(op="accept_step", col=col, mode=mode), mock.patch.object(
+                        resources, "_use_audit_query", return_value=query_sql
+                    ):
+                        with self.assertRaises(sqlite3.OperationalError):
+                            f.service.execute(replace(accept_cmd, key=f"acc-{col}-{mode}"))
+                        state = f.store.read(lambda db: db.execute(
+                            "SELECT state FROM attempts WHERE plan_id=? AND attempt_id=?", (pid, aid),
+                        ).fetchone()[0])
+                        self.assertEqual(state, "submitted")
+                restore_hb()
+
+            # 3) Sweep stale + release verifier, then verify invalid UTF-8 in kind, actor, or published_at
+            #    fails closed with OperationalError on resolve_attempt and preserves the stale attempt.
+            f.service.execute(f.command("release_resource_use", {
+                "use_id": anchor, "resource_ids": (ver_rid,), "stopped": True, "reason": "done verifying",
+            }, receipt=p))
+            f.clock.advance(901)
+            f.service.execute(f.command("sweep_stale", {}, receipt=p))
+            resolve_cmd = f.command("resolve_attempt", {
+                "resolution": "release", "reason": "release stale attempt",
+                "next_step_state": "pending", "stopped_resource_ids": (imp_rid,),
+                "replacement_assignee": None, "replacement_context": None, "attached_context": None,
+            }, receipt=p, attempt=a)
+            for col in ("kind", "actor", "published_at"):
+                f.store.write(lambda db, c=col: db.execute(
+                    f"UPDATE events SET {c} = CAST(X'FF' AS TEXT) WHERE sequence=?", (hb_seq,),
+                ))
+                for mode, query_sql in (("indexed", resources._USE_AUDIT_SQL), ("base_full", resources._USE_AUDIT_FULL_SQL)):
+                    with self.subTest(op="resolve_attempt", col=col, mode=mode), mock.patch.object(
+                        resources, "_use_audit_query", return_value=query_sql
+                    ):
+                        with self.assertRaises(sqlite3.OperationalError):
+                            f.service.execute(replace(resolve_cmd, key=f"res-{col}-{mode}"))
+                        state = f.store.read(lambda db: db.execute(
+                            "SELECT state FROM attempts WHERE plan_id=? AND attempt_id=?", (pid, aid),
+                        ).fetchone()[0])
+                        self.assertEqual(state, "stale")
+                restore_hb()
+
+    def test_50k_normal_ascii_heartbeats_produce_zero_index_entries_and_exact_eqp(self):
+        with closing(sqlite3.connect(":memory:")) as con:
+            schema.initialize_schema(con)
+            con.execute(
+                "INSERT INTO plans(plan_id,generation,revision,status,title,ownership_version,created_at,updated_at,payload) "
+                "VALUES('p1','g1',1,'active','t',1,'ts','ts','{}')"
+            )
+            rows = [
+                (
+                    "p1",
+                    i + 1,
+                    "report_activity",
+                    "worker-a",
+                    "worker-a",
+                    None,
+                    "2026-01-01T00:00:00+00:00",
+                    json.dumps({
+                        "attempt_id": "00000000-0000-0000-0000-000000000001",
+                        "definition_version": "v1",
+                        "observed_activity": f"heartbeat-{i}",
+                        "step_id": "s0",
+                        "version": i + 2,
+                    }, sort_keys=True, ensure_ascii=False),
+                )
+                for i in range(50_000)
+            ]
+            con.executemany(
+                "INSERT INTO events(plan_id,plan_revision,kind,actor,origin_worker,relay,published_at,payload) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            total = con.execute("SELECT COUNT(*) FROM events WHERE plan_id='p1'").fetchone()[0]
+            indexed = con.execute(
+                f"SELECT COUNT(*) FROM events WHERE plan_id='p1' AND ({schema.EVENTS_USE_AUDIT_EXPR}) = 1"
+            ).fetchone()[0]
+            self.assertEqual(total, 50_000)
+            self.assertEqual(indexed, 0)
+            eqp = con.execute(f"EXPLAIN QUERY PLAN {resources._use_audit_query()}", ("p1",)).fetchall()
+            plan_txt = "\n".join(row[3] for row in eqp)
+            self.assertEqual(len(eqp), 1, plan_txt)
+            self.assertIn("SEARCH events USING INDEX idx_events_plan_use_audit (plan_id=? AND <expr>=?)", plan_txt)
+            self.assertNotIn("SCAN", plan_txt)
+            self.assertNotIn("USE TEMP B-TREE", plan_txt)
 
 
 class TestStrictJsonEqParity(unittest.TestCase):
