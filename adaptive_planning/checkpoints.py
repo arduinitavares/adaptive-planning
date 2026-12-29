@@ -8,9 +8,10 @@ from itertools import zip_longest
 import json
 import re
 import sqlite3
+import sys
 import uuid
 
-from adaptive_planning import attempts, plans
+from adaptive_planning import attempts, plans, schema
 from adaptive_planning.core import MAX_EVIDENCE_ITEMS, MAX_FILE_BYTES, MAX_TEXT_LEN
 from adaptive_planning.ownership import require_kind_capabilities, require_orchestrator
 from adaptive_planning.types import (
@@ -303,6 +304,44 @@ def _classification_only(previous: Checkpoint, current: Checkpoint, *, material_
     return changed
 
 
+def _int_str_digits_below_limit() -> bool:
+    get_limit = getattr(sys, "get_int_max_str_digits", None)
+    if get_limit is None:
+        return False
+    limit = get_limit()
+    return 0 < limit < schema.SAFE_JSON_BYTE_LIMIT
+
+
+def _iter_active_source_holds(connection, plan_id, source_id):
+    if type(source_id) is not str or _int_str_digits_below_limit():
+        with closing(connection.execute(
+            "SELECT hold_id,reason FROM holds WHERE plan_id=? AND active=1 ORDER BY rowid",
+            (plan_id,),
+        )) as cursor:
+            yield from cursor
+        return
+    if source_id.isascii() and "\x00" not in source_id:
+        sql = (
+            "SELECT rowid,hold_id,reason FROM holds "
+            f"WHERE plan_id=? AND active=1 AND ({schema.HOLDS_SOURCE_ID_EXPR})=? "
+            "UNION ALL "
+            "SELECT rowid,hold_id,reason FROM holds "
+            f"WHERE plan_id=? AND active=1 AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL "
+            "ORDER BY rowid"
+        )
+        params = (plan_id, source_id, plan_id)
+    else:
+        sql = (
+            "SELECT rowid,hold_id,reason FROM holds "
+            f"WHERE plan_id=? AND active=1 AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL "
+            "ORDER BY rowid"
+        )
+        params = (plan_id,)
+    with closing(connection.execute(sql, params)) as cursor:
+        for _, hold_id, raw in cursor:
+            yield hold_id, raw
+
+
 def _material_correction_classified(connection, plan_id, sequence) -> bool:
     """Require the latest exact owner classification and its still-retained bounded holds."""
     source = str(sequence)
@@ -320,8 +359,7 @@ def _material_correction_classified(connection, plan_id, sequence) -> bool:
             return False
         counts: dict[str | None, int] = {}
         total = 0
-        for hold_id, hold_raw in connection.execute(
-                "SELECT hold_id,reason FROM holds WHERE plan_id=? AND active=1 ORDER BY rowid", (plan_id,)):
+        for hold_id, hold_raw in _iter_active_source_holds(connection, plan_id, source):
             hold = plans._hold_view(hold_id, hold_raw)
             if hold.kind == "reassessment" and hold.source_id == source:
                 total += 1
@@ -337,18 +375,23 @@ def _exact_reopen(connection, plan_id, sequence, active_target) -> bool:
                              (plan_id, sequence)).fetchone()
     previous = attempts._object(raw[0], "checkpoint event")
     candidates = []
-    for kind, raw in connection.execute(
-            "SELECT kind,payload FROM events WHERE plan_id=? AND sequence>? "
-            "AND kind IN ('reopen_attempt','record_checkpoint','recovery_checkpoint') ORDER BY sequence",
-            (plan_id, sequence)):
-        event = attempts._object(raw, "checkpoint continuation event")
-        ended = event.get("ended_cycle")
-        if (event.get("attempt_id") != row[0] and event.get("step_id") != step.step_id
-                and not (isinstance(ended, dict) and ended.get("attempt_id") == row[0])):
-            continue
-        if kind != "reopen_attempt":
-            return False
-        candidates.append(event)
+    with closing(connection.execute(
+            "SELECT sequence,kind,payload FROM events WHERE plan_id=? AND kind='reopen_attempt' AND sequence>? "
+            "UNION ALL "
+            "SELECT sequence,kind,payload FROM events WHERE plan_id=? AND kind='record_checkpoint' AND sequence>? "
+            "UNION ALL "
+            "SELECT sequence,kind,payload FROM events WHERE plan_id=? AND kind='recovery_checkpoint' AND sequence>? "
+            "ORDER BY sequence",
+            (plan_id, sequence, plan_id, sequence, plan_id, sequence))) as cursor:
+        for _, kind, raw in cursor:
+            event = attempts._object(raw, "checkpoint continuation event")
+            ended = event.get("ended_cycle")
+            if (event.get("attempt_id") != row[0] and event.get("step_id") != step.step_id
+                    and not (isinstance(ended, dict) and ended.get("attempt_id") == row[0])):
+                continue
+            if kind != "reopen_attempt":
+                return False
+            candidates.append(event)
     if len(candidates) != 1:
         return False
     event = candidates[0]
@@ -376,11 +419,31 @@ def _attempt_publications(events, attempt_id):
 def _previous_artifact(connection, plan_id, attempt_id):
     """Walk both sides of the audit link newest first, stopping at the first explicit artifact."""
     # An inner join would silently skip a missing event or checkpoint. Both cursors
-    # are ordered by existing indexes. Only one pair and the attempt need to be kept.
-    events_sql = (
-        "SELECT sequence,actor,origin_worker,relay,published_at,payload FROM events "
-        "WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence DESC"
-    )
+    # are ordered by existing indexes (with a fail-closed NULL sentinel arm for
+    # anomalous/non-ASCII/escaped rows). Only one pair and the attempt need to be kept.
+    if type(attempt_id) is not str or _int_str_digits_below_limit():
+        events_sql = (
+            "SELECT sequence,actor,origin_worker,relay,published_at,payload FROM events "
+            "WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence DESC"
+        )
+        events_params = (plan_id,)
+    elif attempt_id.isascii() and "\x00" not in attempt_id:
+        events_sql = (
+            "SELECT sequence,actor,origin_worker,relay,published_at,payload FROM events "
+            f"WHERE plan_id=? AND kind='record_checkpoint' AND ({schema.EVENTS_CHECKPOINT_ATTEMPT_EXPR})=? "
+            "UNION ALL "
+            "SELECT sequence,actor,origin_worker,relay,published_at,payload FROM events "
+            f"WHERE plan_id=? AND kind='record_checkpoint' AND ({schema.EVENTS_CHECKPOINT_ATTEMPT_EXPR}) IS NULL "
+            "ORDER BY sequence DESC"
+        )
+        events_params = (plan_id, attempt_id, plan_id)
+    else:
+        events_sql = (
+            "SELECT sequence,actor,origin_worker,relay,published_at,payload FROM events "
+            f"WHERE plan_id=? AND kind='record_checkpoint' AND ({schema.EVENTS_CHECKPOINT_ATTEMPT_EXPR}) IS NULL "
+            "ORDER BY sequence DESC"
+        )
+        events_params = (plan_id,)
     rows_sql = (
         "SELECT c.sequence,c.attempt_id,c.outcome,c.check_name,c.evidence,c.origin_worker,c.relay,"
         "c.artifact,c.reassessment,c.created_at,"
@@ -389,7 +452,7 @@ def _previous_artifact(connection, plan_id, attempt_id):
         "FROM checkpoints c WHERE c.plan_id=? AND c.attempt_id=? ORDER BY c.sequence DESC"
     )
     with (
-        closing(connection.execute(events_sql, (plan_id,))) as events,
+        closing(connection.execute(events_sql, events_params)) as events,
         closing(connection.execute(rows_sql, (plan_id, attempt_id))) as rows,
     ):
         target = None
@@ -606,8 +669,7 @@ def _event_limits(value) -> None:
 def _source_holds(connection, plan_id, kind, source_id, step_id=...):
     """Select every exact source hold, independently of bounded public coordination."""
     result = []
-    for hold_id, raw in connection.execute(
-            "SELECT hold_id,reason FROM holds WHERE plan_id=? AND active=1 ORDER BY rowid", (plan_id,)):
+    for hold_id, raw in _iter_active_source_holds(connection, plan_id, source_id):
         hold = plans._hold_view(hold_id, raw)
         if hold.kind == kind and hold.source_id == source_id and (step_id is ... or hold.step_id == step_id):
             result.append(hold_id)
@@ -615,15 +677,27 @@ def _source_holds(connection, plan_id, kind, source_id, step_id=...):
 
 
 def _add_holds(connection, plan_id, kind, source_id, targets, reason, ts):
-    for sid in targets:
-        payload = {"kind": kind, "step_id": sid, "source_id": source_id, "reason": reason}
-        connection.execute("INSERT INTO holds(hold_id,plan_id,reason,active,created_at) VALUES(?,?,?,1,?)",
-                           (str(uuid.uuid4()), plan_id, json.dumps(payload, sort_keys=True, ensure_ascii=False), ts))
+    rows = [
+        (
+            str(uuid.uuid4()),
+            plan_id,
+            json.dumps({"kind": kind, "step_id": sid, "source_id": source_id, "reason": reason},
+                       sort_keys=True, ensure_ascii=False),
+            ts,
+        )
+        for sid in targets
+    ]
+    if rows:
+        connection.executemany(
+            "INSERT INTO holds(hold_id,plan_id,reason,active,created_at) VALUES(?,?,?,1,?)",
+            rows,
+        )
 
 
 def _clear_holds(connection, hold_ids):
-    for identity in hold_ids:
-        connection.execute("UPDATE holds SET active=0 WHERE hold_id=?", (identity,))
+    rows = [(identity,) for identity in hold_ids]
+    if rows:
+        connection.executemany("UPDATE holds SET active=0 WHERE hold_id=?", rows)
 
 
 def resolve_reassessment(connection: sqlite3.Connection, command: Command) -> MutationReceipt:
@@ -739,13 +813,14 @@ def apply_result_invalidation(connection: sqlite3.Connection, plan_id: PlanId, s
     plan = plans._load_plan(connection, plan_id)
     artifact, producer_id, definition, _ = attempts._accepted_history(connection, plan, step_id, result_version)
     affected = affected_closure(_graph(plan), (step_id,))
+    affected_set = set(affected)
     identity, ts = str(uuid.uuid4()), plans._timestamp(plan.updated_at)
     event = {"invalidation_id": identity, "producer_step_id": step_id, "step_id": step_id,
              "result_version": result_version, "attempt_id": producer_id,
              "definition_version": definition["definition_version"], "definition": definition,
              "artifact": plans.to_jsonable(artifact), "reason": reason, "summary": reason,
              "evidence": plans.to_jsonable(evidence), "affected_steps": list(affected),
-             "affected_definitions": {s.step_id: s.definition for s in plan.steps if s.step_id in affected}}
+             "affected_definitions": {s.step_id: s.definition for s in plan.steps if s.step_id in affected_set}}
     _event_limits(event)
     plans._insert_event(connection, plan_id, plan.revision + 1, "invalidate_result",
                         plans.current_ownership(connection, plan_id)[0], ts, event)
@@ -770,13 +845,35 @@ def invalidate_result(connection: sqlite3.Connection, command: Command) -> Mutat
 
 
 def _linked_invalidation(connection, plan, identity):
+    if type(identity) is not str or _int_str_digits_below_limit():
+        sql = (
+            "SELECT sequence,plan_revision,payload FROM events "
+            "WHERE plan_id=? AND kind='invalidate_result' ORDER BY sequence"
+        )
+        params = (plan.plan_id,)
+    elif identity.isascii() and "\x00" not in identity:
+        sql = (
+            "SELECT sequence,plan_revision,payload FROM events "
+            f"WHERE plan_id=? AND kind='invalidate_result' AND ({schema.EVENTS_INVALIDATION_ID_EXPR})=? "
+            "UNION ALL "
+            "SELECT sequence,plan_revision,payload FROM events "
+            f"WHERE plan_id=? AND kind='invalidate_result' AND ({schema.EVENTS_INVALIDATION_ID_EXPR}) IS NULL "
+            "ORDER BY sequence"
+        )
+        params = (plan.plan_id, identity, plan.plan_id)
+    else:
+        sql = (
+            "SELECT sequence,plan_revision,payload FROM events "
+            f"WHERE plan_id=? AND kind='invalidate_result' AND ({schema.EVENTS_INVALIDATION_ID_EXPR}) IS NULL "
+            "ORDER BY sequence"
+        )
+        params = (plan.plan_id,)
     matched = []
-    for sequence, revision, raw in connection.execute(
-            "SELECT sequence,plan_revision,payload FROM events WHERE plan_id=? AND kind='invalidate_result' ORDER BY sequence",
-            (plan.plan_id,)):
-        data = attempts._object(raw, "invalidation history")
-        if data.get("invalidation_id") == identity:
-            matched.append((sequence, revision, data))
+    with closing(connection.execute(sql, params)) as cursor:
+        for sequence, revision, raw in cursor:
+            data = attempts._object(raw, "invalidation history")
+            if data.get("invalidation_id") == identity:
+                matched.append((sequence, revision, data))
     if len(matched) != 1:
         raise DomainError("invalid", "The invalidation has no unique same-plan audit record")
     sequence, revision, data = matched[0]
@@ -795,27 +892,79 @@ def _linked_invalidation(connection, plan, identity):
 
 def _invalid_path(definitions, target, producer):
     """Collect only nodes on a dependency path to this producer, with conservative cycle rejection."""
-    visiting, memo = set(), {}
-    def visit(sid):
-        if sid == producer:
-            return {producer}
-        if sid in visiting:
-            raise DomainError("invalid", "The retained dependency proof contains a cycle")
-        if sid in memo:
-            return memo[sid]
-        visiting.add(sid)
-        found = set()
-        definition = definitions.get(sid)
-        if definition is not None:
-            deps = definition.get("dependencies") if isinstance(definition, dict) else None
-            if not isinstance(deps, (list, tuple)) or any(not attempts._nonblank(dep) for dep in deps):
+    if target == producer:
+        return {producer}
+    definition = definitions.get(target)
+    if definition is None:
+        return set()
+    deps = definition.get("dependencies") if isinstance(definition, dict) else None
+    if not isinstance(deps, (list, tuple)):
+        raise DomainError("invalid", "The retained dependency proof is malformed")
+    valid_names: set[str] = set()
+    for dep in deps:
+        if type(dep) is str:
+            if dep in valid_names:
+                continue
+            if not dep.strip():
                 raise DomainError("invalid", "The retained dependency proof is malformed")
-            for dependency in deps:
-                found.update(visit(dependency))
-        visiting.remove(sid)
-        memo[sid] = found | {sid} if found else set()
-        return memo[sid]
-    return visit(target)
+            valid_names.add(dep)
+        elif not isinstance(dep, str) or not dep.strip():
+            raise DomainError("invalid", "The retained dependency proof is malformed")
+    # 3-color iterative post-order DFS: 0 = visiting (gray), 1 = no path, 2 = reaches producer.
+    state: dict[object, int] = {target: 0}
+    state_get = state.get
+    defs_get = definitions.get
+    stack: list[list[object]] = [[target, deps, 0, False]]
+    while stack:
+        frame = stack[-1]
+        sid, cur_deps, idx, found = frame
+        n = len(cur_deps)
+        descended = False
+        while idx < n:
+            dep = cur_deps[idx]
+            idx += 1
+            if dep == producer:
+                found = True
+                continue
+            dep_state = state_get(dep)
+            if dep_state is not None:
+                if dep_state == 0:
+                    raise DomainError("invalid", "The retained dependency proof contains a cycle")
+                if dep_state == 2:
+                    found = True
+                continue
+            dep_def = defs_get(dep)
+            if dep_def is None:
+                state[dep] = 1
+                continue
+            next_deps = dep_def.get("dependencies") if isinstance(dep_def, dict) else None
+            if not isinstance(next_deps, (list, tuple)):
+                raise DomainError("invalid", "The retained dependency proof is malformed")
+            for item in next_deps:
+                if type(item) is str:
+                    if item in valid_names:
+                        continue
+                    if not item.strip():
+                        raise DomainError("invalid", "The retained dependency proof is malformed")
+                    valid_names.add(item)
+                elif not isinstance(item, str) or not item.strip():
+                    raise DomainError("invalid", "The retained dependency proof is malformed")
+            frame[2] = idx
+            frame[3] = found
+            state[dep] = 0
+            stack.append([dep, next_deps, 0, False])
+            descended = True
+            break
+        if not descended:
+            stack.pop()
+            state[sid] = 2 if found else 1
+            if found and stack:
+                stack[-1][3] = True
+    if state_get(target) != 2:
+        return set()
+    result = {sid for sid, color in state.items() if color == 2}
+    result.add(producer)
+    return result
 
 
 def _replanned(connection, plan, target, sequence, invalidation_revision, data, corrective_id, version, evidence):
@@ -836,26 +985,32 @@ def _replanned(connection, plan, target, sequence, invalidation_revision, data, 
         raise DomainError("invalid", "The actual consumer route still requires the invalid producer")
     known = {sid: original[sid]["dependencies"] for sid in relevant}
     changed = False
-    for kind, revision, raw in connection.execute(
-            "SELECT kind,plan_revision,payload FROM events WHERE plan_id=? AND sequence>? "
-            "AND kind IN ('revise_plan','resolve_reassessment') ORDER BY sequence", (plan.plan_id, sequence)):
-        event = attempts._object(raw, "graph revision")
-        if kind == "resolve_reassessment" and event.get("decision") != "apply":
-            continue
-        definitions, prior = event.get("changed_definitions"), event.get("prior_dependencies")
-        if not isinstance(definitions, dict) or not isinstance(prior, dict) or set(definitions) != set(prior):
-            continue
-        if type(revision) is not int or not invalidation_revision < revision <= plan.revision:
-            continue
-        for sid in relevant.intersection(definitions):
-            definition = definitions[sid]
-            dependencies = definition.get("dependencies") if isinstance(definition, dict) else None
-            if (prior[sid] != known[sid] or not isinstance(dependencies, list)
-                    or any(not attempts._nonblank(dep) for dep in dependencies)
-                    or definition.get("step_id") != sid):
-                raise DomainError("invalid", "The relevant revision contradicts its preceding dependency proof")
-            changed |= known[sid] != dependencies
-            known[sid] = dependencies
+    with closing(connection.execute(
+            "SELECT sequence,kind,plan_revision,payload FROM events "
+            "WHERE plan_id=? AND kind='revise_plan' AND sequence>? "
+            "UNION ALL "
+            "SELECT sequence,kind,plan_revision,payload FROM events "
+            "WHERE plan_id=? AND kind='resolve_reassessment' AND sequence>? "
+            "ORDER BY sequence",
+            (plan.plan_id, sequence, plan.plan_id, sequence))) as cursor:
+        for _, kind, revision, raw in cursor:
+            event = attempts._object(raw, "graph revision")
+            if kind == "resolve_reassessment" and event.get("decision") != "apply":
+                continue
+            definitions, prior = event.get("changed_definitions"), event.get("prior_dependencies")
+            if not isinstance(definitions, dict) or not isinstance(prior, dict) or set(definitions) != set(prior):
+                continue
+            if type(revision) is not int or not invalidation_revision < revision <= plan.revision:
+                continue
+            for sid in relevant.intersection(definitions):
+                definition = definitions[sid]
+                dependencies = definition.get("dependencies") if isinstance(definition, dict) else None
+                if (prior[sid] != known[sid] or not isinstance(dependencies, list)
+                        or any(not attempts._nonblank(dep) for dep in dependencies)
+                        or definition.get("step_id") != sid):
+                    raise DomainError("invalid", "The relevant revision contradicts its preceding dependency proof")
+                changed |= known[sid] != dependencies
+                known[sid] = dependencies
     if not changed or any(known[sid] != current[sid]["dependencies"] for sid in relevant if sid in current):
         raise DomainError("invalid", "The actual corrected route lacks coherent permitted edge provenance")
     if corrective_id is None and version is None:
