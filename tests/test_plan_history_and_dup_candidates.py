@@ -1015,10 +1015,13 @@ class TestDuplicateCandidatesIndexedUnion(unittest.TestCase):
             # Verify optimal plans persist across close + reopen, and second ensure_indexes() runs zero DDL/ANALYZE.
             with closing(sqlite3.connect(db_path, isolation_level=None)) as reopened:
                 assert_all_plans_optimal(reopened)
+                # SQLite may omit the stats row entirely when the partial index is empty.
+                reopened.execute("DELETE FROM sqlite_stat1 WHERE idx = 'idx_plans_dup_fallback'")
                 ddl_log: list[str] = []
                 reopened.set_trace_callback(ddl_log.append)
                 try:
                     second = schema.ensure_indexes(reopened)
+                    self.assertEqual(schema.ensure_indexes(reopened), ())
                 finally:
                     reopened.set_trace_callback(None)
                 self.assertEqual(second, ())
@@ -1110,7 +1113,7 @@ class TestDuplicateCandidatesIndexedUnion(unittest.TestCase):
                 self.assertEqual(stat_rows["idx_events_plan"], 1000)
                 self.assertEqual(stat_rows["idx_events_plan_history"], 1000)
                 self.assertEqual(stat_rows["idx_plans_dup_obj"], 1000)
-                self.assertEqual(stat_rows["idx_plans_dup_fallback"], 0)
+                self.assertEqual(stat_rows.get("idx_plans_dup_fallback", 0), 0)
                 assert_optimal_plans(con)
 
             # Verify optimal plans persist across 2 close/reopen cycles with zero steady-state DDL/ANALYZE.
