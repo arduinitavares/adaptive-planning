@@ -746,6 +746,7 @@
 
       const layers = [];
       const bypassSources = new Set();
+      const joinsBySource = new Map();
       for (let i = 0; i < steps.length; i++) {
         const s = steps[i];
         const l = layerMemo.get(s.id) || 0;
@@ -755,6 +756,10 @@
         layers[l].push(s);
         for (const id of s.dependsOn || []) {
           if (layerMemo.get(id) < l - 1) bypassSources.add(id);
+          if (s.dependsOn.length > 1) {
+            if (!joinsBySource.has(id)) joinsBySource.set(id, []);
+            joinsBySource.get(id).push(s.id);
+          }
         }
       }
 
@@ -778,6 +783,7 @@
         : layers.length * (nodeHeight + gap) - gap + padding * 2;
 
       const left = (totalWidth - layers.length * nodeWidth - (layers.length - 1) * gap) / 2;
+      let margin = horizontal ? totalHeight : totalWidth;
       for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
         const layerSteps = layers[layerIdx];
         const width = !horizontal && layerSteps.length === 1 ? Math.min(240, totalWidth - padding * 2) : nodeWidth;
@@ -786,15 +792,27 @@
           const step = layerSteps[stepIdx];
           const x = horizontal ? left + layerIdx * (width + gap) : (totalWidth - span) / 2 + stepIdx * (width + 16);
           const y = horizontal ? (totalHeight - span) / 2 + stepIdx * (nodeHeight + 24) : padding + layerIdx * (nodeHeight + gap);
+          if (stepIdx === 0) margin = Math.min(margin, horizontal ? y : x);
           // Spread the endpoints of forks and joins in the order of their opposite nodes.
           const port = (stepIdx + 1) / (layerSteps.length + 1);
           positions.set(step.id, { x, y, width, height: nodeHeight, layer: layerIdx, port });
         }
       }
-      // Long connections from the same step share a track outside the intervening cards.
+      // Walk sources in layout order once. The first inputs to each join arrive
+      // from the margin, followed by direct connections in sibling order.
+      const gutter = Math.min(24, margin);
       let track = 0;
-      for (const id of bypassSources) {
-        positions.get(id).track = padding * (++track / (bypassSources.size + 1));
+      for (const [id, pos] of positions) {
+        if (bypassSources.has(id)) {
+          // Stagger both turns in the 36px gap, leaving 12px for the arrowhead.
+          const rank = ++track / (bypassSources.size + 1);
+          pos.bypass = { track: margin - gutter * (1 - rank), leave: 3 + 10 * rank, enter: 12 + 10 * rank };
+        }
+        for (const targetId of joinsBySource.get(id) || []) {
+          const target = positions.get(targetId);
+          if (!target.inputs) target.inputs = new Map();
+          if (!target.inputs.has(pos)) target.inputs.set(pos, target.inputs.size + 1);
+        }
       }
       return { positions, totalWidth, totalHeight, horizontal, nodeWidth, availableWidth: available };
     }
@@ -816,21 +834,22 @@
     }
 
     function computeEdgePathData(sourcePos, targetPos, horizontal) {
-      if (targetPos.layer > sourcePos.layer + 1) {
-        const track = sourcePos.track;
-        const inset = 12 + track;
-        const x1 = sourcePos.x + (horizontal ? sourcePos.width : inset);
-        const y1 = sourcePos.y + (horizontal ? inset : sourcePos.height);
-        const x2 = targetPos.x + (horizontal ? 0 : inset);
-        const y2 = targetPos.y + (horizontal ? inset : 0);
+      const long = targetPos.layer > sourcePos.layer + 1;
+      // Keep the first quarter of the source free for its route to the margin.
+      const direct = sourcePos.bypass ? 0.25 + 0.75 * targetPos.port : targetPos.port;
+      const start = long ? 0.15 : direct;
+      const inputs = targetPos.inputs;
+      const end = inputs ? inputs.get(sourcePos) / (inputs.size + 1) : 0.5;
+      const x1 = horizontal ? sourcePos.x + sourcePos.width : sourcePos.x + sourcePos.width * start;
+      const y1 = horizontal ? sourcePos.y + sourcePos.height * start : sourcePos.y + sourcePos.height;
+      const x2 = horizontal ? targetPos.x : targetPos.x + targetPos.width * end;
+      const y2 = horizontal ? targetPos.y + targetPos.height * end : targetPos.y;
+      if (long) {
+        const {track, leave, enter} = sourcePos.bypass;
         return horizontal
-          ? `M ${x1} ${y1} h 14 V ${track} H ${x2 - 16} V ${y2} L ${x2} ${y2}`
-          : `M ${x1} ${y1} v 14 H ${track} V ${y2 - 16} H ${x2} L ${x2} ${y2}`;
+          ? `M ${x1} ${y1} h ${leave} V ${track} H ${x2 - enter} V ${y2} L ${x2} ${y2}`
+          : `M ${x1} ${y1} v ${leave} H ${track} V ${y2 - enter} H ${x2} L ${x2} ${y2}`;
       }
-      const x1 = horizontal ? sourcePos.x + sourcePos.width : sourcePos.x + sourcePos.width * targetPos.port;
-      const y1 = horizontal ? sourcePos.y + sourcePos.height * targetPos.port : sourcePos.y + sourcePos.height;
-      const x2 = horizontal ? targetPos.x : targetPos.x + targetPos.width * sourcePos.port;
-      const y2 = horizontal ? targetPos.y + targetPos.height * sourcePos.port : targetPos.y;
       const bend = Math.max(18, (horizontal ? x2 - x1 : y2 - y1) / 2);
       return horizontal
         ? `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`

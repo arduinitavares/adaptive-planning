@@ -459,6 +459,47 @@ async function testLongDependencyMap() {
   assert.equal(links.length, 13);
   assert.equal(new Set(links.map(link => link.getAttribute('d').split(' ').slice(-2).join(' '))).size, 13);
   assert.deepEqual(h.errors, []);
+
+  const future = (stage_id, ...dependencies) => ({
+    stage_id, title: 'Stage ' + stage_id, dependencies, condition: 'Ready for review.'
+  });
+  async function paths(width, roots, stages) {
+    const view = serviceView();
+    roadmapScope(view, roots.map(id => roadmapStep(id, id, 'pending')), stages, roots[0]);
+    view.ready_step_ids = roots;
+    const {h} = roadmapFixture(view);
+    h.el('graph-container').clientWidth = width;
+    await h.settle();
+    assert.deepEqual(h.errors, []);
+    return h.el('graph-svg').querySelectorAll('.edge-path').map(el => el.getAttribute('d'));
+  }
+
+  // Trace independent branches through both turns and along the margin.
+  for (const width of [900, 286]) {
+    const parallel = await paths(width, ['a', 'b', 'c'], [
+      future('d', 'c'), future('x', 'a', 'd'), future('y', 'b', 'd')
+    ]);
+    const long = parallel.filter(d => !d.includes(' C '));
+    assert.equal(long.length, 2);
+    const segments = long.map(d => {
+      const [x, y, leave, track, arrival] = d.match(/-?[\d.]+/g).map(Number);
+      return [(width === 900 ? x : y) + leave, track, arrival];
+    });
+    for (const part of [0, 1, 2]) {
+      assert.ok(Math.abs(segments[0][part] - segments[1][part]) >= 2,
+        `Independent paths overlap along segment ${part} at ${width}px: ${long.join(' and ')}`);
+    }
+  }
+
+  // Three long prerequisites and an adjacent one all terminate on the same card.
+  const fanIn = await paths(286, ['a'], [
+    future('b', 'a'), future('c', 'b'), future('d', 'c'), future('e', 'a', 'b', 'c', 'd')
+  ]);
+  assert.equal(fanIn.length, 7);
+  const heads = fanIn.slice(-4).map(d => Number(d.split(' ').at(-2))).sort((a, b) => a - b);
+  for (let i = 1; i < heads.length; i++) {
+    assert.ok(heads[i] - heads[i - 1] >= 12, `Overlapping 12px arrow markers at ${heads}`);
+  }
 }
 
 async function testRoadmapRevision() {
