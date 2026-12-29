@@ -58,7 +58,7 @@ from mcp.types import (
 from mcp_types import methods as _mcp_methods
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StrictInt, ValidationError
 from pydantic.fields import FieldInfo
-from starlette.routing import Match, Route, Router
+from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from adaptive_planning import plans, types as domain
@@ -974,14 +974,12 @@ class _FastToolsListASGI:
         app: ASGIApp,
         *,
         server: _PlanningMCPServer,
-        routing: tuple[Router, Route, ASGIApp],
         path: str,
         security_settings: TransportSecuritySettings | None,
         max_request_body_size: int,
     ) -> None:
         self.app = app
         self._server = server
-        self._router, self._route, self._endpoint_app = routing
         self._path = path
         self._security_settings = security_settings
         self._security = TransportSecurityMiddleware(security_settings) if security_settings is not None else None
@@ -991,16 +989,6 @@ class _FastToolsListASGI:
         if scope["type"] != "http" or scope.get("method") != "POST" or scope.get("path") != self._path:
             return False
         if scope.get("query_string"):
-            return False
-        # Only bypass routing for the original, still-first matching POST
-        # handler. Custom routes and mounts belong to Starlette.
-        if (
-            getattr(scope.get("app"), "router", None) is not self._router
-            or not self._router.routes
-            or self._router.routes[0] is not self._route
-            or self._route.app is not self._endpoint_app
-            or self._route.matches(scope)[0] is not Match.FULL
-        ):
             return False
         server = self._server
         if not server._can_use_static_catalog():
@@ -1112,7 +1100,7 @@ class _FastToolsListASGI:
                 return buffered.popleft()
             return await receive()
 
-        # Registry, middleware or routing may change while receive() yields.
+        # Registry or middleware may change while receive() yields.
         if not saw_eof or exceeded or not body_parts or not self._can_attempt_fast_path(scope):
             await self.app(scope, replay_receive, send)
             return
@@ -1170,6 +1158,7 @@ class _FastToolsListASGI:
 
 class _PlanningMCPServer(MCPServer):
     _static_catalog_valid: bool = False
+    _catalog_snapshot: tuple[tuple[Any, ...], str, bytes] | None = None
     _baseline_list_tools_entry: Any = None
     _baseline_list_tools_handler: Any = None
     _baseline_list_tools_params_type: Any = None
@@ -1201,33 +1190,25 @@ class _PlanningMCPServer(MCPServer):
             and entry.params_type is self._baseline_list_tools_params_type
         )
 
-    def _catalog_cache_key(self) -> tuple[Any, ...]:
-        stamp = self._lowlevel_server.server_info_stamp
-        stamp_key = tuple(sorted(stamp.items()))
-        tools = self._tool_manager.list_tools()
-        entries: list[tuple[Any, ...]] = []
-        for t in tools:
-            priv = object.__getattribute__(t, "__pydantic_private__") if isinstance(t, Tool) else None
-            spec_name = priv.get("_lazy_spec_name") if priv is not None else None
-            spec = _TOOL_SPECS.get(spec_name) if spec_name is not None else None
-            entries.append((t.name, spec_name, id(spec) if spec is not None else id(t), getattr(spec, "parameters_json", None) is not None))
-        return (stamp_key, tuple(entries))
-
     def _build_catalog_entries(self) -> tuple[str, bytes]:
         """Materialize all 32 tool schemas once and cache immutable dumped JSON string and modern wire bytes."""
-        global _CATALOG_CACHE_KEY, _CATALOG_DUMPED_JSON, _CATALOG_MODERN_BYTES
         tools = self._tool_manager.list_tools()
         for tool in tools:
             priv = object.__getattribute__(tool, "__pydantic_private__") if isinstance(tool, Tool) else None
             spec_name = priv.get("_lazy_spec_name") if priv is not None else None
             if spec_name is not None:
                 _ensure_parameters_json(spec_name, priv.get("_lazy_handler"))
-        cache_key = self._catalog_cache_key()
-        if _CATALOG_CACHE_KEY == cache_key and _CATALOG_DUMPED_JSON is not None and _CATALOG_MODERN_BYTES is not None:
-            return _CATALOG_DUMPED_JSON, _CATALOG_MODERN_BYTES
+        # Each server owns its wire image. Include mutable display metadata
+        # so an edit on this server also invalidates its cached response.
+        cache_key = (
+            tuple(sorted(self._lowlevel_server.server_info_stamp.items())),
+            tuple((id(t), t.name, t.title, t.description, repr(t.annotations), repr(t.icons), repr(t.meta))
+                  for t in tools),
+        )
         with _TOOL_SPEC_LOCK:
-            if _CATALOG_CACHE_KEY == cache_key and _CATALOG_DUMPED_JSON is not None and _CATALOG_MODERN_BYTES is not None:
-                return _CATALOG_DUMPED_JSON, _CATALOG_MODERN_BYTES
+            cached = self._catalog_snapshot
+            if cached is not None and cached[0] == cache_key:
+                return cached[1], cached[2]
             mcp_tools = []
             for info in tools:
                 priv = object.__getattribute__(info, "__pydantic_private__") if isinstance(info, Tool) else None
@@ -1258,9 +1239,7 @@ class _PlanningMCPServer(MCPServer):
                 sieved["resultType"] = "complete"
             sieved["_meta"] = {"io.modelcontextprotocol/serverInfo": self._lowlevel_server.server_info_stamp}
             modern_bytes = json.dumps(sieved, separators=(",", ":")).encode("utf-8")
-            _CATALOG_CACHE_KEY = cache_key
-            _CATALOG_DUMPED_JSON = dumped_json
-            _CATALOG_MODERN_BYTES = modern_bytes
+            self._catalog_snapshot = (cache_key, dumped_json, modern_bytes)
             return dumped_json, modern_bytes
 
     def _modern_tools_list_result_bytes(self) -> bytes:
@@ -1303,10 +1282,11 @@ class _PlanningMCPServer(MCPServer):
             stateless_http and json_response and self.settings.auth is None and self._token_verifier is None
             and len(app.routes) == 1 and isinstance(app.routes[0], Route)
         ):
-            app.add_middleware(
-                _FastToolsListASGI,
+            # Route selection and access policies always precede the shortcut.
+            route = app.routes[0]
+            route.app = _FastToolsListASGI(
+                route.app,
                 server=self,
-                routing=(app.router, app.routes[0], app.routes[0].app),
                 path=streamable_http_path,
                 security_settings=self.session_manager.security_settings,
                 max_request_body_size=max_request_body_size,
@@ -1586,10 +1566,11 @@ class _ToolSpec(NamedTuple):
 
 _TOOL_SPEC_LOCK = RLock()
 _TOOL_SPECS: dict[str, _ToolSpec] = {}
-_CATALOG_CACHE_KEY: tuple[Any, ...] | None = None
-_CATALOG_DUMPED_JSON: str | None = None
-_CATALOG_MODERN_BYTES: bytes | None = None
 _TYPE_X_MCP_HEADER_RISK: dict[Any, bool] = {}
+
+
+def _has_schema_hook(value: Any) -> bool:
+    return hasattr(value, "__get_pydantic_json_schema__") or hasattr(value, "__get_pydantic_core_schema__")
 
 
 def _type_may_have_x_mcp_header(annotation: Any, visiting: set[int]) -> bool:
@@ -1615,7 +1596,7 @@ def _type_may_have_x_mcp_header(annotation: Any, visiting: set[int]) -> bool:
                 risk = True
             else:
                 for meta in args[1:]:
-                    if hasattr(meta, "__get_pydantic_json_schema__"):
+                    if _has_schema_hook(meta):
                         risk = True
                         break
                     if isinstance(meta, FieldInfo) and meta.json_schema_extra is not None:
@@ -1629,7 +1610,8 @@ def _type_may_have_x_mcp_header(annotation: Any, visiting: set[int]) -> bool:
         elif isinstance(annotation, type) and issubclass(annotation, BaseModel):
             if annotation.model_config.get("json_schema_extra") is not None:
                 risk = True
-            elif annotation.__get_pydantic_json_schema__.__func__ is not BaseModel.__get_pydantic_json_schema__.__func__:
+            elif (annotation.__get_pydantic_json_schema__.__func__ is not BaseModel.__get_pydantic_json_schema__.__func__
+                  or annotation.__get_pydantic_core_schema__.__func__ is not BaseModel.__get_pydantic_core_schema__.__func__):
                 risk = True
             else:
                 for field_info in annotation.model_fields.values():
@@ -1637,7 +1619,7 @@ def _type_may_have_x_mcp_header(annotation: Any, visiting: set[int]) -> bool:
                         risk = True
                         break
                     for meta in field_info.metadata:
-                        if hasattr(meta, "__get_pydantic_json_schema__"):
+                        if _has_schema_hook(meta):
                             risk = True
                             break
                         if isinstance(meta, FieldInfo) and meta.json_schema_extra is not None:
@@ -1646,7 +1628,7 @@ def _type_may_have_x_mcp_header(annotation: Any, visiting: set[int]) -> bool:
                     if risk or _type_may_have_x_mcp_header(field_info.annotation, visiting):
                         risk = True
                         break
-        elif hasattr(annotation, "__get_pydantic_json_schema__"):
+        elif _has_schema_hook(annotation):
             risk = True
     finally:
         visiting.remove(ident)
@@ -1669,7 +1651,7 @@ def _handler_may_have_x_mcp_header(handler: Callable[..., Any]) -> bool:
             if param.default.json_schema_extra is not None:
                 return True
             for meta in param.default.metadata:
-                if hasattr(meta, "__get_pydantic_json_schema__"):
+                if _has_schema_hook(meta):
                     return True
                 if isinstance(meta, FieldInfo) and meta.json_schema_extra is not None:
                     return True

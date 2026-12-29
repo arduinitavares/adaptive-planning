@@ -34,6 +34,12 @@ from tests.test_service_sdk import running_service
 EXPECTED_CATALOG_SHA256 = "b08b5f7ed81c406a71f1e1b1a315240e161a6f6f0ebede672f961906ef23a7fa"
 
 
+class _CoreHeader(str):
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source, handler):
+        return {"type": "str", "metadata": {"pydantic_js_extra": {"x-mcp-header": "Tenant"}}}
+
+
 class _HeaderMetadata:
     def __get_pydantic_json_schema__(self, schema, handler):
         return {**handler(schema), "x-mcp-header": "Tenant"}
@@ -166,6 +172,29 @@ class TestLazyBuildMcpAndXHeaderParity(unittest.TestCase):
                 [t.model_dump(mode="json", by_alias=True) for t in tools2],
                 [t.model_dump(mode="json", by_alias=True) for t in tools],
             )
+
+    def test_core_schema_header_survives_a_cold_build(self):
+        handlers = transport.registered_handlers(self.f.service)
+        handlers["read_plan"].__annotations__["plan_id"] = _CoreHeader
+        with patch.dict(transport._TOOL_SPECS, {}, clear=True), patch.object(
+            transport, "registered_handlers", return_value=handlers
+        ):
+            server = transport.build_mcp(self.f.service)
+            schema = server._lowlevel_server.get_tool_input_schema("read_plan")
+            self.assertIsNotNone(schema)
+            self.assertEqual(schema["properties"]["plan_id"]["x-mcp-header"], "Tenant")
+
+    def test_cached_descriptions_are_local_to_the_server(self):
+        servers = [transport.build_mcp(self.f.service) for _ in range(2)]
+        def description(server):
+            return json.loads(server._modern_tools_list_result_bytes())["tools"][0]["description"]
+
+        for number, server in enumerate(servers):
+            server._tool_manager.list_tools()[0].description = f"Server {number}"
+            self.assertEqual(description(server), f"Server {number}")
+        servers[0]._tool_manager.list_tools()[0].description = "Updated"
+        self.assertEqual(description(servers[0]), "Updated")
+        self.assertEqual(description(servers[1]), "Server 1")
 
     def test_cold_build_honors_custom_header_metadata(self):
         handlers = transport.registered_handlers(self.f.service)
@@ -538,7 +567,7 @@ class TestToolsListAsgiParityAndRegressions(unittest.TestCase):
 
     def test_custom_route_and_mid_request_handler_replacement_are_honored(self):
         async def exercise():
-            for change in ("route", "handler", "removed"):
+            for change in ("route", "handler", "removed", "policy"):
                 with self.subTest(change=change), make_service() as fx:
                     server = transport.build_mcp(fx.service)
                     app = server.streamable_http_app(stateless_http=True, json_response=True)
@@ -558,7 +587,17 @@ class TestToolsListAsgiParityAndRegressions(unittest.TestCase):
                         seen.append(body)
                         return ListToolsResult(tools=[])
 
-                    if change == "route":
+                    if change == "policy":
+                        original = app.router.middleware_stack
+
+                        async def policy(scope, receive, send):
+                            if scope["type"] == "http":
+                                await JSONResponse({"error": "denied"}, status_code=403)(scope, receive, send)
+                                return
+                            await original(scope, receive, send)
+
+                        app.router.middleware_stack = policy
+                    elif change == "route":
                         app.routes[:] = [Route("/mcp", endpoint, methods=["POST"])]
                     elif change == "removed":
                         app.routes.clear()
@@ -579,7 +618,10 @@ class TestToolsListAsgiParityAndRegressions(unittest.TestCase):
 
                     async with app.router.lifespan_context(app):
                         await app(scope, receive, send)
-                    if change == "removed":
+                    if change == "policy":
+                        self.assertEqual(sent[0]["status"], 403)
+                        self.assertEqual(json.loads(sent[1]["body"]), {"error": "denied"})
+                    elif change == "removed":
                         self.assertEqual(sent[0]["status"], 404)
                     else:
                         self.assertEqual(sent[0]["status"], 200)
@@ -825,10 +867,7 @@ class TestToolsListAsgiParityAndRegressions(unittest.TestCase):
 
             asyncio.run(exercise())
 
-    def test_streamable_http_app_preserves_starlette_api_and_executes_fast_path_before_routing(self):
-        # P2 #6c regression: streamable_http_app must return a real Starlette app exposing
-        # .add_middleware, .user_middleware, .router, .routes, .state identically to base,
-        # while executing _FastToolsListASGI before Starlette routing (and inside user middleware).
+    def test_streamable_http_app_preserves_starlette_api_and_routes_before_fast_path(self):
         with make_service() as fx:
             server = transport.build_mcp(fx.service)
             app = server.streamable_http_app(stateless_http=True, json_response=True)
@@ -864,9 +903,7 @@ class TestToolsListAsgiParityAndRegressions(unittest.TestCase):
 
             async def exercise():
                 async with app.router.lifespan_context(app):
-                    # Patch Router.__call__ on the class (Python special-method lookup bypasses
-                    # instance __dict__) so we genuinely observe routing on fallback AND verify
-                    # zero router hits on the fast path.
+                    # Both the cached and SDK paths must pass through Starlette.
                     orig_router_call = Router.__call__
                     router_hits = 0
 
@@ -880,16 +917,16 @@ class TestToolsListAsgiParityAndRegressions(unittest.TestCase):
                         server._static_catalog_valid = True
                         status, _, raw = await _invoke_asgi(app, scope, msgs)
                         self.assertEqual(status, 200)
-                        self.assertEqual(router_hits, 0)
+                        self.assertEqual(router_hits, 1)
                         self.assertEqual(outer_seen, ["/mcp"])
                         self.assertEqual(len(json.loads(raw)["result"]["tools"]), 32)
 
-                        # Fallback hits Starlette routing once, proving our counter observes routing.
+                        # The uncached SDK response must still match.
                         server._static_catalog_valid = False
                         fb_status, _, fb_raw = await _invoke_asgi(app, scope, msgs)
                         server._static_catalog_valid = True
                         self.assertEqual(fb_status, 200)
-                        self.assertEqual(router_hits, 1)
+                        self.assertEqual(router_hits, 2)
                         self.assertEqual(outer_seen, ["/mcp", "/mcp"])
                         self.assertEqual(fb_raw, raw)
 
