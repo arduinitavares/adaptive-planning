@@ -488,6 +488,11 @@ def manage_plan(db: sqlite3.Connection, action: str, target: dict) -> dict:
     return _manage_plan(db, action, target)
 
 
+def target_plan_id(target: object) -> str:
+    plan_id = target.get("plan_id") if isinstance(target, dict) else None
+    return plan_id if isinstance(plan_id, str) else ""
+
+
 def manage_plans(db: sqlite3.Connection, action: str, targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not isinstance(action, str) or action not in _SUMMARIES:
         raise DomainError("invalid", "Unknown plan management action")
@@ -499,7 +504,7 @@ def manage_plans(db: sqlite3.Connection, action: str, targets: list[dict[str, An
     installation = _installation_state(db)
     results: list[dict[str, Any]] = []
     for index, target in enumerate(targets):
-        plan_id = target.get("plan_id") if isinstance(target, dict) and isinstance(target.get("plan_id"), str) else ""
+        plan_id = target_plan_id(target)
         sp = f"sp_{index}"
         db.execute(f"SAVEPOINT {sp}")
         try:

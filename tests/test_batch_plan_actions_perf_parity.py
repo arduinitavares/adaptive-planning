@@ -474,8 +474,8 @@ class TestBatchPlanActionsParity(unittest.TestCase):
         self.assertEqual([r["ok"] for r in res], [True, False, True])
         self.assertEqual(res[1]["code"], "busy")
 
-        # 2. If SQLite aborts the outer transaction (db.in_transaction becomes False), propagate error
-        # instead of falsely reporting earlier items as committed.
+        # 2. If SQLite aborts the outer transaction, retry the original requests
+        # independently. Only the second one keeps failing.
         p3 = fix.create(creation_id="op-3")
         p4 = fix.create(creation_id="op-4")
         t_abort = [_target_for(fix.service, p3), _target_for(fix.service, p4)]
@@ -487,9 +487,11 @@ class TestBatchPlanActionsParity(unittest.TestCase):
             return real_manage(db, action, target, installation=installation)
 
         with patch.object(lifecycle, "_manage_plan", side_effect=abort_outer_on_p4):
-            with self.assertRaises(sqlite3.OperationalError):
-                fix.service.manage_plans("archive", t_abort)
-        self.assertFalse(fix.store.read(lambda db: lifecycle.is_archived(db, p3.current_metadata.plan_id)))
+            result = fix.service.manage_plans("archive", t_abort)
+        self.assertEqual([item["ok"] for item in result], [True, False])
+        self.assertEqual(result[1]["code"], "internal_error")
+        self.assertTrue(fix.store.read(lambda db: lifecycle.is_archived(db, p3.current_metadata.plan_id)))
+        self.assertFalse(fix.store.read(lambda db: lifecycle.is_archived(db, p4.current_metadata.plan_id)))
 
     def test_empty_targets_validation_and_closed_store(self):
         fix = self.enterContext(make_service())
@@ -743,6 +745,74 @@ class TestBatchPlanActionsParity(unittest.TestCase):
 
 
 class TestBatchPlanActionsEndpointIntegration(unittest.IsolatedAsyncioTestCase):
+    async def test_outer_rollback_retries_items_once_with_the_original_keys(self):
+        with make_service() as fix:
+            targets = [_target_for(fix.service, fix.create(creation_id=f"abort-{i}")) for i in range(3)]
+            ids = [target["plan_id"] for target in targets]
+            app = Starlette(routes=[Route("/api/plan-actions", action_endpoint(fix.service), methods=["POST"])])
+
+            # Fail the middle item in both the batch and its independent retry.
+            def fail_middle(db):
+                middle = db.execute("SELECT quote(?)", (ids[1],)).fetchone()[0]
+                db.execute(f"""
+                    CREATE TRIGGER fail_archive BEFORE INSERT ON events
+                    WHEN NEW.kind = 'archive_plan' AND NEW.plan_id = {middle}
+                    BEGIN SELECT RAISE(ROLLBACK, 'private storage details'); END
+                """)
+            fix.store.write(fail_middle)
+            with patch.object(fix.store, "write", wraps=fix.store.write) as write:
+                status, payload = await _post_actions(app, "archive", targets)
+            self.assertEqual(status, 200)
+            results = payload["results"]
+            self.assertEqual([r["ok"] for r in results], [True, False, True])
+            self.assertEqual(results[1], lifecycle.item_error(ids[1], "internal_error"))
+            self.assertEqual(write.call_count, 4)
+            self.assertEqual(fix.store.read(lambda db: [lifecycle.is_archived(db, pid) for pid in ids]),
+                             [True, False, True])
+            fix.store.write(lambda db: db.execute("DROP TRIGGER fail_archive"))
+            _, retry = await _post_actions(app, "archive", targets)
+            self.assertEqual([r["replayed"] for r in retry["results"]], [True, False, True])
+            self.assertEqual(fix.store.read(lambda db: db.execute(
+                "SELECT COUNT(*) FROM events WHERE kind='archive_plan'").fetchone()[0]), 3)
+
+    async def test_uncertain_commit_outcome_does_not_retry(self):
+        with make_service() as fix:
+            targets = [_target_for(fix.service, fix.create(creation_id=f"unknown-{i}")) for i in range(2)]
+            app = Starlette(routes=[Route("/api/plan-actions", action_endpoint(fix.service), methods=["POST"])])
+            write = fix.store.write
+
+            def after_commit(operation):
+                write(operation)
+                raise sqlite3.OperationalError("private storage details")
+
+            with patch.object(fix.store, "write", side_effect=after_commit) as calls:
+                _, payload = await _post_actions(app, "archive", targets)
+            self.assertEqual(calls.call_count, 1)
+            self.assertEqual(payload["results"], [lifecycle.item_error(t["plan_id"], "internal_error")
+                                                  for t in targets])
+            _, retry = await _post_actions(app, "archive", targets)
+            self.assertTrue(all(r["replayed"] for r in retry["results"]))
+
+    async def test_interrupted_batch_does_not_restart_cancelled_writes(self):
+        with make_service() as fix:
+            targets = [_target_for(fix.service, fix.create(creation_id=f"interrupt-{i}")) for i in range(2)]
+            app = Starlette(routes=[Route("/api/plan-actions", action_endpoint(fix.service), methods=["POST"])])
+
+            def interrupted(db, action, items):
+                lifecycle.manage_plan(db, action, items[0])
+                db.execute("ROLLBACK")
+                error = sqlite3.OperationalError("interrupted")
+                error.sqlite_errorcode = sqlite3.SQLITE_INTERRUPT
+                raise error
+
+            with patch.object(lifecycle, "manage_plans", side_effect=interrupted), \
+                    patch.object(fix.store, "write", wraps=fix.store.write) as writes:
+                _, payload = await _post_actions(app, "archive", targets)
+            self.assertEqual(writes.call_count, 1)
+            self.assertFalse(any(item["ok"] for item in payload["results"]))
+            self.assertFalse(fix.store.read(
+                lambda db: any(lifecycle.is_archived(db, t["plan_id"]) for t in targets)))
+
     async def test_endpoint_uses_single_store_write_and_single_threadpool_hop(self):
         with make_service() as fix:
             owners = [fix.create(creation_id=f"ep-{i}") for i in range(25)]
