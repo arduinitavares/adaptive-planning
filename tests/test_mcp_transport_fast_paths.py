@@ -17,7 +17,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ListToolsResult
-from pydantic import BaseModel, Field, WithJsonSchema
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
 from starlette.applications import Starlette
 from starlette.requests import ClientDisconnect
 from starlette.routing import Router
@@ -583,6 +583,145 @@ class TestToolsListAsgiParityAndRegressions(unittest.TestCase):
                 self.assertEqual(len(json.loads(restored[2])["result"]["tools"]), 32)
 
         asyncio.run(exercise())
+
+    def test_reregistered_tools_list_custom_params_model_enforces_validation(self):
+        # P2 #6 regression: re-registering original _handle_list_tools on low-level server with a
+        # custom parameter model requiring `tenant` must disable static-catalog eligibility so
+        # requests missing `tenant` return 400/-32602 matching base, and requests with `tenant` return 200.
+        class TenantRequiredParams(BaseModel):
+            model_config = ConfigDict(extra="allow")
+            tenant: str
+
+        with make_service() as fx:
+            server = transport.build_mcp(fx.service)
+            app = server.streamable_http_app(stateless_http=True, json_response=True)
+            low = server._lowlevel_server
+            orig_entry = low.get_request_handler("tools/list")
+            self.assertTrue(server._can_use_static_catalog())
+
+            low.add_request_handler("tools/list", TenantRequiredParams, orig_entry.handler)
+            self.assertFalse(server._can_use_static_catalog())
+
+            scope = _make_mcp_scope([
+                (b"host", b"127.0.0.1:8790"),
+                (b"content-type", b"application/json"),
+                (b"accept", b"application/json"),
+                (b"mcp-protocol-version", b"2026-07-28"),
+                (b"mcp-method", b"tools/list"),
+            ])
+            missing_tenant_msgs = [
+                {"type": "http.request", "body": _modern_tools_list_body(req_id="no-tenant"), "more_body": False}
+            ]
+            with_tenant_msgs = [
+                {
+                    "type": "http.request",
+                    "body": _modern_tools_list_body(req_id="has-tenant", extra_params={"tenant": "acme"}),
+                    "more_body": False,
+                }
+            ]
+
+            async def exercise():
+                async with app.router.lifespan_context(app):
+                    server._static_catalog_valid = True
+                    missing_fast = await _invoke_asgi(app, scope, missing_tenant_msgs)
+                    server._static_catalog_valid = False
+                    missing_base = await _invoke_asgi(app, scope, missing_tenant_msgs)
+                    server._static_catalog_valid = True
+                    self.assertEqual(missing_fast[0], 400)
+                    self.assertEqual(json.loads(missing_fast[2])["error"]["code"], -32602)
+                    self.assertEqual(missing_fast, missing_base)
+
+                    server._static_catalog_valid = True
+                    ok_fast = await _invoke_asgi(app, scope, with_tenant_msgs)
+                    server._static_catalog_valid = False
+                    ok_base = await _invoke_asgi(app, scope, with_tenant_msgs)
+                    server._static_catalog_valid = True
+                    self.assertEqual(ok_fast[0], 200)
+                    self.assertEqual(len(json.loads(ok_fast[2])["result"]["tools"]), 32)
+                    self.assertEqual(ok_fast, ok_base)
+
+            asyncio.run(exercise())
+
+    def test_cross_server_catalog_isolation_under_wrapper_and_direct_mutation(self):
+        # P2 #6 regression: mutating a result returned by _handle_list_tools directly OR via a
+        # low-level wrapper on server A must NEVER contaminate another call or fresh server B
+        # (neither legacy 2025-11-25 nor modern 2026-07-28).
+        modern_scope = _make_mcp_scope([
+            (b"host", b"127.0.0.1:8790"),
+            (b"content-type", b"application/json"),
+            (b"accept", b"application/json"),
+            (b"mcp-protocol-version", b"2026-07-28"),
+            (b"mcp-method", b"tools/list"),
+        ])
+        legacy_scope = _make_mcp_scope([
+            (b"host", b"127.0.0.1:8790"),
+            (b"content-type", b"application/json"),
+            (b"accept", b"application/json"),
+            (b"mcp-protocol-version", b"2025-11-25"),
+        ])
+        modern_msgs = [{"type": "http.request", "body": _modern_tools_list_body(req_id="iso-mod"), "more_body": False}]
+        legacy_msgs = [{
+            "type": "http.request",
+            "body": json.dumps({"jsonrpc": "2.0", "id": "iso-leg", "method": "tools/list", "params": {}}).encode(),
+            "more_body": False,
+        }]
+
+        with make_service() as fx:
+            server_a = transport.build_mcp(fx.service)
+            app_a = server_a.streamable_http_app(stateless_http=True, json_response=True)
+
+            async def exercise():
+                # 1. Direct _handle_list_tools mutation while static catalog cache is active
+                self.assertTrue(server_a._can_use_static_catalog())
+                direct_first = await server_a._handle_list_tools(None, None)
+                self.assertIsInstance(direct_first, dict)
+                original_desc = direct_first["tools"][0]["description"]
+                self.assertNotEqual(original_desc, "mutated-direct")
+                direct_first["tools"][0]["description"] = "mutated-direct"
+                direct_first["tools"][0]["inputSchema"].clear()
+
+                direct_second = await server_a._handle_list_tools(None, None)
+                self.assertEqual(direct_second["tools"][0]["description"], original_desc)
+                self.assertEqual(direct_second["tools"][0]["inputSchema"]["type"], "object")
+
+                # 2. Low-level wrapper on server A calling original handler and mutating tool 0
+                low_a = server_a._lowlevel_server
+                orig_entry = low_a.get_request_handler("tools/list")
+
+                async def mutating_wrapper(ctx, params):
+                    result = await orig_entry.handler(ctx, params)
+                    if isinstance(result, dict):
+                        result["tools"][0]["description"] = "mutated-for-server-a"
+                    else:
+                        result.tools[0].description = "mutated-for-server-a"
+                    return result
+
+                low_a.add_request_handler("tools/list", orig_entry.params_type, mutating_wrapper)
+                self.assertFalse(server_a._can_use_static_catalog())
+
+                async with app_a.router.lifespan_context(app_a):
+                    a_mod = await _invoke_asgi(app_a, modern_scope, modern_msgs)
+                    self.assertEqual(a_mod[0], 200)
+                    self.assertEqual(json.loads(a_mod[2])["result"]["tools"][0]["description"], "mutated-for-server-a")
+
+                    a_leg = await _invoke_asgi(app_a, legacy_scope, legacy_msgs)
+                    self.assertEqual(a_leg[0], 200)
+                    self.assertEqual(json.loads(a_leg[2])["result"]["tools"][0]["description"], "mutated-for-server-a")
+
+                # 3. Fresh server B retains exact original unmutated description on BOTH 2025 & 2026
+                server_b = transport.build_mcp(fx.service)
+                app_b = server_b.streamable_http_app(stateless_http=True, json_response=True)
+                self.assertTrue(server_b._can_use_static_catalog())
+                async with app_b.router.lifespan_context(app_b):
+                    b_leg = await _invoke_asgi(app_b, legacy_scope, legacy_msgs)
+                    self.assertEqual(b_leg[0], 200)
+                    self.assertEqual(json.loads(b_leg[2])["result"]["tools"][0]["description"], original_desc)
+
+                    b_mod = await _invoke_asgi(app_b, modern_scope, modern_msgs)
+                    self.assertEqual(b_mod[0], 200)
+                    self.assertEqual(json.loads(b_mod[2])["result"]["tools"][0]["description"], original_desc)
+
+            asyncio.run(exercise())
 
     def test_streamable_http_app_preserves_starlette_api_and_executes_fast_path_before_routing(self):
         # P2 #6c regression: streamable_http_app must return a real Starlette app exposing

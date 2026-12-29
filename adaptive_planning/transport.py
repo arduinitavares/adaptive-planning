@@ -996,9 +996,6 @@ class _FastToolsListASGI:
             return False
         if tuple(low.middleware) != getattr(server, "_baseline_middleware", ()) or low.cache_hints or server._extensions:
             return False
-        entry = low.get_request_handler("tools/list")
-        if entry is None or entry.handler != server._handle_list_tools:
-            return False
 
         seen_routing: set[bytes] = set()
         seen_singletons: set[bytes] = set()
@@ -1155,6 +1152,9 @@ class _FastToolsListASGI:
 
 class _PlanningMCPServer(MCPServer):
     _static_catalog_valid: bool = False
+    _baseline_list_tools_entry: Any = None
+    _baseline_list_tools_handler: Any = None
+    _baseline_list_tools_params_type: Any = None
 
     def add_tool(self, *args: Any, **kwargs: Any) -> None:
         self._static_catalog_valid = False
@@ -1165,12 +1165,22 @@ class _PlanningMCPServer(MCPServer):
         super().remove_tool(name)
 
     def _can_use_static_catalog(self) -> bool:
-        return (
+        if not (
             self._static_catalog_valid
             and "list_tools" not in self.__dict__
             and type(self).list_tools is _PlanningMCPServer.list_tools
             and "_handle_list_tools" not in self.__dict__
             and type(self)._handle_list_tools is _PlanningMCPServer._handle_list_tools
+        ):
+            return False
+        baseline_entry = self._baseline_list_tools_entry
+        if baseline_entry is None:
+            return False
+        entry = self._lowlevel_server.get_request_handler("tools/list")
+        return (
+            entry is baseline_entry
+            and entry.handler == self._baseline_list_tools_handler
+            and entry.params_type is self._baseline_list_tools_params_type
         )
 
     def _catalog_cache_key(self) -> tuple[Any, ...]:
@@ -1185,9 +1195,9 @@ class _PlanningMCPServer(MCPServer):
             entries.append((t.name, spec_name, id(spec) if spec is not None else id(t), getattr(spec, "parameters_json", None) is not None))
         return (stamp_key, tuple(entries))
 
-    def _build_catalog_entries(self) -> tuple[dict[str, Any], bytes]:
-        """Materialize all 32 tool schemas once and cache both dumped dict and modern wire JSON bytes."""
-        global _CATALOG_CACHE_KEY, _CATALOG_DUMPED, _CATALOG_MODERN_BYTES
+    def _build_catalog_entries(self) -> tuple[str, bytes]:
+        """Materialize all 32 tool schemas once and cache immutable dumped JSON string and modern wire bytes."""
+        global _CATALOG_CACHE_KEY, _CATALOG_DUMPED_JSON, _CATALOG_MODERN_BYTES
         tools = self._tool_manager.list_tools()
         for tool in tools:
             priv = object.__getattribute__(tool, "__pydantic_private__") if isinstance(tool, Tool) else None
@@ -1195,11 +1205,11 @@ class _PlanningMCPServer(MCPServer):
             if spec_name is not None:
                 _ensure_parameters_json(spec_name, priv.get("_lazy_handler"))
         cache_key = self._catalog_cache_key()
-        if _CATALOG_CACHE_KEY == cache_key and _CATALOG_DUMPED is not None and _CATALOG_MODERN_BYTES is not None:
-            return _CATALOG_DUMPED, _CATALOG_MODERN_BYTES
+        if _CATALOG_CACHE_KEY == cache_key and _CATALOG_DUMPED_JSON is not None and _CATALOG_MODERN_BYTES is not None:
+            return _CATALOG_DUMPED_JSON, _CATALOG_MODERN_BYTES
         with _TOOL_SPEC_LOCK:
-            if _CATALOG_CACHE_KEY == cache_key and _CATALOG_DUMPED is not None and _CATALOG_MODERN_BYTES is not None:
-                return _CATALOG_DUMPED, _CATALOG_MODERN_BYTES
+            if _CATALOG_CACHE_KEY == cache_key and _CATALOG_DUMPED_JSON is not None and _CATALOG_MODERN_BYTES is not None:
+                return _CATALOG_DUMPED_JSON, _CATALOG_MODERN_BYTES
             mcp_tools = []
             for info in tools:
                 priv = object.__getattribute__(info, "__pydantic_private__") if isinstance(info, Tool) else None
@@ -1224,15 +1234,16 @@ class _PlanningMCPServer(MCPServer):
                     )
                 )
             dumped = ListToolsResult(tools=mcp_tools).model_dump(by_alias=True, mode="json", exclude_none=True)
+            dumped_json = json.dumps(dumped, separators=(",", ":"))
             sieved = _mcp_methods.serialize_server_result("tools/list", _MODERN_TOOLS_LIST_VERSION, dumped)
             if sieved.get("resultType") is None:
                 sieved["resultType"] = "complete"
             sieved["_meta"] = {"io.modelcontextprotocol/serverInfo": self._lowlevel_server.server_info_stamp}
             modern_bytes = json.dumps(sieved, separators=(",", ":")).encode("utf-8")
             _CATALOG_CACHE_KEY = cache_key
-            _CATALOG_DUMPED = dumped
+            _CATALOG_DUMPED_JSON = dumped_json
             _CATALOG_MODERN_BYTES = modern_bytes
-            return dumped, modern_bytes
+            return dumped_json, modern_bytes
 
     def _modern_tools_list_result_bytes(self) -> bytes:
         _, modern_bytes = self._build_catalog_entries()
@@ -1240,8 +1251,8 @@ class _PlanningMCPServer(MCPServer):
 
     async def _handle_list_tools(self, ctx: ServerRequestContext[Any, Any], params: Any) -> Any:
         if self._can_use_static_catalog():
-            dumped, _ = self._build_catalog_entries()
-            return dict(dumped)
+            dumped_json, _ = self._build_catalog_entries()
+            return json.loads(dumped_json)
         return await super()._handle_list_tools(ctx, params)
 
     def streamable_http_app(
@@ -1554,7 +1565,7 @@ class _ToolSpec(NamedTuple):
 _TOOL_SPEC_LOCK = RLock()
 _TOOL_SPECS: dict[str, _ToolSpec] = {}
 _CATALOG_CACHE_KEY: tuple[Any, ...] | None = None
-_CATALOG_DUMPED: dict[str, Any] | None = None
+_CATALOG_DUMPED_JSON: str | None = None
 _CATALOG_MODERN_BYTES: bytes | None = None
 _TYPE_X_MCP_HEADER_RISK: dict[Any, bool] = {}
 
@@ -1948,6 +1959,10 @@ def build_mcp(service: PlanningService) -> MCPServer:
     server = _PlanningMCPServer("adaptive-planning", tools=tools, middleware=[_safe_protocol_errors])
     server._static_catalog_valid = True
     server._baseline_middleware = tuple(server._lowlevel_server.middleware)
+    list_entry = server._lowlevel_server.get_request_handler("tools/list")
+    server._baseline_list_tools_entry = list_entry
+    server._baseline_list_tools_handler = list_entry.handler if list_entry is not None else None
+    server._baseline_list_tools_params_type = list_entry.params_type if list_entry is not None else None
     if not any_x_mcp_header and hasattr(server._lowlevel_server, "get_tool_input_schema"):
         server._lowlevel_server.get_tool_input_schema = _no_x_mcp_header_schema
     server.measurement_sink = service.trace_measurement_call
