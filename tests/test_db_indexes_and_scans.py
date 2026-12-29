@@ -893,6 +893,43 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
                 self.assertLess(peak, rows * size // 2)
             f.store.write(load_reviews)
 
+    def test_producer_revalidation_streams_evidence_and_only_latest_resolution_counts(self):
+        cp = checkpoint()
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE events(sequence INTEGER PRIMARY KEY, plan_id TEXT, kind TEXT, payload TEXT)")
+            def event(kind, **fields):
+                db.execute("INSERT INTO events(plan_id,kind,payload) VALUES('plan',?,?)", (kind, json.dumps(fields)))
+
+            def validate():
+                attempts._require_valid_result(db, "plan", "a", "v1", cp.artifact, {},
+                                               {"definition_version": "d", "review_required": False}, "attempt")
+
+            n, size = 96, 64 * 1024
+            for i in range(n):
+                event("invalidate_result", invalidation_id=str(i), step_id="a", result_version="v1")
+                evidence = plans.to_jsonable(cp.evidence)
+                evidence[0]["summary"] = str(i) + "x" * size
+                event("resolve_invalidation", invalidation_id=str(i), affected_step_id="a",
+                      disposition="revalidated", corrected_result_version="v1", evidence=evidence)
+
+            tracemalloc.start()
+            try:
+                validate()
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, n * size // 2)
+
+            event("resolve_invalidation", invalidation_id="0", affected_step_id="a",
+                  disposition="revalidated", corrected_result_version="v1", evidence=[])
+            with self.assertRaises(DomainError) as held:
+                validate()
+            self.assertEqual(held.exception.code, "held")
+            event("resolve_invalidation", invalidation_id="0", affected_step_id="a",
+                  disposition="revalidated", corrected_result_version="v1", evidence=plans.to_jsonable(cp.evidence))
+            event("resolve_invalidation", invalidation_id="0", affected_step_id="other", disposition="cancelled")
+            validate()
+
     def test_multiple_invalidations_require_revalidation_and_fresh_review_after_latest(self):
         with make_service() as f:
             p = f.create(steps=(step("a", review_required=True), step("c", ("a",))))
@@ -927,9 +964,11 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
             inv2 = f.service.execute(f.command("invalidate_result", {
                 "step_id": "a", "result_version": rv, "reason": "inv 2", "evidence": cp.evidence,
             }, receipt=p)).committed["invalidation_id"]
-            with self.assertRaises(DomainError) as ctx:
-                f.store.read(lambda db: attempts._accepted_output(db, plans._load_plan(db, pid), "a", rv))
+            with mock.patch.object(attempts, "_object", wraps=attempts._object) as decoded:
+                with self.assertRaises(DomainError) as ctx:
+                    f.store.read(lambda db: attempts._accepted_output(db, plans._load_plan(db, pid), "a", rv))
             self.assertEqual(ctx.exception.code, "held")
+            self.assertEqual(sum(call.args[1] == "review audit event" for call in decoded.call_args_list), 0)
 
             # Producer a sees inv1 (still holding consumer c) and inv2 as open; once c's inv1 hold clears, only inv2 is open.
             def check_open(expected_open):
