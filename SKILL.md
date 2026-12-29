@@ -197,28 +197,18 @@ obligations in the actual execution environment.
 ### Activity and stale thresholds
 
 Workers must report observable progress at least once every five minutes
-(`report_activity` or checkpoints).
-
-For each assigned, active or submitted attempt, schedule one recovery
-check at its last recorded activity plus the service’s stale threshold
-(15 minutes by default). Recheck activity when due. Only newer recorded
-activity schedules another check.
-
-Remove expired timers for overdue attempts. If you are the plan’s
-authorized owner, run `sweep_stale`. Otherwise, keep one sweep request
-pending with the owner per plan. Keep overdue attempts blocked until
-the sweep and recovery are complete.
+(`report_activity` or checkpoints). An attempt with no activity for
+15 minutes reaches the stale threshold, requiring explicit administrative
+sweep and recovery before new progress can occur.
 
 ### Waiting for work
 
-While a check runs, read its status at the provider’s recommended
-interval (default one minute) unless a completion notification is
-guaranteed to wake you even after a disconnect.
-
-Continue independent eligible work. Wake on notification or at the
-earliest scheduled status read, activity deadline or recovery deadline,
-whichever comes first. On completion, verify the result and required
-evidence before advancing.
+If the host already monitors a check and guarantees completion
+notifications across reconnects, skip only duplicate polls for that
+result. Keep all existing deadlines and checks of canonical attempt
+state, including fresh reads to confirm an owner sweep. Continue
+independent eligible work. Verify the result and required evidence
+before advancing.
 
 Keep the last processed event sequence with the private plan binding
 (connection, `host_id`, `epoch`, `plan_id`). For `read_events`, set `after`
