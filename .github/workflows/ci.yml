@@ -44,3 +44,7 @@ jobs:
         run: |
           uv run --frozen --python 3.13 python -m compileall -q adaptive_planning scripts tests
           uv run --frozen --python 3.13 python -B -m scripts.ci_tests
+      - name: Verify package rebuilds with the warm uv cache
+        run: |
+          export UV_CACHE_DIR="$(uv cache dir)"
+          uv run --offline --frozen --python 3.13 python -B -m unittest tests.packaging_cache_integration
