@@ -138,7 +138,9 @@ class _Resource:
     status: str
 
 
-def _resolve_identity(rid: str, host: str, lookup, roots: dict[str, str]) -> ResourceId:
+def _resolve_identity(
+    rid: str, host: str, lookup, roots: dict[str, str], *, added: list[str] | None = None,
+) -> ResourceId:
     """Interpret registered redirect metadata without deciding physical identity."""
     if rid in roots:
         return roots[rid]
@@ -154,12 +156,21 @@ def _resolve_identity(rid: str, host: str, lookup, roots: dict[str, str]) -> Res
         if current in visited or row is None or row[0] != host or row[1] != origin[1]:
             raise DomainError("held", "Resource redirects are not consistent")
         visited.add(current)
+        cached_root = roots.get(current)
+        if cached_root is not None:
+            for item in visited:
+                if added is not None and item not in roots:
+                    added.append(item)
+                roots[item] = cached_root
+            return cached_root
         status, target = row[2:]
         if ((status == "active" and target is not None)
                 or (status == "retired" and target is None) or status not in ("active", "retired")):
             raise DomainError("held", "Resource canonical status is not consistent")
         if target is None:
             for item in visited:
+                if added is not None and item not in roots:
+                    added.append(item)
                 roots[item] = current
             return current
         current = target
@@ -175,7 +186,22 @@ def resolve_resource_id(connection: sqlite3.Connection, resource_id: ResourceId)
     return _resolve_identity(resource_id, host, lookup, {})
 
 
-_COMPONENT_CTE_SQL = (
+_COMPONENT_CTE_INDEXED_SQL = (
+    "WITH RECURSIVE comp(rid) AS ("
+    "  SELECT value FROM json_each(?)"
+    "  UNION"
+    "  SELECT d.survivor_id FROM resource_redirects d JOIN comp c ON d.retired_id = c.rid"
+    "  UNION"
+    "  SELECT d.retired_id FROM resource_redirects d INDEXED BY idx_resource_redirects_survivor "
+    "  JOIN comp c ON d.survivor_id = c.rid"
+    "  UNION"
+    "  SELECT r.repository_id FROM resources r JOIN comp c ON r.resource_id = c.rid"
+    "  WHERE r.repository_id IS NOT NULL"
+    ") "
+    "SELECT c.rid, r.host_id, r.kind, r.repository_id, r.physical_identity, r.canonical_path, r.status "
+    "FROM comp c LEFT JOIN resources r ON r.resource_id = c.rid"
+)
+_COMPONENT_CTE_FALLBACK_SQL = (
     "WITH RECURSIVE comp(rid) AS ("
     "  SELECT value FROM json_each(?)"
     "  UNION"
@@ -189,6 +215,7 @@ _COMPONENT_CTE_SQL = (
     "SELECT c.rid, r.host_id, r.kind, r.repository_id, r.physical_identity, r.canonical_path, r.status "
     "FROM comp c LEFT JOIN resources r ON r.resource_id = c.rid"
 )
+_COMPONENT_CTE_SQL = _COMPONENT_CTE_INDEXED_SQL
 
 
 def _is_empty_readonly_context(context: object) -> bool:
@@ -270,7 +297,13 @@ class _Registry:
         ))
         if not seeds:
             return
-        comp_rows = self.db.execute(_COMPONENT_CTE_SQL, (json.dumps(seeds),)).fetchall()
+        seeds_json = json.dumps(seeds)
+        try:
+            comp_rows = self.db.execute(_COMPONENT_CTE_INDEXED_SQL, (seeds_json,)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such index" not in str(exc):
+                raise
+            comp_rows = self.db.execute(_COMPONENT_CTE_FALLBACK_SQL, (seeds_json,)).fetchall()
         new_ids: list[str] = []
         new_rows: dict[str, _Resource] = {}
         added_missing: list[str] = []
@@ -388,22 +421,17 @@ class _Registry:
                 added_roots.append(rid)
             self.roots[rid] = root
 
+        def _lookup_local(current: str):
+            row = self.rows.get(current)
+            return None if row is None else (row.host_id, row.kind, row.status, self.redirects.get(current))
+
         def _resolve_tracking(rid: str) -> str:
+            root = self.roots.get(rid)
+            if root is not None:
+                return root
             if added_roots is None:
                 return self.resolve(rid)
-            before = len(self.roots)
-            if rid in self.roots:
-                return self.roots[rid]
-            existing_keys = set(self.roots) if has_redirects else None
-            root = self.resolve(rid)
-            if len(self.roots) > before:
-                if existing_keys is not None:
-                    for key in self.roots:
-                        if key not in existing_keys:
-                            added_roots.append(key)
-                else:
-                    added_roots.append(rid)
-            return root
+            return _resolve_identity(rid, self.host, _lookup_local, self.roots, added=added_roots)
 
         def _parent_tracking(rid: str) -> str | None:
             existed = rid in self._parent_cache
@@ -1148,6 +1176,28 @@ def _original_coverage(connection, execution, members, owned, get_registry):
 _WRITER_EVENT_KINDS = frozenset({"assign_step", "reopen_attempt", "reserve_verification", "release_resource_use"})
 _UNSET = object()
 
+_LEGACY_EVENTS_INDEXED_SQL = (
+    "SELECT payload FROM events INDEXED BY idx_events_plan_kind_seq "
+    "WHERE plan_id=? AND kind='assign_step' "
+    "UNION ALL "
+    "SELECT payload FROM events INDEXED BY idx_events_plan_kind_seq "
+    "WHERE plan_id=? AND kind='reserve_verification'"
+)
+_LEGACY_EVENTS_FALLBACK_SQL = (
+    "SELECT payload FROM events WHERE plan_id=? AND kind='assign_step' "
+    "UNION ALL "
+    "SELECT payload FROM events WHERE plan_id=? AND kind='reserve_verification'"
+)
+
+
+def _open_legacy_events_cursor(connection: sqlite3.Connection, plan_id: str) -> sqlite3.Cursor:
+    try:
+        return connection.execute(_LEGACY_EVENTS_INDEXED_SQL, (plan_id, plan_id))
+    except sqlite3.OperationalError as exc:
+        if "no such index" not in str(exc):
+            raise
+        return connection.execute(_LEGACY_EVENTS_FALLBACK_SQL, (plan_id, plan_id))
+
 
 class _PlanUseEventScanner:
     """Single incremental scan of plan events per projection, preserving exact cross-kind first-seen provenance."""
@@ -1160,9 +1210,10 @@ class _PlanUseEventScanner:
         self.events_by_seq: dict[int, tuple[str, str, dict]] = {}
         self._exhausted = False
         self._error: DomainError | None = None
-        self._legacy_scanned = False
+        self._legacy_cursor = None
+        self._legacy_exhausted = False
         self._legacy_blocked: set[str] = set()
-        self._legacy_error: DomainError | None = None
+        self._legacy_error: Exception | None = None
 
     def _start(self):
         if self._cursor is None:
@@ -1171,38 +1222,53 @@ class _PlanUseEventScanner:
                 (self._plan_id,),
             )
 
+    def _start_legacy(self):
+        if self._legacy_cursor is None:
+            self._legacy_cursor = _open_legacy_events_cursor(self._connection, self._plan_id)
+
+    def _close_legacy(self) -> None:
+        if self._legacy_cursor is not None:
+            self._legacy_cursor.close()
+            self._legacy_cursor = None
+
     def close(self) -> None:
         if self._cursor is not None:
             self._cursor.close()
             self._cursor = None
+        self._close_legacy()
 
     def legacy_metadata_blocked(self, attempt_id: str) -> bool:
-        """Lazily scan reserve_verification/assign_step events once per plan for legacy inference checks."""
-        if not self._legacy_scanned:
-            self._legacy_scanned = True
-            blocked: set[str] = set()
-            try:
-                for (raw,) in self._connection.execute(
-                    "SELECT payload FROM events WHERE plan_id=? AND kind IN ('reserve_verification','assign_step')",
-                    (self._plan_id,),
-                ):
-                    event = _json_object(raw, "verification history")
-                    if "use_id" in event or "execution_transitions" in event:
-                        aid = event.get("attempt_id")
-                        if isinstance(aid, str):
-                            blocked.add(aid)
-            except DomainError as error:
-                self._legacy_blocked = blocked
-                self._legacy_error = error
-                if attempt_id in blocked:
-                    return True
-                raise
-            self._legacy_blocked = blocked
+        """Incrementally scan reserve_verification/assign_step events once per plan with exact lazy-stop and error parity."""
         if attempt_id in self._legacy_blocked:
             return True
         if self._legacy_error is not None:
             raise self._legacy_error
-        return False
+        if self._legacy_exhausted:
+            return False
+        self._start_legacy()
+        while True:
+            try:
+                row = self._legacy_cursor.fetchone()
+            except Exception as error:
+                self._legacy_error = error
+                self._close_legacy()
+                raise
+            if row is None:
+                self._legacy_exhausted = True
+                self._close_legacy()
+                return False
+            try:
+                event = _json_object(row[0], "verification history")
+            except DomainError as error:
+                self._legacy_error = error
+                self._close_legacy()
+                raise
+            if "use_id" in event or "execution_transitions" in event:
+                aid = event.get("attempt_id")
+                if isinstance(aid, str):
+                    self._legacy_blocked.add(aid)
+                    if aid == attempt_id:
+                        return True
 
     def first_group_events(self, groups):
         remaining = set(groups)
@@ -1452,10 +1518,14 @@ def _execution_uses(connection, plan_id, attempt_id, get_registry, *,
             if scanner.legacy_metadata_blocked(attempt_id):
                 raise DomainError("invalid", "Missing explicit execution metadata cannot be inferred as legacy implementation")
         else:
-            for (raw,) in connection.execute("SELECT payload FROM events WHERE plan_id=? AND kind IN ('reserve_verification','assign_step')", (plan_id,)):
-                event = _json_object(raw, "verification history")
-                if event.get("attempt_id") == attempt_id and ("use_id" in event or "execution_transitions" in event):
-                    raise DomainError("invalid", "Missing explicit execution metadata cannot be inferred as legacy implementation")
+            cursor = _open_legacy_events_cursor(connection, plan_id)
+            try:
+                for (raw,) in cursor:
+                    event = _json_object(raw, "verification history")
+                    if event.get("attempt_id") == attempt_id and ("use_id" in event or "execution_transitions" in event):
+                        raise DomainError("invalid", "Missing explicit execution metadata cannot be inferred as legacy implementation")
+            finally:
+                cursor.close()
         members = [_member(item) for item in owned.values()]
         _members(connection, members, owned, get_registry)
         if len({item["resource_id"] for item in members}) != len(members):
@@ -1656,15 +1726,21 @@ class _OrphanContext:
                 (payload,),
         ):
             self._members_by_work[wid].append((rid, scope))
-        if rids_needed and self._registry_if_loaded() is None:
-            rids_json = json.dumps(list(rids_needed))
-            for row in self.connection.execute(
-                    "SELECT r.resource_id, r.host_id, r.kind, r.status, d.survivor_id "
-                    "FROM resources r LEFT JOIN resource_redirects d ON d.retired_id = r.resource_id "
-                    "WHERE r.resource_id IN (SELECT value FROM json_each(?))",
-                    (rids_json,),
-            ):
-                self._res_meta[row[0]] = row[1:]
+        if rids_needed:
+            reg = self._registry_if_loaded()
+            if reg is None:
+                rids_json = json.dumps(list(rids_needed))
+                for row in self.connection.execute(
+                        "SELECT r.resource_id, r.host_id, r.kind, r.status, d.survivor_id "
+                        "FROM resources r LEFT JOIN resource_redirects d ON d.retired_id = r.resource_id "
+                        "WHERE r.resource_id IN (SELECT value FROM json_each(?))",
+                        (rids_json,),
+                ):
+                    self._res_meta[row[0]] = row[1:]
+            elif reg._scoped:
+                missing = tuple(rid for rid in rids_needed if rid not in reg.rows and rid not in reg._missing_ids)
+                if missing:
+                    reg._load_components(missing)
 
     def _lookup_res(self, rid: str):
         if rid in self._res_meta:
@@ -1680,6 +1756,8 @@ class _OrphanContext:
     def resource_host_kind(self, rid: str) -> tuple[str, str] | None:
         reg = self._registry_if_loaded()
         if reg is not None:
+            if reg._scoped and isinstance(rid, str) and rid and rid not in reg.rows and rid not in reg._missing_ids:
+                reg._load_components((rid,))
             row = reg.rows.get(rid)
             return None if row is None else (row.host_id, row.kind)
         meta = self._lookup_res(rid)

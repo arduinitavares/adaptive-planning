@@ -10,9 +10,12 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
-from adaptive_planning import attempts, plans, resources, schema
+from adaptive_planning import admin, attempts, plans, resources, schema
+from adaptive_planning.config import Config
 from adaptive_planning.store import Store
-from adaptive_planning.types import DomainError, ExecutionContext, ResourceClaim
+from adaptive_planning.types import (
+    DomainError, ExecutionContext, HostWork, ResourceClaim, ResourceResolution,
+)
 from tests.service_fixtures import FakeClock, checkpoint, context, make_service, step, workspace
 
 
@@ -82,13 +85,186 @@ class TestScopedRegistryQueryPlansAndScaling(unittest.TestCase):
 
                 legacy_plan = "\n".join(_eqp_lines(
                     db,
-                    "SELECT payload FROM events WHERE plan_id=? AND kind IN ('reserve_verification','assign_step')",
-                    (pid,),
+                    resources._LEGACY_EVENTS_INDEXED_SQL,
+                    (pid, pid),
                 ))
                 self.assertIn("idx_events_plan_kind_seq", legacy_plan)
                 self.assertNotIn("SCAN events", legacy_plan)
 
             f.store.read(check)
+
+    def test_fanin_redirects_use_survivor_index_and_stay_linear_pre_and_post_analyze(self):
+        with make_service() as f:
+            fan_in = 2500
+            att = json.dumps(
+                {"v": 1, "device": "7", "inode": "77777", "case_insensitive": False, "external_identity": None},
+                sort_keys=True, separators=(",", ":"),
+            )
+
+            def seed_fan_in(db: sqlite3.Connection):
+                rows = [("fan-surv", "synthetic-host", "workspace", None, att, "/synthetic/fan/surv", "active", "ts")]
+                redirs = []
+                aliases = [("fan-al-surv", "synthetic-host", "/synthetic/fan/surv", "fan-surv", "ts")]
+                for i in range(fan_in):
+                    rid = f"fan-ret-{i:04d}"
+                    rows.append((rid, "synthetic-host", "workspace", None, None, f"/synthetic/fan/ret-{i:04d}", "retired", "ts"))
+                    redirs.append((rid, "fan-surv", "ts"))
+                    aliases.append((f"fan-al-{i:04d}", "synthetic-host", f"/synthetic/fan/ret-{i:04d}", rid, "ts"))
+                db.executemany(
+                    "INSERT INTO resources(resource_id,host_id,kind,repository_id,physical_identity,canonical_path,status,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    rows,
+                )
+                db.executemany(
+                    "INSERT INTO resource_redirects(retired_id,survivor_id,created_at) VALUES(?,?,?)",
+                    redirs,
+                )
+                db.executemany(
+                    "INSERT INTO aliases(alias_id,host_id,canonical_path,resource_id,created_at) VALUES(?,?,?,?,?)",
+                    aliases,
+                )
+
+            f.store.write(seed_fan_in)
+            ctx = context("fan-surv")
+
+            for stage in ("pre-analyze", "post-analyze"):
+                if stage == "post-analyze":
+                    f.store.write(lambda db: db.execute("ANALYZE"))
+
+                def check(db: sqlite3.Connection, st=stage):
+                    eqp_text = "\n".join(_eqp_lines(db, resources._COMPONENT_CTE_SQL, (json.dumps(["fan-surv"]),)))
+                    self.assertIn("idx_resource_redirects_survivor", eqp_text, f"{st}:\n{eqp_text}")
+                    self.assertNotIn("SCAN d", eqp_text, f"{st} regressed to SCAN d:\n{eqp_text}")
+
+                    import time
+                    t0 = time.perf_counter()
+                    resolved = resources.resolve_context(db, ctx)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertEqual(resolved, ("fan-surv",))
+                    # Linear fan-in resolution stays ~10-20 ms; quadratic regression was 194-672 ms.
+                    self.assertLess(elapsed_ms, 150.0, f"{st} resolve_context too slow: {elapsed_ms:.1f} ms")
+
+                    scoped = resources._Registry.for_resources(db, ("fan-ret-0000",))
+                    self.assertEqual(scoped.resolve("fan-ret-0000"), "fan-surv")
+                    self.assertEqual(len(scoped.members("fan-surv")), fan_in + 1)
+
+                f.store.read(check)
+
+            # Verify graceful fallback if idx_resource_redirects_survivor is absent on an unmigrated DB.
+            f.store.write(lambda db: db.execute("DROP INDEX IF EXISTS idx_resource_redirects_survivor"))
+            self.assertEqual(f.store.read(lambda db: resources.resolve_context(db, ctx)), ("fan-surv",))
+
+    def test_deep_redirect_chain_stays_linear_and_matches_full_registry(self):
+        with make_service() as f:
+            depth = 500
+            att = json.dumps(
+                {"v": 1, "device": "7", "inode": "88888", "case_insensitive": False, "external_identity": None},
+                sort_keys=True, separators=(",", ":"),
+            )
+
+            def seed_chain(db: sqlite3.Connection):
+                rows = [("ch-surv", "synthetic-host", "workspace", None, att, "/synthetic/ch/surv", "active", "ts")]
+                redirs = []
+                for i in range(depth):
+                    rid = f"ch-{i:04d}"
+                    nxt = "ch-surv" if i == depth - 1 else f"ch-{i + 1:04d}"
+                    rows.append((rid, "synthetic-host", "workspace", None, None, f"/synthetic/ch/{i:04d}", "retired", "ts"))
+                    redirs.append((rid, nxt, "ts"))
+                db.executemany(
+                    "INSERT INTO resources(resource_id,host_id,kind,repository_id,physical_identity,canonical_path,status,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    rows,
+                )
+                db.executemany(
+                    "INSERT INTO resource_redirects(retired_id,survivor_id,created_at) VALUES(?,?,?)",
+                    redirs,
+                )
+
+            f.store.write(seed_chain)
+
+            def check(db: sqlite3.Connection):
+                full = resources._Registry(db)
+                scoped = resources._Registry.for_resources(db, ("ch-0000",))
+                self.assertEqual(scoped.resolve("ch-0000"), full.resolve("ch-0000"))
+                self.assertEqual(scoped.resolve("ch-0000"), "ch-surv")
+                self.assertEqual(len(scoped.members("ch-surv")), depth + 1)
+
+            f.store.read(check)
+
+    def test_legacy_event_lookup_stays_indexed_post_analyze_with_50k_report_activity_events(self):
+        with make_service() as f:
+            p = f.create(steps=(step("s0"), step("s1"), step("s2")))
+            pid = p.current_metadata.plan_id
+
+            def seed_50k(db: sqlite3.Connection):
+                plan = plans._load_plan(db, pid)
+                epoch = plans._installation_epoch(db)
+                ts = "2026-01-01T00:00:00+00:00"
+                for i in range(3):
+                    rid = f"l50-r-{i}"
+                    aid = f"l50-a-{i}"
+                    uid = f"l50-u-{i}"
+                    path = f"/synthetic/l50/{i}"
+                    att = json.dumps(
+                        {"v": 1, "device": "7", "inode": str(91000 + i), "case_insensitive": False, "external_identity": None},
+                        sort_keys=True, separators=(",", ":"),
+                    )
+                    db.execute(
+                        "INSERT INTO resources(resource_id,host_id,kind,repository_id,physical_identity,canonical_path,status,created_at) "
+                        "VALUES(?,'synthetic-host','workspace',NULL,?,?,'active',?)",
+                        (rid, att, path, ts),
+                    )
+                    db.execute(
+                        "INSERT INTO aliases(alias_id,host_id,canonical_path,resource_id,created_at) "
+                        "VALUES(?,'synthetic-host',?,?,?)",
+                        (f"l50-al-{i}", path, rid, ts),
+                    )
+                    defn = plan.steps[i].definition
+                    payload = {
+                        "epoch": epoch, "generation": plan.generation, "definition": defn,
+                        "context": plans.to_jsonable(context(rid)), "last_activity": ts, "recovery_required": False,
+                    }
+                    db.execute(
+                        "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
+                        "VALUES(?,?,?,?,'accepted',1,?,?)",
+                        (pid, aid, f"s{i}", f"worker-{i}", defn["definition_version"], json.dumps(payload, sort_keys=True)),
+                    )
+                    db.execute(
+                        "INSERT INTO resource_uses(use_id,resource_id,plan_id,attempt_id,scope,status,created_at) "
+                        "VALUES(?,?,?,?,'workspace','unresolved',?)",
+                        (uid, rid, pid, aid, ts),
+                    )
+                    db.execute(
+                        "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) "
+                        "VALUES(?,NULL,'assign_step','owner',?,?)",
+                        (pid, ts, json.dumps({"attempt_id": aid, "step_id": f"s{i}", "version": 1, "definition_version": "v1"})),
+                    )
+                db.executemany(
+                    "INSERT INTO events(plan_id,plan_revision,kind,actor,origin_worker,relay,published_at,payload) "
+                    "VALUES(?,NULL,'report_activity','worker-0','worker-0',NULL,?,'{}')",
+                    [(pid, ts)] * 50_000,
+                )
+                db.execute("ANALYZE")
+
+            f.store.write(seed_50k)
+
+            def check(db: sqlite3.Connection):
+                eqp_text = "\n".join(_eqp_lines(db, resources._LEGACY_EVENTS_INDEXED_SQL, (pid, pid)))
+                self.assertEqual(eqp_text.count("idx_events_plan_kind_seq"), 2, eqp_text)
+                self.assertNotIn("SCAN events", eqp_text)
+
+                projected, hidden = resources.reservation_projections(db, pid)
+                self.assertEqual(len(projected), 3)
+                self.assertEqual(hidden, 0)
+                self.assertEqual({v.actor for v in projected.values()}, {"worker-0", "worker-1", "worker-2"})
+
+            f.store.read(check)
+
+            # Verify graceful fallback if idx_events_plan_kind_seq is absent on an unmigrated DB.
+            f.store.write(lambda db: db.execute("DROP INDEX IF EXISTS idx_events_plan_kind_seq"))
+            projected, hidden = f.store.read(lambda db: resources.reservation_projections(db, pid))
+            self.assertEqual(len(projected), 3)
+            self.assertEqual(hidden, 0)
 
     def test_scoped_registry_loads_only_connected_component_not_unrelated_rows(self):
         with make_service() as f:
@@ -627,7 +803,10 @@ class TestLegacyExecutionUsesMemoization(unittest.TestCase):
                     db.set_trace_callback(None)
                 self.assertEqual(len(projected), 40)
                 self.assertEqual(hidden, 0)
-                legacy_scans = [s for s in statements if "kind IN ('reserve_verification','assign_step')" in s]
+                legacy_scans = [
+                    s for s in statements
+                    if "kind='assign_step'" in s and "kind='reserve_verification'" in s
+                ]
                 self.assertEqual(len(legacy_scans), 1, f"Expected single legacy event scan, got {len(legacy_scans)}")
 
                 # Verify exact decoded output for every single attempt vs scanner=None.
@@ -728,11 +907,181 @@ class TestLegacyExecutionUsesMemoization(unittest.TestCase):
                 self.assertEqual(len(projected), 2)
                 self.assertEqual(hidden, 0)
                 self.assertFalse(
-                    any("kind IN ('reserve_verification','assign_step')" in s for s in statements),
+                    any("kind='assign_step'" in s and "kind='reserve_verification'" in s for s in statements),
                     f"Unexpected legacy event scan on modern plan: {statements}",
                 )
 
             f.store.read(check)
+
+    def test_non_utf8_later_assign_event_preserves_lazy_stop_and_scanner_reuse_error_parity(self):
+        with make_service() as f:
+            _, pid = self._seed_legacy_plan(f, n_attempts=4, n_events=0)
+
+            def seed_events(db: sqlite3.Connection):
+                ts = "2026-01-01T00:00:01+00:00"
+                # First two legacy attempts have explicit execution_transitions markers.
+                db.execute(
+                    "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) "
+                    "VALUES(?,NULL,'assign_step','owner',?,?)",
+                    (pid, ts, json.dumps({"attempt_id": "leg-a-000", "execution_transitions": []})),
+                )
+                db.execute(
+                    "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) "
+                    "VALUES(?,NULL,'assign_step','owner',?,?)",
+                    (pid, ts, json.dumps({"attempt_id": "leg-a-001", "execution_transitions": []})),
+                )
+                # Later assignment event contains non-UTF-8 SQLite TEXT bytes.
+                db.execute(
+                    "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) "
+                    "VALUES(?,NULL,'assign_step','owner',?,CAST(X'80FF' AS TEXT))",
+                    (pid, ts),
+                )
+                # Keep only the two blocked attempts' uses on the plan for the read_plan / read_coordination check.
+                db.execute(
+                    "DELETE FROM resource_uses WHERE plan_id=? AND attempt_id IN ('leg-a-002', 'leg-a-003')",
+                    (pid,),
+                )
+
+            f.store.write(seed_events)
+
+            # Both earlier blocked attempts must stop lazily BEFORE reading the non-UTF-8 row,
+            # allowing read_plan and read_coordination to project them conservatively (matching base).
+            plan_view = f.service.read_plan(pid)
+            coord_page = f.service.read_coordination(pid)
+            plan_res = {r.attempt_id: r for r in plan_view.coordination.reservations}
+            coord_res = {item.value.attempt_id: item.value for item in coord_page.items if item.kind == "reservation"}
+            self.assertEqual(set(plan_res), {"leg-a-000", "leg-a-001"})
+            self.assertEqual(plan_res, coord_res)
+            for aid in ("leg-a-000", "leg-a-001"):
+                self.assertEqual(plan_res[aid].actor, "")
+                self.assertTrue(plan_res[aid].writer_active)
+                self.assertTrue(plan_res[aid].unresolved)
+
+            # Reusing the same scanner after hitting the non-UTF-8 OperationalError must NEVER treat
+            # the aborted scan as complete or permit a blocked/unverified attempt.
+            def check_scanner_reuse(db: sqlite3.Connection):
+                scanner = resources._PlanUseEventScanner(db, pid)
+                try:
+                    # 1. Clean attempt leg-a-002 advances past leg-a-000 and leg-a-001 and hits OperationalError.
+                    with self.assertRaises(sqlite3.OperationalError):
+                        resources.execution_uses(db, pid, "leg-a-002", scanner=scanner)
+                    # 2. Earlier blocked attempts seen before the corrupt row remain blocked with DomainError('invalid').
+                    for blocked_aid in ("leg-a-000", "leg-a-001"):
+                        with self.assertRaises(DomainError) as err:
+                            resources.execution_uses(db, pid, blocked_aid, scanner=scanner)
+                        self.assertEqual(err.exception.code, "invalid")
+                    # 3. Re-checking leg-a-002 or another unblocked attempt leg-a-003 STILL raises OperationalError!
+                    for unblocked_aid in ("leg-a-002", "leg-a-003"):
+                        with self.assertRaises(sqlite3.OperationalError):
+                            resources.execution_uses(db, pid, unblocked_aid, scanner=scanner)
+                finally:
+                    scanner.close()
+
+                # Also verify lazy ordering when blocked attempts are checked first, then clean attempt.
+                scanner2 = resources._PlanUseEventScanner(db, pid)
+                try:
+                    for blocked_aid in ("leg-a-000", "leg-a-001"):
+                        with self.assertRaises(DomainError) as err:
+                            resources.execution_uses(db, pid, blocked_aid, scanner=scanner2)
+                        self.assertEqual(err.exception.code, "invalid")
+                    with self.assertRaises(sqlite3.OperationalError):
+                        resources.execution_uses(db, pid, "leg-a-002", scanner=scanner2)
+                    with self.assertRaises(sqlite3.OperationalError):
+                        resources.execution_uses(db, pid, "leg-a-003", scanner=scanner2)
+                finally:
+                    scanner2.close()
+
+            f.store.read(check_scanner_reuse)
+
+
+class TestPartialOrphanReleaseParity(unittest.TestCase):
+    def test_partial_orphan_release_with_unrelated_writable_assignment_keeps_reads_working(self):
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            clock = FakeClock()
+            with make_service(directory, clock) as initial:
+                initial.create(steps=(step("init"),), creation_id="pre-restore")
+                backup = directory / "backup.sqlite"
+                admin.backup_database(initial.store, backup)
+            admin.restore_database(Config(directory), backup, preserve_current=directory / "preserved.sqlite")
+            with make_service(directory, clock) as f:
+                owner = f.create(steps=(step("a"), step("b")), creation_id="post-restore")
+                owner_pid = owner.current_metadata.plan_id
+                c1 = workspace("/synthetic/partial-orphan-1", 620)
+                c2 = workspace("/synthetic/partial-orphan-2", 621)
+                work = HostWork("w-partial", "actor-partial", "running", (), (c1, c2), checkpoint().evidence)
+                cutoff = f.service.read_service_info().restore_cutoff
+
+                # 1. Declare two independent orphan resources under one host work cohort and lift store hold.
+                f.service.execute(f.command(
+                    "resolve_store_hold",
+                    {
+                        "backup_cutoff": cutoff,
+                        "inventory_complete": True,
+                        "absent_work_inventory": (work,),
+                        "resource_resolutions": (),
+                        "reason": "declare two-member orphan cohort",
+                    },
+                    receipt=owner,
+                ))
+                initial_orphan = f.service.read_plan(owner_pid).coordination.reservations[0]
+                self.assertEqual(len(initial_orphan.resource_ids), 2)
+                r1, r2 = initial_orphan.resource_ids
+
+                # 2. Assign an unrelated writable workspace on the plan (ensuring scoped projection_registry loads).
+                unrelated_ws = f.register(workspace("/synthetic/unrelated-writable", 622), owner)
+                f.service.execute(f.command(
+                    "assign_step",
+                    {"step_id": "a", "assignee": "worker-a", "context": context(unrelated_ws)},
+                    receipt=owner,
+                ))
+
+                # 3. Stop ONLY one orphan member (r1) via resolve_store_hold, leaving r2 active.
+                f.service.execute(f.command(
+                    "resolve_store_hold",
+                    {
+                        "backup_cutoff": cutoff,
+                        "inventory_complete": True,
+                        "absent_work_inventory": (work,),
+                        "resource_resolutions": (
+                            ResourceResolution(None, "w-partial", (r1,), "stopped", "stop first orphan member"),
+                        ),
+                        "reason": "partial orphan member stop",
+                    },
+                    receipt=owner,
+                ))
+
+                # 4. Subsequent read_plan and read_coordination must succeed and match full-registry projection!
+                plan_view = f.service.read_plan(owner_pid)
+                coord_page = f.service.read_coordination(owner_pid)
+                plan_reservations = plan_view.coordination.reservations
+                coord_reservations = tuple(item.value for item in coord_page.items if item.kind == "reservation")
+                self.assertEqual(plan_reservations, coord_reservations)
+
+                by_actor = {r.actor: r for r in plan_reservations}
+                self.assertEqual(set(by_actor), {"actor-partial", "worker-a"})
+                self.assertEqual(by_actor["actor-partial"].resource_ids, (r2,))
+                self.assertTrue(by_actor["actor-partial"].writer_active)
+                self.assertTrue(by_actor["actor-partial"].unresolved)
+                self.assertEqual(by_actor["worker-a"].resource_ids, (unrelated_ws,))
+
+                # Exact parity against full _Registry(db) passed via get_registry.
+                def check_full_parity(db: sqlite3.Connection):
+                    scoped_proj = resources.reservation_projections(db, owner_pid)
+                    full_reg = resources._Registry(db)
+                    full_proj = resources.reservation_projections(db, owner_pid, get_registry=lambda: full_reg)
+                    self.assertEqual(scoped_proj, full_proj)
+
+                    # Also verify non-preloaded _OrphanContext with a scoped registry missing r1!
+                    narrow_reg = resources._Registry.for_resources(db, (unrelated_ws,))
+                    def get_narrow():
+                        return narrow_reg
+                    get_narrow._loaded = True
+                    ctx = resources._OrphanContext(db, get_registry=get_narrow)
+                    cohort = resources.orphan_cohort(db, "w-partial", _ctx=ctx)
+                    self.assertEqual(cohort["resource_ids"], (r2,))
+
+                f.store.read(check_full_parity)
 
 
 if __name__ == "__main__":
