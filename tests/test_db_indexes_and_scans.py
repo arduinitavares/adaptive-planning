@@ -35,10 +35,13 @@ def _eqp_text(db: sqlite3.Connection, sql: str, params=()) -> str:
 
 class TestCoreSqliteIndexes(unittest.TestCase):
     EXPECTED_INDEXES = (
+        "idx_plans_dup_obj",
+        "idx_plans_dup_fallback",
         "idx_capabilities_lookup",
         "idx_capabilities_active_orch",
         "idx_events_plan_kind_seq",
         "idx_events_lifecycle",
+        "idx_events_plan_history",
         "idx_reviews_plan_step_attempt",
         "idx_reviews_plan_attempt_step",
         "idx_holds_plan_active",

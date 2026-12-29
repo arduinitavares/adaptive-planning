@@ -39,6 +39,57 @@ _RESOURCE_V1 = f"""
                     '$.case_insensitive', '$.external_identity') = '{{}}'
 """
 
+# Exact 29 Python str.isspace() codepoints (10 ASCII + 19 non-ASCII Unicode whitespace).
+_PYTHON_ISSPACE_SQL: str = (
+    "char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, "
+    "133, 160, 5760, "
+    "8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, "
+    "8232, 8233, 8239, 8287, 12288)"
+)
+
+# Trimmed draft objective indexed for O(log N) duplicate-candidate lookups. Nested CASE keeps
+# json_type/json_extract off malformed or NUL-bearing payloads.
+PLAN_DUP_OBJECTIVE_EXPR: str = f"""CASE
+    WHEN typeof(payload) = 'text'
+     AND instr(CAST(payload AS BLOB), X'00') = 0
+     AND json_valid(payload)
+    THEN CASE
+        WHEN json_type(payload, '$.draft.objective') = 'text'
+        THEN trim(json_extract(payload, '$.draft.objective'), {_PYTHON_ISSPACE_SQL})
+    END
+END"""
+
+# Rows where SQLite's first-key or escape-sensitive extraction could disagree with Python json.loads:
+# non-TEXT, raw NUL, invalid JSON, genuine \uXXXX escapes, or duplicate draft/objective keys.
+PLAN_DUP_FALLBACK_EXPR: str = """typeof(payload) != 'text'
+    OR instr(CAST(payload AS BLOB), X'00') > 0
+    OR NOT json_valid(payload)
+    OR instr(replace(payload, char(92) || char(92), ''), char(92) || 'u') > 0
+    OR payload GLOB '*"draft"*"draft"*'
+    OR payload GLOB '*"objective"*"objective"*'"""
+
+_HISTORY_DIGITS_16: str = "[0-9]" * 16
+
+# Precompute [summary, authorization_note] as compact JSON only when payload is clean printable
+# ASCII RFC 8259 JSON without NUL, \u escapes, duplicate keys, or potential >4300-digit ints.
+# Any other row stores NULL and falls back per row to Python json.loads(payload).
+PLAN_HISTORY_ENTRY_EXPR: str = f"""CASE
+    WHEN typeof(payload) = 'text'
+     AND instr(CAST(payload AS BLOB), X'00') = 0
+     AND payload NOT GLOB '*[^ -~]*'
+     AND instr(payload, char(92) || 'u') = 0
+     AND payload NOT GLOB '*"summary"*"summary"*'
+     AND payload NOT GLOB '*"authorization_note"*"authorization_note"*'
+     AND NOT (length(CAST(payload AS BLOB)) >= 4300 AND payload GLOB '*{_HISTORY_DIGITS_16}*')
+     AND json_valid(payload)
+    THEN CASE
+        WHEN json_type(payload) = 'object'
+         AND (json_type(payload, '$.summary') IS NULL OR json_type(payload, '$.summary') IN ('null', 'text'))
+         AND (json_type(payload, '$.authorization_note') IS NULL OR json_type(payload, '$.authorization_note') IN ('null', 'text'))
+        THEN json_array(json_extract(payload, '$.summary'), json_extract(payload, '$.authorization_note'))
+    END
+END"""
+
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS restore_origins (
     restore_id TEXT PRIMARY KEY,
@@ -82,6 +133,12 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     updated_at TEXT NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}'
 );""",
+    f"""CREATE INDEX IF NOT EXISTS idx_plans_dup_obj ON plans (
+    {PLAN_DUP_OBJECTIVE_EXPR},
+    created_at
+);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_plans_dup_fallback ON plans (created_at)
+WHERE {PLAN_DUP_FALLBACK_EXPR};""",
     # 3. steps
     """CREATE TABLE IF NOT EXISTS steps (
     plan_id TEXT NOT NULL,
@@ -439,6 +496,15 @@ WHERE active = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_history ON events (
+    plan_id,
+    sequence DESC,
+    plan_revision,
+    published_at,
+    kind,
+    {PLAN_HISTORY_ENTRY_EXPR}
+)
+WHERE plan_revision IS NOT NULL;""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,
