@@ -579,7 +579,12 @@ _SCHEMA_TABLES = (
     "CREATE TABLE IF NOT EXISTS rollup_defects("
     "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, defect_id TEXT NOT NULL, stage TEXT NOT NULL, status TEXT NOT NULL, "
     "PRIMARY KEY(epoch,plan_id,defect_id))",
+    # Keep v2's cache layout available for rollback. Either version rebuilds
+    # its own cache from observations when rollup_state.version changes.
     "CREATE TABLE IF NOT EXISTS rollup_intervals("
+    "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, spans_json TEXT NOT NULL, "
+    "total_seconds REAL NOT NULL, PRIMARY KEY(epoch,plan_id,time_kind))",
+    "CREATE TABLE IF NOT EXISTS rollup_interval_totals("
     "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, "
     "total_us INTEGER NOT NULL, total_seconds REAL NOT NULL, PRIMARY KEY(epoch,plan_id,time_kind))",
     "CREATE TABLE IF NOT EXISTS rollup_interval_spans("
@@ -626,7 +631,8 @@ _SCHEMA_TRIGGERS = (
 
 _ROLLUP_TABLES = (
     "rollup_epoch", "rollup_plan", "rollup_contexts", "rollup_coverage",
-    "rollup_metrics", "rollup_money", "rollup_defects", "rollup_intervals", "rollup_interval_spans",
+    "rollup_metrics", "rollup_money", "rollup_defects", "rollup_intervals",
+    "rollup_interval_totals", "rollup_interval_spans",
     "rollup_outcomes", "defect_index_state", "defect_index",
 )
 
@@ -660,27 +666,14 @@ class Ledger:
                 call_cols = {r[1] for r in db.execute("PRAGMA table_info(call_stats)").fetchall()}
                 if "dirty" not in call_cols:
                     db.execute("ALTER TABLE call_stats ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0")
-                interval_cols = {r[1] for r in db.execute("PRAGMA table_info(rollup_intervals)").fetchall()}
-                migrated_intervals = "spans_json" in interval_cols or "total_us" not in interval_cols
-                if migrated_intervals:
-                    db.execute("DROP TABLE IF EXISTS rollup_intervals")
-                    db.execute(
-                        "CREATE TABLE IF NOT EXISTS rollup_intervals("
-                        "epoch TEXT NOT NULL, plan_id TEXT NOT NULL, time_kind TEXT NOT NULL, "
-                        "total_us INTEGER NOT NULL, total_seconds REAL NOT NULL, PRIMARY KEY(epoch,plan_id,time_kind))"
-                    )
-                    db.execute("DELETE FROM rollup_interval_spans")
                 for stmt in _SCHEMA_TRIGGERS:
                     db.execute(stmt)
                 if db.execute("SELECT 1 FROM call_stats WHERE id=1").fetchone() is None:
                     db.execute("INSERT OR IGNORE INTO call_stats(id,total_count,dirty) SELECT 1, COUNT(*), 0 FROM calls")
                 state = db.execute("SELECT version FROM rollup_state WHERE id=1").fetchone()
                 if state is None:
-                    db.execute(
-                        "INSERT OR IGNORE INTO rollup_state(id,version,dirty) VALUES(1,?,?)",
-                        (_ROLLUP_VERSION, 1 if migrated_intervals else 0),
-                    )
-                elif state[0] != _ROLLUP_VERSION or migrated_intervals:
+                    db.execute("INSERT OR IGNORE INTO rollup_state(id,version,dirty) VALUES(1,?,0)", (_ROLLUP_VERSION,))
+                elif state[0] != _ROLLUP_VERSION:
                     db.execute("UPDATE rollup_state SET version=?, dirty=1 WHERE id=1", (_ROLLUP_VERSION,))
                 db.execute("PRAGMA user_version=1")
         except BaseException:
@@ -1282,7 +1275,7 @@ class Ledger:
         """Merge new intervals into normalized disjoint rollup_interval_spans in O(log N) per span."""
         batch = _merge_us_intervals(new_spans)
         existing = db.execute(
-            "SELECT total_us FROM rollup_intervals WHERE epoch=? AND plan_id=? AND time_kind=?",
+            "SELECT total_us FROM rollup_interval_totals WHERE epoch=? AND plan_id=? AND time_kind=?",
             (epoch, plan_id, time_kind),
         ).fetchone()
         if existing is None:
@@ -1483,7 +1476,7 @@ class Ledger:
                 )
             if interval_rows:
                 db.executemany(
-                    "INSERT OR REPLACE INTO rollup_intervals"
+                    "INSERT OR REPLACE INTO rollup_interval_totals"
                     "(epoch,plan_id,time_kind,total_us,total_seconds) VALUES(?,?,?,?,?)",
                     interval_rows,
                 )
@@ -1551,7 +1544,7 @@ class Ledger:
             get_acc(pid).defect_summary = (total, caught or 0, escaped or 0, open_cnt or 0)
 
         for pid, tk, total_sec in db.execute(
-            "SELECT plan_id,time_kind,total_seconds FROM rollup_intervals " + where, args
+            "SELECT plan_id,time_kind,total_seconds FROM rollup_interval_totals " + where, args
         ):
             get_acc(pid).intervals_seconds[tk] = total_sec
 

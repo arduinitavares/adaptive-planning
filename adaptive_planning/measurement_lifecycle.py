@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterator
 import json
 import sqlite3
 import sys
@@ -13,6 +14,7 @@ from adaptive_planning.types import DomainError
 
 _LIVE_STATES = frozenset(plans.LIVE_ATTEMPT_STATES)
 _EVENT_CHUNK = 500
+_ATTEMPT_PAYLOAD_CHUNK = 16
 _PROOF_PLAN_CHUNK = 10
 _INDEX_INT_STR_DIGITS_FLOOR = 4300
 _ARTIFACT_KEYS = frozenset({"kind", "identity", "version", "digest", "summary"})
@@ -88,21 +90,16 @@ def _can_use_json_index_expr() -> bool:
     return limit == 0 or limit >= _INDEX_INT_STR_DIGITS_FLOOR
 
 
-def _fetch_attempt_payloads_by_rowid(
-    db: sqlite3.Connection,
-    rowids: list[int],
-    target: dict[int, Any],
-) -> None:
-    if not rowids:
-        return
-    unique = list(dict.fromkeys(rowids))
-    for idx in range(0, len(unique), _EVENT_CHUNK):
-        chunk = unique[idx:idx + _EVENT_CHUNK]
-        for rid, raw in db.execute(
+def _attempt_payloads(db: sqlite3.Connection, rowids: list[int]) -> Iterator[Any]:
+    """Read distinct attempt rows in caller order, retaining at most one chunk."""
+    for idx in range(0, len(rowids), _ATTEMPT_PAYLOAD_CHUNK):
+        chunk = rowids[idx:idx + _ATTEMPT_PAYLOAD_CHUNK]
+        payloads = dict(db.execute(
             "SELECT rowid,payload FROM attempts WHERE rowid IN (SELECT value FROM json_each(?))",
             (json.dumps(chunk),),
-        ):
-            target[rid] = raw
+        ))
+        for rid in chunk:
+            yield payloads.pop(rid)
 
 
 def _load_attempt_summary(
@@ -119,7 +116,7 @@ def _load_attempt_summary(
     set[tuple[str, str]],
     dict[tuple[str, str], list[tuple[str, str, str, Any]]],
 ]:
-    """Scan attempt summaries via covering index without reading payloads for non-winning attempts."""
+    """Read payloads only for index fallbacks and potential completion proofs."""
     in_plans = _in_clause(len(plan_ids))
     latest_attempt: dict[tuple[str, str], tuple[str, Any]] = {}
     attempt_count: dict[str, int] = defaultdict(int)
@@ -127,7 +124,12 @@ def _load_attempt_summary(
     live_steps: set[tuple[str, str]] = set()
     accepted_attempt_parsed: dict[tuple[str, str], list[tuple[str, str, str, Any]]] = defaultdict(list)
 
-    if not _can_use_json_index_expr():
+    # SQLite 3.40 may prefer the narrower step-history index after ANALYZE.
+    # That forces a payload read per attempt. Older snapshots without the
+    # summary index still use the ordered, streaming Python reader.
+    if not _can_use_json_index_expr() or db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_attempts_meas_summary'"
+    ).fetchone() is None:
         for pid, aid, sid, assignee, state, def_ver, start, stop, raw in db.execute(
             f"SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
             f"FROM attempts WHERE plan_id IN ({in_plans}) ORDER BY plan_id, rowid",
@@ -151,24 +153,22 @@ def _load_attempt_summary(
     rows = db.execute(
         "SELECT rowid,plan_id,attempt_id,step_id,assignee,state,definition_version,"
         f"started_at,stopped_at,{schema.ATTEMPT_RESULT_VERSION_EXPR} "
-        f"FROM attempts WHERE plan_id IN ({in_plans}) AND typeof(plan_id) <> 'null'",
+        f"FROM attempts INDEXED BY idx_attempts_meas_summary "
+        f"WHERE plan_id IN ({in_plans}) AND typeof(plan_id) <> 'null'",
         plan_ids,
     ).fetchall()
     # Preserve exact SQLite `ORDER BY plan_id, rowid` semantics while keeping a 100% covering index scan.
     rows.sort(key=lambda r: (r[1], r[0]))
 
-    fallback_rowids = [r[0] for r in rows if r[9] is None]
-    raw_by_rowid: dict[int, Any] = {}
-    if fallback_rowids:
-        _fetch_attempt_payloads_by_rowid(db, fallback_rowids, raw_by_rowid)
-
+    fallback = _attempt_payloads(db, [r[0] for r in rows if r[9] is None])
     parsed_by_rowid: dict[int, Any] = {}
     accepted_meta: dict[tuple[str, str], list[tuple[int, str, str, str, Any, bool]]] = defaultdict(list)
 
     for rid, pid, aid, sid, assignee, state, def_ver, start, stop, rv_enc in rows:
         if rv_enc is None:
-            obj = json.loads(raw_by_rowid[rid])
-            parsed_by_rowid[rid] = obj
+            obj = json.loads(next(fallback))
+            if state == "accepted" and (pid, sid) in complete_step_raw:
+                parsed_by_rowid[rid] = obj
             rv = obj.get("result_version") if isinstance(obj, dict) else None
             was_fallback = True
         else:
@@ -215,16 +215,14 @@ def _load_attempt_summary(
             to_fetch_rowids.append(rid)
             pending_winners.append((key, (rid, aid, assignee, def_ver)))
 
-    if to_fetch_rowids:
-        winner_raw: dict[int, Any] = {}
-        _fetch_attempt_payloads_by_rowid(db, to_fetch_rowids, winner_raw)
-        for key, (rid, aid, assignee, def_ver) in pending_winners:
-            raw = winner_raw.get(rid)
-            try:
-                obj = json.loads(raw)
-            except (ValueError, TypeError):
-                obj = None
-            accepted_attempt_parsed[key].append((aid, assignee, def_ver, obj))
+    for (key, (_, aid, assignee, def_ver)), raw in zip(
+        pending_winners, _attempt_payloads(db, to_fetch_rowids), strict=True,
+    ):
+        try:
+            obj = json.loads(raw)
+        except (ValueError, TypeError):
+            obj = None
+        accepted_attempt_parsed[key].append((aid, assignee, def_ver, obj))
 
     return latest_attempt, attempt_count, closed_by_plan, live_steps, accepted_attempt_parsed
 

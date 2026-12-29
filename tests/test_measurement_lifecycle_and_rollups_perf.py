@@ -149,7 +149,8 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                     )
                     qp = _eqp_lines(db, cp_sql, sub)
                     self.assertTrue(
-                        any("COVERING INDEX idx_checkpoints_plan_outcome_disp" in line for line in qp),
+                        # Older SQLite omits COVERING. Check cursor reads below.
+                        any("INDEX idx_checkpoints_plan_outcome_disp (plan_id=?)" in line for line in qp),
                         f"{phase} cp(n={n}): {qp}",
                     )
                     self.assertFalse(any("TEMP B-TREE" in line for line in qp), f"{phase} cp(n={n}): {qp}")
@@ -171,11 +172,12 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                     att_sql = (
                         "SELECT rowid,plan_id,attempt_id,step_id,assignee,state,definition_version,"
                         f"started_at,stopped_at,{rv_expr} "
-                        f"FROM attempts WHERE plan_id IN ({in_c}) AND typeof(plan_id) <> 'null'"
+                        f"FROM attempts INDEXED BY idx_attempts_meas_summary "
+                        f"WHERE plan_id IN ({in_c}) AND typeof(plan_id) <> 'null'"
                     )
                     qp = _eqp_lines(db, att_sql, sub)
                     self.assertTrue(
-                        any("COVERING INDEX idx_attempts_meas_summary" in line for line in qp),
+                        any("INDEX idx_attempts_meas_summary (plan_id=?)" in line for line in qp),
                         f"{phase} att(n={n}): {qp}",
                     )
                     self.assertEqual(_cursor0_column_ops(db, att_sql, sub), [], f"{phase} att(n={n}) read table cursor 0")
@@ -221,7 +223,7 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                 )
                 qp_passed = _eqp_lines(db, passed_sql, (json.dumps(accepted_pairs),))
                 self.assertTrue(
-                    any("COVERING INDEX idx_checkpoints_passed (plan_id=? AND attempt_id=?)" in line for line in qp_passed),
+                    any("INDEX idx_checkpoints_passed (plan_id=? AND attempt_id=?)" in line for line in qp_passed),
                     f"{phase} idx_checkpoints_passed: {qp_passed}",
                 )
                 self.assertTrue(
@@ -401,6 +403,50 @@ class TestCheckpointDispositionParityAndCorruption(unittest.TestCase):
 
 
 class TestAttemptSummaryRowidOrderSingleParseAndCorruption(unittest.TestCase):
+    def test_fallback_history_releases_old_payloads_and_keeps_completion_proof(self):
+        with make_service() as f:
+            plan = f.create(steps=(step("a", review_required=True),), creation_id="fallback-history")
+            pid = plan.current_metadata.plan_id
+            attempt = f.start(plan, f.assign(plan))
+            cp = checkpoint()
+            f.submit(plan, attempt, cp)
+            review = Review("other-reviewer", cp.artifact, "passed", (), cp.evidence, None)
+            f.service.execute(f.command("record_review", {"step_id": "a", "review": review}, receipt=plan))
+            f.accept(plan, attempt, cp)
+            now = f.clock().isoformat()
+            raw = json.dumps({"note": "café", "pad": "a" * 32768})
+
+            def seed(db):
+                db.executemany(
+                    "INSERT INTO attempts(rowid,plan_id,attempt_id,step_id,assignee,state,version,"
+                    "definition_version,started_at,stopped_at,payload) "
+                    "VALUES(?,?,?,'a','w','rejected',1,'v1',?,?,?)",
+                    ((-i, pid, f"old-{i}", now, now, raw) for i in range(1, 129)),
+                )
+                # The accepted attempt must also take the Unicode fallback.
+                db.execute(
+                    "UPDATE attempts SET payload=substr(payload,1,length(payload)-1) || ? "
+                    "WHERE plan_id=? AND state='accepted'",
+                    (', "note": "caf\\u00e9"}', pid),
+                )
+
+            f.store.write(seed)
+            gc.collect()
+            tracemalloc.start()
+            try:
+                life = f.service.read_measurements(None)["plans"][0]["lifecycle"]
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(life["attempts"], 129)
+            self.assertEqual(life["accepted_with_linked_review"], 1)
+            self.assertEqual(life["unresolved_review_bindings"], 0)
+            # Allow three chunks plus overview overhead, less than one full raw copy.
+            self.assertLess(peak, 2 * 1024 * 1024)
+
+            f.store.write(lambda db: db.execute("DROP INDEX idx_attempts_meas_summary"))
+            self.assertEqual(f.service.read_measurements(None)["plans"][0]["lifecycle"], life)
+
     def test_rowid_order_preserved_when_attempt_id_lexical_order_contradicts_rowid(self):
         with make_service() as f:
             p = f.create(steps=(step("a"),), creation_id="rowid-order")
@@ -743,7 +789,7 @@ class TestNormalizedRollupIntervalSpans(unittest.TestCase):
                 (epoch, plan_id, time_kind),
             ).fetchall()
             summary = db.execute(
-                "SELECT total_us, total_seconds FROM rollup_intervals "
+                "SELECT total_us, total_seconds FROM rollup_interval_totals "
                 "WHERE epoch=? AND plan_id=? AND time_kind=?",
                 (epoch, plan_id, time_kind),
             ).fetchone()
@@ -918,8 +964,10 @@ class TestNormalizedRollupIntervalSpans(unittest.TestCase):
                 with led._read_connect() as db:
                     self.assertEqual(db.execute("SELECT version, dirty FROM rollup_state WHERE id=1").fetchone()[:], (3, 1))
                     cols = {r[1] for r in db.execute("PRAGMA table_info(rollup_intervals)").fetchall()}
-                    self.assertNotIn("spans_json", cols)
-                    self.assertIn("total_us", cols)
+                    self.assertIn("spans_json", cols)
+                    self.assertNotIn("total_us", cols)
+                    totals = {r[1] for r in db.execute("PRAGMA table_info(rollup_interval_totals)")}
+                    self.assertIn("total_us", totals)
                     self.assertEqual(
                         [tuple(r) for r in db.execute("SELECT sequence,epoch,plan_id,source_record_id,digest,payload FROM observations ORDER BY sequence")],
                         orig_obs,
@@ -939,6 +987,24 @@ class TestNormalizedRollupIntervalSpans(unittest.TestCase):
                 )
                 rep2, _, _, _ = led.aggregate_report(epoch, [case], {"code": "v3"}, plan_id=pid)
                 self.assertEqual(rep2["plans"][0]["time"]["measured_wall_seconds"]["active"], 120.0)
+                self._assert_spans_invariant(led, epoch, pid, "active")
+
+            # A v2 rollback rebuilds its own cache from observations. Exercise
+            # its actual write and read column lists, then upgrade once more.
+            with closing(sqlite3.connect(db_path)) as raw:
+                raw.execute("UPDATE rollup_state SET version=2,dirty=0 WHERE id=1")
+                raw.execute(
+                    "INSERT OR REPLACE INTO rollup_intervals(epoch,plan_id,time_kind,spans_json,total_seconds) "
+                    "VALUES(?,?,'active','[[0,120000000]]',120.0)", (epoch, pid),
+                )
+                self.assertEqual(raw.execute(
+                    "SELECT spans_json FROM rollup_intervals WHERE epoch=? AND plan_id=? AND time_kind='active'",
+                    (epoch, pid),
+                ).fetchone()[0], "[[0,120000000]]")
+                raw.commit()
+            with measurements.Ledger(db_path) as led:
+                restored, *_ = led.aggregate_report(epoch, [case], {"code": "v3"}, plan_id=pid)
+                self.assertEqual(restored, rep2)
                 self._assert_spans_invariant(led, epoch, pid, "active")
 
     def test_v2_to_v3_interrupted_migration_rolls_back_atomically(self):
@@ -994,7 +1060,7 @@ class TestNormalizedRollupIntervalSpans(unittest.TestCase):
                 raw.execute("PRAGMA user_version=1")
                 raw.commit()
 
-            # Simulate interruption right before DELETE FROM rollup_interval_spans (after DROP/CREATE rollup_intervals DDL).
+            # Interrupt after creating the new tables, before changing the cache version.
             orig_open = measurements.Ledger._open_raw_connection
 
             class _InterruptingConn:
@@ -1002,7 +1068,7 @@ class TestNormalizedRollupIntervalSpans(unittest.TestCase):
                     self._inner = inner
 
                 def execute(self, sql, *args, **kwargs):
-                    if "DELETE FROM rollup_interval_spans" in sql:
+                    if "UPDATE rollup_state SET version=" in sql:
                         raise RuntimeError("simulated interruption after DDL")
                     return self._inner.execute(sql, *args, **kwargs)
 
