@@ -228,6 +228,168 @@
     return view.legacy_snapshot;
   }
 
+  const CAVEMAN_STOP = new Set([
+    'the', 'a', 'an', 'into', 'with', 'for', 'from', 'by', 'to', 'and', 'of', 'in',
+    'on', 'at', 'is', 'are', 'be', 'been', 'this', 'that', 'its', 'their', 'current',
+    'future', 'optional', 'authorized', 'remaining', 'work', 'system', 'initial'
+  ]);
+  const CAVEMAN_WITHOUT_RE = /\bwithout\b/gi;
+  const CAVEMAN_SUBS = [
+    [/\bwithout\b/gi, 'no'],
+    [/\barchitecture\b/gi, 'arch'],
+    [/\bconfiguration\b/gi, 'config'],
+    [/\bcomputer vision\b/gi, 'CV'],
+    [/\bcalibration\b/gi, 'calib'],
+    [/\bcontinuation\b/gi, 'cont'],
+    [/\bpersistence\b/gi, 'persist'],
+    [/\bacceptance\b/gi, 'accept'],
+    [/\bsynchronization\b/gi, 'sync'],
+    [/\binspection\b/gi, 'inspect'],
+    [/\bcontainer-specific\b/gi, 'container'],
+    [/\bzero-downtime\b/gi, '0-downtime']
+  ];
+  const CAVEMAN_CACHE = new Map();
+  const CAVEMAN_CACHE_MAX = 2000;
+
+  function isCavemanSpace(code) {
+    return (
+      code === 32 ||
+      (code >= 9 && code <= 13) ||
+      (code >= 160 && (
+        code === 160 ||
+        code === 0x1680 ||
+        (code >= 0x2000 && code <= 0x200a) ||
+        code === 0x2028 ||
+        code === 0x2029 ||
+        code === 0x202f ||
+        code === 0x205f ||
+        code === 0x3000 ||
+        code === 0xfeff
+      ))
+    );
+  }
+
+  function isCavemanWordChar(code) {
+    return (
+      (code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      code === 95
+    );
+  }
+
+  function stripCavemanParens(text) {
+    let openIdx = text.indexOf('(');
+    if (openIdx === -1) return text;
+    let closeIdx = text.indexOf(')', openIdx + 1);
+    if (closeIdx === -1) return text;
+    let out = '';
+    let pos = 0;
+    while (true) {
+      let wsStart = openIdx;
+      while (wsStart > pos && isCavemanSpace(text.charCodeAt(wsStart - 1))) {
+        wsStart -= 1;
+      }
+      if (wsStart > pos) out += text.slice(pos, wsStart);
+      pos = closeIdx + 1;
+      openIdx = text.indexOf('(', pos);
+      if (openIdx === -1) break;
+      closeIdx = text.indexOf(')', openIdx + 1);
+      if (closeIdx === -1) break;
+    }
+    return pos < text.length ? out + text.slice(pos) : out;
+  }
+
+  function stripTrailingDots(text) {
+    let end = text.length;
+    while (end > 0 && text.charCodeAt(end - 1) === 46) end -= 1;
+    return end < text.length ? text.slice(0, end) : text;
+  }
+
+  function trimCavemanPunct(word) {
+    let start = 0;
+    let end = word.length;
+    while (start < end) {
+      const c = word.charCodeAt(start);
+      if (c !== 44 && c !== 59 && c !== 58) break;
+      start += 1;
+    }
+    while (end > start) {
+      const c = word.charCodeAt(end - 1);
+      if (c !== 44 && c !== 59 && c !== 58) break;
+      end -= 1;
+    }
+    return start === 0 && end === word.length ? word : word.slice(start, end);
+  }
+
+  function replaceWithoutIng(text) {
+    const len = text.length;
+    let emitPos = 0;
+    let searchPos = 0;
+    let out = '';
+    let changed = false;
+    while (searchPos < len) {
+      CAVEMAN_WITHOUT_RE.lastIndex = searchPos;
+      const match = CAVEMAN_WITHOUT_RE.exec(text);
+      if (!match) break;
+      const matchStart = match.index;
+      const matchEnd = matchStart + 7;
+      let wsEnd = matchEnd;
+      while (wsEnd < len && isCavemanSpace(text.charCodeAt(wsEnd))) wsEnd += 1;
+      if (wsEnd === matchEnd) {
+        searchPos = matchEnd;
+        continue;
+      }
+      let wordEnd = wsEnd;
+      while (wordEnd < len && isCavemanWordChar(text.charCodeAt(wordEnd))) wordEnd += 1;
+      const wordLen = wordEnd - wsEnd;
+      if (wordLen > 3) {
+        const c1 = text.charCodeAt(wordEnd - 3) | 32;
+        const c2 = text.charCodeAt(wordEnd - 2) | 32;
+        const c3 = text.charCodeAt(wordEnd - 1) | 32;
+        if (c1 === 105 && c2 === 110 && c3 === 103) {
+          out += text.slice(emitPos, matchStart) + 'no-' + text.slice(wsEnd, wordEnd - 3);
+          emitPos = wordEnd;
+          searchPos = wordEnd;
+          changed = true;
+          continue;
+        }
+      }
+      searchPos = wordLen === 7 ? wsEnd : wordEnd;
+    }
+    return changed ? out + text.slice(emitPos) : text;
+  }
+
+  function cavemanUltra(text, maxWords = 7) {
+    if (!text || typeof text !== 'string') return '';
+    const cacheKey = `${maxWords}\0${text}`;
+    const cached = CAVEMAN_CACHE.get(cacheKey);
+    if (cached !== undefined) return cached;
+    let s = stripTrailingDots(stripCavemanParens(text).trim());
+    s = replaceWithoutIng(s);
+    for (let i = 0; i < CAVEMAN_SUBS.length; i++) {
+      s = s.replace(CAVEMAN_SUBS[i][0], CAVEMAN_SUBS[i][1]);
+    }
+    const rawWords = s.split(/\s+/).map(trimCavemanPunct).filter(Boolean);
+    const kept = [];
+    const seen = new Set();
+    for (const w of rawWords) {
+      const lw = w.toLowerCase();
+      if (CAVEMAN_STOP.has(lw)) continue;
+      if (seen.has(lw) && lw.length > 3) continue;
+      seen.add(lw);
+      kept.push(w);
+    }
+    const list = kept.length ? kept : rawWords;
+    const out = list.slice(0, maxWords).join(' ');
+    const result = list.length > maxWords ? out + '…' : out;
+    if (CAVEMAN_CACHE.size >= CAVEMAN_CACHE_MAX) {
+      CAVEMAN_CACHE.delete(CAVEMAN_CACHE.keys().next().value);
+    }
+    CAVEMAN_CACHE.set(cacheKey, result);
+    return result;
+  }
+
   // If running in browser environment, initialize UI logic
   if (typeof document !== 'undefined') {
     const bodyData = document.body ? document.body.dataset : {};
@@ -2085,55 +2247,6 @@
       return rel && rel !== '—' ? `${day} ${mon} ${yr}, ${hr}:${min} UTC · ${rel}` : `${day} ${mon} ${yr}, ${hr}:${min} UTC`;
     }
 
-    const CAVEMAN_STOP = new Set([
-      'the', 'a', 'an', 'into', 'with', 'for', 'from', 'by', 'to', 'and', 'of', 'in',
-      'on', 'at', 'is', 'are', 'be', 'been', 'this', 'that', 'its', 'their', 'current',
-      'future', 'optional', 'authorized', 'remaining', 'work', 'system', 'initial'
-    ]);
-
-    const CAVEMAN_CACHE = new Map();
-    const CAVEMAN_CACHE_MAX = 2000;
-
-    function cavemanUltra(text, maxWords = 7) {
-      if (!text || typeof text !== 'string') return '';
-      const cacheKey = `${maxWords}\0${text}`;
-      const cached = CAVEMAN_CACHE.get(cacheKey);
-      if (cached !== undefined) return cached;
-      let s = text.replace(/\s*\([^)]*\)/g, '').trim().replace(/\.+$/, '');
-      s = s
-        .replace(/\bwithout\s+(\w+)ing\b/gi, 'no-$1')
-        .replace(/\bwithout\b/gi, 'no')
-        .replace(/\barchitecture\b/gi, 'arch')
-        .replace(/\bconfiguration\b/gi, 'config')
-        .replace(/\bcomputer vision\b/gi, 'CV')
-        .replace(/\bcalibration\b/gi, 'calib')
-        .replace(/\bcontinuation\b/gi, 'cont')
-        .replace(/\bpersistence\b/gi, 'persist')
-        .replace(/\bacceptance\b/gi, 'accept')
-        .replace(/\bsynchronization\b/gi, 'sync')
-        .replace(/\binspection\b/gi, 'inspect')
-        .replace(/\bcontainer-specific\b/gi, 'container')
-        .replace(/\bzero-downtime\b/gi, '0-downtime');
-      const rawWords = s.split(/\s+/).map(w => w.replace(/^[,;:]+|[,;:]+$/g, '')).filter(Boolean);
-      const kept = [];
-      const seen = new Set();
-      for (const w of rawWords) {
-        const lw = w.toLowerCase();
-        if (CAVEMAN_STOP.has(lw)) continue;
-        if (seen.has(lw) && lw.length > 3) continue;
-        seen.add(lw);
-        kept.push(w);
-      }
-      const list = kept.length ? kept : rawWords;
-      const out = list.slice(0, maxWords).join(' ');
-      const result = list.length > maxWords ? out + '…' : out;
-      if (CAVEMAN_CACHE.size >= CAVEMAN_CACHE_MAX) {
-        CAVEMAN_CACHE.delete(CAVEMAN_CACHE.keys().next().value);
-      }
-      CAVEMAN_CACHE.set(cacheKey, result);
-      return result;
-    }
-
     function shortPlanId(planId) {
       if (!planId || typeof planId !== 'string') return '';
       return planId.length > 16 ? `${planId.slice(0, 8)}…${planId.slice(-4)}` : planId;
@@ -3728,6 +3841,7 @@
   }
 
   return {
-    evaluatePlanUpdate
+    evaluatePlanUpdate,
+    cavemanUltra
   };
 });
