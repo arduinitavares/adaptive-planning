@@ -12,6 +12,7 @@ import re
 import sqlite3
 import uuid
 from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import PurePosixPath
 
 from adaptive_planning import plans
@@ -463,7 +464,10 @@ def _correct_device(connection, command, plan, previous, registry, claim, attest
 
 
 def resolve_context(connection: sqlite3.Connection, context: ExecutionContext) -> tuple[ResourceId, ...]:
-    registry = _Registry(connection)
+    return _resolve_context(_Registry(connection), context)
+
+
+def _resolve_context(registry: _Registry, context: ExecutionContext) -> tuple[ResourceId, ...]:
     if (not isinstance(context, ExecutionContext) or type(context.writes) is not bool
             or type(context.repository_exclusive) is not bool
             or context.kind not in ("repository", "non-repository", "external-only", "read-only")):
@@ -597,8 +601,8 @@ def _members(connection, declared, owned):
     return ids
 
 
-def _original_coverage(connection, execution, members, owned):
-    expected = set(resolve_context(connection, execution)) if execution.writes else set()
+def _original_coverage(connection, execution, members, owned, get_registry):
+    expected = set(_resolve_context(get_registry(), execution)) if execution.writes else set()
     covered = {resolve_resource_id(connection, owned[item["use_id"]][1]) for item in members}
     if covered != expected:
         raise DomainError("invalid", "The original implementation cohort contradicts its frozen context")
@@ -646,7 +650,7 @@ def _first_group_events(connection, plan_id, groups):
     raise DomainError("invalid", "Verifier group lacks coherent original creation proof")
 
 
-def _group_proof(connection, source, anchor, group, owned, original_ids, first, submissions):
+def _group_proof(connection, source, anchor, group, owned, original_ids, first, submissions, get_registry):
     fields = {"anchor", "members", "verifier", "context", "artifact", "cycle", "definition", "source_use_ids", "creation", "writer"}
     if (not isinstance(group, dict) or set(group) != fields or group["anchor"] != anchor
             or not isinstance(anchor, str) or not isinstance(group["verifier"], str) or not group["verifier"].strip()
@@ -656,7 +660,8 @@ def _group_proof(connection, source, anchor, group, owned, original_ids, first, 
     if not ids or anchor not in ids or len({owned[item][6] for item in ids}) != 1:
         raise DomainError("invalid", "Verifier group has missing or inconsistent physical members")
     execution = _to_execution_context(group["context"])
-    resources = resolve_context(connection, execution)
+    registry = get_registry()
+    resources = _resolve_context(registry, execution)
     if not execution.writes or set(resources) != {resolve_resource_id(connection, owned[item][1]) for item in ids}:
         raise DomainError("invalid", "Verifier members contradict their immutable execution context")
     sources = group["source_use_ids"]
@@ -708,7 +713,6 @@ def _group_proof(connection, source, anchor, group, owned, original_ids, first, 
     if sources:
         if (not isinstance(handle, str) or handle not in sources or not isinstance(reason, str) or not reason.strip()):
             raise DomainError("invalid", "Original handoff lacks its source handle and meaningful stopped assertion")
-        registry = _Registry(connection)
         handle_resource = registry.resolve(owned[handle][1])
         if not any(_resource_overlap(registry, registry.resolve(rid), handle_resource,
                                      execution.repository_exclusive, owned[handle][5]) for rid in resources):
@@ -731,6 +735,10 @@ def _group_proof(connection, source, anchor, group, owned, original_ids, first, 
 
 def execution_uses(connection, plan_id, attempt_id):
     """Decode every owned physical row exactly once; absent legacy metadata requires full proof."""
+    return _execution_uses(connection, plan_id, attempt_id, cache(lambda: _Registry(connection)))
+
+
+def _execution_uses(connection, plan_id, attempt_id, get_registry):
     row = connection.execute("SELECT step_id,assignee,definition_version,payload FROM attempts WHERE plan_id=? AND attempt_id=?",
                              (plan_id, attempt_id)).fetchone()
     if row is None:
@@ -754,7 +762,7 @@ def execution_uses(connection, plan_id, attempt_id):
         _members(connection, members, owned)
         if len({item["resource_id"] for item in members}) != len(members):
             raise DomainError("invalid", "Legacy implementation membership is ambiguous")
-        _original_coverage(connection, execution, members, owned)
+        _original_coverage(connection, execution, members, owned, get_registry)
         namespace = {"v": 1, "source": source, "implementation": {"members": members, "writer": None}, "groups": {}}
         return namespace, owned
     namespace = data[_USE_NAMESPACE]
@@ -765,14 +773,15 @@ def execution_uses(connection, plan_id, attempt_id):
         raise DomainError("invalid", "Execution-use namespace is unknown or contradictory")
     implementation = namespace["implementation"]
     original_ids = _members(connection, implementation["members"], owned)
-    _original_coverage(connection, execution, implementation["members"], owned)
+    _original_coverage(connection, execution, implementation["members"], owned, get_registry)
     _writer_proof(connection, source, implementation["writer"], "implementation", None, original_ids)
     classified = set(original_ids)
     # A checkpoint proof is valid only for this frozen source and database snapshot.
     submissions = {}
     groups = namespace["groups"]
     for anchor, first in _first_group_events(connection, plan_id, groups):
-        ids = _group_proof(connection, source, anchor, groups[anchor], owned, original_ids, first, submissions)
+        ids = _group_proof(connection, source, anchor, groups[anchor], owned, original_ids, first, submissions,
+                           get_registry)
         if classified.intersection(ids):
             raise DomainError("invalid", "Execution-use roles have overlapping membership")
         classified.update(ids)
@@ -926,10 +935,13 @@ def reservation_projections(connection, plan_id):
         "h.declared_identity FROM resource_uses u LEFT JOIN absent_host_work h ON h.absent_work_id=u.absent_work_id "
         "WHERE u.plan_id=? OR (u.plan_id IS NULL AND u.status!='released') ORDER BY u.rowid", (plan_id,)))
     decoded, failed = {}, set()
+    # Keep this lazy and local. Legacy rows may not need a registry, and even
+    # the same transaction can change identities between projections.
+    get_registry = cache(lambda: _Registry(connection))
     for row in rows:
         if row[2] is not None and row[3] not in decoded and row[3] not in failed:
             try:
-                decoded[row[3]] = execution_uses(connection, row[2], row[3])
+                decoded[row[3]] = _execution_uses(connection, row[2], row[3], get_registry)
             except (DomainError, ValueError, TypeError, KeyError, RecursionError):
                 failed.add(row[3])
     result = {}

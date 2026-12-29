@@ -845,6 +845,37 @@ class TestCoordinationPaging(PlanServiceTestCase):
         self.assertEqual(view.coordination.total_counts["reservations"], 0)
         self.assertTrue(self.f.service.read_plan(other).coordination.has_unresolved_uses)
 
+    def test_invalidation_page_groups_resolutions_once_and_keeps_first_seen_order(self):
+        other = self.f.create(creation_id="foreign").current_metadata.plan_id
+
+        def seed(db):
+            for key in ("done", "partial", "open"):
+                plans._insert_event(db, self.plan_id, None, "invalidate_result", "owner", "ts",
+                                    {"invalidation_id": key, "affected_steps": ["b", "c"]})
+            for key, sid in (("done", "c"), ("partial", "b"), ("done", "c"),
+                             ("partial", "b"), ("done", "b"), ("partial", None)):
+                plans._insert_event(db, self.plan_id, None, "resolve_invalidation", "owner", "ts",
+                                    {"invalidation_id": key, "affected_step_id": sid})
+            plans._insert_event(db, other, None, "resolve_invalidation", "owner", "ts",
+                                {"invalidation_id": "partial", "affected_step_id": "c"})
+
+        self.f.store.write(seed)
+
+        def read(db):
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                page = plans.read_coordination_page(db, self.plan_id, None, 10)
+            finally:
+                db.set_trace_callback(None)
+            self.assertLessEqual(sum("resolve_invalidation" in sql for sql in statements), 2)
+            return list(page.items)
+
+        items = self.pages(limit=1)
+        self.assertEqual([(i.value.invalidation_id, i.value.resolved_steps) for i in items],
+                         [("partial", ("b",)), ("open", ()), ("done", ("c", "b"))])
+        self.assertEqual(self.f.store.read(read), items)
+
     def test_reviews_reservations_and_invalidations_are_decoded(self):
         insert_attempt(self.f.store, self.plan_id, "att-a", "a", "submitted", {
             "prior_state": "active", "last_activity": "ts-1", "recovery_required": True,
