@@ -288,6 +288,43 @@ class TestAnyioThreadLimiterLifespan(unittest.TestCase):
         with make_service() as fixture:
             asyncio.run(exercise(fixture.service))
 
+    def test_cancellation_at_final_worker_checkpoint_prevents_submission(self):
+        async def exercise():
+            workers = workers_for(self)
+            host = anyio.to_thread.current_default_thread_limiter()
+            ready, resume = asyncio.Event(), asyncio.Event()
+            called = threading.Event()
+            limiter_type = type(host)
+            acquire = limiter_type.acquire
+
+            async def pause_before_submit(limiter):
+                await acquire(limiter)
+                if limiter is host or limiter is workers.capacity:
+                    return
+                ready.set()
+                try:
+                    await resume.wait()
+                except BaseException:
+                    limiter.release()
+                    raise
+
+            with patch.object(limiter_type, "acquire", pause_before_submit):
+                task = asyncio.create_task(workers.write(called.set))
+                try:
+                    await asyncio.wait_for(ready.wait(), 2)
+                    resume.set()
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 2)
+                finally:
+                    resume.set()
+                    await asyncio.gather(task, return_exceptions=True)
+            self.assertFalse(called.is_set())
+            self.assertEqual(host.borrowed_tokens, 0)
+            self.assertEqual(await asyncio.wait_for(workers.write(lambda: 42), 2), 42)
+
+        asyncio.run(exercise())
+
     def test_static_assets_are_available_while_both_data_workers_are_busy(self):
         async def exercise():
             app = build_app(self.config)
