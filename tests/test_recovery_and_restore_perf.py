@@ -1309,6 +1309,14 @@ class TestRecoveryAndRestoreDifferentialParity(unittest.TestCase):
                     admin._restore_stage(stage_dup, src_meta, src_digest, src_binding)
                 self.assertEqual(err.exception.code, "invalid")
 
+    def test_restore_preload_accepts_virtual_alias_but_rejects_real_table_scans(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE holds(hold_id TEXT PRIMARY KEY, reason TEXT)")
+            sql = "SELECT h.reason FROM json_each(?) AS kh CROSS JOIN holds h WHERE h.hold_id = kh.value"
+            self.assertFalse(admin._preload_uses_table_scan(db, sql, ('["needed"]',)))
+            scan = sql.replace("h.hold_id =", "h.reason =")
+            self.assertTrue(admin._preload_uses_table_scan(db, scan, ('["needed"]',)))
+
     def test_restore_stage_base_v2_backup_installs_indexes_and_avoids_quadratic_scans(self):
         new_indexes = TestIndexEQPAndEnsureIndexesAnalyze.NEW_INDEXES
         n_live = 60

@@ -730,7 +730,9 @@ def _preload_uses_table_scan(db: sqlite3.Connection, sql: str, params: tuple) ->
     probe_sql = sql.replace("FROM holds", 'FROM "holds"')
     for row in db.execute(f"EXPLAIN QUERY PLAN {probe_sql}", params):
         detail = row[3] if len(row) > 3 and isinstance(row[3], str) else ""
-        if "SCAN " in detail and "json_each" not in detail:
+        # json_each is the only virtual table in these preloads. SQLite
+        # may print its alias instead of its name in the query plan.
+        if "SCAN " in detail and " VIRTUAL TABLE " not in detail:
             return True
     return False
 
