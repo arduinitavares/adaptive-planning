@@ -1190,6 +1190,24 @@ class TestService(unittest.TestCase):
         self.assertEqual(st_c, 200)
         self.assertEqual(len(json.loads(b_c)["items"]), 1)
 
+    def test_conditional_json_keeps_validator_and_vary_across_gzip_and_head(self):
+        plan_path = "/api/plans/" + self.plan_id
+        for route, query in (("/api/plans", b""), ("/api/plan-index", b""),
+                             (plan_path, b""), (plan_path, b"readiness=1")):
+            for encoding in (b"gzip", b"identity"):
+                with self.subTest(route=route, query=query, encoding=encoding):
+                    headers = (("accept-encoding", encoding),)
+                    status, initial, _ = self.request(route, query=query, extra=headers)
+                    self.assertEqual(status, 200)
+                    etag = dict(initial)["etag"]
+                    for method in ("GET", "HEAD"):
+                        status, conditional, body = self.request(
+                            route, query=query, method=method,
+                            extra=headers + (("if-none-match", etag.encode()),))
+                        self.assertEqual((status, body), (304, b""))
+                        self.assertEqual(dict(conditional)["etag"], etag)
+                        self.assertIn("accept-encoding", dict(conditional).get("vary", "").lower())
+
     def test_if_none_match_wildcard_returns_304_after_preserving_error_statuses(self):
         self.f.create(creation_id="wildcard-second")
         plan_path = "/api/plans/" + self.plan_id
@@ -1839,6 +1857,396 @@ class TestService(unittest.TestCase):
         # Prove 100% coverage of EVERY mutating handler and lifecycle action!
         self.assertEqual(tested_handlers, set(HANDLERS))
         self.assertEqual(tested_actions, set(lifecycle._SUMMARIES))
+
+    def test_gzip_negotiation_vary_threshold_and_uncompressed_size_cap(self):
+        import gzip
+
+        for path in ("/", "/plans/" + self.plan_id, "/api/plans", "/api/plans/" + self.plan_id + "?readiness=1",
+                     "/measurements", "/app.js", "/style.css", "/measurements.css"):
+            with self.subTest(path=path):
+                plain_status, plain_headers, plain_body = self.request(path.split("?", 1)[0],
+                                                                       query=path.split("?", 1)[1].encode() if "?" in path else b"")
+                self.assertEqual(plain_status, 200)
+                plain_map = dict(plain_headers)
+                self.assertNotIn("content-encoding", plain_map)
+                self.assertIn("accept-encoding", plain_map.get("vary", "").lower())
+
+                gz_status, gz_headers, gz_body = self.request(
+                    path.split("?", 1)[0],
+                    query=path.split("?", 1)[1].encode() if "?" in path else b"",
+                    extra=(("accept-encoding", b"gzip"),),
+                )
+                self.assertEqual(gz_status, 200)
+                gz_map = dict(gz_headers)
+                self.assertEqual(gz_map.get("content-encoding"), "gzip")
+                vary_tokens = [token.strip().lower() for token in gz_map.get("vary", "").split(",") if token.strip()]
+                self.assertEqual(vary_tokens.count("accept-encoding"), 1)
+                self.assertEqual(gz_map.get("content-length"), str(len(gz_body)))
+                self.assertLess(len(gz_body), len(plain_body))
+                self.assertEqual(gzip.decompress(gz_body), plain_body)
+
+        # Case-insensitive and weighted Accept-Encoding negotiation (RFC 9110).
+        for encoding, expect_gzip in (
+            (b"br, GZIP;q=0.5", True),
+            (b"x-gzip", True),
+            (b"gzip;q=0", False),
+            (b"gzip;q=0.0, *;q=1", False),
+            (b"identity", False),
+            (b"notgzip", False),
+        ):
+            with self.subTest(encoding=encoding):
+                status, headers, body = self.request("/app.js", extra=(("accept-encoding", encoding),))
+                self.assertEqual(status, 200)
+                hmap = dict(headers)
+                self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+                if expect_gzip:
+                    self.assertEqual(hmap.get("content-encoding"), "gzip")
+                    self.assertTrue(gzip.decompress(body))
+                else:
+                    self.assertNotIn("content-encoding", hmap)
+
+        # Small responses (< 512 bytes) stay uncompressed while still advertising Vary.
+        status, headers, body = self.request("/api/plans/missing", extra=(("accept-encoding", b"gzip"),))
+        self.assertEqual(status, 404)
+        self.assertNotIn("content-encoding", dict(headers))
+        self.assertIn("accept-encoding", dict(headers).get("vary", "").lower())
+        self.assertEqual(json.loads(body)["error"]["code"], "not_found")
+
+        # HEAD matches GET representation metadata on cached static assets and omits unknown gzip lengths on dynamic routes.
+        _, _, plain_js = self.request("/app.js")
+        _, _, gz_js = self.request("/app.js", extra=(("accept-encoding", b"gzip"),))
+        status, headers, body = self.request("/app.js", method="HEAD")
+        self.assertEqual((status, body), (200, b""))
+        hmap = dict(headers)
+        self.assertNotIn("content-encoding", hmap)
+        self.assertEqual(hmap.get("content-length"), str(len(plain_js)))
+        self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+
+        status, headers, body = self.request("/app.js", method="HEAD", extra=(("accept-encoding", b"gzip"),))
+        self.assertEqual((status, body), (200, b""))
+        hmap = dict(headers)
+        self.assertEqual(hmap.get("content-encoding"), "gzip")
+        self.assertEqual(hmap.get("content-length"), str(len(gz_js)))
+        self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+
+        for dyn_path, dyn_query in (
+            ("/", b""),
+            ("/plans/" + self.plan_id, b""),
+            ("/api/plans/" + self.plan_id, b"readiness=1"),
+        ):
+            with self.subTest(head_dynamic=dyn_path):
+                status, headers, body = self.request(
+                    dyn_path, query=dyn_query, method="HEAD", extra=(("accept-encoding", b"gzip"),)
+                )
+                self.assertEqual((status, body), (200, b""))
+                hmap = dict(headers)
+                self.assertNotIn("content-length", hmap)
+                self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+
+        # Small HEAD (< 512 bytes) keeps exact uncompressed Content-Length even with Accept-Encoding: gzip.
+        status, headers, body = self.request("/api/plans/missing", method="HEAD", extra=(("accept-encoding", b"gzip"),))
+        self.assertEqual((status, body), (404, b""))
+        _, _, missing_body = self.request("/api/plans/missing", extra=(("accept-encoding", b"gzip"),))
+        self.assertEqual(dict(headers).get("content-length"), str(len(missing_body)))
+
+        # MAX_PAGE_BYTES continues to evaluate against uncompressed canonical JSON even when gzip is negotiated.
+        plain_one = plans.canonical_bytes(self.f.service.read_plan(self.plan_id))
+        with mock.patch("adaptive_planning.plans.MAX_PAGE_BYTES", len(plain_one) - 10):
+            status, headers, body = self.request("/api/plans/" + self.plan_id, extra=(("accept-encoding", b"gzip"),))
+        self.assertEqual(status, 413)
+        self.assertEqual(json.loads(body)["error"]["code"], "limit_exceeded")
+
+    def test_static_asset_etag_304_cache_invalidation_and_dynamic_no_store(self):
+        for path in ("/app.js", "/style.css", "/measurements.css"):
+            with self.subTest(path=path):
+                status, headers, body = self.request(path)
+                self.assertEqual(status, 200)
+                hmap = dict(headers)
+                identity_etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+                self.assertEqual(hmap.get("etag"), identity_etag)
+                self.assertEqual(hmap.get("cache-control"), "no-cache")
+                self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+                self.assertIn("content-security-policy", hmap)
+                self.assertEqual(hmap.get("x-content-type-options"), "nosniff")
+                self.assertEqual(hmap.get("x-frame-options"), "DENY")
+
+                gz_status, gz_headers, gz_body = self.request(path, extra=(("accept-encoding", b"gzip"),))
+                self.assertEqual(gz_status, 200)
+                gz_map = dict(gz_headers)
+                gzip_etag = '"' + hashlib.sha256(gz_body).hexdigest()[:32] + '"'
+                self.assertEqual(gz_map.get("content-encoding"), "gzip")
+                self.assertEqual(gz_map.get("etag"), gzip_etag)
+                self.assertNotEqual(identity_etag, gzip_etag)
+
+                # RFC 9110 §8.8.3.3: cross-encoding strong ETags must NOT produce 304.
+                cross_gz, _, cross_gz_body = self.request(
+                    path, extra=(("if-none-match", identity_etag.encode()), ("accept-encoding", b"gzip"))
+                )
+                self.assertEqual((cross_gz, cross_gz_body), (200, gz_body))
+                cross_id, _, cross_id_body = self.request(
+                    path, extra=(("if-none-match", gzip_etag.encode()),)
+                )
+                self.assertEqual((cross_id, cross_id_body), (200, body))
+
+                # Same-representation exact, weak W/, comma list, quoted-comma list, and wildcard return 304.
+                for extra_enc, rep_etag, expect_ce in (
+                    ((), identity_etag, None),
+                    ((("accept-encoding", b"gzip"),), gzip_etag, "gzip"),
+                ):
+                    for inm in (
+                        rep_etag,
+                        "W/" + rep_etag,
+                        '"stale-1", W/' + rep_etag + ', "stale-2"',
+                        '"has,comma", ' + rep_etag,
+                        "*",
+                    ):
+                        s304, h304, b304 = self.request(
+                            path,
+                            extra=(("if-none-match", inm.encode()), *extra_enc),
+                        )
+                        self.assertEqual((s304, b304), (304, b""), (expect_ce, inm))
+                        m304 = dict(h304)
+                        self.assertEqual(m304.get("etag"), rep_etag)
+                        self.assertEqual(m304.get("cache-control"), "no-cache")
+                        self.assertIn("accept-encoding", m304.get("vary", "").lower())
+                        self.assertIn("content-security-policy", m304)
+                        self.assertEqual(m304.get("x-content-type-options"), "nosniff")
+                        self.assertEqual(m304.get("x-frame-options"), "DENY")
+                        self.assertEqual(m304.get("content-encoding"), expect_ce)
+
+                # HEAD with matching If-None-Match also returns 304 for each representation.
+                s_head, _, b_head = self.request(path, method="HEAD", extra=(("if-none-match", identity_etag.encode()),))
+                self.assertEqual((s_head, b_head), (304, b""))
+                s_head_gz, h_head_gz, b_head_gz = self.request(
+                    path,
+                    method="HEAD",
+                    extra=(("if-none-match", gzip_etag.encode()), ("accept-encoding", b"gzip")),
+                )
+                self.assertEqual((s_head_gz, b_head_gz), (304, b""))
+                self.assertEqual(dict(h_head_gz).get("etag"), gzip_etag)
+                self.assertEqual(dict(h_head_gz).get("content-encoding"), "gzip")
+
+                # Non-matching or malformed (lowercase w/) If-None-Match returns 200 with full body.
+                for miss in ('"different"', "w/" + identity_etag, identity_etag + "garbage"):
+                    s200, _, b200 = self.request(path, extra=(("if-none-match", miss.encode()),))
+                    self.assertEqual((s200, b200), (200, body), miss)
+
+        # Stat-keyed cache updates cleanly when an installed asset changes on disk.
+        installed = self.root / "cached-pkg"
+        assets = installed / "assets" / "dashboard"
+        assets.mkdir(parents=True)
+        css_file = assets / "style.css"
+        css_file.write_text("/* version 1 */")
+        with mock.patch("adaptive_planning.dashboard.resources.files", return_value=installed):
+            s1, h1, b1 = self.request("/style.css")
+            etag1 = dict(h1)["etag"]
+            self.assertEqual((s1, b1), (200, b"/* version 1 */"))
+            self.assertEqual(self.request("/style.css", extra=(("if-none-match", etag1.encode()),))[0], 304)
+            css_file.write_text("/* version 2 - updated content */")
+            s2, h2, b2 = self.request("/style.css", extra=(("if-none-match", etag1.encode()),))
+            etag2 = dict(h2)["etag"]
+            self.assertEqual((s2, b2), (200, b"/* version 2 - updated content */"))
+            self.assertNotEqual(etag1, etag2)
+            self.assertEqual(self.request("/style.css", extra=(("if-none-match", etag2.encode()),))[0], 304)
+
+    def test_static_asset_cache_detects_same_size_same_mtime_in_place_writes(self):
+        import gzip
+        import os
+        import time
+        from adaptive_planning import dashboard
+
+        installed = self.root / "in-place-pkg"
+        assets = installed / "assets" / "dashboard"
+        assets.mkdir(parents=True)
+        css_file = assets / "style.css"
+        v1 = b"body { color: #111111; } /* padding " + b"a" * 600 + b" */"
+        v2 = b"body { color: #222222; } /* padding " + b"b" * 600 + b" */"
+        v3 = b"body { color: #333333; } /* padding " + b"c" * 600 + b" */"
+        self.assertEqual(len(v1), len(v2))
+        self.assertEqual(len(v1), len(v3))
+
+        def overwrite_preserving_mtime(content: bytes) -> None:
+            before = css_file.stat()
+            with css_file.open("r+b") as handle:
+                handle.write(content)
+                handle.truncate(len(content))
+            os.utime(css_file, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = css_file.stat()
+            self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+
+        # 1. Real POSIX in-place same-size + restored-mtime overwrite (settled stat-key path and racily-clean path).
+        css_file.write_bytes(v1)
+        with mock.patch("adaptive_planning.dashboard.resources.files", return_value=installed):
+            before_ctime = css_file.stat().st_ctime_ns
+            # Advance clock past the racily-clean grace window so the POSIX stat key is actively cached.
+            settled_now = before_ctime + dashboard._STAT_CACHE_GRACE_NS * 10
+            with mock.patch("adaptive_planning.dashboard.time.time_ns", return_value=settled_now):
+                s1, h1, b1 = self.request("/style.css")
+                etag1 = dict(h1)["etag"]
+                self.assertEqual((s1, b1), (200, v1))
+                sgz1, hgz1, bgz1 = self.request("/style.css", extra=(("accept-encoding", b"gzip"),))
+                gz_etag1 = dict(hgz1)["etag"]
+                self.assertEqual((sgz1, gzip.decompress(bgz1)), (200, v1))
+                # Steady-state hit uses stat cache (no extra gzip recomputation).
+                with mock.patch("adaptive_planning.dashboard._gzip_bytes", side_effect=AssertionError("should hit cache")):
+                    s_hit, _, b_hit = self.request("/style.css", extra=(("if-none-match", etag1.encode()),))
+                self.assertEqual((s_hit, b_hit), (304, b""))
+
+                # Overwrite in place with equal-length bytes and restored mtime; ctime advances so cache invalidates.
+                overwrite_preserving_mtime(v2)
+                if os.name == "posix" and css_file.stat().st_ctime_ns == before_ctime:
+                    time.sleep(0.015)
+                    overwrite_preserving_mtime(v2)
+                s2, h2, b2 = self.request("/style.css", extra=(("if-none-match", etag1.encode()),))
+                etag2 = dict(h2)["etag"]
+                self.assertEqual((s2, b2), (200, v2))
+                self.assertNotEqual(etag1, etag2)
+                self.assertEqual(self.request("/style.css", extra=(("if-none-match", etag2.encode()),))[0], 304)
+                sgz2, hgz2, bgz2 = self.request(
+                    "/style.css", extra=(("if-none-match", gz_etag1.encode()), ("accept-encoding", b"gzip"))
+                )
+                self.assertEqual((sgz2, gzip.decompress(bgz2)), (200, v2))
+                self.assertNotEqual(gz_etag1, dict(hgz2)["etag"])
+
+            # Real wall-clock back-to-back write (inside racily-clean window) also invalidates reliably.
+            overwrite_preserving_mtime(v3)
+            s3, h3, b3 = self.request("/style.css", extra=(("if-none-match", etag2.encode()),))
+            etag3 = dict(h3)["etag"]
+            self.assertEqual((s3, b3), (200, v3))
+            self.assertNotEqual(etag2, etag3)
+            self.assertEqual(self.request("/style.css", extra=(("if-none-match", etag3.encode()),))[0], 304)
+
+            # 2. Non-POSIX fallback (e.g. Windows where st_ctime_ns is creation time): verifies bytes while reusing gzip/ETag.
+            with mock.patch("adaptive_planning.dashboard._POSIX_CHANGE_TIME", False):
+                sn1, hn1, bn1 = self.request("/style.css")
+                nt_etag1 = dict(hn1)["etag"]
+                self.assertEqual((sn1, bn1), (200, v3))
+                with mock.patch("adaptive_planning.dashboard._gzip_bytes", side_effect=AssertionError("should reuse cached gzip")):
+                    self.assertEqual(self.request("/style.css", extra=(("if-none-match", nt_etag1.encode()),))[0], 304)
+                overwrite_preserving_mtime(v1)
+                sn2, hn2, bn2 = self.request("/style.css", extra=(("if-none-match", nt_etag1.encode()),))
+                nt_etag2 = dict(hn2)["etag"]
+                self.assertEqual((sn2, bn2), (200, v1))
+                self.assertNotEqual(nt_etag1, nt_etag2)
+                self.assertEqual(self.request("/style.css", extra=(("if-none-match", nt_etag2.encode()),))[0], 304)
+
+    def test_dynamic_routes_preserve_no_store(self):
+        # CRITICAL INVARIANT: dynamic HTML and API routes keep Cache-Control: no-store.
+        for path in (
+            "/",
+            "/plans/" + self.plan_id,
+            "/measurements",
+            "/api/plans",
+            "/api/plan-index",
+            "/api/plans/" + self.plan_id,
+            "/api/plans/" + self.plan_id + "/coordination",
+            "/api/plans/" + self.plan_id + "/events",
+            "/api/plans/" + self.plan_id + "/recovery-warnings",
+            "/api/measurements",
+        ):
+            with self.subTest(dynamic_path=path):
+                status, headers, _ = self.request(path)
+                self.assertEqual(status, 200)
+                self.assertEqual(dict(headers).get("cache-control"), "no-store")
+
+    def test_plan_page_shell_uses_lightweight_lookup_and_fails_closed(self):
+        # Baseline HTML from normal route.
+        status, headers, baseline_body = self.request("/plans/" + self.plan_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(dict(headers)["cache-control"], "no-store")
+
+        # Must NOT invoke full plans.project_plan projection.
+        with mock.patch("adaptive_planning.plans.project_plan", side_effect=AssertionError("full projection must not run")):
+            status, headers, body = self.request("/plans/" + self.plan_id)
+        self.assertEqual((status, body), (200, baseline_body))
+        self.assertEqual(dict(headers)["cache-control"], "no-store")
+
+        # Missing plan preserves 404 not_found.
+        status, headers, body = self.request("/plans/does-not-exist")
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)["error"]["code"], "not_found")
+        self.assertEqual(dict(headers)["cache-control"], "no-store")
+
+        # Valid roadmap plans (populated array and empty array) return 200 on the HTML shell.
+        for label, roadmap_value in (
+            ("populated", ({"stage_id": "stage-1", "title": "Future stage", "dependencies": ("a",), "condition": "After step a"},)),
+            ("empty", ()),
+        ):
+            with self.subTest(valid_roadmap=label):
+                roadmap_draft = {**plans.to_jsonable(draft()), "roadmap": roadmap_value}
+                roadmap_receipt = self.f.service.execute(self.f.command(
+                    "create_plan",
+                    {"creation_id": f"shell-roadmap-{label}", "draft": roadmap_draft,
+                     "new_plan_intent": f"Separate {label} roadmap plan"},
+                ))
+                roadmap_pid = roadmap_receipt.current_metadata.plan_id
+                with mock.patch("adaptive_planning.plans.project_plan", side_effect=AssertionError("full projection must not run")):
+                    s_rm, h_rm, b_rm = self.request("/plans/" + roadmap_pid)
+                self.assertEqual(s_rm, 200)
+                self.assertIn(roadmap_pid.encode(), b_rm)
+                self.assertEqual(dict(h_rm)["cache-control"], "no-store")
+                s_api, _, _ = self.request("/api/plans/" + roadmap_pid, query=b"readiness=1")
+                self.assertEqual(s_api, 200)
+
+        # Older stored drafts (e.g. pre-horizon drafts or drafts carrying a valid steps array) still return 200.
+        stored_row = self.f.store.read(
+            lambda db: db.execute("SELECT payload FROM plans WHERE plan_id = ?", (self.plan_id,)).fetchone()[0]
+        )
+        stored_obj = json.loads(stored_row)
+        legacy_no_horizon = {"draft": {k: v for k, v in stored_obj["draft"].items() if k != "horizon"}}
+        legacy_with_steps = {"draft": {**stored_obj["draft"], "steps": [plans.to_jsonable(step("a"))]}}
+        for label, valid_payload in (("no-horizon", legacy_no_horizon), ("valid-steps", legacy_with_steps)):
+            with self.subTest(legacy_draft=label):
+                self.f.store.write(
+                    lambda db, p=json.dumps(valid_payload): db.execute(
+                        "UPDATE plans SET payload = ? WHERE plan_id = ?", (p, self.plan_id)
+                    )
+                )
+                with mock.patch("adaptive_planning.plans.project_plan", side_effect=AssertionError("full projection must not run")):
+                    s_old, h_old, b_old = self.request("/plans/" + self.plan_id)
+                self.assertEqual((s_old, b_old), (200, baseline_body))
+                self.assertEqual(dict(h_old)["cache-control"], "no-store")
+
+        # Corrupt plans.payload (invalid JSON, non-dict draft, empty draft, missing objective/authorization,
+        # bad roadmap, or malformed steps) fails closed with constant public 500.
+        missing_objective = {"draft": {k: v for k, v in stored_obj["draft"].items() if k != "objective"}}
+        missing_authorization = {"draft": {k: v for k, v in stored_obj["draft"].items() if k != "authorization"}}
+        bad_roadmap_str = {"draft": {**stored_obj["draft"], "roadmap": "not-an-array"}}
+        bad_roadmap_dict = {"draft": {**stored_obj["draft"], "roadmap": {}}}
+        bad_roadmap_null = {"draft": {**stored_obj["draft"], "roadmap": None}}
+        bad_roadmap_stage = {"draft": {**stored_obj["draft"], "roadmap": [{"stage_id": "s1"}]}}
+        bad_steps_str = {"draft": {**stored_obj["draft"], "steps": "CORRUPT PRIVATE MARKER"}}
+        bad_steps_null = {"draft": {**stored_obj["draft"], "steps": None}}
+        bad_steps_item = {"draft": {**stored_obj["draft"], "steps": [{"step_id": "CORRUPT PRIVATE MARKER"}]}}
+        for corrupt_payload in (
+            "{CORRUPT PRIVATE MARKER",
+            "[]",
+            '{"draft": "not-an-object"}',
+            '{"draft": {}}',
+            json.dumps(missing_objective),
+            json.dumps(missing_authorization),
+            json.dumps(bad_roadmap_str),
+            json.dumps(bad_roadmap_dict),
+            json.dumps(bad_roadmap_null),
+            json.dumps(bad_roadmap_stage),
+            json.dumps(bad_steps_str),
+            json.dumps(bad_steps_null),
+            json.dumps(bad_steps_item),
+        ):
+            with self.subTest(corrupt_payload=corrupt_payload[:48]):
+                self.f.store.write(
+                    lambda db, p=corrupt_payload: db.execute(
+                        "UPDATE plans SET payload = ? WHERE plan_id = ?", (p, self.plan_id)
+                    )
+                )
+                with self.assertLogs("adaptive_planning.http", level="ERROR") as logs:
+                    status, headers, body = self.request("/plans/" + self.plan_id)
+                self.assertEqual(status, 500)
+                self.assertEqual(
+                    json.loads(body),
+                    {"error": {"code": "internal_error", "message": "The request could not be completed."}},
+                )
+                self.assertNotIn("CORRUPT PRIVATE MARKER", body.decode() + " ".join(logs.output))
 
 
 if __name__ == "__main__":

@@ -13,37 +13,105 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
+  const RENDERABLE_TASK_STATUSES = new Set(['planning', 'running', 'stopped', 'blocked', 'complete']);
+  const RENDERABLE_MODES = new Set(['plan-only', 'first-step', 'complete-task']);
+  const RENDERABLE_STEP_STATUSES = new Set(['pending', 'in-progress', 'blocked', 'complete', 'retired']);
+  const VALID_TIMESTAMPS = new Set();
+  const VALID_TIMESTAMPS_MAX = 512;
+
+  function isObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function isRenderableText(value) {
+    return typeof value === 'string' && value.length <= 10000;
+  }
+
+  function isNonemptyText(value) {
+    return typeof value === 'string' && value.length <= 10000 && value.trim().length > 0;
+  }
+
+  function isValidTimestamp(value) {
+    if (!isRenderableText(value)) return false;
+    if (VALID_TIMESTAMPS.has(value)) return true;
+    if (!Number.isFinite(Date.parse(value))) return false;
+    if (VALID_TIMESTAMPS.size >= VALID_TIMESTAMPS_MAX) {
+      VALID_TIMESTAMPS.delete(VALID_TIMESTAMPS.values().next().value);
+    }
+    VALID_TIMESTAMPS.add(value);
+    return true;
+  }
+
   // Rendering safety only; canonical DAG and transition validation stays on the server.
   function renderablePlan(plan) {
-    const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-    const text = value => typeof value === 'string' && value.length <= 10000;
-    const nonempty = value => text(value) && value.trim().length > 0;
-    const timestamp = value => text(value) && Number.isFinite(Date.parse(value));
-    const taskStatuses = ['planning', 'running', 'stopped', 'blocked', 'complete'];
-    const modes = ['plan-only', 'first-step', 'complete-task'];
-    const stepStatuses = ['pending', 'in-progress', 'blocked', 'complete', 'retired'];
-    if (!object(plan) || !nonempty(plan.taskId) || !nonempty(plan.objective) ||
+    if (!isObject(plan) || !isNonemptyText(plan.taskId) || !isNonemptyText(plan.objective) ||
         !Number.isSafeInteger(plan.revision) || plan.revision < 1 ||
-        !timestamp(plan.updatedAt) || !taskStatuses.includes(plan.status) ||
-        !modes.includes(plan.executionMode) || !nonempty(plan.changeSummary) ||
-        !(plan.nextStepId === null || nonempty(plan.nextStepId)) ||
+        !isValidTimestamp(plan.updatedAt) || !RENDERABLE_TASK_STATUSES.has(plan.status) ||
+        !RENDERABLE_MODES.has(plan.executionMode) || !isNonemptyText(plan.changeSummary) ||
+        !(plan.nextStepId === null || isNonemptyText(plan.nextStepId)) ||
         !Array.isArray(plan.steps) || plan.steps.length > 200 ||
         !Array.isArray(plan.history) || plan.history.length > 100) return false;
-    if (!plan.steps.every(step => object(step) && nonempty(step.id) && nonempty(step.title) &&
-        stepStatuses.includes(step.status) && text(step.check) &&
-        Array.isArray(step.dependsOn) && step.dependsOn.every(nonempty) &&
-        Array.isArray(step.evidence) && step.evidence.length <= 50 && step.evidence.every(text) &&
-        (step.summary == null || text(step.summary)) && (step.details == null || text(step.details)) &&
-        (step.status !== 'retired' || nonempty(step.retiredReason)))) return false;
-    if (new Set(plan.steps.map(step => step.id)).size !== plan.steps.length) return false;
-    return plan.history.every(entry => object(entry) && Number.isSafeInteger(entry.revision) &&
-      entry.revision >= 1 && timestamp(entry.timestamp) && nonempty(entry.summary) &&
-      (entry.authorizationNote === undefined || nonempty(entry.authorizationNote)) &&
-      (entry.recoveryNote === undefined || nonempty(entry.recoveryNote)));
+    const seenStepIds = new Set();
+    for (let i = 0; i < plan.steps.length; i++) {
+      const step = plan.steps[i];
+      if (!isObject(step) || !isNonemptyText(step.id) || !isNonemptyText(step.title) ||
+          !RENDERABLE_STEP_STATUSES.has(step.status) || !isRenderableText(step.check) ||
+          !Array.isArray(step.dependsOn) || !Array.isArray(step.evidence) || step.evidence.length > 50 ||
+          (step.summary != null && !isRenderableText(step.summary)) ||
+          (step.details != null && !isRenderableText(step.details)) ||
+          (step.status === 'retired' && !isNonemptyText(step.retiredReason))) return false;
+      for (let j = 0; j < step.dependsOn.length; j++) {
+        if (!isNonemptyText(step.dependsOn[j])) return false;
+      }
+      for (let j = 0; j < step.evidence.length; j++) {
+        if (!isRenderableText(step.evidence[j])) return false;
+      }
+      if (seenStepIds.has(step.id)) return false;
+      seenStepIds.add(step.id);
+    }
+    for (let i = 0; i < plan.history.length; i++) {
+      const entry = plan.history[i];
+      if (!isObject(entry) || !Number.isSafeInteger(entry.revision) || entry.revision < 1 ||
+          !isValidTimestamp(entry.timestamp) || !isNonemptyText(entry.summary) ||
+          (entry.authorizationNote !== undefined && !isNonemptyText(entry.authorizationNote)) ||
+          (entry.recoveryNote !== undefined && !isNonemptyText(entry.recoveryNote))) return false;
+    }
+    return true;
+  }
+
+  // Bounded cache of previously validated raw payloads so identical SSE replays
+  // short-circuit in O(1) without re-running JSON.parse or full plan validation.
+  const validatedRawMeta = new Map();
+  const VALIDATED_RAW_META_MAX = 4;
+
+  function rememberValidatedRaw(rawText, plan) {
+    if (typeof rawText !== 'string') return;
+    if (validatedRawMeta.has(rawText)) {
+      validatedRawMeta.delete(rawText);
+    } else if (validatedRawMeta.size >= VALIDATED_RAW_META_MAX) {
+      validatedRawMeta.delete(validatedRawMeta.keys().next().value);
+    }
+    validatedRawMeta.set(rawText, {
+      schemaVersion: plan.schemaVersion,
+      taskId: plan.taskId,
+      generation: plan.generation,
+      revision: plan.revision
+    });
   }
 
   // Pure event/state decision helper for testing and runtime consistency management
   function evaluatePlanUpdate(rawText, currentState) {
+    const existing = currentState && currentState.currentPlan;
+    if (existing && typeof rawText === 'string' && rawText === currentState.lastRawText) {
+      const meta = validatedRawMeta.get(currentState.lastRawText);
+      if (meta && (
+        (existing.schemaVersion === 1 && meta.schemaVersion === 1 && meta.taskId === existing.taskId && meta.revision === existing.revision) ||
+        (existing.schemaVersion === 2 && meta.schemaVersion === 2 && meta.generation === existing.generation && meta.revision === existing.revision)
+      )) {
+        return { accept: false, plan: existing, rawText, clearAvailability: true, keepConsistency: true, reason: 'identical' };
+      }
+    }
+
     let plan;
     try {
       plan = JSON.parse(rawText);
@@ -80,6 +148,7 @@
 
     // Valid plan arrival clears availability error even if rejected for consistency
     if (!currentState || !currentState.currentPlan) {
+      rememberValidatedRaw(rawText, plan);
       return { accept: true, plan, rawText, clearAvailability: true, clearConsistency: true, reason: 'initial' };
     }
 
@@ -90,17 +159,21 @@
     if (currIsV1) {
       if (isV2) {
         // v1 -> v2 migration accepts
+        rememberValidatedRaw(rawText, plan);
         return { accept: true, plan, rawText, clearAvailability: true, clearConsistency: true, reason: 'migration_v1_to_v2' };
       }
       // Both v1
       if (plan.taskId !== curr.taskId) {
+        rememberValidatedRaw(rawText, plan);
         return { accept: true, plan, rawText, clearAvailability: true, clearConsistency: true, reason: 'new_task' };
       }
       if (plan.revision > curr.revision) {
+        rememberValidatedRaw(rawText, plan);
         return { accept: true, plan, rawText, clearAvailability: true, clearConsistency: true, reason: 'newer_revision' };
       }
       if (plan.revision === curr.revision) {
         if (rawText === currentState.lastRawText) {
+          rememberValidatedRaw(rawText, plan);
           return { accept: false, plan, rawText, clearAvailability: true, keepConsistency: true, reason: 'identical' };
         }
         return { accept: false, plan, rawText, clearAvailability: true, consistencyWarning: true, reason: 'equal_key_changed_bytes' };
@@ -117,14 +190,17 @@
       // Both v2
       if (plan.generation !== curr.generation) {
         // Different generation = replacement
+        rememberValidatedRaw(rawText, plan);
         return { accept: true, plan, rawText, clearAvailability: true, clearConsistency: true, reason: 'new_generation' };
       }
       // Same generation
       if (plan.revision > curr.revision) {
+        rememberValidatedRaw(rawText, plan);
         return { accept: true, plan, rawText, clearAvailability: true, clearConsistency: true, reason: 'newer_revision' };
       }
       if (plan.revision === curr.revision) {
         if (rawText === currentState.lastRawText) {
+          rememberValidatedRaw(rawText, plan);
           return { accept: false, plan, rawText, clearAvailability: true, keepConsistency: true, reason: 'identical' };
         }
         return { accept: false, plan, rawText, clearAvailability: true, consistencyWarning: true, reason: 'equal_key_changed_bytes' };
@@ -193,19 +269,36 @@
     const historyList = document.getElementById('history-list');
 
     // Application State
-    let currentPlan = null;
+    let currentPlan = null; // displayed (rendered) plan snapshot
+    let acceptedPlan = null; // latest accepted snapshot for SSE ordering
     let lastRawText = null;
     let selectedStepId = null;
-    let nodeElementsMap = new Map(); // stepId -> HTMLElement
+    let nodeElementsMap = new Map(); // stepId -> { nodeEl, idEl, nextBadge, badgeEl, titleEl, ... }
+    let edgeElementsMap = new Map(); // edgeKey -> { el, fromId, toId, d, state }
+    let incidentEdgesMap = new Map(); // stepId -> Array<edgeEntry>
+    let lastStepStatuses = new Map(); // stepId -> status
+    let cachedLayout = null; // { stepIds, stepDeps, availableWidth, positions, totalWidth, totalHeight, horizontal }
+    let lastObservedGraphWidth = null;
+    let hasResizeObserver = false;
+    let pendingLegacyRafId = null;
+    let pendingIdentityReset = false;
+    let pendingSelectedStepId = null;
+    let pendingResizeRafId = null;
     let lastUpdatedAt = null;
+    let lastUpdatedAtMs = NaN;
+    let lastHeaderObjective = null;
     let transportStatus = 'connecting'; // 'connected' | 'connecting' | 'offline'
     let availabilityWarning = false;
     let consistencyWarning = false;
     let renderedPublicationIdentity = null;
-    let renderedRoadmapContent = null;
-    let renderedGraphContent = null;
-    let renderedDetailsContent = null;
-    let renderedHistoryContent = null;
+    let renderedRoadmapVisible = false;
+    let renderedRoadmapIdentity = null;
+    let renderedRoadmapStages = null;
+    const roadmapStageMap = new Map(); // stageId -> keyed DOM record
+    let detailsDom = null;
+    let renderedDetailsEmptyState = null;
+    let renderedHistoryEntries = []; // chronological [{ key, li, timeEl, ts }]
+    let renderedHistoryEmpty = false;
     let renderedRetiredContent = null;
     const renderedBadges = new WeakMap();
 
@@ -300,13 +393,9 @@
       if (el.textContent !== value) el.textContent = value;
     }
 
-    function formatTimeAgo(isoString) {
-      if (!isoString) return '—';
-      const date = new Date(isoString);
-      if (isNaN(date.getTime())) return '—';
-
-      const now = new Date();
-      const diffSec = Math.max(0, Math.floor((now.getTime() - date.getTime()) / 1000));
+    function formatTimeAgoMs(ts, nowMs) {
+      if (!Number.isFinite(ts)) return '—';
+      const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
 
       if (diffSec < 5) return 'just now';
       if (diffSec < 60) return `${diffSec}s ago`;
@@ -317,20 +406,27 @@
       return `${Math.floor(diffHours / 24)}d ago`;
     }
 
+    function formatTimeAgo(isoString, nowMs) {
+      if (!isoString) return '—';
+      const ts = Date.parse(isoString);
+      if (!Number.isFinite(ts)) return '—';
+      return formatTimeAgoMs(ts, nowMs !== undefined ? nowMs : Date.now());
+    }
+
     function updateTimeAgoDisplay() {
+      const nowMs = Date.now();
       if (lastUpdatedAt) {
-        setText(timeAgoVal, formatTimeAgo(lastUpdatedAt));
+        setText(timeAgoVal, formatTimeAgoMs(lastUpdatedAtMs, nowMs));
       } else {
         setText(timeAgoVal, '—');
       }
 
-      // Update relative times in change history list without re-rendering DOM
-      if (historyList) {
-        const timeEls = historyList.querySelectorAll('.history-time');
-        timeEls.forEach(el => {
-          const raw = el.getAttribute('title');
-          if (raw) setText(el, formatTimeAgo(raw));
-        });
+      // Update relative times in change history list directly from cached refs (no querySelectorAll)
+      for (let i = 0; i < renderedHistoryEntries.length; i++) {
+        const entry = renderedHistoryEntries[i];
+        if (Number.isFinite(entry.ts)) {
+          setText(entry.timeEl, formatTimeAgoMs(entry.ts, nowMs));
+        }
       }
     }
     setInterval(updateTimeAgoDisplay, 1000);
@@ -380,7 +476,8 @@
     function renderHeader(plan) {
       const objText = plan.objective || 'Untitled Plan';
       setText(goalHeading, objText);
-      if (goalHeading && typeof goalHeading.setAttribute === 'function') {
+      if (goalHeading && typeof goalHeading.setAttribute === 'function' && lastHeaderObjective !== objText) {
+        lastHeaderObjective = objText;
         goalHeading.setAttribute('data-caveman', cavemanUltra(objText, 8));
         goalHeading.setAttribute('data-full', objText);
       }
@@ -394,12 +491,13 @@
 
       // Task status badge (stopped has own distinct style)
       const tStatus = plan.status || 'planning';
-      taskStatusVal.className = `badge badge--${tStatus}`;
+      const nextStatusClass = `badge badge--${tStatus}`;
+      if (taskStatusVal.className !== nextStatusClass) taskStatusVal.className = nextStatusClass;
       renderStatusBadge(taskStatusVal, tStatus);
 
       // Execution mode badge (mode badge is neutral)
       const eMode = plan.executionMode || '—';
-      execModeVal.className = 'badge badge--neutral';
+      if (execModeVal.className !== 'badge badge--neutral') execModeVal.className = 'badge badge--neutral';
       setText(execModeVal, eMode);
 
       // Revision and updated time
@@ -407,9 +505,12 @@
         ? (plan.generation ? `Rev #${plan.revision} (${plan.generation.slice(0, 8)})` : `Rev #${plan.revision}`)
         : '—';
       setText(revVal, revText);
-      lastUpdatedAt = plan.updatedAt;
-      timeAgoVal.dateTime = plan.updatedAt;
-      timeAgoVal.title = new Date(plan.updatedAt).toLocaleString();
+      if (lastUpdatedAt !== plan.updatedAt) {
+        lastUpdatedAt = plan.updatedAt;
+        lastUpdatedAtMs = plan.updatedAt ? Date.parse(plan.updatedAt) : NaN;
+        timeAgoVal.dateTime = plan.updatedAt;
+        timeAgoVal.title = new Date(plan.updatedAt).toLocaleString();
+      }
       updateTimeAgoDisplay();
 
       // Next step indicator
@@ -423,55 +524,66 @@
       }
     }
 
-    function computeDagLayout(steps) {
+    function computeDagLayout(steps, availableWidth) {
       const stepsById = new Map();
-      steps.forEach(s => stepsById.set(s.id, s));
+      for (let i = 0; i < steps.length; i++) {
+        stepsById.set(steps[i].id, steps[i]);
+      }
 
       const layerMemo = new Map();
+      const visiting = new Set();
 
-      function getLayer(id, visited = new Set()) {
-        if (layerMemo.has(id)) return layerMemo.get(id);
-        if (visited.has(id)) return 0;
-        visited.add(id);
+      function getLayer(id) {
+        const cached = layerMemo.get(id);
+        if (cached !== undefined) return cached;
+        if (visiting.has(id)) return 0;
+        visiting.add(id);
 
         const step = stepsById.get(id);
-        if (!step || !step.dependsOn || step.dependsOn.length === 0) {
-          layerMemo.set(id, 0);
-          return 0;
-        }
-
-        let maxDepLayer = -1;
-        for (const depId of step.dependsOn) {
-          // If dep is retired or missing, don't consider for layout layer
-          if (!stepsById.has(depId)) continue;
-          const depLayer = getLayer(depId, new Set(visited));
-          if (depLayer > maxDepLayer) {
-            maxDepLayer = depLayer;
+        let layer = 0;
+        if (step && step.dependsOn && step.dependsOn.length > 0) {
+          let maxDepLayer = -1;
+          for (let i = 0; i < step.dependsOn.length; i++) {
+            const depId = step.dependsOn[i];
+            // If dep is retired or missing, don't consider for layout layer
+            if (!stepsById.has(depId)) continue;
+            let depLayer = layerMemo.get(depId);
+            if (depLayer === undefined) depLayer = getLayer(depId);
+            if (depLayer > maxDepLayer) {
+              maxDepLayer = depLayer;
+            }
           }
+          layer = maxDepLayer + 1;
         }
 
-        const layer = maxDepLayer + 1;
+        visiting.delete(id);
         layerMemo.set(id, layer);
         return layer;
       }
 
-      steps.forEach(s => getLayer(s.id));
+      for (let i = 0; i < steps.length; i++) {
+        getLayer(steps[i].id);
+      }
 
       const layers = [];
-      steps.forEach(s => {
+      for (let i = 0; i < steps.length; i++) {
+        const s = steps[i];
         const l = layerMemo.get(s.id) || 0;
         while (layers.length <= l) {
           layers.push([]);
         }
         layers[l].push(s);
-      });
+      }
 
-      const containerEl = document.getElementById('graph-container');
-      const available = containerEl ? containerEl.clientWidth : 800;
+      const containerEl = availableWidth == null ? document.getElementById('graph-container') : null;
+      const available = availableWidth != null ? availableWidth : (containerEl ? containerEl.clientWidth : 800);
       const padding = 24;
       const gap = 36;
       const horizontal = layers.length * 200 + (layers.length - 1) * gap + padding * 2 <= available;
-      const maxSiblings = layers.length > 0 ? Math.max(...layers.map(layer => layer.length)) : 1;
+      let maxSiblings = 1;
+      for (let i = 0; i < layers.length; i++) {
+        if (layers[i].length > maxSiblings) maxSiblings = layers[i].length;
+      }
       const nodeWidth = horizontal
         ? Math.min(248, (available - padding * 2 - gap * (Math.max(1, layers.length) - 1)) / Math.max(1, layers.length))
         : Math.max(138, Math.min(240, (available - padding * 2 - 16 * (maxSiblings - 1)) / maxSiblings));
@@ -482,88 +594,234 @@
         ? maxSiblings * (nodeHeight + 24) - 24 + padding * 2
         : layers.length * (nodeHeight + gap) - gap + padding * 2;
 
-      layers.forEach((layerSteps, layerIdx) => {
+      for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
+        const layerSteps = layers[layerIdx];
         const span = layerSteps.length * (horizontal ? nodeHeight + 24 : nodeWidth + 16) - (horizontal ? 24 : 16);
-        layerSteps.forEach((step, stepIdx) => {
+        for (let stepIdx = 0; stepIdx < layerSteps.length; stepIdx++) {
+          const step = layerSteps[stepIdx];
           const x = horizontal ? padding + layerIdx * (nodeWidth + gap) : (totalWidth - span) / 2 + stepIdx * (nodeWidth + 16);
           const y = horizontal ? (totalHeight - span) / 2 + stepIdx * (nodeHeight + 24) : padding + layerIdx * (nodeHeight + gap);
           positions.set(step.id, { x, y, width: nodeWidth, height: nodeHeight, layer: layerIdx });
-        });
-      });
-      return { positions, totalWidth, totalHeight, horizontal };
+        }
+      }
+      return { positions, totalWidth, totalHeight, horizontal, nodeWidth, availableWidth: available };
     }
 
-    function renderEdges(steps, positions, horizontal) {
-      const existingPaths = graphSvg.querySelectorAll('.edge-path');
-      existingPaths.forEach(p => p.remove());
+    function isSameTopology(activeSteps, layout) {
+      if (!layout || layout.stepIds.length !== activeSteps.length) return false;
+      for (let i = 0; i < activeSteps.length; i++) {
+        const step = activeSteps[i];
+        if (step.id !== layout.stepIds[i]) return false;
+        const deps = step.dependsOn;
+        const prevDeps = layout.stepDeps[i];
+        const depLen = deps ? deps.length : 0;
+        if (depLen !== prevDeps.length) return false;
+        for (let j = 0; j < depLen; j++) {
+          if (deps[j] !== prevDeps[j]) return false;
+        }
+      }
+      return true;
+    }
 
-      const stepsById = new Map();
-      steps.forEach(s => stepsById.set(s.id, s));
+    function computeEdgePathData(sourcePos, targetPos, horizontal) {
+      const x1 = horizontal ? sourcePos.x + sourcePos.width : sourcePos.x + sourcePos.width / 2;
+      const y1 = horizontal ? sourcePos.y + sourcePos.height / 2 : sourcePos.y + sourcePos.height;
+      const x2 = horizontal ? targetPos.x : targetPos.x + targetPos.width / 2;
+      const y2 = horizontal ? targetPos.y + targetPos.height / 2 : targetPos.y;
+      const bend = Math.max(18, (horizontal ? x2 - x1 : y2 - y1) / 2);
+      return horizontal
+        ? `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
+        : `M ${x1} ${y1} C ${x1} ${y1 + bend}, ${x2} ${y2 - bend}, ${x2} ${y2}`;
+    }
 
-      steps.forEach(step => {
+    function computeEdgeState(sourceStatus, targetStatus) {
+      if (targetStatus === 'in-progress') return 'active';
+      if (sourceStatus === 'complete') return 'complete';
+      return 'default';
+    }
+
+    function applyEdgeState(entry, nextState) {
+      if (entry.state === nextState) return;
+      const el = entry.el;
+      if (entry.state === 'active') el.classList.remove('edge-path--active');
+      else if (entry.state === 'complete') el.classList.remove('edge-path--complete');
+      if (nextState === 'active') {
+        el.classList.add('edge-path--active');
+        el.setAttribute('marker-end', 'url(#arrow-active)');
+      } else if (nextState === 'complete') {
+        el.classList.add('edge-path--complete');
+        el.setAttribute('marker-end', 'url(#arrow-complete)');
+      } else {
+        el.setAttribute('marker-end', 'url(#arrow-default)');
+      }
+      entry.state = nextState;
+    }
+
+    function clearGraphNodesAndEdges() {
+      for (const rec of nodeElementsMap.values()) {
+        if (rec.changeTimer && typeof clearTimeout === 'function') clearTimeout(rec.changeTimer);
+        rec.nodeEl.remove();
+      }
+      nodeElementsMap.clear();
+      for (const entry of edgeElementsMap.values()) {
+        entry.el.remove();
+      }
+      edgeElementsMap.clear();
+      incidentEdgesMap.clear();
+      lastStepStatuses.clear();
+      cachedLayout = null;
+    }
+
+    function renderEdges(steps, positions, horizontal, topologyChanged, layoutChanged) {
+      if (!topologyChanged && !layoutChanged) {
+        // Status-only fast path: touch ONLY edges incident to steps whose status changed
+        const changedStepIds = [];
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i];
+          if (lastStepStatuses.get(step.id) !== step.status) {
+            changedStepIds.push(step.id);
+            lastStepStatuses.set(step.id, step.status);
+          }
+        }
+        for (let i = 0; i < changedStepIds.length; i++) {
+          const incident = incidentEdgesMap.get(changedStepIds[i]);
+          if (!incident) continue;
+          for (let j = 0; j < incident.length; j++) {
+            const entry = incident[j];
+            applyEdgeState(entry, computeEdgeState(
+              lastStepStatuses.get(entry.fromId),
+              lastStepStatuses.get(entry.toId)
+            ));
+          }
+        }
+        return;
+      }
+
+      if (!topologyChanged && layoutChanged) {
+        // Resize / layout-only path: reuse every SVG <path>, update d & any changed states
+        for (let i = 0; i < steps.length; i++) {
+          lastStepStatuses.set(steps[i].id, steps[i].status);
+        }
+        for (const entry of edgeElementsMap.values()) {
+          const sourcePos = positions.get(entry.fromId);
+          const targetPos = positions.get(entry.toId);
+          if (!sourcePos || !targetPos) continue;
+          const pathData = computeEdgePathData(sourcePos, targetPos, horizontal);
+          if (entry.d !== pathData) {
+            entry.el.setAttribute('d', pathData);
+            entry.d = pathData;
+          }
+          applyEdgeState(entry, computeEdgeState(
+            lastStepStatuses.get(entry.fromId),
+            lastStepStatuses.get(entry.toId)
+          ));
+        }
+        return;
+      }
+
+      // Topology changed: reconcile keyed edge pool & rebuild incident-edge index
+      lastStepStatuses.clear();
+      for (let i = 0; i < steps.length; i++) {
+        lastStepStatuses.set(steps[i].id, steps[i].status);
+      }
+      incidentEdgesMap.clear();
+      const seenEdgeKeys = new Set();
+
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
         const targetPos = positions.get(step.id);
-        if (!targetPos) return;
+        if (!targetPos) continue;
+        const deps = step.dependsOn;
+        if (!deps || deps.length === 0) continue;
 
-        (step.dependsOn || []).forEach(depId => {
+        for (let j = 0; j < deps.length; j++) {
+          const depId = deps[j];
           const sourcePos = positions.get(depId);
-          if (!sourcePos) return;
+          if (!sourcePos) continue;
 
-          const sourceStep = stepsById.get(depId);
-          const isSourceComplete = sourceStep && sourceStep.status === 'complete';
-          const isTargetActive = step.status === 'in-progress';
+          const baseKey = `${depId.length}:${depId}:${step.id}`;
+          let key = baseKey;
+          if (seenEdgeKeys.has(key)) {
+            let suffix = 1;
+            while (seenEdgeKeys.has(`${suffix}#${baseKey}`)) suffix++;
+            key = `${suffix}#${baseKey}`;
+          }
+          seenEdgeKeys.add(key);
 
-          const x1 = horizontal ? sourcePos.x + sourcePos.width : sourcePos.x + sourcePos.width / 2;
-          const y1 = horizontal ? sourcePos.y + sourcePos.height / 2 : sourcePos.y + sourcePos.height;
-          const x2 = horizontal ? targetPos.x : targetPos.x + targetPos.width / 2;
-          const y2 = horizontal ? targetPos.y + targetPos.height / 2 : targetPos.y;
-          const bend = Math.max(18, (horizontal ? x2 - x1 : y2 - y1) / 2);
-          const pathData = horizontal
-            ? `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
-            : `M ${x1} ${y1} C ${x1} ${y1 + bend}, ${x2} ${y2 - bend}, ${x2} ${y2}`;
+          const pathData = computeEdgePathData(sourcePos, targetPos, horizontal);
+          const nextState = computeEdgeState(lastStepStatuses.get(depId), step.status);
 
-          const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-          pathEl.setAttribute('d', pathData);
-          pathEl.classList.add('edge-path');
-
-          if (isTargetActive) {
-            pathEl.classList.add('edge-path--active');
-            pathEl.setAttribute('marker-end', 'url(#arrow-active)');
-          } else if (isSourceComplete) {
-            pathEl.classList.add('edge-path--complete');
-            pathEl.setAttribute('marker-end', 'url(#arrow-complete)');
+          let entry = edgeElementsMap.get(key);
+          if (entry) {
+            if (entry.d !== pathData) {
+              entry.el.setAttribute('d', pathData);
+              entry.d = pathData;
+            }
+            applyEdgeState(entry, nextState);
           } else {
-            pathEl.setAttribute('marker-end', 'url(#arrow-default)');
+            const pathEl = document.createElementNS(SVG_NS, 'path');
+            pathEl.setAttribute('d', pathData);
+            pathEl.classList.add('edge-path');
+            entry = { el: pathEl, fromId: depId, toId: step.id, d: pathData, state: null };
+            applyEdgeState(entry, nextState);
+            graphSvg.appendChild(pathEl);
+            edgeElementsMap.set(key, entry);
           }
 
-          graphSvg.appendChild(pathEl);
-        });
-      });
-    }
-
-    function renderNodes(steps, positions, plan) {
-      const currentStepIds = new Set(steps.map(s => s.id));
-
-      for (const [id, el] of nodeElementsMap.entries()) {
-        if (!currentStepIds.has(id)) {
-          el.remove();
-          nodeElementsMap.delete(id);
+          let fromList = incidentEdgesMap.get(depId);
+          if (!fromList) {
+            fromList = [];
+            incidentEdgesMap.set(depId, fromList);
+          }
+          fromList.push(entry);
+          if (step.id !== depId) {
+            let toList = incidentEdgesMap.get(step.id);
+            if (!toList) {
+              toList = [];
+              incidentEdgesMap.set(step.id, toList);
+            }
+            toList.push(entry);
+          }
         }
       }
 
-      steps.forEach(step => {
-        const pos = positions.get(step.id);
-        if (!pos) return;
+      for (const [key, entry] of edgeElementsMap.entries()) {
+        if (!seenEdgeKeys.has(key)) {
+          entry.el.remove();
+          edgeElementsMap.delete(key);
+        }
+      }
+    }
 
-        let nodeEl = nodeElementsMap.get(step.id);
-        const isNew = !nodeEl;
+    function renderNodes(steps, positions, plan, topologyChanged) {
+      if (topologyChanged) {
+        const currentStepIds = new Set();
+        for (let i = 0; i < steps.length; i++) currentStepIds.add(steps[i].id);
+        for (const [id, rec] of nodeElementsMap.entries()) {
+          if (!currentStepIds.has(id)) {
+            if (rec.changeTimer && typeof clearTimeout === 'function') clearTimeout(rec.changeTimer);
+            rec.nodeEl.remove();
+            nodeElementsMap.delete(id);
+          }
+        }
+      }
+
+      const nextStepId = !serviceMode ? plan.nextStepId : null;
+
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        const pos = positions.get(step.id);
+        if (!pos) continue;
+
+        let rec = nodeElementsMap.get(step.id);
+        const isNew = !rec;
 
         if (isNew) {
-          nodeEl = document.createElement('div');
+          const nodeEl = document.createElement('div');
           nodeEl.className = 'step-node';
           nodeEl.setAttribute('role', 'button');
           nodeEl.setAttribute('tabindex', '0');
           nodeEl.setAttribute('aria-pressed', 'false');
-          nodeEl.setAttribute('aria-label', `Step ${step.id}: ${step.title}`);
 
           const headerEl = document.createElement('div');
           headerEl.className = 'node-header';
@@ -573,6 +831,7 @@
 
           const idEl = document.createElement('span');
           idEl.className = 'node-id';
+          setText(idEl, step.id);
           idWrap.appendChild(idEl);
 
           const nextBadge = document.createElement('span');
@@ -593,67 +852,119 @@
           nodeEl.appendChild(badgeEl);
           nodeEl.appendChild(titleEl);
 
-          nodeEl.addEventListener('click', () => selectStep(step.id));
+          const stepId = step.id;
+          nodeEl.addEventListener('click', () => selectStep(stepId));
           nodeEl.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              selectStep(step.id);
+              selectStep(stepId);
             }
           });
 
           graphNodes.appendChild(nodeEl);
-          nodeElementsMap.set(step.id, nodeEl);
+          rec = {
+            nodeEl,
+            idEl,
+            nextBadge,
+            badgeEl,
+            titleEl,
+            lastTitle: null,
+            lastStatus: null,
+            lastX: NaN,
+            lastY: NaN,
+            lastWidth: NaN,
+            lastHeight: NaN,
+            lastIsNext: false,
+            lastSelected: false,
+            changing: false,
+            changeTimer: null
+          };
+          nodeElementsMap.set(stepId, rec);
+        }
+
+        const isNext = nextStepId === step.id && step.status !== 'complete' && step.status !== 'retired';
+        const isSelected = step.id === selectedStepId;
+        const posChanged = isNew || rec.lastX !== pos.x || rec.lastY !== pos.y;
+        const sizeChanged = isNew || rec.lastWidth !== pos.width || rec.lastHeight !== pos.height;
+        const statusChanged = !isNew && rec.lastStatus !== step.status;
+        const statusOrNew = isNew || statusChanged;
+        const titleChanged = isNew || rec.lastTitle !== step.title;
+        const nextChanged = isNew || rec.lastIsNext !== isNext;
+        const selectedChanged = isNew || rec.lastSelected !== isSelected;
+
+        if (!posChanged && !sizeChanged && !statusOrNew && !titleChanged && !nextChanged && !selectedChanged) {
+          continue;
         }
 
         const sConf = STATUS_CONFIG[step.status] || STATUS_CONFIG.pending;
-        nodeEl.style.transform = `translate(${pos.x}px, ${pos.y}px)`;
-        nodeEl.style.width = `${pos.width}px`;
-        nodeEl.style.height = `${pos.height}px`;
-        nodeEl.setAttribute('aria-label', `Step ${step.id} (${sConf.label}): ${step.title}`);
-        nodeEl.title = step.title;
-        const statusChanged = !isNew && nodeEl.dataset.status !== step.status;
-        nodeEl.dataset.status = step.status;
 
-        nodeEl.className = `step-node step-node--${sConf.class}`;
+        if (posChanged) {
+          rec.nodeEl.style.transform = `translate(${pos.x}px, ${pos.y}px)`;
+          rec.lastX = pos.x;
+          rec.lastY = pos.y;
+        }
+        if (sizeChanged) {
+          rec.nodeEl.style.width = `${pos.width}px`;
+          rec.nodeEl.style.height = `${pos.height}px`;
+          rec.lastWidth = pos.width;
+          rec.lastHeight = pos.height;
+        }
+        if (statusOrNew || titleChanged) {
+          rec.nodeEl.setAttribute('aria-label', `Step ${step.id} (${sConf.label}): ${step.title}`);
+        }
+        if (titleChanged) {
+          rec.nodeEl.title = step.title;
+          setText(rec.titleEl, step.title);
+          rec.titleEl.title = step.title;
+          rec.titleEl.setAttribute('aria-label', step.title);
+          rec.titleEl.setAttribute('data-caveman', cavemanUltra(step.title, 6));
+          rec.lastTitle = step.title;
+        }
+
         if (statusChanged) {
-          nodeEl.classList.add('step-node--changed');
-          setTimeout(() => nodeEl.classList.remove('step-node--changed'), 800);
-        }
-        if (step.id === selectedStepId) {
-          nodeEl.classList.add('step-node--selected');
-          nodeEl.setAttribute('aria-pressed', 'true');
-        } else {
-          nodeEl.setAttribute('aria-pressed', 'false');
-        }
-
-        const idEl = nodeEl.querySelector('.node-id');
-        const nextBadge = nodeEl.querySelector('.node-next-badge');
-        const badgeEl = nodeEl.querySelector('.node-status-badge');
-        const titleEl = nodeEl.querySelector('.node-title');
-
-        setText(idEl, step.id);
-        setText(titleEl, step.title);
-        titleEl.title = step.title;
-        titleEl.setAttribute('aria-label', step.title);
-        titleEl.setAttribute('data-caveman', cavemanUltra(step.title, 6));
-
-        const isNext = !serviceMode && plan.nextStepId === step.id && step.status !== 'complete' && step.status !== 'retired';
-        if (nextBadge) {
-          nextBadge.hidden = !isNext;
-        }
-        if (isNext) {
-          nodeEl.classList.add('step-node--next');
+          if (rec.changeTimer && typeof clearTimeout === 'function') clearTimeout(rec.changeTimer);
+          rec.changing = true;
+          const targetRec = rec;
+          rec.changeTimer = setTimeout(() => {
+            targetRec.changeTimer = null;
+            targetRec.changing = false;
+            targetRec.nodeEl.classList.remove('step-node--changed');
+          }, 800);
         }
 
-        badgeEl.className = `node-status-badge badge badge--${sConf.class}`;
-        renderStatusBadge(badgeEl, step.status);
-      });
+        if (statusOrNew) {
+          rec.nodeEl.dataset.status = step.status;
+          rec.lastStatus = step.status;
+          rec.badgeEl.className = `node-status-badge badge badge--${sConf.class}`;
+          renderStatusBadge(rec.badgeEl, step.status);
+        }
+
+        if (nextChanged) {
+          rec.nextBadge.hidden = !isNext;
+          rec.lastIsNext = isNext;
+        }
+
+        if (selectedChanged) {
+          rec.nodeEl.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+          rec.lastSelected = isSelected;
+        }
+
+        if (statusOrNew || nextChanged || selectedChanged) {
+          let cls = `step-node step-node--${sConf.class}`;
+          if (rec.changing) cls += ' step-node--changed';
+          if (isSelected) cls += ' step-node--selected';
+          if (isNext) cls += ' step-node--next';
+          rec.nodeEl.className = cls;
+        }
+      }
     }
 
     function renderRetired(retiredSteps) {
       if (!retiredSection || !retiredCount || !retiredList) return;
-      const content = JSON.stringify((retiredSteps || []).map(step =>
-        [step.id, step.title, step.retiredReason || '']));
+      if ((!retiredSteps || retiredSteps.length === 0) && renderedRetiredContent === '[]') return;
+      const content = !retiredSteps || retiredSteps.length === 0
+        ? '[]'
+        : JSON.stringify(retiredSteps.map(step => [step.id, step.title, step.retiredReason || '']));
       if (renderedRetiredContent === content) return;
       renderedRetiredContent = content;
 
@@ -711,18 +1022,28 @@
       });
     }
 
-    function renderGraph(plan) {
+    function readGraphContainerWidth() {
+      if (hasResizeObserver && lastObservedGraphWidth !== null) {
+        return lastObservedGraphWidth;
+      }
+      const containerEl = document.getElementById('graph-container');
+      return containerEl ? containerEl.clientWidth : 800;
+    }
+
+    function renderGraph(plan, availableWidth) {
       const allSteps = plan.steps || [];
       // Retired steps are excluded from map DAG layout
-      const activeSteps = allSteps.filter(s => s.status !== 'retired');
-      const retiredSteps = allSteps.filter(s => s.status === 'retired');
+      const activeSteps = [];
+      const retiredSteps = [];
+      for (let i = 0; i < allSteps.length; i++) {
+        if (allSteps[i].status === 'retired') retiredSteps.push(allSteps[i]);
+        else activeSteps.push(allSteps[i]);
+      }
 
       if (activeSteps.length === 0 && retiredSteps.length === 0) {
         graphEmpty.hidden = false;
         graphViewport.hidden = true;
-        nodeElementsMap.forEach(node => node.remove());
-        nodeElementsMap.clear();
-        graphSvg.querySelectorAll('.edge-path').forEach(edge => edge.remove());
+        clearGraphNodesAndEdges();
         renderRetired([]);
         return;
       }
@@ -730,33 +1051,73 @@
       graphEmpty.hidden = true;
       graphViewport.hidden = false;
 
-      const { positions, totalWidth, totalHeight, horizontal } = computeDagLayout(activeSteps);
+      const resolvedWidth = availableWidth != null ? availableWidth : readGraphContainerWidth();
+      const topologyChanged = !isSameTopology(activeSteps, cachedLayout);
+      const widthChanged = !topologyChanged && cachedLayout.availableWidth !== resolvedWidth;
+      let geometryChanged = topologyChanged;
 
-      graphViewport.style.width = `${totalWidth}px`;
-      graphViewport.style.height = `${totalHeight}px`;
-      graphSvg.setAttribute('width', String(totalWidth));
-      graphSvg.setAttribute('height', String(totalHeight));
-      graphSvg.setAttribute('viewBox', `0 0 ${totalWidth} ${totalHeight}`);
+      if (topologyChanged || widthChanged) {
+        const computed = computeDagLayout(activeSteps, resolvedWidth);
+        const prevLayout = cachedLayout;
+        geometryChanged = topologyChanged || !prevLayout ||
+          prevLayout.totalWidth !== computed.totalWidth ||
+          prevLayout.totalHeight !== computed.totalHeight ||
+          prevLayout.horizontal !== computed.horizontal ||
+          prevLayout.nodeWidth !== computed.nodeWidth;
 
-      renderEdges(activeSteps, positions, horizontal);
-      renderNodes(activeSteps, positions, plan);
+        const stepIds = topologyChanged ? activeSteps.map(s => s.id) : prevLayout.stepIds;
+        const stepDeps = topologyChanged
+          ? activeSteps.map(s => (s.dependsOn ? s.dependsOn.slice() : []))
+          : prevLayout.stepDeps;
+        cachedLayout = {
+          stepIds,
+          stepDeps,
+          availableWidth: computed.availableWidth,
+          positions: geometryChanged ? computed.positions : prevLayout.positions,
+          totalWidth: computed.totalWidth,
+          totalHeight: computed.totalHeight,
+          horizontal: computed.horizontal,
+          nodeWidth: computed.nodeWidth
+        };
+
+        if (geometryChanged) {
+          graphViewport.style.width = `${computed.totalWidth}px`;
+          graphViewport.style.height = `${computed.totalHeight}px`;
+          graphSvg.setAttribute('width', String(computed.totalWidth));
+          graphSvg.setAttribute('height', String(computed.totalHeight));
+          graphSvg.setAttribute('viewBox', `0 0 ${computed.totalWidth} ${computed.totalHeight}`);
+        }
+      }
+
+      renderEdges(activeSteps, cachedLayout.positions, cachedLayout.horizontal, topologyChanged, geometryChanged);
+      renderNodes(activeSteps, cachedLayout.positions, plan, topologyChanged);
       renderRetired(retiredSteps);
     }
 
     function selectStep(stepId) {
+      const prevSelectedId = selectedStepId;
       selectedStepId = stepId;
-
-      for (const [id, el] of nodeElementsMap.entries()) {
-        if (id === stepId) {
-          el.classList.add('step-node--selected');
-          el.setAttribute('aria-pressed', 'true');
-        } else {
-          el.classList.remove('step-node--selected');
-          el.setAttribute('aria-pressed', 'false');
-        }
+      if (pendingLegacyRafId !== null && !pendingIdentityReset && acceptedPlan &&
+          (acceptedPlan.steps || []).some(s => s.id === stepId)) {
+        pendingSelectedStepId = stepId;
       }
 
-      if (retiredList) {
+      if (prevSelectedId && prevSelectedId !== stepId) {
+        const prevRec = nodeElementsMap.get(prevSelectedId);
+        if (prevRec) {
+          prevRec.nodeEl.classList.remove('step-node--selected');
+          prevRec.nodeEl.setAttribute('aria-pressed', 'false');
+          prevRec.lastSelected = false;
+        }
+      }
+      const nextRec = nodeElementsMap.get(stepId);
+      if (nextRec) {
+        nextRec.nodeEl.classList.add('step-node--selected');
+        nextRec.nodeEl.setAttribute('aria-pressed', 'true');
+        nextRec.lastSelected = true;
+      }
+
+      if (retiredList && retiredList.children.length > 0) {
         const retiredItems = retiredList.querySelectorAll('.retired-item');
         retiredItems.forEach(el => {
           const idTag = el.querySelector('.task-id-code');
@@ -771,24 +1132,83 @@
       renderDetails();
     }
 
+    function createDepTagEntry(depId, depStatus) {
+      const depConf = STATUS_CONFIG[depStatus] || STATUS_CONFIG.pending;
+      const depTag = document.createElement('button');
+      depTag.type = 'button';
+      depTag.className = 'dep-tag';
+      depTag.setAttribute('aria-label', `Jump to prerequisite step ${depId} (${depConf.label})`);
+
+      const depStatusBadge = document.createElement('span');
+      depStatusBadge.className = `dep-status-badge badge badge--${depConf.class}`;
+      renderStatusBadge(depStatusBadge, depStatus);
+
+      const depIdSpan = document.createElement('span');
+      depIdSpan.className = 'dep-tag-id';
+      setText(depIdSpan, depId);
+
+      depTag.appendChild(depStatusBadge);
+      depTag.appendChild(depIdSpan);
+
+      depTag.addEventListener('click', () => {
+        selectStep(depId);
+        const targetRec = nodeElementsMap.get(depId);
+        if (targetRec && typeof targetRec.nodeEl.focus === 'function') targetRec.nodeEl.focus();
+      });
+
+      return { id: depId, status: depStatus, btn: depTag, badgeEl: depStatusBadge };
+    }
+
+    function populateDetailPrereqs(depSec, deps, stepsById) {
+      const depItems = [];
+      let depList = null;
+      let noDepsEl = null;
+      if (deps.length > 0) {
+        depList = document.createElement('div');
+        depList.style.display = 'flex';
+        depList.style.flexWrap = 'wrap';
+        depList.style.gap = '6px';
+        for (let i = 0; i < deps.length; i++) {
+          const depId = deps[i];
+          const depStep = stepsById.get(depId);
+          const entry = createDepTagEntry(depId, depStep ? depStep.status : 'pending');
+          depItems.push(entry);
+          depList.appendChild(entry.btn);
+        }
+        depSec.appendChild(depList);
+      } else {
+        noDepsEl = document.createElement('span');
+        noDepsEl.style.color = 'var(--ink-muted)';
+        noDepsEl.style.fontSize = '12px';
+        setText(noDepsEl, 'None (root step)');
+        depSec.appendChild(noDepsEl);
+      }
+      return { depList, noDepsEl, depItems };
+    }
+
+    function createEvidenceEntry(evText) {
+      const li = document.createElement('li');
+      li.className = 'evidence-item';
+
+      const marker = document.createElement('span');
+      marker.className = 'evidence-marker';
+      setText(marker, '•');
+
+      const textEl = document.createElement('span');
+      setText(textEl, evText);
+
+      li.appendChild(marker);
+      li.appendChild(textEl);
+      return { li, textEl, text: evText };
+    }
+
     function renderDetails() {
       const steps = currentPlan && currentPlan.steps || [];
-      const step = steps.find(item => item.id === selectedStepId);
-      const content = JSON.stringify(step ? [
-        step.id, step.title, step.status,
-        step.status === 'retired' ? step.retiredReason || '' : '',
-        step.summary || '', step.details || '', step.check || 'None specified.',
-        step.evidence || [],
-        (step.dependsOn || []).map(id => {
-          const dependency = steps.find(item => item.id === id);
-          return [id, dependency ? dependency.status : 'pending'];
-        })
-      ] : [steps.length ? 'unselected' : 'empty']);
-      if (renderedDetailsContent === content) return;
-      renderedDetailsContent = content;
-      detailsContainer.textContent = '';
-
-      if (!currentPlan || !currentPlan.steps || currentPlan.steps.length === 0) {
+      if (steps.length === 0) {
+        if (renderedDetailsEmptyState === 'empty') return;
+        renderedDetailsEmptyState = 'empty';
+        detailsDom = null;
+        detailsContainer.textContent = '';
         const p = document.createElement('p');
         p.className = 'empty-message';
         setText(p, 'No step details available.');
@@ -796,13 +1216,148 @@
         return;
       }
 
+      const stepsById = new Map();
+      for (let i = 0; i < steps.length; i++) {
+        stepsById.set(steps[i].id, steps[i]);
+      }
+      const step = stepsById.get(selectedStepId);
+
       if (!step) {
+        if (renderedDetailsEmptyState === 'unselected') return;
+        renderedDetailsEmptyState = 'unselected';
+        detailsDom = null;
+        detailsContainer.textContent = '';
         const p = document.createElement('p');
         p.className = 'empty-message';
         setText(p, 'Select a node in the dependency map or retired list to view checks and evidence.');
         detailsContainer.appendChild(p);
         return;
       }
+
+      renderedDetailsEmptyState = null;
+
+      const hasRet = Boolean(step.status === 'retired' && step.retiredReason);
+      const hasSum = Boolean(step.summary);
+      const hasDet = Boolean(step.details);
+      const checkVal = step.check || 'None specified.';
+      const deps = step.dependsOn || [];
+      const evidence = step.evidence || [];
+
+      if (detailsDom && detailsDom.stepId === step.id &&
+          detailsDom.hasRet === hasRet && detailsDom.hasSum === hasSum && detailsDom.hasDet === hasDet) {
+        // Incremental in-place patch for the currently selected step
+        if (detailsDom.lastStatus !== step.status) {
+          const sConf = STATUS_CONFIG[step.status] || STATUS_CONFIG.pending;
+          detailsDom.statusBadge.className = `badge badge--${sConf.class}`;
+          renderStatusBadge(detailsDom.statusBadge, step.status);
+          detailsDom.lastStatus = step.status;
+          if (detailsDom.noEvEl && evidence.length === 0) {
+            setText(detailsDom.noEvEl, step.status === 'complete' ? 'No evidence recorded.' : 'Awaiting step verification.');
+          }
+        }
+        if (detailsDom.lastTitle !== step.title) {
+          setText(detailsDom.h3, step.title);
+          detailsDom.lastTitle = step.title;
+        }
+        if (hasRet && detailsDom.lastRetiredReason !== step.retiredReason) {
+          setText(detailsDom.retText, step.retiredReason);
+          detailsDom.lastRetiredReason = step.retiredReason;
+        }
+        if (hasSum && detailsDom.lastSummary !== step.summary) {
+          setText(detailsDom.sumText, step.summary);
+          detailsDom.lastSummary = step.summary;
+        }
+        if (hasDet && detailsDom.lastDetails !== step.details) {
+          setText(detailsDom.detText, step.details);
+          detailsDom.lastDetails = step.details;
+        }
+        if (detailsDom.lastCheck !== checkVal) {
+          setText(detailsDom.checkText, checkVal);
+          detailsDom.lastCheck = checkVal;
+        }
+
+        // Prerequisites: O(D) check using stepsById map
+        let depsIdSame = deps.length === detailsDom.depItems.length;
+        if (depsIdSame) {
+          for (let i = 0; i < deps.length; i++) {
+            if (deps[i] !== detailsDom.depItems[i].id) {
+              depsIdSame = false;
+              break;
+            }
+          }
+        }
+        if (depsIdSame) {
+          // Same prerequisite IDs: patch ONLY changed prerequisite badges
+          for (let i = 0; i < deps.length; i++) {
+            const depStep = stepsById.get(deps[i]);
+            const depStatus = depStep ? depStep.status : 'pending';
+            const item = detailsDom.depItems[i];
+            if (item.status !== depStatus) {
+              const depConf = STATUS_CONFIG[depStatus] || STATUS_CONFIG.pending;
+              item.btn.setAttribute('aria-label', `Jump to prerequisite step ${item.id} (${depConf.label})`);
+              item.badgeEl.className = `dep-status-badge badge badge--${depConf.class}`;
+              renderStatusBadge(item.badgeEl, depStatus);
+              item.status = depStatus;
+            }
+          }
+        } else {
+          // Prerequisite ID list changed: reconcile depSec content
+          if (detailsDom.depList) { detailsDom.depList.remove(); detailsDom.depList = null; }
+          if (detailsDom.noDepsEl) { detailsDom.noDepsEl.remove(); detailsDom.noDepsEl = null; }
+          const rebuilt = populateDetailPrereqs(detailsDom.depSec, deps, stepsById);
+          detailsDom.depList = rebuilt.depList;
+          detailsDom.noDepsEl = rebuilt.noDepsEl;
+          detailsDom.depItems = rebuilt.depItems;
+        }
+
+        // Evidence: incremental append/update/trim without touching prerequisites
+        if (evidence.length === 0) {
+          if (detailsDom.evList) {
+            detailsDom.evList.remove();
+            detailsDom.evList = null;
+            detailsDom.evItems = [];
+          }
+          if (!detailsDom.noEvEl) {
+            const noEv = document.createElement('span');
+            noEv.style.color = 'var(--ink-muted)';
+            noEv.style.fontSize = '12px';
+            detailsDom.evSec.appendChild(noEv);
+            detailsDom.noEvEl = noEv;
+          }
+          setText(detailsDom.noEvEl, step.status === 'complete' ? 'No evidence recorded.' : 'Awaiting step verification.');
+        } else {
+          if (detailsDom.noEvEl) {
+            detailsDom.noEvEl.remove();
+            detailsDom.noEvEl = null;
+          }
+          if (!detailsDom.evList) {
+            const evList = document.createElement('ul');
+            evList.className = 'evidence-list';
+            detailsDom.evSec.appendChild(evList);
+            detailsDom.evList = evList;
+          }
+          const items = detailsDom.evItems;
+          const common = Math.min(items.length, evidence.length);
+          for (let i = 0; i < common; i++) {
+            if (items[i].text !== evidence[i]) {
+              setText(items[i].textEl, evidence[i]);
+              items[i].text = evidence[i];
+            }
+          }
+          for (let i = common; i < evidence.length; i++) {
+            const entry = createEvidenceEntry(evidence[i]);
+            items.push(entry);
+            detailsDom.evList.appendChild(entry.li);
+          }
+          while (items.length > evidence.length) {
+            items.pop().li.remove();
+          }
+        }
+        return;
+      }
+
+      // Full render for a newly selected step (or changed optional section layout)
+      detailsContainer.textContent = '';
 
       const sConf = STATUS_CONFIG[step.status] || STATUS_CONFIG.pending;
 
@@ -833,7 +1388,8 @@
       detailsContainer.appendChild(titleSec);
 
       // Retired Reason if retired
-      if (step.status === 'retired' && step.retiredReason) {
+      let retText = null;
+      if (hasRet) {
         const retSec = document.createElement('div');
         retSec.className = 'detail-section';
         const retLabel = document.createElement('span');
@@ -841,7 +1397,7 @@
         setText(retLabel, 'Retirement Reason');
         retSec.appendChild(retLabel);
 
-        const retText = document.createElement('div');
+        retText = document.createElement('div');
         retText.className = 'detail-value-text';
         setText(retText, step.retiredReason);
         retSec.appendChild(retText);
@@ -849,7 +1405,8 @@
       }
 
       // Summary
-      if (step.summary) {
+      let sumText = null;
+      if (hasSum) {
         const sumSec = document.createElement('div');
         sumSec.className = 'detail-section';
         const sumLabel = document.createElement('span');
@@ -857,7 +1414,7 @@
         setText(sumLabel, 'Summary');
         sumSec.appendChild(sumLabel);
 
-        const sumText = document.createElement('div');
+        sumText = document.createElement('div');
         sumText.className = 'detail-value-text';
         setText(sumText, step.summary);
         sumSec.appendChild(sumText);
@@ -865,7 +1422,8 @@
       }
 
       // Details
-      if (step.details) {
+      let detText = null;
+      if (hasDet) {
         const detSec = document.createElement('div');
         detSec.className = 'detail-section';
         const detLabel = document.createElement('span');
@@ -873,7 +1431,7 @@
         setText(detLabel, 'Details');
         detSec.appendChild(detLabel);
 
-        const detText = document.createElement('div');
+        detText = document.createElement('div');
         detText.className = 'detail-value-text';
         setText(detText, step.details);
         detSec.appendChild(detText);
@@ -888,47 +1446,7 @@
       setText(depLabel, 'Prerequisites');
       depSec.appendChild(depLabel);
 
-      if (step.dependsOn && step.dependsOn.length > 0) {
-        const depList = document.createElement('div');
-        depList.style.display = 'flex';
-        depList.style.flexWrap = 'wrap';
-        depList.style.gap = '6px';
-
-        step.dependsOn.forEach(depId => {
-          const depStep = currentPlan.steps.find(s => s.id === depId);
-          const depConf = depStep ? (STATUS_CONFIG[depStep.status] || STATUS_CONFIG.pending) : STATUS_CONFIG.pending;
-
-          const depTag = document.createElement('button');
-          depTag.type = 'button';
-          depTag.className = 'dep-tag';
-          depTag.setAttribute('aria-label', `Jump to prerequisite step ${depId} (${depConf.label})`);
-
-          const depStatusBadge = document.createElement('span');
-          depStatusBadge.className = `dep-status-badge badge badge--${depConf.class}`;
-          renderStatusBadge(depStatusBadge, depStep ? depStep.status : 'pending');
-
-          const depIdSpan = document.createElement('span');
-          depIdSpan.className = 'dep-tag-id';
-          setText(depIdSpan, depId);
-
-          depTag.appendChild(depStatusBadge);
-          depTag.appendChild(depIdSpan);
-
-          depTag.addEventListener('click', () => {
-            selectStep(depId);
-            const targetNode = nodeElementsMap.get(depId);
-            if (targetNode && typeof targetNode.focus === 'function') targetNode.focus();
-          });
-          depList.appendChild(depTag);
-        });
-        depSec.appendChild(depList);
-      } else {
-        const noDeps = document.createElement('span');
-        noDeps.style.color = 'var(--ink-muted)';
-        noDeps.style.fontSize = '12px';
-        setText(noDeps, 'None (root step)');
-        depSec.appendChild(noDeps);
-      }
+      const { depList, noDepsEl, depItems } = populateDetailPrereqs(depSec, deps, stepsById);
       detailsContainer.appendChild(depSec);
 
       // Check
@@ -941,7 +1459,7 @@
 
       const checkText = document.createElement('div');
       checkText.className = 'detail-value-text';
-      setText(checkText, step.check || 'None specified.');
+      setText(checkText, checkVal);
       checkSec.appendChild(checkText);
       detailsContainer.appendChild(checkSec);
 
@@ -953,101 +1471,247 @@
       setText(evLabel, 'Evidence');
       evSec.appendChild(evLabel);
 
-      if (step.evidence && step.evidence.length > 0) {
-        const evList = document.createElement('ul');
+      let evList = null;
+      let noEvEl = null;
+      const evItems = [];
+      if (evidence.length > 0) {
+        evList = document.createElement('ul');
         evList.className = 'evidence-list';
 
-        step.evidence.forEach(ev => {
-          const li = document.createElement('li');
-          li.className = 'evidence-item';
-
-          const marker = document.createElement('span');
-          marker.className = 'evidence-marker';
-          setText(marker, '•');
-
-          const text = document.createElement('span');
-          setText(text, ev);
-
-          li.appendChild(marker);
-          li.appendChild(text);
-          evList.appendChild(li);
-        });
+        for (let i = 0; i < evidence.length; i++) {
+          const entry = createEvidenceEntry(evidence[i]);
+          evItems.push(entry);
+          evList.appendChild(entry.li);
+        }
         evSec.appendChild(evList);
       } else {
-        const noEv = document.createElement('span');
-        noEv.style.color = 'var(--ink-muted)';
-        noEv.style.fontSize = '12px';
-        setText(noEv, step.status === 'complete' ? 'No evidence recorded.' : 'Awaiting step verification.');
-        evSec.appendChild(noEv);
+        noEvEl = document.createElement('span');
+        noEvEl.style.color = 'var(--ink-muted)';
+        noEvEl.style.fontSize = '12px';
+        setText(noEvEl, step.status === 'complete' ? 'No evidence recorded.' : 'Awaiting step verification.');
+        evSec.appendChild(noEvEl);
       }
       detailsContainer.appendChild(evSec);
+
+      detailsDom = {
+        stepId: step.id,
+        hasRet,
+        hasSum,
+        hasDet,
+        statusBadge,
+        lastStatus: step.status,
+        h3,
+        lastTitle: step.title,
+        retText,
+        lastRetiredReason: hasRet ? step.retiredReason : null,
+        sumText,
+        lastSummary: hasSum ? step.summary : null,
+        detText,
+        lastDetails: hasDet ? step.details : null,
+        depSec,
+        depList,
+        noDepsEl,
+        depItems,
+        checkText,
+        lastCheck: checkVal,
+        evSec,
+        evList,
+        noEvEl,
+        evItems
+      };
+    }
+
+    function historyEntryKey(entry) {
+      return `${entry.revision}\0${entry.timestamp || ''}\0${entry.summary || 'Plan updated.'}\0${entry.authorizationNote || ''}\0${entry.recoveryNote || ''}`;
+    }
+
+    function createHistoryItemRecord(entry, key, nowMs) {
+      const li = document.createElement('li');
+      li.className = 'history-item';
+
+      const meta = document.createElement('div');
+      meta.className = 'history-meta';
+
+      const rev = document.createElement('span');
+      rev.className = 'history-rev';
+      setText(rev, `Rev #${entry.revision}`);
+
+      const time = document.createElement('time');
+      time.className = 'history-time tabular';
+      const ts = entry.timestamp ? Date.parse(entry.timestamp) : NaN;
+      setText(time, Number.isFinite(ts) ? formatTimeAgoMs(ts, nowMs) : '—');
+      time.setAttribute('title', entry.timestamp || '');
+
+      meta.appendChild(rev);
+      meta.appendChild(time);
+
+      const summary = document.createElement('div');
+      summary.className = 'history-summary';
+      setText(summary, entry.summary || 'Plan updated.');
+
+      li.appendChild(meta);
+      li.appendChild(summary);
+
+      if (entry.authorizationNote) {
+        const authNoteEl = document.createElement('div');
+        authNoteEl.className = 'history-note history-note--auth';
+        setText(authNoteEl, `Auth: ${entry.authorizationNote}`);
+        li.appendChild(authNoteEl);
+      }
+
+      if (entry.recoveryNote) {
+        const recNoteEl = document.createElement('div');
+        recNoteEl.className = 'history-note history-note--rec';
+        setText(recNoteEl, `Recovery: ${entry.recoveryNote}`);
+        li.appendChild(recNoteEl);
+      }
+
+      return { key, li, timeEl: time, ts };
     }
 
     function renderHistory(plan) {
       const history = plan.history || [];
-      const content = JSON.stringify(history.map(entry => [
-        entry.revision, entry.timestamp, entry.summary || 'Plan updated.',
-        entry.authorizationNote || '', entry.recoveryNote || ''
-      ]));
-      if (renderedHistoryContent === content) return;
-      renderedHistoryContent = content;
-      historyList.textContent = '';
-
       if (history.length === 0) {
+        if (!renderedHistoryEmpty || renderedHistoryEntries.length > 0) {
+          historyList.textContent = '';
+          renderedHistoryEntries = [];
+          renderedHistoryEmpty = true;
+        }
         historyEmpty.hidden = false;
         return;
       }
 
+      const nextLen = history.length;
+      const nextKeys = new Array(nextLen);
+      for (let i = 0; i < nextLen; i++) {
+        nextKeys[i] = historyEntryKey(history[i]);
+      }
+
+      const prev = renderedHistoryEntries;
+      const prevLen = prev.length;
+
+      // Fast no-op check: identical history list
+      if (prevLen === nextLen) {
+        let identical = true;
+        for (let i = 0; i < nextLen; i++) {
+          if (prev[i].key !== nextKeys[i]) {
+            identical = false;
+            break;
+          }
+        }
+        if (identical) return;
+      }
+
+      renderedHistoryEmpty = false;
       historyEmpty.hidden = true;
-      const reversedHistory = [...history].reverse();
+      const nowMs = Date.now();
 
-      reversedHistory.forEach(entry => {
-        const li = document.createElement('li');
-        li.className = 'history-item';
-
-        const meta = document.createElement('div');
-        meta.className = 'history-meta';
-
-        const rev = document.createElement('span');
-        rev.className = 'history-rev';
-        setText(rev, `Rev #${entry.revision}`);
-
-        const time = document.createElement('time');
-        time.className = 'history-time tabular';
-        setText(time, formatTimeAgo(entry.timestamp));
-        time.setAttribute('title', entry.timestamp || '');
-
-        meta.appendChild(rev);
-        meta.appendChild(time);
-
-        const summary = document.createElement('div');
-        summary.className = 'history-summary';
-        setText(summary, entry.summary || 'Plan updated.');
-
-        li.appendChild(meta);
-        li.appendChild(summary);
-
-        if (entry.authorizationNote) {
-          const authNoteEl = document.createElement('div');
-          authNoteEl.className = 'history-note history-note--auth';
-          setText(authNoteEl, `Auth: ${entry.authorizationNote}`);
-          li.appendChild(authNoteEl);
+      // Check for monotonic append or sliding window over renderedHistoryEntries
+      if (prevLen > 0) {
+        let matchedOffset = -1;
+        for (let offset = 0; offset < prevLen; offset++) {
+          const overlap = prevLen - offset;
+          if (overlap > nextLen) continue;
+          if (prev[offset].key !== nextKeys[0]) continue;
+          let allMatch = true;
+          for (let j = 1; j < overlap; j++) {
+            if (prev[offset + j].key !== nextKeys[j]) {
+              allMatch = false;
+              break;
+            }
+          }
+          if (allMatch) {
+            matchedOffset = offset;
+            break;
+          }
         }
 
-        if (entry.recoveryNote) {
-          const recNoteEl = document.createElement('div');
-          recNoteEl.className = 'history-note history-note--rec';
-          setText(recNoteEl, `Recovery: ${entry.recoveryNote}`);
-          li.appendChild(recNoteEl);
+        if (matchedOffset >= 0) {
+          const overlap = prevLen - matchedOffset;
+          // Trim oldest entries shifted out of the sliding window (tail of reversed list)
+          for (let i = 0; i < matchedOffset; i++) {
+            prev[i].li.remove();
+          }
+          const nextEntries = prev.slice(matchedOffset);
+          // Prepend only the newly appended entries (chronological -> newest ends up first)
+          for (let i = overlap; i < nextLen; i++) {
+            const rec = createHistoryItemRecord(history[i], nextKeys[i], nowMs);
+            if (historyList.firstChild) {
+              historyList.insertBefore(rec.li, historyList.firstChild);
+            } else {
+              historyList.appendChild(rec.li);
+            }
+            nextEntries.push(rec);
+          }
+          renderedHistoryEntries = nextEntries;
+          return;
         }
+      }
 
-        historyList.appendChild(li);
-      });
+      // Non-monotonic reset / initial render: full rebuild
+      historyList.textContent = '';
+      const nextEntries = new Array(nextLen);
+      for (let i = nextLen - 1; i >= 0; i--) {
+        const rec = createHistoryItemRecord(history[i], nextKeys[i], nowMs);
+        nextEntries[i] = rec;
+        historyList.appendChild(rec.li);
+      }
+      renderedHistoryEntries = nextEntries;
+    }
+
+    function isPlanIdentityChange(prevPlan, nextPlan) {
+      return Boolean(prevPlan && (
+        prevPlan.taskId !== nextPlan.taskId ||
+        (prevPlan.schemaVersion === 2 && nextPlan.generation !== prevPlan.generation)
+      ));
+    }
+
+    function resolveSelectedStepId(candidateId, plan, readySteps) {
+      const steps = plan.steps || [];
+      const stepIds = new Set();
+      for (let i = 0; i < steps.length; i++) stepIds.add(steps[i].id);
+
+      if (candidateId && stepIds.has(candidateId)) return candidateId;
+      const inProg = steps.find(s => s.status === 'in-progress');
+      if (inProg) return inProg.id;
+      if (!serviceMode && plan.nextStepId && stepIds.has(plan.nextStepId)) return plan.nextStepId;
+      if (steps.length > 0) {
+        const firstIncomplete = steps.find(s => readySteps?.has(s.id) && s.status === 'pending') ||
+          steps.find(s => s.status !== 'complete' && s.status !== 'retired');
+        return firstIncomplete ? firstIncomplete.id : steps[0].id;
+      }
+      return null;
+    }
+
+    function scheduleLegacyRender(plan, rawText) {
+      if (isPlanIdentityChange(acceptedPlan, plan)) {
+        pendingIdentityReset = true;
+        pendingSelectedStepId = resolveSelectedStepId(null, plan);
+      } else {
+        const baseSelection = pendingLegacyRafId !== null ? pendingSelectedStepId : selectedStepId;
+        pendingSelectedStepId = resolveSelectedStepId(baseSelection, plan);
+      }
+      acceptedPlan = plan;
+      lastRawText = rawText;
+
+      if (pendingLegacyRafId === null) {
+        pendingLegacyRafId = requestAnimationFrame(() => {
+          pendingLegacyRafId = null;
+          const forceReset = pendingIdentityReset;
+          const nextSelected = pendingSelectedStepId;
+          pendingIdentityReset = false;
+          pendingSelectedStepId = null;
+          updateBanner();
+          if (acceptedPlan) {
+            renderAcceptedPlan(acceptedPlan, lastRawText, undefined, undefined, forceReset, nextSelected);
+          }
+        });
+      }
     }
 
     function onIncomingPlanEvent(rawText) {
       const decision = evaluatePlanUpdate(rawText, {
-        currentPlan,
+        currentPlan: acceptedPlan,
         lastRawText,
         consistencyWarning,
         availabilityWarning
@@ -1066,60 +1730,51 @@
         consistencyWarning = true;
       }
 
-      updateBanner();
-
       if (!decision.accept) {
+        updateBanner();
         return;
       }
 
-      renderAcceptedPlan(decision.plan, rawText);
+      if (typeof requestAnimationFrame === 'function') {
+        scheduleLegacyRender(decision.plan, rawText);
+      } else {
+        updateBanner();
+        renderAcceptedPlan(decision.plan, rawText);
+      }
     }
 
-    function renderAcceptedPlan(plan, rawText, publicationIdentity, readySteps) {
-      const identityChanged = currentPlan && (currentPlan.taskId !== plan.taskId ||
-        (currentPlan.schemaVersion === 2 && plan.generation !== currentPlan.generation) ||
-        (publicationIdentity !== undefined && publicationIdentity !== renderedPublicationIdentity));
+    function renderAcceptedPlan(plan, rawText, publicationIdentity, readySteps, forceIdentityReset, preResolvedSelection) {
+      if (pendingResizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pendingResizeRafId);
+        pendingResizeRafId = null;
+      }
+      // Read graph container width BEFORE header/DOM mutations to avoid forced synchronous reflows
+      const availableGraphWidth = readGraphContainerWidth();
+
+      const identityChanged = Boolean(forceIdentityReset) ||
+        isPlanIdentityChange(currentPlan, plan) ||
+        (publicationIdentity !== undefined && publicationIdentity !== renderedPublicationIdentity);
       if (identityChanged) {
         selectedStepId = null;
-        nodeElementsMap.forEach(node => node.remove());
-        nodeElementsMap.clear();
-        renderedGraphContent = renderedDetailsContent = renderedHistoryContent = renderedRetiredContent = null;
+        clearGraphNodesAndEdges();
+        detailsDom = null;
+        renderedDetailsEmptyState = null;
+        renderedHistoryEntries = [];
+        renderedHistoryEmpty = false;
+        renderedRetiredContent = null;
       }
       if (publicationIdentity !== undefined) renderedPublicationIdentity = publicationIdentity;
       currentPlan = plan;
+      acceptedPlan = plan;
       lastRawText = rawText;
 
       renderHeader(currentPlan);
 
       // Preserve selection only when meaningful for new state
-      const steps = currentPlan.steps || [];
-      const stepIds = new Set(steps.map(s => s.id));
+      const baseSelection = preResolvedSelection !== undefined ? preResolvedSelection : selectedStepId;
+      selectedStepId = resolveSelectedStepId(baseSelection, currentPlan, readySteps);
 
-      if (!selectedStepId || !stepIds.has(selectedStepId)) {
-        const inProg = steps.find(s => s.status === 'in-progress');
-        if (inProg) {
-          selectedStepId = inProg.id;
-        } else if (!serviceMode && currentPlan.nextStepId && stepIds.has(currentPlan.nextStepId)) {
-          selectedStepId = currentPlan.nextStepId;
-        } else if (steps.length > 0) {
-          const firstIncomplete = steps.find(s => readySteps?.has(s.id) && s.status === 'pending') ||
-            steps.find(s => s.status !== 'complete' && s.status !== 'retired');
-          selectedStepId = firstIncomplete ? firstIncomplete.id : steps[0].id;
-        } else {
-          selectedStepId = null;
-        }
-      }
-
-      const graphContent = JSON.stringify([
-        serviceMode ? null : currentPlan.nextStepId,
-        steps.map(step => step.status === 'retired'
-          ? [step.id, step.title, step.status, step.retiredReason || '']
-          : [step.id, step.title, step.status, step.dependsOn || []])
-      ]);
-      if (renderedGraphContent !== graphContent) {
-        renderGraph(currentPlan);
-        renderedGraphContent = graphContent;
-      }
+      renderGraph(currentPlan, availableGraphWidth);
       renderDetails();
       renderHistory(currentPlan);
     }
@@ -1159,6 +1814,105 @@
       return stages;
     }
 
+    function syncChildrenOrder(container, desired) {
+      const keep = new Set(desired);
+      const existing = container.children;
+      for (let i = existing.length - 1; i >= 0; i--) {
+        const child = existing[i];
+        if (!keep.has(child)) container.removeChild(child);
+      }
+      const current = container.children;
+      let fastMatch = current.length === desired.length;
+      if (fastMatch) {
+        for (let i = 0; i < desired.length; i++) {
+          if (current[i] !== desired[i]) {
+            fastMatch = false;
+            break;
+          }
+        }
+      }
+      if (fastMatch) return;
+      for (let i = 0; i < desired.length; i++) {
+        const node = desired[i];
+        const ref = container.children[i] || null;
+        if (node === ref) continue;
+        if (ref) container.insertBefore(node, ref);
+        else container.appendChild(node);
+      }
+    }
+
+    function isSameRoadmapStages(prevStages, nextStages) {
+      if (!prevStages || prevStages.length !== nextStages.length) return false;
+      for (let i = 0; i < nextStages.length; i++) {
+        const a = prevStages[i], b = nextStages[i];
+        if (a.id !== b.id || a.title !== b.title || a.status !== b.status || a.condition !== b.condition) return false;
+        if (a.prerequisites.length !== b.prerequisites.length) return false;
+        for (let j = 0; j < b.prerequisites.length; j++) {
+          if (a.prerequisites[j] !== b.prerequisites[j]) return false;
+        }
+      }
+      return true;
+    }
+
+    function updateRoadmapStageInfo(rec, prereqText, condText) {
+      if (rec.prereqText === prereqText && rec.condText === condText) return;
+      const hadInfo = rec.prereqText !== null || rec.condText !== undefined;
+      const hasInfo = prereqText !== null || condText !== undefined;
+      if (!hasInfo) {
+        if (hadInfo && rec.infoEl) {
+          rec.infoEl.remove();
+          rec.infoEl = rec.prereqDt = rec.prereqDd = rec.condDt = rec.condDd = null;
+        }
+        rec.prereqText = null;
+        rec.condText = undefined;
+        return;
+      }
+      if (!rec.infoEl) {
+        rec.infoEl = textElement('dl', 'roadmap-stage-information', '');
+        rec.row.appendChild(rec.infoEl);
+      }
+      const needsStructureRebuild =
+        (rec.prereqText !== null) !== (prereqText !== null) ||
+        (rec.condText !== undefined) !== (condText !== undefined);
+      if (needsStructureRebuild) {
+        rec.infoEl.textContent = '';
+        rec.prereqDt = rec.prereqDd = rec.condDt = rec.condDd = null;
+        if (prereqText !== null) {
+          rec.prereqDt = textElement('dt', '', 'Prerequisites');
+          rec.prereqDd = textElement('dd', '', prereqText);
+          rec.infoEl.appendChild(rec.prereqDt);
+          rec.infoEl.appendChild(rec.prereqDd);
+        }
+        if (condText !== undefined) {
+          rec.condDt = textElement('dt', '', 'What’s needed');
+          rec.condDd = textElement('dd', '', condText);
+          rec.infoEl.appendChild(rec.condDt);
+          rec.infoEl.appendChild(rec.condDd);
+        }
+      } else {
+        if (prereqText !== null && rec.prereqText !== prereqText) {
+          setText(rec.prereqDd, prereqText);
+        }
+        if (condText !== undefined && rec.condText !== condText) {
+          setText(rec.condDd, condText);
+        }
+      }
+      rec.prereqText = prereqText;
+      rec.condText = condText;
+    }
+
+    function createRoadmapStageButton(stageId, titleText) {
+      const button = textElement('button', 'roadmap-step-title', titleText);
+      button.type = 'button';
+      button.dataset.stepId = stageId;
+      button.setAttribute('aria-controls', 'details-container');
+      button.addEventListener('click', () => {
+        selectStep(stageId);
+        document.getElementById('details-title')?.focus();
+      });
+      return button;
+    }
+
     function renderRoadmap(plan, outline, readySteps, identity, events) {
       if (!roadmapPanel || !roadmapList || !roadmapCompleted || !roadmapCompletedList) return;
       // Later worker activity must not displace the reason for the last replan.
@@ -1173,65 +1927,147 @@
         setText(document.getElementById('roadmap-change-reason'), change.hidden ? '' : reason);
       }
       const stages = outline.length || readySteps !== null ? roadmapStages(plan, outline, readySteps) : [];
-      const content = stages.length ? JSON.stringify([identity, stages]) : null;
-      if (content === renderedRoadmapContent) return;
+      const visible = stages.length > 0;
+      if (!visible && !renderedRoadmapVisible) return;
+      if (visible && renderedRoadmapVisible && renderedRoadmapIdentity === identity &&
+          isSameRoadmapStages(renderedRoadmapStages, stages)) {
+        return;
+      }
+
       const previousFocus = document.activeElement;
       const focusedStage = roadmapPanel.contains(previousFocus) ? previousFocus.dataset.stepId : null;
-      const visible = content !== null;
-      if (visible !== (renderedRoadmapContent !== null)) {
+      if (visible !== renderedRoadmapVisible) {
         roadmapPanel.hidden = !visible;
         if (dependencyMap && dependencyMapToggle) {
           dependencyMap.open = !visible || dependencyMap.contains(previousFocus);
           dependencyMapToggle.hidden = !visible;
         }
+        renderedRoadmapVisible = visible;
       }
-      renderedRoadmapContent = content;
-      roadmapList.textContent = '';
-      roadmapCompletedList.textContent = '';
-      const completed = stages.filter(stage => stage.status === 'complete').length;
+
+      if (!visible) {
+        renderedRoadmapIdentity = null;
+        renderedRoadmapStages = null;
+        roadmapStageMap.clear();
+        roadmapList.textContent = '';
+        roadmapCompletedList.textContent = '';
+        roadmapCompleted.hidden = true;
+        roadmapList.hidden = true;
+        setText(roadmapCount, '0 stages');
+        if (focusedStage) {
+          document.getElementById('details-title')?.focus({preventScroll: true});
+        }
+        return;
+      }
+
+      if (renderedRoadmapIdentity !== identity) {
+        roadmapStageMap.clear();
+        roadmapList.textContent = '';
+        roadmapCompletedList.textContent = '';
+        renderedRoadmapIdentity = identity;
+      }
+      renderedRoadmapStages = stages;
+
+      const labels = { 'in-progress': 'In progress', ready: 'Ready', pending: 'Waiting',
+        blocked: 'Blocked', complete: 'Complete', provisional: 'Provisional' };
+
+      const activeNodes = [];
+      const completedNodes = [];
+      const seenIds = new Set();
+      let restoredFocus = null;
+
+      for (let i = 0; i < stages.length; i++) {
+        const stage = stages[i];
+        const stageKey = seenIds.has(stage.id) ? `${stage.id}\0${i}` : stage.id;
+        seenIds.add(stageKey);
+        const isProvisional = stage.status === 'provisional';
+        const badgeKind = isProvisional ? 'planning' : stage.status;
+        const badgeLabel = labels[stage.status];
+        const prereqText = stage.prerequisites.length ? stage.prerequisites.join(', ') : null;
+        const condText = stage.condition;
+
+        let rec = roadmapStageMap.get(stageKey);
+        if (!rec) {
+          const row = textElement('li', `roadmap-stage roadmap-stage--${stage.status}`, '');
+          const badgeEl = textElement('span', `badge badge--${badgeKind}`, badgeLabel);
+          row.appendChild(badgeEl);
+          const titleEl = textElement('h3', 'roadmap-stage-title', '');
+          let buttonEl = null;
+          if (isProvisional) {
+            setText(titleEl, stage.title);
+          } else {
+            buttonEl = createRoadmapStageButton(stage.id, stage.title);
+            titleEl.appendChild(buttonEl);
+          }
+          row.appendChild(titleEl);
+          rec = {
+            id: stage.id,
+            row,
+            badgeEl,
+            titleEl,
+            buttonEl,
+            infoEl: null,
+            prereqDt: null,
+            prereqDd: null,
+            condDt: null,
+            condDd: null,
+            status: stage.status,
+            title: stage.title,
+            isProvisional,
+            prereqText: null,
+            condText: undefined
+          };
+          updateRoadmapStageInfo(rec, prereqText, condText);
+          roadmapStageMap.set(stageKey, rec);
+        } else {
+          if (rec.status !== stage.status) {
+            rec.row.className = `roadmap-stage roadmap-stage--${stage.status}`;
+            rec.badgeEl.className = `badge badge--${badgeKind}`;
+            setText(rec.badgeEl, badgeLabel);
+            rec.status = stage.status;
+          }
+          if (rec.isProvisional !== isProvisional) {
+            rec.titleEl.textContent = '';
+            if (isProvisional) {
+              rec.buttonEl = null;
+              setText(rec.titleEl, stage.title);
+            } else {
+              rec.buttonEl = createRoadmapStageButton(stage.id, stage.title);
+              rec.titleEl.appendChild(rec.buttonEl);
+            }
+            rec.isProvisional = isProvisional;
+            rec.title = stage.title;
+          } else if (rec.title !== stage.title) {
+            setText(rec.buttonEl || rec.titleEl, stage.title);
+            rec.title = stage.title;
+          }
+          updateRoadmapStageInfo(rec, prereqText, condText);
+        }
+
+        if (stage.id === focusedStage && rec.buttonEl) {
+          restoredFocus = rec.buttonEl;
+        }
+        (stage.status === 'complete' ? completedNodes : activeNodes).push(rec.row);
+      }
+
+      for (const id of roadmapStageMap.keys()) {
+        if (!seenIds.has(id)) roadmapStageMap.delete(id);
+      }
+
+      syncChildrenOrder(roadmapList, activeNodes);
+      syncChildrenOrder(roadmapCompletedList, completedNodes);
+
+      const completed = completedNodes.length;
       roadmapCompleted.hidden = completed === 0;
       roadmapList.hidden = stages.length === completed;
       setText(roadmapCount, `${stages.length} ${stages.length === 1 ? 'stage' : 'stages'}` +
         (outline.length ? ` · ${outline.length} provisional` : ''));
 
-      const labels = { 'in-progress': 'In progress', ready: 'Ready', pending: 'Waiting',
-        blocked: 'Blocked', complete: 'Complete', provisional: 'Provisional' };
-      let restoredFocus = null;
-      for (const stage of stages) {
-        const row = textElement('li', `roadmap-stage roadmap-stage--${stage.status}`, '');
-        const badge = stage.status === 'provisional' ? 'planning' : stage.status;
-        row.appendChild(textElement('span', `badge badge--${badge}`, labels[stage.status]));
-        const title = textElement('h3', 'roadmap-stage-title', '');
-        if (stage.status === 'provisional') {
-          setText(title, stage.title);
-        } else {
-          const button = textElement('button', 'roadmap-step-title', stage.title);
-          button.type = 'button';
-          button.dataset.stepId = stage.id;
-          button.setAttribute('aria-controls', 'details-container');
-          button.addEventListener('click', () => {
-            selectStep(stage.id);
-            document.getElementById('details-title')?.focus();
-          });
-          if (stage.id === focusedStage) restoredFocus = button;
-          title.appendChild(button);
-        }
-        row.appendChild(title);
-        const information = textElement('dl', 'roadmap-stage-information', '');
-        if (stage.prerequisites.length) {
-          information.appendChild(textElement('dt', '', 'Prerequisites'));
-          information.appendChild(textElement('dd', '', stage.prerequisites.join(', ')));
-        }
-        if (stage.condition !== undefined) {
-          information.appendChild(textElement('dt', '', 'What’s needed'));
-          information.appendChild(textElement('dd', '', stage.condition));
-        }
-        if (information.firstChild) row.appendChild(information);
-        (stage.status === 'complete' ? roadmapCompletedList : roadmapList).appendChild(row);
-      }
       if (focusedStage) {
-        const focus = restoredFocus || document.getElementById(visible ? 'roadmap-scroll' : 'details-title');
-        focus?.focus({preventScroll: true});
+        const focus = restoredFocus || document.getElementById('roadmap-scroll');
+        if (focus && document.activeElement !== focus) {
+          focus.focus({preventScroll: true});
+        }
       }
     }
 
@@ -1255,8 +2091,14 @@
       'future', 'optional', 'authorized', 'remaining', 'work', 'system', 'initial'
     ]);
 
+    const CAVEMAN_CACHE = new Map();
+    const CAVEMAN_CACHE_MAX = 2000;
+
     function cavemanUltra(text, maxWords = 7) {
       if (!text || typeof text !== 'string') return '';
+      const cacheKey = `${maxWords}\0${text}`;
+      const cached = CAVEMAN_CACHE.get(cacheKey);
+      if (cached !== undefined) return cached;
       let s = text.replace(/\s*\([^)]*\)/g, '').trim().replace(/\.+$/, '');
       s = s
         .replace(/\bwithout\s+(\w+)ing\b/gi, 'no-$1')
@@ -1284,7 +2126,12 @@
       }
       const list = kept.length ? kept : rawWords;
       const out = list.slice(0, maxWords).join(' ');
-      return list.length > maxWords ? out + '…' : out;
+      const result = list.length > maxWords ? out + '…' : out;
+      if (CAVEMAN_CACHE.size >= CAVEMAN_CACHE_MAX) {
+        CAVEMAN_CACHE.delete(CAVEMAN_CACHE.keys().next().value);
+      }
+      CAVEMAN_CACHE.set(cacheKey, result);
+      return result;
     }
 
     function shortPlanId(planId) {
@@ -2834,7 +3681,28 @@
 
     const containerEl = document.getElementById('graph-container');
     if (containerEl && typeof ResizeObserver !== 'undefined') {
-      new ResizeObserver(() => { if (currentPlan) renderGraph(currentPlan); }).observe(containerEl);
+      hasResizeObserver = true;
+      lastObservedGraphWidth = containerEl.clientWidth > 0 ? containerEl.clientWidth : null;
+      new ResizeObserver((entries) => {
+        const entry = entries && entries[0];
+        const nextWidth = entry && entry.contentRect && typeof entry.contentRect.width === 'number'
+          ? entry.contentRect.width
+          : containerEl.clientWidth;
+        if (nextWidth <= 0 || nextWidth === lastObservedGraphWidth) return;
+        lastObservedGraphWidth = nextWidth;
+        if (!currentPlan) return;
+        if (typeof requestAnimationFrame === 'function') {
+          if (pendingLegacyRafId !== null) return; // upcoming rAF will paint with latest width
+          if (pendingResizeRafId === null) {
+            pendingResizeRafId = requestAnimationFrame(() => {
+              pendingResizeRafId = null;
+              if (currentPlan) renderGraph(currentPlan, lastObservedGraphWidth);
+            });
+          }
+        } else {
+          renderGraph(currentPlan, lastObservedGraphWidth);
+        }
+      }).observe(containerEl);
     }
 
     if (typeof document.addEventListener === 'function') {
