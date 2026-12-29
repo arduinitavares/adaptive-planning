@@ -744,11 +744,9 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
     now=datetime.now(timezone.utc).isoformat()
     with closing(sqlite3.connect(stage, isolation_level=None)) as db:
         try:
-            db.execute("PRAGMA synchronous = OFF")
             # Rewriting every plan generation can journal most of the backup.
             # Keep the rollback pages on disk even for this disposable stage.
             db.execute("PRAGMA journal_mode = DELETE")
-            db.execute("PRAGMA cache_size = -65536")
             db.execute("BEGIN IMMEDIATE")
             generations={pid:[generation,'generation-'+uuid.uuid4().hex] for pid,generation in db.execute('SELECT plan_id,generation FROM plans')}
             validated_origins: dict[str, tuple[dict, str, str]] = {}

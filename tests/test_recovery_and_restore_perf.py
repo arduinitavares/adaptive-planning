@@ -1227,9 +1227,10 @@ class TestRecoveryAndRestoreDifferentialParity(unittest.TestCase):
                                    if "journal_mode" in s.lower() and "=" in s]
                 self.assertTrue(journal_changes)
                 self.assertEqual(set(journal_changes), {"delete"})
-                # Leave the resource-use ORDER BY eligible for disk spill on
-                # systems configured for file-backed temporary storage.
-                self.assertFalse(any("temp_store" in s.lower() and "=" in s for s in pragmas_seen))
+                # Honor the host's memory budget for both sorting and page caching.
+                for pragma in ("temp_store", "cache_size"):
+                    self.assertFalse(any(pragma in s.lower() and "=" in s for s in pragmas_seen))
+                self.assertFalse(any("synchronous = OFF" in s for s in pragmas_seen))
                 self.assertTrue(any("synchronous = FULL" in s for s in pragmas_seen[-4:]), pragmas_seen)
                 for suffix in ("-wal", "-shm", "-journal"):
                     self.assertFalse(Path(str(stage_ok) + suffix).exists())
