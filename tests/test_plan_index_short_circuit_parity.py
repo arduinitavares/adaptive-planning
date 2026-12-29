@@ -143,7 +143,12 @@ class TestPlanIndexCoveringIndexAndShortCircuit(unittest.TestCase):
                                     f"AND {schema.STEPS_BAD_PAYLOAD_EXPR} = 1",
                                     ("p1", "p2"),
                                 ))
-                                self.assertIn("SEARCH steps USING COVERING INDEX idx_steps_plan_bad_payload", bad_payload_plan)
+                                # SQLite 3.40 omits COVERING for this expression index.
+                                # Require a keyed search in both the standalone and live query.
+                                bad_payload_search = (
+                                    r" USING (?:COVERING )?INDEX idx_steps_plan_bad_payload \(plan_id=\?"
+                                )
+                                self.assertRegex(bad_payload_plan, "SEARCH steps" + bad_payload_search)
                                 self.assertNotIn("SCAN steps", bad_payload_plan)
                                 self.assertNotIn("USE TEMP B-TREE", bad_payload_plan)
 
@@ -167,7 +172,7 @@ class TestPlanIndexCoveringIndexAndShortCircuit(unittest.TestCase):
                                 cand_plan = "\n".join(_eqp_lines(db, cand_sql))
                                 self.assertIn("MATERIALIZE checked", cand_plan)
                                 self.assertIn("MATERIALIZE candidates", cand_plan)
-                                self.assertIn("SEARCH s USING COVERING INDEX idx_steps_plan_bad_payload", cand_plan)
+                                self.assertRegex(cand_plan, "SEARCH s" + bad_payload_search)
                                 self.assertIn("SEARCH s USING INDEX idx_steps_plan_state (plan_id=? AND state=?)", cand_plan)
                                 self.assertEqual(cand_plan.count("SEARCH s USING INDEX idx_steps_plan_state"), 1)
                                 self.assertNotIn("SCAN steps", cand_plan)
