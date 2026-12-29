@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
@@ -36,4 +37,7 @@ jobs:
           node --check tests/test_frontend_dom.js
           node --test tests/test_frontend_dom.js tests/test_issue_triage.mjs
       - name: Run Python tests with locked dependencies
-        run: uv run --frozen --python 3.13 python -B -m unittest discover -s tests -p 'test_*.py'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: uv run --frozen --python 3.13 python -B -m scripts.ci_tests
