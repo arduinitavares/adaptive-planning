@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Callable
 
-from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
@@ -189,6 +188,8 @@ def build_app(config: Config) -> Starlette:
 
 
 def _compose_app(config, token, clock, store):
+    from mcp.server.transport_security import TransportSecuritySettings
+
     service = PlanningService(store, base_url=config.lan_base_url or config.base_url, clock=clock,
                               stale_seconds=config.stale_seconds)
     from adaptive_planning.transport import MCPHttpErrors, MCPServerDiagnostics, build_mcp, mcp_server_diagnostics
