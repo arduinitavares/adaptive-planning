@@ -203,9 +203,9 @@ sweep and recovery before new progress can occur.
 
 ### Waiting for work
 
-Use completion notifications when available. For a check that only
-supports polling, read its status after the provider’s recommended
-interval. Use one minute if none is specified. Repeat while it runs.
+While a check runs, read its status at the provider’s recommended
+interval (default one minute) unless a completion notification is
+guaranteed to wake you even after a disconnect.
 
 Continue independent eligible work. Wake on notification or at the
 earliest scheduled status read, activity deadline or recovery deadline,
