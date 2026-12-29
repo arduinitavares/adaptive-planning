@@ -966,6 +966,189 @@ class TestService(unittest.TestCase):
         self.assertNotIn(b"x" * 1000, html)
         self.assertEqual(root_navigation(html.decode())["plans"], [plan_id])
 
+    def test_gzip_negotiation_vary_threshold_and_uncompressed_size_cap(self):
+        import gzip
+
+        for path in ("/", "/plans/" + self.plan_id, "/api/plans", "/api/plans/" + self.plan_id + "?readiness=1",
+                     "/measurements", "/app.js", "/style.css", "/measurements.css"):
+            with self.subTest(path=path):
+                plain_status, plain_headers, plain_body = self.request(path.split("?", 1)[0],
+                                                                       query=path.split("?", 1)[1].encode() if "?" in path else b"")
+                self.assertEqual(plain_status, 200)
+                plain_map = dict(plain_headers)
+                self.assertNotIn("content-encoding", plain_map)
+                self.assertIn("accept-encoding", plain_map.get("vary", "").lower())
+
+                gz_status, gz_headers, gz_body = self.request(
+                    path.split("?", 1)[0],
+                    query=path.split("?", 1)[1].encode() if "?" in path else b"",
+                    extra=(("accept-encoding", b"gzip"),),
+                )
+                self.assertEqual(gz_status, 200)
+                gz_map = dict(gz_headers)
+                self.assertEqual(gz_map.get("content-encoding"), "gzip")
+                vary_tokens = [token.strip().lower() for token in gz_map.get("vary", "").split(",") if token.strip()]
+                self.assertEqual(vary_tokens.count("accept-encoding"), 1)
+                self.assertEqual(gz_map.get("content-length"), str(len(gz_body)))
+                self.assertLess(len(gz_body), len(plain_body))
+                self.assertEqual(gzip.decompress(gz_body), plain_body)
+
+        # Case-insensitive and weighted Accept-Encoding negotiation (RFC 9110).
+        for encoding, expect_gzip in (
+            (b"br, GZIP;q=0.5", True),
+            (b"x-gzip", True),
+            (b"gzip;q=0", False),
+            (b"gzip;q=0.0, *;q=1", False),
+            (b"identity", False),
+            (b"notgzip", False),
+        ):
+            with self.subTest(encoding=encoding):
+                status, headers, body = self.request("/app.js", extra=(("accept-encoding", encoding),))
+                self.assertEqual(status, 200)
+                hmap = dict(headers)
+                self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+                if expect_gzip:
+                    self.assertEqual(hmap.get("content-encoding"), "gzip")
+                    self.assertTrue(gzip.decompress(body))
+                else:
+                    self.assertNotIn("content-encoding", hmap)
+
+        # Small responses (< 512 bytes) stay uncompressed while still advertising Vary.
+        status, headers, body = self.request("/api/plans/missing", extra=(("accept-encoding", b"gzip"),))
+        self.assertEqual(status, 404)
+        self.assertNotIn("content-encoding", dict(headers))
+        self.assertIn("accept-encoding", dict(headers).get("vary", "").lower())
+        self.assertEqual(json.loads(body)["error"]["code"], "not_found")
+
+        # HEAD never sends a compressed body.
+        status, headers, body = self.request("/app.js", method="HEAD", extra=(("accept-encoding", b"gzip"),))
+        self.assertEqual((status, body), (200, b""))
+        self.assertNotIn("content-encoding", dict(headers))
+        self.assertIn("accept-encoding", dict(headers).get("vary", "").lower())
+
+        # MAX_PAGE_BYTES continues to evaluate against uncompressed canonical JSON even when gzip is negotiated.
+        plain_one = plans.canonical_bytes(self.f.service.read_plan(self.plan_id))
+        with mock.patch("adaptive_planning.plans.MAX_PAGE_BYTES", len(plain_one) - 10):
+            status, headers, body = self.request("/api/plans/" + self.plan_id, extra=(("accept-encoding", b"gzip"),))
+        self.assertEqual(status, 413)
+        self.assertEqual(json.loads(body)["error"]["code"], "limit_exceeded")
+
+    def test_static_asset_etag_304_cache_invalidation_and_dynamic_no_store(self):
+        for path in ("/app.js", "/style.css", "/measurements.css"):
+            with self.subTest(path=path):
+                status, headers, body = self.request(path)
+                self.assertEqual(status, 200)
+                hmap = dict(headers)
+                expected_etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+                self.assertEqual(hmap.get("etag"), expected_etag)
+                self.assertEqual(hmap.get("cache-control"), "no-cache")
+                self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+                self.assertIn("content-security-policy", hmap)
+                self.assertEqual(hmap.get("x-content-type-options"), "nosniff")
+                self.assertEqual(hmap.get("x-frame-options"), "DENY")
+
+                # Exact, weak W/, comma-separated list, quoted-comma list, and wildcard all return 304.
+                for inm in (
+                    expected_etag,
+                    "W/" + expected_etag,
+                    '"stale-1", W/' + expected_etag + ', "stale-2"',
+                    '"has,comma", ' + expected_etag,
+                    "*",
+                ):
+                    s304, h304, b304 = self.request(
+                        path,
+                        extra=(("if-none-match", inm.encode()), ("accept-encoding", b"gzip")),
+                    )
+                    self.assertEqual((s304, b304), (304, b""), inm)
+                    m304 = dict(h304)
+                    self.assertEqual(m304.get("etag"), expected_etag)
+                    self.assertEqual(m304.get("cache-control"), "no-cache")
+                    self.assertIn("accept-encoding", m304.get("vary", "").lower())
+                    self.assertIn("content-security-policy", m304)
+                    self.assertEqual(m304.get("x-content-type-options"), "nosniff")
+                    self.assertEqual(m304.get("x-frame-options"), "DENY")
+                    self.assertNotIn("content-encoding", m304)
+
+                # HEAD with matching If-None-Match also returns 304.
+                s_head, _, b_head = self.request(path, method="HEAD", extra=(("if-none-match", expected_etag.encode()),))
+                self.assertEqual((s_head, b_head), (304, b""))
+
+                # Non-matching or malformed (lowercase w/) If-None-Match returns 200 with full body.
+                for miss in ('"different"', "w/" + expected_etag, expected_etag + "garbage"):
+                    s200, _, b200 = self.request(path, extra=(("if-none-match", miss.encode()),))
+                    self.assertEqual((s200, b200), (200, body), miss)
+
+        # Stat-keyed cache updates cleanly when an installed asset changes on disk.
+        installed = self.root / "cached-pkg"
+        assets = installed / "assets" / "dashboard"
+        assets.mkdir(parents=True)
+        css_file = assets / "style.css"
+        css_file.write_text("/* version 1 */")
+        with mock.patch("adaptive_planning.dashboard.resources.files", return_value=installed):
+            s1, h1, b1 = self.request("/style.css")
+            etag1 = dict(h1)["etag"]
+            self.assertEqual((s1, b1), (200, b"/* version 1 */"))
+            self.assertEqual(self.request("/style.css", extra=(("if-none-match", etag1.encode()),))[0], 304)
+            css_file.write_text("/* version 2 - updated content */")
+            s2, h2, b2 = self.request("/style.css", extra=(("if-none-match", etag1.encode()),))
+            etag2 = dict(h2)["etag"]
+            self.assertEqual((s2, b2), (200, b"/* version 2 - updated content */"))
+            self.assertNotEqual(etag1, etag2)
+            self.assertEqual(self.request("/style.css", extra=(("if-none-match", etag2.encode()),))[0], 304)
+
+        # CRITICAL INVARIANT: dynamic HTML and API routes keep Cache-Control: no-store.
+        for path in (
+            "/",
+            "/plans/" + self.plan_id,
+            "/measurements",
+            "/api/plans",
+            "/api/plan-index",
+            "/api/plans/" + self.plan_id,
+            "/api/plans/" + self.plan_id + "/coordination",
+            "/api/plans/" + self.plan_id + "/events",
+            "/api/plans/" + self.plan_id + "/recovery-warnings",
+            "/api/measurements",
+        ):
+            with self.subTest(dynamic_path=path):
+                status, headers, _ = self.request(path)
+                self.assertEqual(status, 200)
+                self.assertEqual(dict(headers).get("cache-control"), "no-store")
+
+    def test_plan_page_shell_uses_lightweight_lookup_and_fails_closed(self):
+        # Baseline HTML from normal route.
+        status, headers, baseline_body = self.request("/plans/" + self.plan_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(dict(headers)["cache-control"], "no-store")
+
+        # Must NOT invoke full plans.project_plan projection.
+        with mock.patch("adaptive_planning.plans.project_plan", side_effect=AssertionError("full projection must not run")):
+            status, headers, body = self.request("/plans/" + self.plan_id)
+        self.assertEqual((status, body), (200, baseline_body))
+        self.assertEqual(dict(headers)["cache-control"], "no-store")
+
+        # Missing plan preserves 404 not_found.
+        status, headers, body = self.request("/plans/does-not-exist")
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)["error"]["code"], "not_found")
+        self.assertEqual(dict(headers)["cache-control"], "no-store")
+
+        # Corrupt plans.payload (invalid JSON or non-dict draft) fails closed with constant 500.
+        for corrupt_payload in ("{CORRUPT PRIVATE MARKER", "[]", '{"draft": "not-an-object"}'):
+            with self.subTest(corrupt_payload=corrupt_payload):
+                self.f.store.write(
+                    lambda db, p=corrupt_payload: db.execute(
+                        "UPDATE plans SET payload = ? WHERE plan_id = ?", (p, self.plan_id)
+                    )
+                )
+                with self.assertLogs("adaptive_planning.http", level="ERROR") as logs:
+                    status, headers, body = self.request("/plans/" + self.plan_id)
+                self.assertEqual(status, 500)
+                self.assertEqual(
+                    json.loads(body),
+                    {"error": {"code": "internal_error", "message": "The request could not be completed."}},
+                )
+                self.assertNotIn("CORRUPT PRIVATE MARKER", body.decode() + " ".join(logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()

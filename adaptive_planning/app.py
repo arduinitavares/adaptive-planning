@@ -1,15 +1,21 @@
 """Shared planning service: idempotent command execution and immutable, bounded reads."""
 from __future__ import annotations
 
+import math
 import sqlite3
 import uuid
+import zlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Callable
 
+import anyio.lowlevel
+import anyio.to_thread
 from starlette.applications import Starlette
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from adaptive_planning.admin import load_service_token,resolve_store_hold
 from adaptive_planning.config import Config, DEFAULT_STALE_SECONDS, RequestBoundary, http_allowlists
@@ -137,6 +143,9 @@ class PlanningService:
     def read_plan(self, plan_id: PlanId) -> PlanView:
         return self._run_read(lambda db: plans.project_plan(db, plan_id))  # type: ignore[return-value]
 
+    def check_plan_shell(self, plan_id: PlanId) -> PlanId:
+        return self._run_read(lambda db: plans.check_plan_shell(db, plan_id))  # type: ignore[return-value]
+
     def read_plan_index(
         self, after: str | None = None, before: str | None = None, limit: int = plans.PLAN_INDEX_DEFAULT,
     ) -> dict:
@@ -172,6 +181,222 @@ class PlanningService:
     def trace_measurement_call(self, tool, duration_ms, outcome):
         from adaptive_planning.measurement_service import trace
         trace(self, tool, duration_ms, outcome)
+
+
+_GZIP_EXCLUDED_TYPES = frozenset({
+    "application/gzip",
+    "application/x-gzip",
+    "application/zip",
+    "audio/*",
+    "font/woff",
+    "font/woff2",
+    "image/avif",
+    "image/gif",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "text/event-stream",
+    "video/*",
+})
+_GZIP_LIMITER: anyio.lowlevel.RunVar[anyio.CapacityLimiter] = anyio.lowlevel.RunVar("_adaptive_planning_gzip_limiter")
+
+
+def _gzip_limiter() -> anyio.CapacityLimiter:
+    try:
+        return _GZIP_LIMITER.get()
+    except LookupError:
+        limiter = anyio.CapacityLimiter(40)
+        _GZIP_LIMITER.set(limiter)
+        return limiter
+
+
+def _accepts_gzip(scope: Scope) -> bool:
+    values = [value.decode("latin-1") for name, value in scope.get("headers", ()) if name.lower() == b"accept-encoding"]
+    if not values:
+        return False
+    gzip_q: float | None = None
+    wildcard_q: float | None = None
+    for item in ",".join(values).split(","):
+        parts = [part.strip() for part in item.split(";")]
+        coding = parts[0].lower()
+        if coding not in ("gzip", "x-gzip", "*"):
+            continue
+        q = 1.0
+        valid = True
+        for param in parts[1:]:
+            if not param:
+                continue
+            key, sep, val = param.partition("=")
+            if sep and key.strip().lower() == "q":
+                try:
+                    q = float(val.strip())
+                except ValueError:
+                    valid = False
+                    break
+                if not (0.0 <= q <= 1.0) or math.isnan(q):
+                    valid = False
+                    break
+        if not valid:
+            continue
+        if coding in ("gzip", "x-gzip"):
+            gzip_q = q if gzip_q is None else max(gzip_q, q)
+        else:
+            wildcard_q = q if wildcard_q is None else max(wildcard_q, q)
+    if gzip_q is not None:
+        return gzip_q > 0.0
+    return wildcard_q is not None and wildcard_q > 0.0
+
+
+def _is_excluded_type(content_type: str) -> bool:
+    media = content_type.partition(";")[0].strip().lower()
+    if not media:
+        return False
+    return media in _GZIP_EXCLUDED_TYPES or (media.partition("/")[0] + "/*") in _GZIP_EXCLUDED_TYPES
+
+
+def _has_no_transform(headers: Headers) -> bool:
+    for value in headers.getlist("cache-control"):
+        for directive in value.split(","):
+            if directive.strip().lower() == "no-transform":
+                return True
+    return False
+
+
+def _add_vary_accept_encoding(headers: MutableHeaders) -> None:
+    tokens = {
+        token.strip().lower()
+        for value in headers.getlist("vary")
+        for token in value.split(",")
+        if token.strip()
+    }
+    if "accept-encoding" not in tokens and "*" not in tokens:
+        headers.add_vary_header("Accept-Encoding")
+
+
+class GZipResponseMiddleware:
+    """ASGI gzip compression that never buffers SSE/non-transform streams and always negotiates Vary."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        minimum_size: int = 512,
+        compresslevel: int = 4,
+        thread_minimum_size: int = 128 * 1024,
+    ) -> None:
+        self.app = app
+        self.minimum_size = minimum_size
+        self.compresslevel = compresslevel
+        self.thread_minimum_size = thread_minimum_size
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        accepts = _accepts_gzip(scope)
+        method = scope.get("method", "GET").upper()
+        initial_message: Message | None = None
+        passthrough = False
+        started = False
+        compressor: zlib._Compress | None = None
+
+        def compress_single(data: bytes) -> bytes:
+            comp = zlib.compressobj(self.compresslevel, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+            return comp.compress(data) + comp.flush()
+
+        def compress_chunk(data: bytes, more_body: bool) -> bytes:
+            nonlocal compressor
+            if compressor is None:
+                compressor = zlib.compressobj(self.compresslevel, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+            if more_body:
+                return compressor.compress(data) + compressor.flush(zlib.Z_SYNC_FLUSH)
+            return compressor.compress(data) + compressor.flush()
+
+        async def run_compress(fn: Callable[..., bytes], *args) -> bytes:
+            data = args[0]
+            if len(data) >= self.thread_minimum_size:
+                return await anyio.to_thread.run_sync(fn, *args, limiter=_gzip_limiter())
+            return fn(*args)
+
+        async def compressed_send(message: Message) -> None:
+            nonlocal initial_message, passthrough, started
+            message_type = message["type"]
+            if message_type == "http.response.start":
+                status = message["status"]
+                raw_headers = list(message.get("headers", ()))
+                headers = Headers(raw=raw_headers)
+                uncompressible = (
+                    status < 200
+                    or status in (204, 206, 304)
+                    or "content-encoding" in headers
+                    or _is_excluded_type(headers.get("content-type", ""))
+                    or _has_no_transform(headers)
+                )
+                if uncompressible:
+                    passthrough = True
+                    started = True
+                    await send(message)
+                    return
+                prepared = {**message, "headers": raw_headers}
+                _add_vary_accept_encoding(MutableHeaders(raw=raw_headers))
+                if not accepts or method == "HEAD":
+                    passthrough = True
+                    started = True
+                    await send(prepared)
+                    return
+                initial_message = prepared
+                return
+
+            if passthrough:
+                await send(message)
+                return
+
+            if message_type == "http.response.pathsend":
+                passthrough = True
+                if not started and initial_message is not None:
+                    started = True
+                    await send(initial_message)
+                await send(message)
+                return
+
+            if message_type != "http.response.body":
+                await send(message)
+                return
+
+            body = message.get("body", b"")
+            more_body = message.get("more_body", False)
+            if not started:
+                started = True
+                assert initial_message is not None
+                if not more_body and len(body) < self.minimum_size:
+                    await send(initial_message)
+                    await send(message)
+                    return
+                if not more_body:
+                    compressed = await run_compress(compress_single, body)
+                    if len(compressed) < len(body):
+                        mutable = MutableHeaders(raw=initial_message["headers"])
+                        mutable["Content-Encoding"] = "gzip"
+                        mutable["Content-Length"] = str(len(compressed))
+                        await send(initial_message)
+                        await send({**message, "body": compressed})
+                        return
+                    await send(initial_message)
+                    await send(message)
+                    return
+                chunk = await run_compress(compress_chunk, body, True)
+                mutable = MutableHeaders(raw=initial_message["headers"])
+                mutable["Content-Encoding"] = "gzip"
+                del mutable["Content-Length"]
+                await send(initial_message)
+                await send({**message, "body": chunk})
+                return
+
+            chunk = await run_compress(compress_chunk, body, more_body)
+            await send({**message, "body": chunk})
+
+        await self.app(scope, receive, compressed_send)
 
 
 def build_app(config: Config) -> Starlette:
@@ -227,6 +452,11 @@ def _compose_app(config, token, clock, store):
     app.state.mcp = server
     app.state.close = store.close
     # Starlette normally places ServerErrorMiddleware outside user middleware. Wrap the
-    # complete eagerly built stack so every route and error path meets the same boundary.
-    app.middleware_stack = RequestBoundary(app.build_middleware_stack(), config, token)
+    # complete eagerly built stack inside GZipResponseMiddleware and then RequestBoundary
+    # so Host/Origin/Bearer checks run outermost and MCPHttpErrors inspects uncompressed JSON.
+    app.middleware_stack = RequestBoundary(
+        GZipResponseMiddleware(app.build_middleware_stack(), minimum_size=512, compresslevel=4),
+        config,
+        token,
+    )
     return app

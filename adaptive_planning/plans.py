@@ -757,6 +757,19 @@ def _plan_view(connection: sqlite3.Connection, plan: _Plan, agg: _Aggregates, st
     return dataclasses.replace(view, coordination=_coordination_view(connection, plan, agg, items, next_cursor))
 
 
+def check_plan_shell(connection: sqlite3.Connection, plan_id: PlanId) -> PlanId:
+    """Verify a plan row exists and its stored payload is structurally readable in O(1)."""
+    row = connection.execute(
+        "SELECT plan_id, payload FROM plans WHERE plan_id = ?", (plan_id,)
+    ).fetchone()
+    if row is None:
+        raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
+    data = json.loads(row[1])
+    if not isinstance(data, dict) or not isinstance(data.get("draft"), dict):
+        raise ValueError("Stored plan payload is malformed")
+    return row[0]
+
+
 def project_plan(connection: sqlite3.Connection, plan_id: PlanId) -> PlanView:
     plan = _load_plan(connection, plan_id)
     return _project(connection, plan, _aggregates(connection, plan))

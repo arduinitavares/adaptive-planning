@@ -932,6 +932,188 @@ class TestProductionEntry(unittest.TestCase):
                 self.assertNotIn(secret, line)
                 self.assertNotIn(secret[:24], line)
 
+    def test_gzip_never_buffers_sse_and_preserves_streaming_and_cancellation(self):
+        import gzip
+        from adaptive_planning.app import GZipResponseMiddleware, build_app
+
+        # 1. Synthetic SSE stream: http.response.start must arrive BEFORE any body chunk,
+        # without Content-Encoding and preserving X-Accel-Buffering: no.
+        sent = []
+
+        async def sse_app(scope, receive, send):
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"text/event-stream; charset=utf-8"),
+                    (b"cache-control", b"no-cache, no-transform"),
+                    (b"x-accel-buffering", b"no"),
+                ],
+            })
+            self.assertEqual(len(sent), 1, "SSE response headers were buffered by gzip middleware")
+            await send({"type": "http.response.body", "body": b"data: " + b"x" * 1024 + b"\n\n", "more_body": True})
+            self.assertEqual(len(sent), 2)
+            self.assertTrue(sent[-1]["body"].startswith(b"data: "))
+            raise asyncio.CancelledError
+
+        async def run_sse():
+            async def receive():
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                sent.append(message)
+
+            scope = make_scope("GET", "/mcp", [(b"accept", b"text/event-stream"), (b"accept-encoding", b"gzip")])
+            with self.assertRaises(asyncio.CancelledError):
+                await GZipResponseMiddleware(sse_app)(scope, receive, send)
+
+        asyncio.run(run_sse())
+        start_headers = dict((k.lower(), v) for k, v in sent[0]["headers"])
+        self.assertNotIn(b"content-encoding", start_headers)
+        self.assertEqual(start_headers.get(b"x-accel-buffering"), b"no")
+
+        # 2. Real built app GET /mcp SSE emits http.response.start immediately with Accept-Encoding: gzip.
+        self.data_dir.mkdir(mode=0o700, exist_ok=True)
+        initialize_installation(Config(self.data_dir))
+        cfg = Config(self.data_dir)
+        token = load_service_token(cfg)
+        host, _ = http_allowlist(cfg)
+        app = build_app(cfg)
+
+        async def run_real_sse():
+            msgs = []
+            got_start = asyncio.Event()
+            sent_request = False
+
+            async def receive():
+                nonlocal sent_request
+                if not sent_request:
+                    sent_request = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await asyncio.wait_for(got_start.wait(), timeout=2.0)
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                msgs.append(message)
+                if message["type"] == "http.response.start":
+                    got_start.set()
+
+            async with app.router.lifespan_context(app):
+                scope = make_scope(
+                    "GET",
+                    "/mcp",
+                    [
+                        (b"host", host.encode()),
+                        (b"authorization", f"Bearer {token}".encode()),
+                        (b"accept", b"text/event-stream"),
+                        (b"accept-encoding", b"gzip"),
+                    ],
+                )
+                await app(scope, receive, send)
+            return msgs
+
+        try:
+            real_msgs = asyncio.run(run_real_sse())
+        finally:
+            app.state.close()
+        real_start = next(m for m in real_msgs if m["type"] == "http.response.start")
+        real_headers = dict((k.lower(), v) for k, v in real_start["headers"])
+        self.assertEqual(real_start["status"], 200)
+        self.assertTrue(real_headers[b"content-type"].startswith(b"text/event-stream"))
+        self.assertEqual(real_headers.get(b"x-accel-buffering"), b"no")
+        self.assertNotIn(b"content-encoding", real_headers)
+
+        # 3. Multi-chunk compressible streaming response produces valid gzip stream and propagates cancellation.
+        async def chunked_json(scope, receive, send):
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json"), (b"content-length", b"2048")],
+            })
+            await send({"type": "http.response.body", "body": b'{"a":"' + b"x" * 1000, "more_body": True})
+            await send({"type": "http.response.body", "body": b"y" * 1000 + b'"}', "more_body": False})
+
+        status, resp_headers, payload = call(
+            GZipResponseMiddleware(chunked_json),
+            "GET",
+            "/stream",
+            headers=[("accept-encoding", b"gzip")],
+        )
+        hmap = dict(resp_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(hmap.get("content-encoding"), "gzip")
+        self.assertNotIn("content-length", hmap)
+        self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+        self.assertEqual(gzip.decompress(payload), b'{"a":"' + b"x" * 1000 + b"y" * 1000 + b'"}')
+
+    def test_mcp_http_errors_with_gzip_middleware(self):
+        import gzip
+        from adaptive_planning.app import GZipResponseMiddleware
+        from adaptive_planning.transport import MCPHttpErrors
+        from mcp.types import ErrorData, JSONRPCError
+
+        config = Config(self.data_dir)
+        headers = [
+            ("host", b"127.0.0.1:8790"),
+            ("authorization", f"Bearer {SYNTHETIC_TOKEN}".encode()),
+            ("accept-encoding", b"gzip"),
+        ]
+
+        async def error_app(scope, receive, send):
+            await send({
+                "type": "http.response.start",
+                "status": 422,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode()),
+                    (b"cache-control", b"no-store"),
+                ],
+            })
+            await send({"type": "http.response.body", "body": payload})
+
+        stack = RequestBoundary(GZipResponseMiddleware(MCPHttpErrors(error_app)), config, SYNTHETIC_TOKEN)
+
+        # Case 1: Small projected error (< 512 bytes) is sanitized by MCPHttpErrors and stays uncompressed.
+        payload = JSONRPCError(
+            jsonrpc="2.0",
+            id="req-small",
+            error=ErrorData(code=-32602, message=f"secret leak {SYNTHETIC_TOKEN}"),
+        ).model_dump_json(by_alias=True, exclude_unset=True).encode()
+        status, resp_headers, body = call(stack, "POST", "/mcp", headers)
+        hmap = dict(resp_headers)
+        self.assertEqual(status, 422)
+        self.assertNotIn("content-encoding", hmap)
+        self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+        self.assertNotIn(SYNTHETIC_TOKEN.encode(), body)
+        self.assertEqual(json.loads(body)["id"], "req-small")
+
+        # Case 2: Large projected error (>= 512 bytes, <= 64 KB) is sanitized uncompressed, then gzipped.
+        long_id = "req-" + ("id" * 400)
+        payload = JSONRPCError(
+            jsonrpc="2.0",
+            id=long_id,
+            error=ErrorData(code=-32602, message=f"secret leak {SYNTHETIC_TOKEN}"),
+        ).model_dump_json(by_alias=True, exclude_unset=True).encode()
+        status, resp_headers, body = call(stack, "POST", "/mcp", headers)
+        hmap = dict(resp_headers)
+        self.assertEqual(status, 422)
+        self.assertEqual(hmap.get("content-encoding"), "gzip")
+        self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+        decoded = gzip.decompress(body)
+        self.assertNotIn(SYNTHETIC_TOKEN.encode(), decoded)
+        parsed = json.loads(decoded)
+        self.assertEqual((parsed["id"], parsed["error"]["code"]), (long_id, -32602))
+
+        # Case 3: Oversized (> 64 KB) error body still triggers MCPHttpErrors budget -> constant 500.
+        payload = JSONRPCError(
+            jsonrpc="2.0",
+            id="req-over",
+            error=ErrorData(code=-32602, message=SYNTHETIC_TOKEN + "x" * (65 * 1024)),
+        ).model_dump_json(by_alias=True, exclude_unset=True).encode()
+        status, resp_headers, body = call(stack, "POST", "/mcp", headers)
+        self.assertEqual((status, error_code(body)), (500, "internal_error"))
+        self.assertNotIn(SYNTHETIC_TOKEN.encode(), body)
+
 
 if __name__ == "__main__":
     unittest.main()

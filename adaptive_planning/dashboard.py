@@ -1,7 +1,10 @@
 """Dashboard projections and the localhost owner action route."""
 from __future__ import annotations
 
+import hashlib
+import os
 import re
+import threading
 from datetime import datetime
 from html import escape
 from importlib import resources
@@ -25,14 +28,101 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'se
        "form-action 'none'; frame-ancestors 'none'")
 HEADERS = {"Cache-Control": "no-store", "Content-Security-Policy": CSP,
            "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY"}
+STATIC_HEADERS = {"Cache-Control": "no-cache", "Content-Security-Policy": CSP,
+                  "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+                  "Vary": "Accept-Encoding"}
+
+_ASSET_CACHE_LOCK = threading.Lock()
+_ASSET_CACHE: dict[str, tuple[tuple[str, int, int, int, int], bytes, str]] = {}
+
+
+def _etag(data: bytes) -> str:
+    return '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
+
+
+def _asset_entry(name: str) -> tuple[bytes, str]:
+    """Task 9 includes these same assets in the package; source checkouts reuse the original tree."""
+    installed = resources.files("adaptive_planning").joinpath("assets", "dashboard", name)
+    target = installed if installed.is_file() else (Path(__file__).resolve().parent.parent / "assets" / "dashboard" / name)
+    cache_key: tuple[str, int, int, int, int] | None
+    try:
+        resolved = Path(os.fspath(target)).resolve()
+        st = resolved.stat()
+        cache_key = (str(resolved), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    except (TypeError, OSError):
+        cache_key = None
+
+    if cache_key is not None:
+        with _ASSET_CACHE_LOCK:
+            cached = _ASSET_CACHE.get(name)
+            if cached is not None and cached[0] == cache_key:
+                return cached[1], cached[2]
+
+    data = target.read_bytes()
+    etag = _etag(data)
+    if cache_key is not None:
+        try:
+            st2 = resolved.stat()
+            if (str(resolved), st2.st_dev, st2.st_ino, st2.st_mtime_ns, st2.st_size) == cache_key:
+                with _ASSET_CACHE_LOCK:
+                    _ASSET_CACHE[name] = (cache_key, data, etag)
+        except OSError:
+            pass
+    return data, etag
 
 
 def _asset(name: str) -> bytes:
-    """Task 9 includes these same assets in the package; source checkouts reuse the original tree."""
-    installed = resources.files("adaptive_planning").joinpath("assets", "dashboard", name)
-    if installed.is_file():
-        return installed.read_bytes()
-    return (Path(__file__).resolve().parent.parent / "assets" / "dashboard" / name).read_bytes()
+    return _asset_entry(name)[0]
+
+
+def _if_none_match(header_values: list[str], etag: str) -> bool:
+    """RFC 9110 weak comparison for If-None-Match (handles *, W/ weak tags, and comma lists)."""
+    raw = ",".join(header_values).strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    pos = 0
+    length = len(raw)
+    while pos < length:
+        while pos < length and raw[pos] in " \t,":
+            pos += 1
+        if pos >= length:
+            break
+        if raw.startswith("W/", pos):
+            pos += 2
+        if pos >= length or raw[pos] != '"':
+            comma = raw.find(",", pos)
+            if comma == -1:
+                break
+            pos = comma + 1
+            continue
+        end = raw.find('"', pos + 1)
+        if end == -1:
+            break
+        candidate = raw[pos : end + 1]
+        pos = end + 1
+        while pos < length and raw[pos] in " \t":
+            pos += 1
+        if pos < length and raw[pos] != ",":
+            comma = raw.find(",", pos)
+            if comma == -1:
+                break
+            pos = comma + 1
+            continue
+        if candidate == etag:
+            return True
+    return False
+
+
+def _static_response(request, name: str, media_type: str) -> Response:
+    data, etag = _asset_entry(name)
+    headers = {**STATIC_HEADERS, "ETag": etag}
+    if _if_none_match(request.headers.getlist("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    if request.method == "HEAD":
+        return Response(media_type=media_type, headers={**headers, "Content-Length": str(len(data))})
+    return Response(data, media_type=media_type, headers=headers)
 
 
 _CAVEMAN_STOP = {
@@ -338,15 +428,15 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
 
     def plan_page(request):
         def read():
-            view = service.read_plan(request.path_params["plan_id"])
-            base = "/api/plans/" + quote(view.plan_id, safe="")
-            attrs = {"mode": "service", "plan-id": view.plan_id, "plan-url": base + "?readiness=1",
+            plan_id = service.check_plan_shell(request.path_params["plan_id"])
+            base = "/api/plans/" + quote(plan_id, safe="")
+            attrs = {"mode": "service", "plan-id": plan_id, "plan-url": base + "?readiness=1",
                      "coordination-url": base + "/coordination", "events-url": base + "/events",
                      "recovery-warnings-url": base + "/recovery-warnings"}
             body = "<body " + " ".join(f'data-{key}="{escape(value, quote=True)}"'
                                           for key, value in attrs.items()) + ">"
             template = _asset("index.html").decode("utf-8")
-            report = "/measurements?" + urlencode({"plan_id": view.plan_id})
+            report = "/measurements?" + urlencode({"plan_id": plan_id})
             template = template.replace('href="/measurements"', f'href="{escape(report, quote=True)}"', 1)
             if '<body data-mode="legacy">' not in template:
                 raise RuntimeError("Packaged dashboard body marker is missing")
@@ -408,13 +498,13 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
         return _public_read(read)
 
     def script(request):
-        return Response(_asset("app.js"), media_type="text/javascript", headers=HEADERS)
+        return _static_response(request, "app.js", "text/javascript")
 
     def stylesheet(request):
-        return Response(_asset("style.css"), media_type="text/css", headers=HEADERS)
+        return _static_response(request, "style.css", "text/css")
 
     def measurements_stylesheet(request):
-        return Response(_asset("measurements.css"), media_type="text/css", headers=HEADERS)
+        return _static_response(request, "measurements.css", "text/css")
 
     return [Route("/", index, methods=["GET", "HEAD"]),
             Route("/api/plan-actions", action_endpoint(service), methods=["POST"]),
