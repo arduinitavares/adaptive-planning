@@ -1626,6 +1626,8 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
     """Batch-hydrate compact summaries through _status_kernel with O(1) draft retention."""
     if not plan_ids:
         return []
+    import sys
+    from adaptive_planning.schema import STEPS_BAD_PAYLOAD_EXPR
     from adaptive_planning.store import store_is_held
 
     store_hold = store_is_held(connection)
@@ -1757,49 +1759,161 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
     has_executable_pending: set[str] = set()
     if needs_ready_check:
         ready_ids = list(dict.fromkeys(needs_ready_check))
-        rc_placeholders = ",".join("?" for _ in ready_ids)
+        ready_auth = {pid: _authorization(plan_meta[pid][6]) for pid in ready_ids}
+        int_limit = sys.get_int_max_str_digits()
+        fast_path_allowed = int_limit == 0 or int_limit >= 4300
+        fast_ids: list[str] = []
+        fallback_ids: list[str] = []
+        for pid in ready_ids:
+            auth = ready_auth[pid]
+            if (fast_path_allowed and "\x00" not in pid and hold_counts.get(pid, 0) == 0
+                    and auth.mode == "complete-task" and not auth.baseline):
+                fast_ids.append(pid)
+            else:
+                fallback_ids.append(pid)
 
-        def _evaluate_plan_ready(pid: str, step_rows: list[tuple[str, str, tuple[str, ...], bool]]) -> None:
-            auth = _authorization(plan_meta[pid][6])
-            held_steps = referenced_steps.get(pid, ())
-            nodes = {sid: (st, has_ev) for sid, st, _, has_ev in step_rows}
-            for sid, st, deps, _ in step_rows:
-                if st != "pending" or sid in held_steps:
-                    continue
-                if any(
-                    dep in held_steps
-                    or dep not in nodes
-                    or nodes[dep][0] != "complete"
-                    or not nodes[dep][1]
-                    for dep in deps
+        if fast_ids:
+            # Every plan that passes the O(1) idx_steps_plan_bad_payload covering pre-check is
+            # guaranteed to contain only clean printable-ASCII, NUL-free, \u-free, non-duplicate,
+            # RFC-8259 JSON objects with normative definition.dependencies arrays and optional
+            # evidence arrays across ALL step states. A non-text dependency must reach the
+            # ordered Python fallback even if another dependency would block the step.
+            # Otherwise rule out missing or unfinished prerequisites before inspecting
+            # evidence. Python checks the first candidate's evidence once per prerequisite
+            # below and falls back to the full evaluator if that candidate is not ready.
+            definitely_blocked_sql = (
+                "CASE WHEN EXISTS ("
+                "  SELECT 1 FROM json_each(s.payload, '$.definition.dependencies') dep "
+                "  WHERE dep.type IS NOT 'text'"
+                ") THEN 0 ELSE EXISTS ("
+                "  SELECT 1 FROM json_each(s.payload, '$.definition.dependencies') dep "
+                "  LEFT JOIN steps p ON p.plan_id = s.plan_id AND p.step_id = dep.value "
+                "  WHERE p.step_id IS NULL OR p.state != 'complete'"
+                ") END"
+            )
+
+            candidate_steps: list[tuple[str, str, tuple[Any, ...]]] = []
+            needed_prereq_pairs: list[tuple[str, str]] = []
+            for offset in range(0, len(fast_ids), 450):
+                chunk = fast_ids[offset:offset + 450]
+                values_sql = ",".join("(?)" for _ in chunk)
+                for pid, sid, raw_step_payload, is_bad in connection.execute(
+                    f"WITH targets(plan_id) AS (VALUES {values_sql}), "
+                    f"checked(plan_id, is_bad) AS MATERIALIZED ("
+                    f"  SELECT t.plan_id, "
+                    f"    EXISTS ("
+                    f"      SELECT 1 FROM steps s "
+                    f"      WHERE s.plan_id = t.plan_id AND {STEPS_BAD_PAYLOAD_EXPR} = 1"
+                    f"    ) "
+                    f"  FROM targets t"
+                    f"), "
+                    f"candidates(plan_id, step_id, is_bad) AS MATERIALIZED ("
+                    f"  SELECT c.plan_id, "
+                    f"    CASE WHEN c.is_bad THEN NULL ELSE ("
+                    f"      SELECT s.step_id FROM steps s "
+                    f"      WHERE s.plan_id = c.plan_id AND s.state = 'pending' "
+                    f"        AND ({definitely_blocked_sql}) = 0 "
+                    f"      ORDER BY s.step_id "
+                    f"      LIMIT 1"
+                    f"    ) END, "
+                    f"    c.is_bad "
+                    f"  FROM checked c"
+                    f") "
+                    f"SELECT c.plan_id, c.step_id, s.payload, c.is_bad "
+                    f"FROM candidates c "
+                    f"LEFT JOIN steps s ON s.plan_id = c.plan_id AND s.step_id = c.step_id",
+                    chunk,
                 ):
-                    continue
-                try:
-                    validate_execution_scope(auth, sid)
-                except PlanValidationError:
-                    continue
-                has_executable_pending.add(pid)
-                return
+                    if is_bad:
+                        fallback_ids.append(pid)
+                        continue
+                    if sid is None:
+                        continue
+                    if "\x00" in sid:
+                        fallback_ids.append(pid)
+                        continue
+                    step_data = json.loads(raw_step_payload)
+                    deps = tuple(step_data["definition"]["dependencies"])
+                    list(step_data.get("evidence", []))
+                    del raw_step_payload, step_data
+                    if any(not isinstance(dep, str) or "\x00" in dep for dep in deps):
+                        fallback_ids.append(pid)
+                        continue
+                    candidate_steps.append((pid, sid, deps))
+                    for dep in deps:
+                        needed_prereq_pairs.append((pid, dep))
 
-        current_pid: str | None = None
-        current_steps: list[tuple[str, str, tuple[str, ...], bool]] = []
-        for pid, sid, state, raw_step_payload in connection.execute(
-            f"SELECT plan_id, step_id, state, payload FROM steps "
-            f"WHERE plan_id IN ({rc_placeholders}) ORDER BY plan_id",
-            ready_ids,
-        ):
-            if current_pid is not None and pid != current_pid:
+            prereq_info: dict[tuple[str, str], tuple[str, bool]] = {}
+            if needed_prereq_pairs:
+                unique_prereq_pairs = list(dict.fromkeys(needed_prereq_pairs))
+                for offset in range(0, len(unique_prereq_pairs), 450):
+                    chunk = unique_prereq_pairs[offset:offset + 450]
+                    values_sql = ",".join("(?,?)" for _ in chunk)
+                    flat_params = [item for pair in chunk for item in pair]
+                    for pid, dep_sid, state, raw_dep_payload in connection.execute(
+                        f"WITH wanted(plan_id, step_id) AS (VALUES {values_sql}) "
+                        f"SELECT s.plan_id, s.step_id, s.state, s.payload "
+                        f"FROM wanted w "
+                        f"JOIN steps s ON s.plan_id = w.plan_id AND s.step_id = w.step_id",
+                        flat_params,
+                    ):
+                        dep_data = json.loads(raw_dep_payload)
+                        tuple(dep_data["definition"]["dependencies"])
+                        ev = list(dep_data.get("evidence", []))
+                        has_valid_ev = bool(ev) and all(isinstance(item, str) and item.strip() for item in ev)
+                        prereq_info[(pid, dep_sid)] = (state, has_valid_ev)
+                        del raw_dep_payload, dep_data
+
+            for pid, _, deps in candidate_steps:
+                if all(prereq_info.get((pid, dep)) == ("complete", True) for dep in deps):
+                    has_executable_pending.add(pid)
+                else:
+                    fallback_ids.append(pid)
+
+        if fallback_ids:
+            fb_placeholders = ",".join("?" for _ in fallback_ids)
+
+            def _evaluate_plan_ready(pid: str, step_rows: list[tuple[str, str, tuple[str, ...], bool]]) -> None:
+                auth = ready_auth[pid]
+                held_steps = referenced_steps.get(pid, ())
+                nodes = {sid: (st, has_ev) for sid, st, _, has_ev in step_rows}
+                for sid, st, deps, _ in step_rows:
+                    if st != "pending" or sid in held_steps:
+                        continue
+                    if any(
+                        dep in held_steps
+                        or dep not in nodes
+                        or nodes[dep][0] != "complete"
+                        or not nodes[dep][1]
+                        for dep in deps
+                    ):
+                        continue
+                    try:
+                        validate_execution_scope(auth, sid)
+                    except PlanValidationError:
+                        continue
+                    has_executable_pending.add(pid)
+                    return
+
+            current_pid: str | None = None
+            current_steps: list[tuple[str, str, tuple[str, ...], bool]] = []
+            for pid, sid, state, raw_step_payload in connection.execute(
+                f"SELECT plan_id, step_id, state, payload FROM steps "
+                f"WHERE plan_id IN ({fb_placeholders}) ORDER BY plan_id, step_id",
+                fallback_ids,
+            ):
+                if current_pid is not None and pid != current_pid:
+                    _evaluate_plan_ready(current_pid, current_steps)
+                    current_steps = []
+                current_pid = pid
+                step_data = json.loads(raw_step_payload)
+                deps = tuple(step_data["definition"]["dependencies"])
+                ev = list(step_data.get("evidence", []))
+                has_valid_ev = bool(ev) and all(isinstance(item, str) and item.strip() for item in ev)
+                current_steps.append((sid, state, deps, has_valid_ev))
+                del raw_step_payload, step_data
+            if current_pid is not None:
                 _evaluate_plan_ready(current_pid, current_steps)
-                current_steps = []
-            current_pid = pid
-            step_data = json.loads(raw_step_payload)
-            deps = tuple(step_data["definition"]["dependencies"])
-            ev = list(step_data.get("evidence", []))
-            has_valid_ev = bool(ev) and all(isinstance(item, str) and item.strip() for item in ev)
-            current_steps.append((sid, state, deps, has_valid_ev))
-            del raw_step_payload, step_data
-        if current_pid is not None:
-            _evaluate_plan_ready(current_pid, current_steps)
 
     summaries: list[dict[str, Any]] = []
     for plan_id, revision, updated_at, objective, stop, block, has_roadmap, _ in ordered_plans:
