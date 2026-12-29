@@ -61,6 +61,18 @@ def _canonical_path(path: object) -> bool:
     return True
 
 
+def _norm_path(
+    path: str, policy: bool | None, *, known_canonical: bool,
+) -> tuple[str, str, str, str, bool | None]:
+    if known_canonical or _canonical_path(path):
+        exact = path
+        folded = path.casefold()
+    else:
+        exact = str(PurePosixPath(path))
+        folded = str(PurePosixPath(path.casefold()))
+    return exact, exact.rstrip("/") + "/", folded, folded.rstrip("/") + "/", policy
+
+
 def _unique_object(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -322,14 +334,7 @@ class _Registry:
             if pair in seen:
                 continue
             seen.add(pair)
-            path, policy = pair
-            if known_single or _canonical_path(path):
-                exact = path
-                folded = path.casefold()
-            else:
-                exact = str(PurePosixPath(path))
-                folded = str(PurePosixPath(path.casefold()))
-            normalized.append((exact, exact.rstrip("/") + "/", folded, folded.rstrip("/") + "/", policy))
+            normalized.append(_norm_path(*pair, known_canonical=known_single))
         result = tuple(normalized)
         self._norm_paths_cache[root] = result
         return result
@@ -551,7 +556,7 @@ def _begin(connection: sqlite3.Connection, command: Command, kind: str):
     require_orchestrator(connection, command)
     plan = plans._load_plan(connection, command.plan_id)
     plans._check_preconditions(plan, command)
-    return plan, plans.project_plan(connection, plan.plan_id)
+    return plan, plans._snapshot_proposal(plan)
 
 
 def _publish(connection: sqlite3.Connection, command: Command, plan, previous, committed) -> MutationReceipt:
@@ -1515,7 +1520,7 @@ def select_orphan_stop(connection,use_id,resource_ids):
     return work,[member[0] for member in work['remaining']]
 
 
-def reservation_projections(connection, plan_id):
+def reservation_projections(connection, plan_id, *, get_registry=None):
     """One coherent verifier anchor or conservative physical fallback, shared by counts and pages."""
     rows = tuple(connection.execute(
         "SELECT u.use_id,u.resource_id,u.plan_id,u.attempt_id,u.absent_work_id,u.scope,u.status,u.created_at,u.rowid,"
@@ -1528,14 +1533,14 @@ def reservation_projections(connection, plan_id):
     # the same transaction can change identities between projections.
     registry_box: list[_Registry] = []
 
-    def get_registry():
+    def projection_registry():
         if registry_box:
             return registry_box[0]
-        reg = _Registry(connection)
+        reg = get_registry() if get_registry is not None else _Registry(connection)
         registry_box.append(reg)
-        get_registry._loaded = True
+        projection_registry._loaded = True
         return reg
-    get_registry._loaded = False
+    projection_registry._loaded = False
 
     owned_by_attempt: dict[str, dict[str, tuple]] = {}
     attempt_ids: list[str] = []
@@ -1566,7 +1571,7 @@ def reservation_projections(connection, plan_id):
         for aid in attempt_ids:
             try:
                 decoded[aid] = _execution_uses(
-                    connection, plan_id, aid, get_registry,
+                    connection, plan_id, aid, projection_registry,
                     scanner=scanner,
                     attempt_row=attempt_rows.get(aid),
                     owned=owned_by_attempt[aid],
@@ -1578,7 +1583,7 @@ def reservation_projections(connection, plan_id):
 
     orphan_ctx = None
     if orphan_work_ids:
-        orphan_ctx = _OrphanContext(connection, get_registry=get_registry)
+        orphan_ctx = _OrphanContext(connection, get_registry=projection_registry)
         orphan_ctx.preload(orphan_work_ids)
 
     authority_box: list[tuple[str, str]] = []

@@ -24,8 +24,11 @@ Coverage targets below; run with unittest discovery from the repository root:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import copy
 from datetime import datetime, timezone
+import gzip
+import hashlib
 import http.client
 import json
 import os
@@ -60,6 +63,7 @@ from scripts.live_plan import (
     MAX_HISTORY,
     MAX_FILE_BYTES,
     read_published_snapshot,
+    validate_published_snapshot,
 )
 
 
@@ -1081,7 +1085,7 @@ class TestSseAndFrontendDecision(unittest.TestCase):
         # 1. Initial plan event on connect
         ev1 = read_sse_event(resp)
         self.assertEqual(ev1["event"], "plan")
-        self.assertEqual(ev1["id"], "1")
+        self.assertTrue(ev1["id"].startswith("1:"))
         self.assertEqual(json.loads(ev1["data"]), res1)
 
         # 2. Corrupt state produces state-error
@@ -1133,7 +1137,8 @@ class TestSseAndFrontendDecision(unittest.TestCase):
 
         ev2 = read_sse_event(resp)
         self.assertEqual(ev2["event"], "plan")
-        self.assertEqual(ev2["id"], "1")
+        self.assertTrue(ev2["id"].startswith("1:"))
+        self.assertNotEqual(ev2["id"], ev1["id"])
         self.assertEqual(json.loads(ev2["data"]), res)
         self.assertNotEqual(ev1["data"], ev2["data"])
         conn.close()
@@ -1144,7 +1149,7 @@ class TestSseAndFrontendDecision(unittest.TestCase):
         resp2 = conn2.getresponse()
         ev_reconnect = read_sse_event(resp2)
         self.assertEqual(ev_reconnect["event"], "plan")
-        self.assertEqual(ev_reconnect["id"], "1")
+        self.assertEqual(ev_reconnect["id"], ev2["id"])
         self.assertEqual(ev_reconnect["data"], ev2["data"])
         conn2.close()
 
@@ -1493,6 +1498,1004 @@ class TestUiElementsAndBadges(unittest.TestCase):
         self.assertIn('id="retired-section"', html)
         self.assertIn('id="task-status-val"', html)
         self.assertIn('id="exec-mode-val"', html)
+
+
+class TestLegacyServerCachingAndTransport(unittest.TestCase):
+    """Tests for stat-keyed snapshot/asset caching, immediate SSE disconnect detection,
+    Last-Event-ID resumption safety, HTTP/1.1 keep-alive, gzip, and per-encoding ETag/304."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp(prefix="live_plan_cache_test_")
+        self.state_dir = os.path.join(self.test_dir, "state")
+        os.makedirs(self.state_dir, exist_ok=True)
+        self.canonical_path = os.path.join(self.state_dir, "live_plan.json")
+        self.input_file = os.path.join(self.test_dir, "proposal.json")
+        self.assets_dir = os.path.join(REPO_ROOT, "assets", "dashboard")
+        self._start_server()
+
+    def _start_server(self):
+        self.server = ThreadedHTTPServer(("127.0.0.1", 0), LivePlanRequestHandler, self.state_dir, self.assets_dir)
+        self.port = self.server.server_address[1]
+        self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.server_thread.start()
+
+    def _stop_server(self):
+        self.server.stop_event.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.server_thread.join(timeout=5)
+
+    def tearDown(self):
+        self._stop_server()
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _publish_initial(self) -> dict:
+        plan = TestPlanValidationV2().valid_v2_proposal()
+        with open(self.input_file, "w", encoding="utf-8") as f:
+            json.dump(plan, f)
+        return publish(self.state_dir, self.input_file, expected_revision=0, authorization_note="Init cache test")
+
+    def _publish_update(self, current: dict, summary: str) -> dict:
+        plan = TestPlanValidationV2().valid_v2_proposal()
+        plan["changeSummary"] = summary
+        with open(self.input_file, "w", encoding="utf-8") as f:
+            json.dump(plan, f)
+        return publish(
+            self.state_dir,
+            self.input_file,
+            expected_revision=current["revision"],
+            expected_generation=current["generation"],
+        )
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            req_headers = {"Host": f"127.0.0.1:{self.port}"}
+            if headers:
+                req_headers.update(headers)
+            conn.request(method, path, headers=req_headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_headers, body
+        finally:
+            conn.close()
+
+    def test_request_queue_size_raised(self):
+        self.assertGreaterEqual(ThreadedHTTPServer.request_queue_size, 128)
+
+    def test_snapshot_stat_cache_hit_invalidation_and_coalescing(self):
+        res1 = self._publish_initial()
+
+        with patch("scripts.live_plan.validate_published_snapshot", wraps=validate_published_snapshot) as spy:
+            # First read populates cache (1 disk read + validation)
+            status, _, body1 = self._request("GET", "/api/plan")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body1), res1)
+            self.assertEqual(spy.call_count, 1)
+
+            # Idle reads reuse validation, including on Windows where bytes are rechecked
+            for _ in range(10):
+                status, _, body_n = self._request("GET", "/api/plan")
+                self.assertEqual(status, 200)
+                self.assertEqual(body_n, body1)
+            self.assertEqual(spy.call_count, 1)
+
+            # Publishing a new revision invalidates stat cache and coalesces concurrent misses
+            res2 = self._publish_update(res1, "Second published revision")
+            spy.reset_mock()
+            barrier = threading.Barrier(8)
+
+            def fetch():
+                barrier.wait()
+                return self._request("GET", "/api/plan")
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(lambda _: fetch(), range(8)))
+
+            for st, _, b in results:
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(b), res2)
+            # Concurrent misses across 8 clients coalesced to a single validation
+            self.assertEqual(spy.call_count, 1)
+
+    def test_windows_snapshot_uses_one_read_for_cache_key_and_validation(self):
+        original = self._publish_initial()
+        with open(self.canonical_path, "rb") as stream:
+            stable = stream.read()
+        temporary = stable.replace(b"task-test-01", b"task-test-02")
+        self.assertNotEqual(stable, temporary)
+        # Model a temporary replacement on the old validation read, between
+        # fingerprint reads of the original file. The next request sees the original.
+        with patch("scripts.live_plan.sys.platform", "win32"), patch(
+            "scripts.live_plan._read_bounded_bytes", side_effect=[stable, stable, temporary, stable, stable],
+        ) as read:
+            self._request("GET", "/api/plan")
+            first_reads = read.call_count
+            read.side_effect = None
+            read.return_value = stable
+            status, _, body = self._request("GET", "/api/plan")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), original)
+        self.assertEqual(first_reads, 1)
+        self.assertEqual(read.call_count, 2)
+
+    def test_windows_snapshot_cache_catches_same_size_in_place_restore(self):
+        plan = self._publish_initial()
+        with open(self.canonical_path, "rb") as stream:
+            original = stream.read()
+        replacement = original.replace(b"task-test-01", b"task-test-02")
+        self.assertNotEqual(original, replacement)
+        self.assertEqual(len(original), len(replacement))
+        st = os.stat(self.canonical_path)
+        # Model a Windows stat result with a fixed creation time and preserved mtime.
+        with patch("scripts.live_plan.sys.platform", "win32"), patch("scripts.live_plan._stat_key", return_value=(1,) * 6):
+            with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)) as conn:
+                conn.request("GET", "/events", headers={"Host": f"127.0.0.1:{self.port}"})
+                with conn.getresponse() as response:
+                    first = read_sse_event(response)
+                    self.assertEqual(json.loads(first["data"]), plan)
+                    with open(self.canonical_path, "r+b") as stream:
+                        stream.write(replacement)
+                    os.utime(self.canonical_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    expected = json.loads(replacement)
+                    self.assertEqual(json.loads(self._request("GET", "/api/plan")[2]), expected)
+                    updated = read_sse_event(response)
+                    self.assertEqual(json.loads(updated["data"]), expected)
+                    self.assertNotEqual(updated["id"], first["id"])
+
+    def test_asset_opened_during_directory_swap_never_poisons_cache(self):
+        filename = os.path.join(self.assets_dir, "style.css")
+        temporary = os.path.join(self.test_dir, "temporary.css")
+        with open(temporary, "wb") as stream:
+            stream.write(b"temporary")
+        real_open = os.open
+
+        def swapped_open(path, flags, *args, **kwargs):
+            return real_open(temporary if path == filename else path, flags, *args, **kwargs)
+
+        with patch("scripts.live_plan.os.open", side_effect=swapped_open):
+            status, _, body = self._request("GET", "/style.css")
+        self.assertEqual(status, 500)
+        self.assertNotIn(b"temporary", body)
+        self.assertFalse(self.server._asset_cache)
+        with open(filename, "rb") as stream:
+            self.assertEqual(self._request("GET", "/style.css")[2], stream.read())
+
+    def test_symlink_rejection_bypasses_snapshot_and_asset_caches(self):
+        self._publish_initial()
+        # Prime snapshot cache
+        status, _, _ = self._request("GET", "/api/plan")
+        self.assertEqual(status, 200)
+
+        target = os.path.join(self.test_dir, "target_plan.json")
+        shutil.copyfile(self.canonical_path, target)
+        os.unlink(self.canonical_path)
+        try:
+            os.symlink(target, self.canonical_path)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"OS does not permit symlink creation: {exc}")
+
+        # Must immediately return 403 on /api/plan, never serving cached snapshot
+        status, _, _ = self._request("GET", "/api/plan")
+        self.assertEqual(status, 403)
+
+        # And /events must emit state-error
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/events", headers={"Host": f"127.0.0.1:{self.port}"})
+            resp = conn.getresponse()
+            ev = read_sse_event(resp, timeout=3.0)
+            self.assertEqual(ev["event"], "state-error")
+        finally:
+            conn.close()
+
+        # Also verify static asset symlink replacement bypasses asset cache
+        custom_assets = os.path.join(self.test_dir, "assets")
+        os.makedirs(custom_assets, exist_ok=True)
+        real_js = os.path.join(custom_assets, "app.js")
+        with open(real_js, "wb") as f:
+            f.write(b"console.log('v1');")
+        self.server.assets_dir = custom_assets
+
+        status, _, body = self._request("GET", "/app.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"console.log('v1');")
+
+        outside_js = os.path.join(self.test_dir, "outside.js")
+        with open(outside_js, "wb") as f:
+            f.write(b"console.log('escaped');")
+        os.unlink(real_js)
+        os.symlink(outside_js, real_js)
+        status, _, _ = self._request("GET", "/app.js")
+        self.assertEqual(status, 403)
+
+    def test_sse_poll_hook_runs_on_cache_hits_and_state_error_recovery_resends(self):
+        self._publish_initial()
+        with open(self.canonical_path, "rb") as f:
+            original_bytes = f.read()
+
+        poll_ticks = 0
+        tick_event = threading.Event()
+
+        def hook():
+            nonlocal poll_ticks
+            poll_ticks += 1
+            if poll_ticks >= 3:
+                tick_event.set()
+
+        self.server.poll_hook = hook
+
+        with patch("scripts.live_plan.validate_published_snapshot", wraps=validate_published_snapshot) as spy:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request("GET", "/events", headers={"Host": f"127.0.0.1:{self.port}"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("Connection").lower(), "close")
+                self.assertIsNone(resp.getheader("Content-Encoding"))
+
+                ev1 = read_sse_event(resp, timeout=3.0)
+                self.assertEqual(ev1["event"], "plan")
+                self.assertTrue(ev1["id"].startswith("1:"))
+
+                # Wait for multiple idle SSE ticks: poll_hook fires each tick, but validation count stays 1!
+                self.assertTrue(tick_event.wait(timeout=3.0))
+                self.assertGreaterEqual(poll_ticks, 3)
+                self.assertEqual(spy.call_count, 1)
+
+                # Corrupt state -> emits state-error
+                with open(self.canonical_path, "wb") as f:
+                    f.write(b"{broken")
+                ev_err = read_sse_event(resp, timeout=3.0)
+                self.assertEqual(ev_err["event"], "state-error")
+
+                # Restore exact original bytes -> MUST re-send plan even though bytes match pre-error
+                with open(self.canonical_path, "wb") as f:
+                    f.write(original_bytes)
+                ev_rec = read_sse_event(resp, timeout=3.0)
+                self.assertEqual(ev_rec["event"], "plan")
+                self.assertEqual(ev_rec["data"], ev1["data"])
+            finally:
+                conn.close()
+
+    def test_dropped_sse_client_threads_exit_immediately(self):
+        self._publish_initial()
+        time.sleep(0.05)
+        baseline_threads = threading.active_count()
+
+        sockets = []
+        for _ in range(15):
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+            s.sendall(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode("ascii"))
+            # Wait for initial plan event so handler thread is actively inside SSE loop
+            s.settimeout(3.0)
+            buf = b""
+            while b"\n\n" not in buf or b"event: plan" not in buf:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            self.assertIn(b"retry: 500\n\n", buf)
+            self.assertIn(b"event: plan", buf)
+            sockets.append(s)
+
+        self.assertGreaterEqual(threading.active_count() - baseline_threads, 15)
+
+        # Drop all 15 clients abruptly
+        for s in sockets:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            s.close()
+
+        # All 15 handler threads must exit well under 1.0s (not 15-30s!)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if threading.active_count() <= baseline_threads:
+                break
+            time.sleep(0.02)
+        self.assertLessEqual(
+            threading.active_count(),
+            baseline_threads,
+            f"Zombie SSE threads remained alive: {threading.active_count() - baseline_threads}",
+        )
+
+    def test_sse_unsolicited_client_bytes_do_not_spin_or_break_eof_exit(self):
+        self._publish_initial()
+        time.sleep(0.05)
+        baseline_threads = threading.active_count()
+
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+        try:
+            s.sendall(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode("ascii"))
+            s.settimeout(3.0)
+            buf = b""
+            while b"event: plan" not in buf or not buf.endswith(b"\n\n"):
+                buf += s.recv(4096)
+            # Send unexpected data on the read-only SSE socket
+            s.sendall(b"unexpected-client-noise")
+            time.sleep(0.1)
+        finally:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            s.close()
+
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if threading.active_count() <= baseline_threads:
+                break
+            time.sleep(0.02)
+        self.assertLessEqual(threading.active_count(), baseline_threads)
+
+    def test_sse_last_event_id_skips_unchanged_and_resets_on_error_across_restart(self):
+        res1 = self._publish_initial()
+        with open(self.canonical_path, "rb") as f:
+            original_bytes = f.read()
+
+        # 1. Revision-only Last-Event-ID ("1") MUST replay the current snapshot and emit a digest-qualified ID
+        conn0 = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn0.request(
+                "GET",
+                "/events",
+                headers={"Host": f"127.0.0.1:{self.port}", "Last-Event-ID": "1"},
+            )
+            resp0 = conn0.getresponse()
+            ev0 = read_sse_event(resp0, timeout=3.0)
+            self.assertEqual(ev0["event"], "plan")
+            self.assertTrue(ev0["id"].startswith("1:"))
+            rev1_event_id = ev0["id"]
+        finally:
+            conn0.close()
+
+        # 2. Reconnecting with matching content-digest Last-Event-ID skips re-sending the unchanged snapshot
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+        try:
+            s.sendall(
+                f"GET /events HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Last-Event-ID: {rev1_event_id}\r\n"
+                f"Accept-Encoding: gzip\r\n\r\n".encode("ascii")
+            )
+            s.settimeout(0.8)
+            buf = b""
+            while True:
+                try:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                except socket.timeout:
+                    break
+            self.assertIn(b"200 OK", buf)
+            self.assertIn(b"retry: 500\n\n", buf)
+            self.assertNotIn(b"Content-Encoding: gzip", buf)
+            self.assertNotIn(b"event: plan", buf, "Unchanged Last-Event-ID reconnect must skip full snapshot")
+
+            # 3. Publishing rev 2 MUST still be delivered to this resumed SSE client!
+            res2 = self._publish_update(res1, "Update after Last-Event-ID resume")
+            s.settimeout(3.0)
+            upd = b""
+            while b"event: plan" not in upd or not upd.endswith(b"\n\n"):
+                upd += s.recv(4096)
+            self.assertIn(b"id: 2:", upd)
+            self.assertIn(res2["changeSummary"].encode("utf-8"), upd)
+            rev2_event_id = next(
+                line.decode("utf-8")[3:].strip()
+                for line in upd.splitlines()
+                if line.startswith(b"id:")
+            )
+        finally:
+            s.close()
+
+        # 4. A state-error clears the browser's cached ID, even across a server restart.
+        with open(self.canonical_path, "rb") as f:
+            rev2_bytes = f.read()
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
+            conn.request("GET", "/events", headers={"Host": f"127.0.0.1:{self.port}"})
+            with conn.getresponse() as response:
+                event = read_sse_event(response)
+                self.assertEqual(event["id"], rev2_event_id)
+                with open(self.canonical_path, "wb") as f:
+                    f.write(b"{corrupt")
+                error = read_sse_event(response)
+                self.assertEqual(error["event"], "state-error")
+                # A missing field would leave EventSource's previous ID intact.
+                self.assertEqual(error["id"], "")
+
+        self._stop_server()
+        with open(self.canonical_path, "wb") as f:
+            f.write(rev2_bytes)
+        self._start_server()
+        headers = {"Host": f"127.0.0.1:{self.port}"}
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
+            conn.request("GET", "/events", headers=headers)
+            with conn.getresponse() as response:
+                restored = read_sse_event(response)
+                self.assertEqual(restored["event"], "plan")
+                self.assertEqual(restored["id"], rev2_event_id)
+                self.assertEqual(json.loads(restored["data"]), res2)
+
+        # 5. Restoring rev 1 while client presents rev 2's ID replays rev 1 immediately
+        with open(self.canonical_path, "wb") as f:
+            f.write(original_bytes)
+        conn_rollback = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn_rollback.request(
+                "GET",
+                "/events",
+                headers={"Host": f"127.0.0.1:{self.port}", "Last-Event-ID": rev2_event_id},
+            )
+            resp_rb = conn_rollback.getresponse()
+            ev_rb = read_sse_event(resp_rb, timeout=3.0)
+            self.assertEqual(ev_rb["event"], "plan")
+            self.assertEqual(ev_rb["id"], rev1_event_id)
+        finally:
+            conn_rollback.close()
+
+    def test_http11_keep_alive_reuses_single_connection(self):
+        self._publish_initial()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            headers = {"Host": f"127.0.0.1:{self.port}", "Accept-Encoding": "gzip"}
+            conn.request("GET", "/", headers=headers)
+            r1 = conn.getresponse()
+            self.assertEqual(r1.version, 11)
+            self.assertEqual(r1.status, 200)
+            sock_id = id(conn.sock)
+            r1.read()
+
+            for path in ("/style.css", "/app.js", "/api/plan"):
+                conn.request("GET", path, headers=headers)
+                r = conn.getresponse()
+                self.assertEqual(r.version, 11)
+                self.assertEqual(r.status, 200)
+                r.read()
+                self.assertEqual(id(conn.sock), sock_id, f"Expected keep-alive socket reuse for {path}")
+
+            # HEAD requests also preserve keep-alive without hanging
+            conn.request("HEAD", "/api/plan", headers=headers)
+            rh = conn.getresponse()
+            self.assertEqual(rh.status, 200)
+            self.assertEqual(rh.read(), b"")
+            self.assertEqual(id(conn.sock), sock_id)
+        finally:
+            conn.close()
+
+    def test_gzip_vary_cache_control_and_distinct_per_encoding_etag_304(self):
+        res1 = self._publish_initial()
+
+        for path, expected_no_store in (
+            ("/", True),
+            ("/style.css", False),
+            ("/app.js", False),
+            ("/api/plan", True),
+        ):
+            with self.subTest(path=path):
+                # 1. Identity request
+                st_id, h_id, body_id = self._request("GET", path, headers={"Accept-Encoding": "identity"})
+                self.assertEqual(st_id, 200)
+                self.assertNotIn("content-encoding", h_id)
+                self.assertEqual(h_id.get("vary"), "Accept-Encoding")
+                self.assertIn("etag", h_id)
+                etag_id = h_id["etag"]
+                if expected_no_store:
+                    self.assertIn("no-store", h_id.get("cache-control", ""))
+                else:
+                    self.assertEqual(h_id.get("cache-control"), "no-cache")
+
+                # 2. Gzip request
+                st_gz, h_gz, body_gz = self._request("GET", path, headers={"Accept-Encoding": "gzip, deflate"})
+                self.assertEqual(st_gz, 200)
+                self.assertEqual(h_gz.get("content-encoding"), "gzip")
+                self.assertEqual(h_gz.get("vary"), "Accept-Encoding")
+                etag_gz = h_gz["etag"]
+                self.assertEqual(gzip.decompress(body_gz), body_id)
+                if path == "/api/plan":
+                    self.assertEqual(json.loads(body_id), res1)
+
+                # 3. RFC 9110 §8.8.3.3: strong ETags MUST differ between identity and gzip!
+                self.assertNotEqual(etag_id, etag_gz)
+                self.assertFalse(etag_id.startswith("W/"))
+                self.assertFalse(etag_gz.startswith("W/"))
+
+                # 4. Matching If-None-Match returns 304 Not Modified with empty body
+                st_304_gz, h_304_gz, b_304_gz = self._request(
+                    "GET", path, headers={"Accept-Encoding": "gzip", "If-None-Match": etag_gz}
+                )
+                self.assertEqual(st_304_gz, 304)
+                self.assertEqual(b_304_gz, b"")
+                self.assertEqual(h_304_gz.get("etag"), etag_gz)
+                self.assertEqual(h_304_gz.get("vary"), "Accept-Encoding")
+
+                st_304_id, h_304_id, b_304_id = self._request(
+                    "GET", path, headers={"Accept-Encoding": "identity", "If-None-Match": etag_id}
+                )
+                self.assertEqual(st_304_id, 304)
+                self.assertEqual(b_304_id, b"")
+                self.assertEqual(h_304_id.get("etag"), etag_id)
+
+                # 5. Weak ETag comparison and multi-tag list in If-None-Match return 304
+                st_weak, _, b_weak = self._request(
+                    "GET", path, headers={"Accept-Encoding": "gzip", "If-None-Match": f'"stale", W/{etag_gz}'}
+                )
+                self.assertEqual(st_weak, 304)
+                self.assertEqual(b_weak, b"")
+
+                # 6. Cross-encoding If-None-Match MUST NOT return 304 (must return 200 with requested encoding!)
+                st_cross1, h_cross1, b_cross1 = self._request(
+                    "GET", path, headers={"Accept-Encoding": "gzip", "If-None-Match": etag_id}
+                )
+                self.assertEqual(st_cross1, 200)
+                self.assertEqual(h_cross1.get("content-encoding"), "gzip")
+                self.assertEqual(gzip.decompress(b_cross1), body_id)
+
+                st_cross2, h_cross2, b_cross2 = self._request(
+                    "GET", path, headers={"Accept-Encoding": "identity", "If-None-Match": etag_gz}
+                )
+                self.assertEqual(st_cross2, 200)
+                self.assertNotIn("content-encoding", h_cross2)
+                self.assertEqual(b_cross2, body_id)
+
+                # 7. Accept-Encoding: gzip;q=0 must NOT return gzip
+                st_q0, h_q0, b_q0 = self._request("GET", path, headers={"Accept-Encoding": "gzip;q=0"})
+                self.assertEqual(st_q0, 200)
+                self.assertNotIn("content-encoding", h_q0)
+                self.assertEqual(b_q0, body_id)
+
+    def test_head_events_closes_cleanly(self):
+        st, hdrs, body = self._request("HEAD", "/events")
+        self.assertEqual(st, 200)
+        self.assertEqual(body, b"")
+        self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+        self.assertEqual(hdrs.get("connection", "").lower(), "close")
+
+    def test_backpressured_slow_sse_handler_unblocks_on_server_close(self):
+        """Shutdown must unblock an SSE handler stalled in wfile.write() on a slow/stopped reader."""
+        slow_dir = os.path.join(self.test_dir, "slow_sse_state")
+        os.makedirs(slow_dir, exist_ok=True)
+        now = datetime(2026, 10, 3, 12, 0, 0, tzinfo=timezone.utc).isoformat()
+        steps = []
+        for i in range(200):
+            sid = f"step-{i + 1:03d}"
+            steps.append({
+                "id": sid,
+                "title": f"Step {i + 1:03d}",
+                "status": "complete" if i < 199 else "pending",
+                "dependsOn": [f"step-{i:03d}"] if i > 0 else [],
+                "check": "Verified",
+                "evidence": [f"ev-{i:03d}-{j:02d}: " + ("Z" * 950) for j in range(10)],
+            })
+        large_plan = {
+            "schemaVersion": 2,
+            "generation": str(uuid.uuid4()),
+            "revision": 1,
+            "updatedAt": now,
+            "taskId": "backpressure-test",
+            "objective": "Verify shutdown unblocks backpressured SSE writes",
+            "status": "running",
+            "executionMode": "complete-task",
+            "scope": {
+                "mode": "complete-task",
+                "sinceRevision": 1,
+                "baseline": [s["id"] for s in steps if s["status"] == "complete"],
+                "claimed": None,
+            },
+            "nextStepId": "step-200",
+            "changeSummary": "Large ~2MB snapshot",
+            "steps": steps,
+            "history": [{
+                "revision": 1,
+                "timestamp": now,
+                "summary": "Large ~2MB snapshot",
+                "authorizationNote": "Backpressure test authorized",
+            }],
+        }
+        with open(os.path.join(slow_dir, "live_plan.json"), "wb") as f:
+            f.write(json.dumps(large_plan).encode("utf-8"))
+
+        slow_server = ThreadedHTTPServer(("127.0.0.1", 0), LivePlanRequestHandler, slow_dir, self.assets_dir)
+        slow_port = slow_server.server_address[1]
+        slow_thread = threading.Thread(target=slow_server.serve_forever, daemon=True)
+        slow_thread.start()
+
+        # Connect and deliberately do NOT read, with minimal receive buffer so server blocks in write().
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            try:
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            except OSError:
+                pass
+            client.settimeout(5.0)
+            client.connect(("127.0.0.1", slow_port))
+            client.sendall(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{slow_port}\r\n\r\n".encode("ascii"))
+
+            # Wait until handler registers as an active SSE waiter and enters write backpressure
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if slow_server._sse_waiters > 0:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(slow_server._sse_waiters, 1)
+            time.sleep(0.15)
+
+            t0 = time.monotonic()
+            slow_server.stop_event.set()
+            slow_server.shutdown()
+            slow_server.server_close()
+            close_elapsed = time.monotonic() - t0
+            slow_thread.join(timeout=5.0)
+
+            self.assertLess(close_elapsed, 1.5, f"server_close() stalled on backpressured SSE write: {close_elapsed:.2f}s")
+            self.assertEqual(slow_server._sse_waiters, 0)
+            self.assertEqual(len(slow_server._active_sse_sockets), 0)
+        finally:
+            client.close()
+
+    def test_http11_get_head_with_body_or_bad_framing_prevents_keep_alive_desync(self):
+        """GET/HEAD with request body closes connection; malformed framing returns 400; Content-Length: 0 keeps alive."""
+        res1 = self._publish_initial()
+
+        # 1. http.client GET with body ("sample") followed by normal GET must NOT desync into 501 'sampleGET'
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(
+                "GET",
+                "/api/plan",
+                body=b"sample",
+                headers={"Host": f"127.0.0.1:{self.port}"},
+            )
+            r1 = conn.getresponse()
+            b1 = r1.read()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(json.loads(b1), res1)
+            self.assertEqual((r1.getheader("Connection") or "").lower(), "close")
+            self.assertTrue(r1.will_close)
+
+            # Second request transparently reconnects and succeeds with 200 (never 501)
+            conn.request("GET", "/api/plan", headers={"Host": f"127.0.0.1:{self.port}"})
+            r2 = conn.getresponse()
+            b2 = r2.read()
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(json.loads(b2), res1)
+        finally:
+            conn.close()
+
+        # 2. Raw socket pipelined GET with Content-Length: 6 + "sample" + second GET closes after first response
+        raw_sock = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+        try:
+            payload = (
+                f"GET /api/plan HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Length: 6\r\n\r\n"
+                f"sample"
+                f"GET /api/plan HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n"
+            ).encode("ascii")
+            raw_sock.sendall(payload)
+            raw_sock.settimeout(2.0)
+            received = b""
+            while True:
+                chunk = raw_sock.recv(65536)
+                if not chunk:
+                    break
+                received += chunk
+            self.assertIn(b"HTTP/1.1 200 OK", received)
+            self.assertIn(b"Connection: close", received)
+            self.assertEqual(received.count(b"HTTP/1.1 "), 1)
+        finally:
+            raw_sock.close()
+
+        # 3. HEAD with non-zero Content-Length also sends Connection: close
+        st_h, hdrs_h, body_h = self._request("HEAD", "/api/plan", headers={"Content-Length": "6"})
+        self.assertEqual(st_h, 200)
+        self.assertEqual(body_h, b"")
+        self.assertEqual(hdrs_h.get("connection", "").lower(), "close")
+
+        # 4. Transfer-Encoding and malformed/conflicting Content-Length on GET/HEAD return 400 + Connection: close
+        for bad_headers in (
+            {"Transfer-Encoding": "chunked"},
+            {"Content-Length": "-1"},
+            {"Content-Length": "abc"},
+            {"Content-Length": "0, 6"},
+        ):
+            with self.subTest(bad_headers=bad_headers):
+                st_b, hdrs_b, _ = self._request("GET", "/api/plan", headers=bad_headers)
+                self.assertEqual(st_b, 400)
+                self.assertEqual(hdrs_b.get("connection", "").lower(), "close")
+
+        # 5. Valid Content-Length: 0 preserves HTTP/1.1 keep-alive
+        conn_ka = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn_ka.request("GET", "/api/plan", headers={"Host": f"127.0.0.1:{self.port}", "Content-Length": "0"})
+            rk1 = conn_ka.getresponse()
+            sock_id = id(conn_ka.sock)
+            rk1.read()
+            self.assertEqual(rk1.status, 200)
+            conn_ka.request("GET", "/api/plan", headers={"Host": f"127.0.0.1:{self.port}"})
+            rk2 = conn_ka.getresponse()
+            rk2.read()
+            self.assertEqual(rk2.status, 200)
+            self.assertEqual(id(conn_ka.sock), sock_id)
+        finally:
+            conn_ka.close()
+
+    def test_gzip_bytes_and_strong_etags_deterministic_across_restarts(self):
+        """gzip.compress(..., mtime=0) and ETag derived from compressed bytes stay identical across restarts."""
+        self._publish_initial()
+
+        st1_p, h1_p, b1_p = self._request("GET", "/api/plan", headers={"Accept-Encoding": "gzip"})
+        st1_a, h1_a, b1_a = self._request("GET", "/app.js", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st1_p, 200)
+        self.assertEqual(st1_a, 200)
+        # RFC 1952 gzip header bytes 4..8 hold MTIME; must be zeroed (mtime=0)
+        self.assertEqual(b1_p[4:8], b"\x00\x00\x00\x00")
+        self.assertEqual(b1_a[4:8], b"\x00\x00\x00\x00")
+        # Strong gzip ETag must match the actual compressed wire bytes
+        self.assertEqual(h1_p["etag"], f'"{hashlib.sha256(b1_p).hexdigest()[:32]}"')
+        self.assertEqual(h1_a["etag"], f'"{hashlib.sha256(b1_a).hexdigest()[:32]}"')
+
+        # Spin up an independent server instance with wall clock shifted +3600s
+        server2 = ThreadedHTTPServer(("127.0.0.1", 0), LivePlanRequestHandler, self.state_dir, self.assets_dir)
+        port2 = server2.server_address[1]
+        thread2 = threading.Thread(target=server2.serve_forever, daemon=True)
+        thread2.start()
+        try:
+            future_time = time.time() + 3600.0
+            with patch("time.time", return_value=future_time):
+                conn2 = http.client.HTTPConnection("127.0.0.1", port2, timeout=5)
+                try:
+                    conn2.request("GET", "/api/plan", headers={"Host": f"127.0.0.1:{port2}", "Accept-Encoding": "gzip"})
+                    r2_p = conn2.getresponse()
+                    b2_p = r2_p.read()
+                    h2_p = {k.lower(): v for k, v in r2_p.getheaders()}
+
+                    conn2.request("GET", "/app.js", headers={"Host": f"127.0.0.1:{port2}", "Accept-Encoding": "gzip"})
+                    r2_a = conn2.getresponse()
+                    b2_a = r2_a.read()
+                    h2_a = {k.lower(): v for k, v in r2_a.getheaders()}
+
+                    self.assertEqual(b1_p, b2_p)
+                    self.assertEqual(h1_p["etag"], h2_p["etag"])
+                    self.assertEqual(b1_a, b2_a)
+                    self.assertEqual(h1_a["etag"], h2_a["etag"])
+
+                    # Conditional request with Server 1's strong gzip ETag succeeds with 304 on Server 2
+                    conn2.request(
+                        "GET",
+                        "/app.js",
+                        headers={
+                            "Host": f"127.0.0.1:{port2}",
+                            "Accept-Encoding": "gzip",
+                            "If-None-Match": h1_a["etag"],
+                        },
+                    )
+                    r304 = conn2.getresponse()
+                    self.assertEqual(r304.status, 304)
+                    self.assertEqual(r304.read(), b"")
+                finally:
+                    conn2.close()
+        finally:
+            server2.stop_event.set()
+            server2.shutdown()
+            server2.server_close()
+            thread2.join(timeout=5)
+
+    def test_accept_encoding_rfc9110_negotiation_and_406(self):
+        """Evaluate RFC 9110 §12.5.3 quality values, wildcards, identity;q=0 exclusions, and 406."""
+        self._publish_initial()
+
+        for path in ("/app.js", "/api/plan"):
+            with self.subTest(path=path):
+                # identity;q=0, *;q=1 -> selects gzip
+                st, hdrs, body = self._request("GET", path, headers={"Accept-Encoding": "identity;q=0, *;q=1"})
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("content-encoding"), "gzip")
+                self.assertEqual(hdrs.get("vary"), "Accept-Encoding")
+                self.assertGreater(len(gzip.decompress(body)), 0)
+
+                # gzip;q=0, identity;q=0 -> 406 Not Acceptable with Vary: Accept-Encoding
+                st, hdrs, _ = self._request("GET", path, headers={"Accept-Encoding": "gzip;q=0, identity;q=0"})
+                self.assertEqual(st, 406)
+                self.assertEqual(hdrs.get("vary"), "Accept-Encoding")
+
+                # identity;q=0 alone (gzip not listed) -> 406 Not Acceptable
+                st, hdrs, _ = self._request("GET", path, headers={"Accept-Encoding": "identity;q=0"})
+                self.assertEqual(st, 406)
+                self.assertEqual(hdrs.get("vary"), "Accept-Encoding")
+
+                # *;q=0 -> 406 Not Acceptable
+                st, hdrs, _ = self._request("GET", path, headers={"Accept-Encoding": "*;q=0"})
+                self.assertEqual(st, 406)
+                self.assertEqual(hdrs.get("vary"), "Accept-Encoding")
+
+                # gzip;q=0.5, identity;q=1.0 -> prefers identity
+                st, hdrs, _ = self._request("GET", path, headers={"Accept-Encoding": "gzip;q=0.5, identity;q=1.0"})
+                self.assertEqual(st, 200)
+                self.assertNotIn("content-encoding", hdrs)
+                self.assertEqual(hdrs.get("vary"), "Accept-Encoding")
+
+                # gzip;q=0.5, identity;q=0.2 -> prefers gzip
+                st, hdrs, _ = self._request("GET", path, headers={"Accept-Encoding": "gzip;q=0.5, identity;q=0.2"})
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("content-encoding"), "gzip")
+
+        # Tiny non-gzipped asset (< 256 bytes): identity;q=0 returns 406; normal gzip falls back to identity
+        tiny_assets = os.path.join(self.test_dir, "tiny_assets")
+        os.makedirs(tiny_assets, exist_ok=True)
+        with open(os.path.join(tiny_assets, "app.js"), "wb") as f:
+            f.write(b"console.log('tiny');")
+        self.server.assets_dir = tiny_assets
+
+        st_t1, h_t1, b_t1 = self._request("GET", "/app.js", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st_t1, 200)
+        self.assertNotIn("content-encoding", h_t1)
+        self.assertEqual(b_t1, b"console.log('tiny');")
+
+        st_t2, h_t2, _ = self._request("GET", "/app.js", headers={"Accept-Encoding": "identity;q=0"})
+        self.assertEqual(st_t2, 406)
+        self.assertEqual(h_t2.get("vary"), "Accept-Encoding")
+
+        st_t3, h_t3, _ = self._request("GET", "/app.js", headers={"Accept-Encoding": "identity;q=0, *;q=1"})
+        self.assertEqual(st_t3, 406)
+        self.assertEqual(h_t3.get("vary"), "Accept-Encoding")
+
+        # SSE /events never compresses; excluding identity returns 406 with Vary: Accept-Encoding
+        st_sse, h_sse, _ = self._request("GET", "/events", headers={"Accept-Encoding": "identity;q=0, *;q=1"})
+        self.assertEqual(st_sse, 406)
+        self.assertEqual(h_sse.get("vary"), "Accept-Encoding")
+
+    def test_sse_restart_same_revision_different_content_replays_immediately(self):
+        """Server B serving different rev-1 content must replay full plan when reconnecting with Server A's event ID."""
+        # Server A (self.server) emits plan A at revision 1
+        plan_a = self._publish_initial()
+        conn_a = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn_a.request("GET", "/events", headers={"Host": f"127.0.0.1:{self.port}"})
+            resp_a = conn_a.getresponse()
+            ev_a = read_sse_event(resp_a, timeout=3.0)
+            self.assertEqual(ev_a["event"], "plan")
+            self.assertEqual(json.loads(ev_a["data"]), plan_a)
+            event_id_a = ev_a["id"]
+        finally:
+            conn_a.close()
+
+        # Server B serves different plan contents at the exact same revision 1
+        state_dir_b = os.path.join(self.test_dir, "state_b")
+        os.makedirs(state_dir_b, exist_ok=True)
+        input_b = os.path.join(self.test_dir, "proposal_b.json")
+        prop_b = TestPlanValidationV2().valid_v2_proposal()
+        prop_b["objective"] = "Replacement plan B at revision 1 after restart"
+        with open(input_b, "w", encoding="utf-8") as f:
+            json.dump(prop_b, f)
+        plan_b = publish(state_dir_b, input_b, expected_revision=0, authorization_note="Init server B")
+
+        server_b = ThreadedHTTPServer(("127.0.0.1", 0), LivePlanRequestHandler, state_dir_b, self.assets_dir)
+        port_b = server_b.server_address[1]
+        thread_b = threading.Thread(target=server_b.serve_forever, daemon=True)
+        thread_b.start()
+        try:
+            # Fresh tab receives plan B first (priming Server B's cache/state)
+            conn_fresh = http.client.HTTPConnection("127.0.0.1", port_b, timeout=5)
+            try:
+                conn_fresh.request("GET", "/events", headers={"Host": f"127.0.0.1:{port_b}"})
+                resp_fresh = conn_fresh.getresponse()
+                ev_b = read_sse_event(resp_fresh, timeout=3.0)
+                self.assertEqual(ev_b["event"], "plan")
+                self.assertEqual(json.loads(ev_b["data"]), plan_b)
+                self.assertNotEqual(ev_b["id"], event_id_a)
+            finally:
+                conn_fresh.close()
+
+            # Old tab from Server A reconnects to Server B presenting A's event ID -> MUST get full plan B immediately
+            conn_re = http.client.HTTPConnection("127.0.0.1", port_b, timeout=5)
+            try:
+                conn_re.request(
+                    "GET",
+                    "/events",
+                    headers={"Host": f"127.0.0.1:{port_b}", "Last-Event-ID": event_id_a},
+                )
+                resp_re = conn_re.getresponse()
+                ev_re = read_sse_event(resp_re, timeout=3.0)
+                self.assertEqual(ev_re["event"], "plan")
+                self.assertEqual(ev_re["id"], ev_b["id"])
+                self.assertEqual(json.loads(ev_re["data"]), plan_b)
+            finally:
+                conn_re.close()
+
+            # Legacy revision-only Last-Event-ID ("1") also replays full plan B immediately
+            conn_rev = http.client.HTTPConnection("127.0.0.1", port_b, timeout=5)
+            try:
+                conn_rev.request(
+                    "GET",
+                    "/events",
+                    headers={"Host": f"127.0.0.1:{port_b}", "Last-Event-ID": "1"},
+                )
+                resp_rev = conn_rev.getresponse()
+                ev_rev = read_sse_event(resp_rev, timeout=3.0)
+                self.assertEqual(ev_rev["event"], "plan")
+                self.assertEqual(ev_rev["id"], ev_b["id"])
+                self.assertEqual(json.loads(ev_rev["data"]), plan_b)
+            finally:
+                conn_rev.close()
+        finally:
+            server_b.stop_event.set()
+            server_b.shutdown()
+            server_b.server_close()
+            thread_b.join(timeout=5)
+
+    def test_sse_tcp_half_close_continues_streaming_and_full_close_exits_promptly(self):
+        """Half-closed client (SHUT_WR only) keeps receiving updates; full close() still reaps threads promptly."""
+        res1 = self._publish_initial()
+
+        # 1. Half-close client write side only after sending GET /events
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+        try:
+            sock.sendall(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode("ascii"))
+            sock.shutdown(socket.SHUT_WR)
+            sock.settimeout(3.0)
+            stream = sock.makefile("rb")
+            try:
+                # Skip HTTP response headers
+                while True:
+                    line = stream.readline()
+                    self.assertTrue(line, "Unexpected EOF while reading SSE headers on half-closed socket")
+                    if line in (b"\r\n", b"\n"):
+                        break
+
+                class _RespProxy:
+                    fp = stream
+
+                ev1 = read_sse_event(_RespProxy(), timeout=3.0)
+                self.assertEqual(ev1["event"], "plan")
+                self.assertEqual(json.loads(ev1["data"]), res1)
+
+                # Allow at least one poll tick to run after read-EOF probe before publishing rev 2
+                time.sleep(0.15)
+                res2 = self._publish_update(res1, "Update delivered over TCP half-closed SSE connection")
+                ev2 = read_sse_event(_RespProxy(), timeout=3.0)
+                self.assertEqual(ev2["event"], "plan")
+                self.assertEqual(json.loads(ev2["data"]), res2)
+            finally:
+                stream.close()
+        finally:
+            sock.close()
+
+        # 2. Plain full close() (without SHUT_RDWR, matching real browsers/http.client) still reaps promptly (<1.0s)
+        time.sleep(0.05)
+        baseline_waiters = self.server._sse_waiters
+        conns = []
+        for _ in range(10):
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+            s.sendall(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode("ascii"))
+            s.settimeout(3.0)
+            buf = b""
+            while b"event: plan" not in buf or not buf.endswith(b"\n\n"):
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            conns.append(s)
+
+        for s in conns:
+            s.close()
+
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if self.server._sse_waiters <= baseline_waiters:
+                break
+            time.sleep(0.02)
+        self.assertLessEqual(
+            self.server._sse_waiters,
+            baseline_waiters,
+            f"Full-close SSE handlers lingered: {self.server._sse_waiters} > {baseline_waiters}",
+        )
 
 
 if __name__ == "__main__":

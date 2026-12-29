@@ -159,6 +159,74 @@ class TestPlanBootstrapBundle(unittest.TestCase):
         )
         self.assertEqual(dump(self.f.store), before_db)
 
+    def test_incremental_event_watermark_resets_on_identity_change(self):
+        path = f"/api/plans/{self.plan_id}/bundle"
+        self.f.store.write(lambda db: db.executemany(
+            "INSERT INTO events(plan_id,kind,actor,published_at,payload) "
+            "VALUES (?, 'report_activity', 'worker', '2026-10-06T12:00:00+00:00', '{}')",
+            [(self.plan_id,)] * 999))
+        status, headers, body = self.request(path)
+        self.assertEqual(status, 200)
+        full = json.loads(body)
+        self.assertEqual(len(full["events"]["events"]), 1000)
+        meta = full["plan"]["metadata"]
+        after = full["events"]["next_after"]
+        params = dict(after=after, epoch=meta["epoch"], generation=meta["generation"])
+
+        def poll(**kwargs):
+            status, _, raw = self.request(path, query=urlencode({**params, **kwargs}).encode())
+            self.assertEqual(status, 200)
+            return json.loads(raw)
+
+        empty = {"events": [], "next_after": after, "has_more": False}
+        self.assertEqual(poll()["events"], empty)
+        for stale in ({"epoch": "old"}, {"generation": "old"}, {"after": after + 1}):
+            with self.subTest(stale=stale):
+                self.assertEqual(poll(**stale)["events"], full["events"])
+
+        fence = dict(headers)["x-plan-fence"]
+        quiet = urlencode({**params, "known_fence": fence, "known_sequence": after}).encode()
+        for method in ("GET", "HEAD"):
+            status, quiet_headers, data = self.request(path, query=quiet, method=method)
+            self.assertEqual((status, data), (204, b""))
+            self.assertEqual(dict(quiet_headers)["x-plan-fence"], fence)
+            self.assertEqual(dict(quiet_headers)["cache-control"], "no-store")
+            self.assertNotIn("content-length", dict(quiet_headers))
+        # A matching fence alone does not mean the client consumed all pages.
+        partial = poll(known_fence=fence, after=after - 1)
+        self.assertEqual(partial["events"]["events"], full["events"]["events"][-1:])
+        # A quiet poll skips the plan projection, even when a different plan advanced the store.
+        self.f.create(creation_id="other-plan")
+        with mock.patch.object(plans, "_load_plan", side_effect=AssertionError("unnecessary projection")):
+            cached = poll(known_fence=fence, known_sequence=after)
+        self.assertEqual(cached, {"unchanged": fence, "store_sequence": after + 1})
+        self.assertEqual(poll()["events"], empty)
+        assigned = self.f.assign(self.p, "a")
+        self.f.start(self.p, assigned)
+        changed = poll(known_fence=fence, events_limit=1)
+        self.assertEqual([e["sequence"] for e in changed["events"]["events"]], [after + 2])
+        self.assertEqual(changed["events"]["next_after"], after + 2)
+        self.assertTrue(changed["events"]["has_more"])
+        self.assertEqual([e["sequence"] for e in poll(after=after + 2)["events"]["events"]], [after + 3])
+
+    def test_bundle_continuation_is_scoped_to_one_plan(self):
+        assigned = self.f.assign(self.p, "a")
+        self.f.assign(self.p, "b")
+        path = f"/api/plans/{self.plan_id}"
+        status, headers, body = self.request(path + "/bundle", query=b"coordination_limit=1")
+        self.assertEqual(status, 200)
+        cursor = json.loads(body)["coordination"]["next_cursor"]
+        query = urlencode({"after": cursor}).encode()
+        self.f.create(creation_id="unrelated-writer")
+        status, continuation, _ = self.request(path + "/coordination", query=query)
+        self.assertEqual(status, 200)
+        status, check, _ = self.request(path + "/bundle", query=b"fence=1")
+        self.assertEqual(status, 200)
+        for page in (continuation, check):
+            self.assertEqual(dict(page)["x-plan-fence"], dict(headers)["x-plan-fence"])
+        self.f.start(self.p, assigned)
+        self.assertEqual(self.request(path + "/coordination", query=query)[0], 409)
+
     def test_bundle_archived_plan_has_empty_ready_step_ids(self):
         self.f.service.manage_plan(
             "archive",
@@ -195,6 +263,14 @@ class TestPlanBootstrapBundle(unittest.TestCase):
             b"events_limit=1001",
             b"events_limit=xyz",
             b"events_limit=10&events_limit=20",
+            b"after=100",
+            b"known_fence=abc",
+            b"known_sequence=1",
+            b"after=1&epoch=e&generation=g&known_sequence=2",
+            b"epoch=e&generation=g",
+            b"after=-1&epoch=e&generation=g",
+            b"after=9223372036854775808&epoch=e&generation=g",
+            b"after=1&epoch=e&generation=",
         ):
             with self.subTest(query=bad_query):
                 s, _, b = self.request("/api/plans/" + self.plan_id + "/bundle", query=bad_query)
@@ -313,7 +389,7 @@ class TestPlanBootstrapBundle(unittest.TestCase):
             latest = self.f.service.execute(self.f.command("record_review", {"step_id": f"s{i}", "review": rev}, receipt=latest))
 
         # Measure full unconstrained bundle, plan+warnings+empty, and plan+coord+empty sizes
-        full_status, _, full_body = self.request("/api/plans/" + pid + "/bundle")
+        full_status, headers, full_body = self.request("/api/plans/" + pid + "/bundle")
         self.assertEqual(full_status, 200)
         full_bundle = json.loads(full_body)
         full_size = len(full_body)
@@ -323,7 +399,13 @@ class TestPlanBootstrapBundle(unittest.TestCase):
         self.assertEqual(len(full_events), 25)
 
         empty_coord = {**full_bundle["coordination"], "items": [], "next_cursor": None}
-        empty_events = {"events": [], "has_more": False, "next_after": 0}
+        empty_events = {"events": [], "has_more": True, "next_after": 0}
+        meta = full_bundle["plan"]["metadata"]
+        start_cursor = plans.encode_cursor(
+            meta["epoch"], pid, meta["revision"], empty_coord["store_sequence"],
+            plans._START_KEY, fence=dict(headers)["x-plan-fence"],
+        )
+        cursor_growth = len(json.dumps(start_cursor)) - len("null")
         plan_and_warn_size = len(
             json.dumps(
                 {
@@ -408,7 +490,7 @@ class TestPlanBootstrapBundle(unittest.TestCase):
         self.assertEqual(d2["events"]["events"] + e_rest, full_events)
 
         # Case 3: Budget fits plan + warnings + start cursor, but NOT even 1 coordination item -> returns empty items + valid start cursor!
-        budget_zero_items = plan_and_warn_size + 180
+        budget_zero_items = plan_and_warn_size + cursor_growth
         with mock.patch.object(plans, "MAX_PAGE_BYTES", budget_zero_items):
             s3, _, b3 = self.request("/api/plans/" + pid + "/bundle")
         self.assertEqual(s3, 200)
@@ -428,7 +510,7 @@ class TestPlanBootstrapBundle(unittest.TestCase):
         self.assertEqual(c_all["items"], full_coord_items)
 
         # Case 4: Budget fits bare plan + start cursor, NOT plan + recovery_warnings -> defers warnings (None) instead of 413!
-        budget_defer_warnings = plan_only_size + 220
+        budget_defer_warnings = plan_only_size + cursor_growth
         self.assertLess(budget_defer_warnings, plan_and_warn_size)
         with mock.patch.object(plans, "MAX_PAGE_BYTES", budget_defer_warnings):
             s4, _, b4 = self.request("/api/plans/" + pid + "/bundle")
@@ -461,13 +543,15 @@ class TestPlanBootstrapBundle(unittest.TestCase):
                 self.f.command("record_review", {"step_id": f"e{i}", "review": rev}, receipt=latest)
             )
 
-        full = json.loads(self.request("/api/plans/" + pid + "/bundle")[2])
+        _, headers, body = self.request("/api/plans/" + pid + "/bundle")
+        full = json.loads(body)
         start_cursor = plans.encode_cursor(
             full["plan"]["metadata"]["epoch"],
             pid,
             full["plan"]["metadata"]["revision"],
             full["plan"]["coordination"]["store_sequence"],
             plans._START_KEY,
+            fence=dict(headers)["x-plan-fence"],
         )
         exact_min_envelope = {
             "plan": full["plan"],

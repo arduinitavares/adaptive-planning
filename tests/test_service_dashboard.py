@@ -966,6 +966,941 @@ class TestService(unittest.TestCase):
         self.assertNotIn(b"x" * 1000, html)
         self.assertEqual(root_navigation(html.decode())["plans"], [plan_id])
 
+    def test_plan_and_index_etag_conditional_304_preserves_no_store_and_busts_on_mutations(self):
+        path = "/api/plans/" + self.plan_id
+        status, headers, body = self.request(path, query=b"readiness=1")
+        self.assertEqual(status, 200)
+        hdrs = dict(headers)
+        self.assertEqual(hdrs["cache-control"], "no-store")
+        etag = hdrs["etag"]
+        fence = hdrs["x-plan-fence"]
+        self.assertTrue(etag.startswith('W/"') and etag.endswith('"'))
+        self.assertTrue(fence)
+
+        # Matching weak, strong, quoted-comma list, and multi-tag If-None-Match return 304 with no-store.
+        opaque = etag[2:]
+        for inm in (etag, opaque, f'"other,with,comma", {etag}', f'"other-tag", {opaque}'):
+            with self.subTest(if_none_match=inm):
+                st, h304, b304 = self.request(path, query=b"readiness=1",
+                                              extra=(("if-none-match", inm.encode()),))
+                self.assertEqual((st, b304), (304, b""))
+                hmap = dict(h304)
+                self.assertEqual(hmap["cache-control"], "no-store")
+                self.assertEqual(hmap["etag"], etag)
+                self.assertEqual(hmap["x-plan-fence"], fence)
+                self.assertIn("content-security-policy", hmap)
+
+        # Lowercase w/ and malformed quoted tags must not falsely match.
+        for bad_inm in ("w/" + opaque, f'"fake,\\{opaque}"'):
+            with self.subTest(bad_if_none_match=bad_inm):
+                self.assertEqual(self.request(path, query=b"readiness=1",
+                                              extra=(("if-none-match", bad_inm.encode()),))[0], 200)
+
+        # Bare /api/plans/{id} emits a strong ETag distinct from ?readiness=1.
+        st_bare, h_bare, _ = self.request(path, extra=(("if-none-match", etag.encode()),))
+        self.assertEqual(st_bare, 200)
+        bare_etag = dict(h_bare)["etag"]
+        self.assertTrue(bare_etag.startswith('"') and bare_etag.endswith('"'))
+        self.assertNotEqual(bare_etag, etag)
+        self.assertEqual(self.request(path, extra=(("if-none-match", bare_etag.encode()),))[0], 304)
+        self.assertEqual(self.request(path, extra=(("if-none-match", ("W/" + bare_etag).encode()),))[0], 304)
+
+        # Invalid query and missing plan still fail with 400/404 even when If-None-Match is supplied.
+        self.assertEqual(self.request(path, query=b"readiness=2",
+                                      extra=(("if-none-match", etag.encode()),))[0], 400)
+        self.assertEqual(self.request("/api/plans/missing",
+                                      extra=(("if-none-match", b"*"),))[0], 404)
+
+        # Direct SQL mutations (step state, attempt insert, same-revision objective edit, store hold) bust ETag.
+        def check_bust(label, mutate):
+            nonlocal etag, fence
+            mutate()
+            st, h_new, b_new = self.request(path, query=b"readiness=1",
+                                            extra=(("if-none-match", etag.encode()),))
+            self.assertEqual(st, 200, f"ETag did not bust on {label}")
+            hmap = dict(h_new)
+            self.assertNotEqual(hmap["etag"], etag, f"ETag unchanged on {label}")
+            self.assertNotEqual(hmap["x-plan-fence"], fence, f"Fence unchanged on {label}")
+            etag, fence = hmap["etag"], hmap["x-plan-fence"]
+            return json.loads(b_new)
+
+        check_bust("set_step_state", lambda: set_step_state(self.f.store, self.plan_id, "a", "in-progress"))
+        check_bust("insert_attempt", lambda: insert_attempt(self.f.store, self.plan_id, "att-direct", "a", "active"))
+
+        def same_rev_objective(db):
+            row = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (self.plan_id,)).fetchone()
+            payload = json.loads(row[0])
+            payload["draft"]["objective"] = "Updated objective without revision bump"
+            db.execute("UPDATE plans SET payload = ? WHERE plan_id = ?", (json.dumps(payload), self.plan_id))
+
+        updated = check_bust("same-revision objective", lambda: self.f.store.write(same_rev_objective))
+        self.assertEqual(updated["draft"]["objective"], "Updated objective without revision bump")
+        check_bust("insert_store_hold", lambda: insert_store_hold(self.f.store, self.f.store.installation_epoch()))
+
+        # /api/plan-index (bare and tabbed) and /api/plans also emit ETag + no-store and return 304.
+        for endpoint, query in (("/api/plan-index", b""), ("/api/plan-index", b"tab=open&limit=10"), ("/api/plans", b"")):
+            st, h1, _ = self.request(endpoint, query=query)
+            self.assertEqual(st, 200)
+            hm1 = dict(h1)
+            self.assertEqual(hm1["cache-control"], "no-store")
+            idx_etag = hm1["etag"]
+            st304, h304, b304 = self.request(endpoint, query=query, extra=(("if-none-match", idx_etag.encode()),))
+            self.assertEqual((st304, b304), (304, b""))
+            self.assertEqual(dict(h304)["cache-control"], "no-store")
+            self.assertEqual(dict(h304)["etag"], idx_etag)
+
+        # Malformed plan-index cursor still returns 400 even with If-None-Match.
+        self.assertEqual(self.request("/api/plan-index", query=b"after=not-a-cursor",
+                                      extra=(("if-none-match", idx_etag.encode()),))[0], 400)
+
+        # New plan creation busts /api/plan-index ETag.
+        st_idx, h_idx, _ = self.request("/api/plan-index", query=b"tab=open&limit=1")
+        tab_etag = dict(h_idx)["etag"]
+        self.f.create(creation_id="etag-index-second")
+        st_after, h_after, _ = self.request("/api/plan-index", query=b"tab=open&limit=1",
+                                            extra=(("if-none-match", tab_etag.encode()),))
+        self.assertEqual(st_after, 200)
+        self.assertNotEqual(dict(h_after)["etag"], tab_etag)
+
+    def test_cross_plan_writes_refresh_sequence_but_preserve_fence_and_coordination_cursor(self):
+        from tests.test_service_plans import foreign_orphan_release, insert_orphan_use
+
+        self.warning_app()
+        insert_attempt(self.f.store, self.plan_id, "att-a", "a", "active")
+        insert_attempt(self.f.store, self.plan_id, "att-b", "b", "active")
+        plan_b = self.f.create(creation_id="unrelated-writer-plan")
+        active_b = self.f.start(plan_b, self.f.assign(plan_b))
+
+        plan_path = "/api/plans/" + self.plan_id
+        coord_path = plan_path + "/coordination"
+        events_path = plan_path + "/events"
+        warn_path = plan_path + "/recovery-warnings"
+
+        st1, h1, b1 = self.request(plan_path, query=b"readiness=1")
+        self.assertEqual(st1, 200)
+        etag_a = dict(h1)["etag"]
+        fence_a = dict(h1)["x-plan-fence"]
+        seq_before = json.loads(b1)["coordination"]["store_sequence"]
+
+        st_c1, h_c1, b_c1 = self.request(coord_path, query=b"limit=1")
+        self.assertEqual(st_c1, 200)
+        self.assertEqual(dict(h_c1)["x-plan-fence"], fence_a)
+        cursor_a = json.loads(b_c1)["next_cursor"]
+        self.assertTrue(cursor_a)
+
+        st_ev, h_ev, _ = self.request(events_path)
+        self.assertEqual(st_ev, 200)
+        self.assertNotIn("x-plan-fence", dict(h_ev))
+        st_w, h_w, _ = self.request(warn_path)
+        self.assertEqual((st_w, dict(h_w)["x-plan-fence"]), (200, fence_a))
+
+        # Write repeatedly to unrelated Plan B and create a third Plan C.
+        hb = self.f.command("report_activity", {
+            "origin_worker": "worker-a", "relay": None, "observed_activity": "unrelated plan heartbeat",
+        }, receipt=plan_b, attempt=active_b)
+        self.f.service.execute(dataclasses.replace(hb, expected_revision=None, ownership_version=None))
+        self.f.create(creation_id="unrelated-plan-c")
+
+        # The response sequence changes, but the plan's paging fence stays valid.
+        refreshed, headers, body = self.request(plan_path, query=b"readiness=1",
+                                                extra=(("if-none-match", etag_a.encode()),))
+        self.assertEqual(refreshed, 200)
+        self.assertNotEqual(dict(headers)["etag"], etag_a)
+        self.assertEqual(dict(headers)["x-plan-fence"], fence_a)
+        refreshed_seq = json.loads(body)["coordination"]["store_sequence"]
+
+        st_c2, h_c2, b_c2 = self.request(coord_path, query=urlencode({"after": cursor_a, "limit": 1}).encode())
+        self.assertEqual(st_c2, 200)
+        self.assertEqual(dict(h_c2)["x-plan-fence"], fence_a)
+        self.assertEqual(json.loads(b_c2)["items"][0]["value"]["attempt_id"], "att-b")
+        self.assertGreater(json.loads(b_c2)["store_sequence"], seq_before)
+        self.assertEqual(refreshed_seq, json.loads(b_c2)["store_sequence"])
+
+        # Recovery warnings still report global store_sequence > seq_before while keeping Plan A's X-Plan-Fence.
+        st_w2, h_w2, b_w2 = self.request(warn_path)
+        self.assertEqual(st_w2, 200)
+        self.assertEqual(dict(h_w2)["x-plan-fence"], fence_a)
+        self.assertGreater(json.loads(b_w2)["store_sequence"], seq_before)
+
+        # A mutation to Plan A itself busts ETag, rotates X-Plan-Fence, and conflicts the dashboard cursor.
+        self.f.service.execute(self.f.command("revise_plan", {
+            "draft": self.f.service.read_plan(self.plan_id).draft,
+            "reason": "plan A revision", "authorization_change": None, "retire_steps": (),
+        }, receipt=self.p))
+        st_after, h_after, _ = self.request(plan_path, query=b"readiness=1",
+                                            extra=(("if-none-match", etag_a.encode()),))
+        self.assertEqual(st_after, 200)
+        self.assertNotEqual(dict(h_after)["etag"], etag_a)
+        self.assertNotEqual(dict(h_after)["x-plan-fence"], fence_a)
+        self.assertEqual(self.request(coord_path, query=urlencode({"after": cursor_a, "limit": 1}).encode())[0], 409)
+
+        # Global orphan use / store hold changes STILL invalidate Plan A's dashboard cursor and ETag.
+        insert_orphan_use(self.f.store)
+        st_o1, h_o1, b_o1 = self.request(coord_path, query=b"limit=1")
+        self.assertEqual(st_o1, 200)
+        orphan_cursor = json.loads(b_o1)["next_cursor"]
+        orphan_fence = dict(h_o1)["x-plan-fence"]
+        foreign_orphan_release(self.f.store)
+        self.assertEqual(self.request(coord_path, query=urlencode({"after": orphan_cursor, "limit": 1}).encode())[0], 409)
+        self.assertNotEqual(dict(self.request(plan_path, query=b"readiness=1")[1])["x-plan-fence"], orphan_fence)
+
+    def test_strong_bare_etag_vs_weak_readiness_etag_with_paged_summary_cursor(self):
+        # Exceed COORDINATION_SUMMARY_LIMIT (50) so both endpoints emit non-null next_cursor.
+        for i in range(51):
+            insert_attempt(self.f.store, self.plan_id, f"att-{i:02d}", "a", "active")
+        plan_path = "/api/plans/" + self.plan_id
+        coord_path = plan_path + "/coordination"
+
+        st_bare1, h_bare1, b_bare1 = self.request(plan_path)
+        self.assertEqual(st_bare1, 200)
+        bare_etag1 = dict(h_bare1)["etag"]
+        self.assertTrue(bare_etag1.startswith('"') and not bare_etag1.startswith('W/'))
+        bare_body1 = json.loads(b_bare1)
+        bare_cursor1 = bare_body1["coordination"]["next_cursor"]
+        self.assertTrue(bare_cursor1)
+        self.assertIn("s", plans.decode_cursor(bare_cursor1))
+
+        st_dash1, h_dash1, b_dash1 = self.request(plan_path, query=b"readiness=1")
+        self.assertEqual(st_dash1, 200)
+        dash_etag1 = dict(h_dash1)["etag"]
+        self.assertTrue(dash_etag1.startswith('W/"') and dash_etag1.endswith('"'))
+        dash_body1 = json.loads(b_dash1)
+        dash_cursor1 = dash_body1["coordination"]["next_cursor"]
+        self.assertTrue(dash_cursor1)
+        self.assertIn("f", plans.decode_cursor(dash_cursor1, allow_fence=True))
+
+        # Creating Plan B advances global store_sequence from N -> N+1.
+        self.f.create(creation_id="etag-strong-vs-weak-plan-b")
+
+        # Bare /api/plans/A MUST NOT return 304 (its strong ETag binds store_sequence & "s" cursor).
+        st_bare2, h_bare2, b_bare2 = self.request(plan_path, extra=(("if-none-match", bare_etag1.encode()),))
+        self.assertEqual(st_bare2, 200)
+        bare_etag2 = dict(h_bare2)["etag"]
+        self.assertNotEqual(bare_etag2, bare_etag1)
+        bare_body2 = json.loads(b_bare2)
+        self.assertGreater(bare_body2["coordination"]["store_sequence"], bare_body1["coordination"]["store_sequence"])
+        bare_cursor2 = bare_body2["coordination"]["next_cursor"]
+        self.assertEqual(self.request(coord_path, query=urlencode({"after": bare_cursor2}).encode())[0], 200)
+        self.assertEqual(len(self.f.service.read_coordination(self.plan_id, after=bare_cursor2).items), 1)
+
+        # The readiness representation also advances, but its "f" cursor remains valid.
+        st_dash2, h_dash2, b_dash2 = self.request(plan_path, query=b"readiness=1",
+                                                  extra=(("if-none-match", dash_etag1.encode()),))
+        self.assertEqual(st_dash2, 200)
+        self.assertNotEqual(dict(h_dash2)["etag"], dash_etag1)
+        self.assertEqual(json.loads(b_dash2)["coordination"]["store_sequence"],
+                         bare_body2["coordination"]["store_sequence"])
+        self.assertEqual(dict(h_dash2)["cache-control"], "no-store")
+        st_c, _, b_c = self.request(coord_path, query=urlencode({"after": dash_cursor1}).encode())
+        self.assertEqual(st_c, 200)
+        self.assertEqual(len(json.loads(b_c)["items"]), 1)
+
+    def test_conditional_json_keeps_validator_and_vary_across_gzip_and_head(self):
+        plan_path = "/api/plans/" + self.plan_id
+        for route, query in (("/api/plans", b""), ("/api/plan-index", b""),
+                             (plan_path, b""), (plan_path, b"readiness=1")):
+            for encoding in (b"gzip", b"identity"):
+                with self.subTest(route=route, query=query, encoding=encoding):
+                    headers = (("accept-encoding", encoding),)
+                    status, initial, _ = self.request(route, query=query, extra=headers)
+                    self.assertEqual(status, 200)
+                    etag = dict(initial)["etag"]
+                    for method in ("GET", "HEAD"):
+                        status, conditional, body = self.request(
+                            route, query=query, method=method,
+                            extra=headers + (("if-none-match", etag.encode()),))
+                        self.assertEqual((status, body), (304, b""))
+                        self.assertEqual(dict(conditional)["etag"], etag)
+                        self.assertIn("accept-encoding", dict(conditional).get("vary", "").lower())
+
+    def test_if_none_match_wildcard_returns_304_after_preserving_error_statuses(self):
+        self.f.create(creation_id="wildcard-second")
+        plan_path = "/api/plans/" + self.plan_id
+        star = (("if-none-match", b"*"),)
+
+        # Both GET and HEAD return 304 Not Modified with ETag, no-store, CSP (and X-Plan-Fence on plan routes).
+        for endpoint, query, has_fence in (
+            ("/api/plans", b"", False),
+            ("/api/plan-index", b"", False),
+            ("/api/plan-index", b"tab=open&limit=1", False),
+            (plan_path, b"", True),
+            (plan_path, b"readiness=1", True),
+        ):
+            for method in ("GET", "HEAD"):
+                with self.subTest(endpoint=endpoint, query=query, method=method):
+                    st, hdrs, body = self.request(endpoint, query=query, method=method, extra=star)
+                    self.assertEqual((st, body), (304, b""))
+                    hmap = dict(hdrs)
+                    self.assertEqual(hmap["cache-control"], "no-store")
+                    self.assertIn("content-security-policy", hmap)
+                    self.assertTrue(hmap.get("etag"))
+                    if has_fence:
+                        self.assertTrue(hmap.get("x-plan-fence"))
+
+        # Error statuses 400, 404, 409, and 413 are preserved even when If-None-Match: * is sent.
+        self.assertEqual(self.request(plan_path, query=b"readiness=2", extra=star)[0], 400)
+        self.assertEqual(self.request("/api/plan-index", query=b"after=not-a-cursor", extra=star)[0], 400)
+        self.assertEqual(self.request("/api/plans/missing", extra=star)[0], 404)
+
+        st_p1, _, b_p1 = self.request("/api/plan-index", query=b"limit=1")
+        self.assertEqual(st_p1, 200)
+        stale_cursor = json.loads(b_p1)["next_cursor"]
+        self.f.create(creation_id="wildcard-third")
+        self.assertEqual(self.request("/api/plan-index",
+                                      query=urlencode({"after": stale_cursor, "limit": 1}).encode(),
+                                      extra=star)[0], 409)
+
+        one = plans.canonical_bytes(self.f.service.read_plan(self.plan_id))
+        with mock.patch("adaptive_planning.plans.MAX_PAGE_BYTES", len(one) + 8):
+            self.assertEqual(self.request("/api/plans", extra=star)[0], 413)
+
+    def test_cursor_policy_enforced_between_service_and_dashboard_callers(self):
+        from adaptive_planning.types import DomainError
+
+        insert_attempt(self.f.store, self.plan_id, "att-1", "a", "active")
+        insert_attempt(self.f.store, self.plan_id, "att-2", "b", "active")
+
+        # Direct plans.dashboard_plan(db, plan_id) with default fence=None MUST emit an "f" cursor.
+        with mock.patch("adaptive_planning.plans.COORDINATION_SUMMARY_LIMIT", 1):
+            dash = self.f.service._run_read(lambda db: plans.dashboard_plan(db, self.plan_id))
+        dash_cursor = dash["coordination"].next_cursor
+        self.assertTrue(dash_cursor)
+        self.assertIn("f", plans.decode_cursor(dash_cursor, allow_fence=True))
+        with self.assertRaises(DomainError) as ctx:
+            plans.decode_cursor(dash_cursor)
+        self.assertEqual(ctx.exception.code, "invalid")
+
+        # HTTP /coordination emits an "f" cursor accepted by HTTP /coordination, rejected by service.read_coordination.
+        coord_path = "/api/plans/" + self.plan_id + "/coordination"
+        st, _, body = self.request(coord_path, query=b"limit=1")
+        self.assertEqual(st, 200)
+        http_cursor = json.loads(body)["next_cursor"]
+        self.assertIn("f", plans.decode_cursor(http_cursor, allow_fence=True))
+
+        with self.assertRaises(DomainError) as ctx:
+            self.f.service.read_coordination(self.plan_id, after=http_cursor, limit=1)
+        self.assertEqual(ctx.exception.code, "invalid")
+        with self.assertRaises(DomainError) as ctx:
+            self.f.service.read_coordination(self.plan_id, after=dash_cursor, limit=1)
+        self.assertEqual(ctx.exception.code, "invalid")
+
+        # Unrelated Plan B write does not break HTTP /coordination with either "f" cursor.
+        self.f.create(creation_id="cursor-policy-plan-b")
+        self.assertEqual(self.request(coord_path, query=urlencode({"after": http_cursor, "limit": 1}).encode())[0], 200)
+        self.assertEqual(self.request(coord_path, query=urlencode({"after": dash_cursor, "limit": 1}).encode())[0], 200)
+
+    def test_scoped_resource_redirects_keep_unrelated_plan_fence_stable_and_rotate_referenced_plans(self):
+        from adaptive_planning.types import ResourceClaim
+        from tests.service_fixtures import context as make_context
+        from tests.test_service_plans import insert_orphan_use
+
+        # Plan A has no resource_uses; give it 2 attempts for multi-page coordination cursor testing.
+        insert_attempt(self.f.store, self.plan_id, "att-a1", "a", "active")
+        insert_attempt(self.f.store, self.plan_id, "att-a2", "b", "active")
+
+        # Plan B registers and reconciles two resources belonging exclusively to Plan B.
+        plan_b = self.f.create(creation_id="redirect-scope-plan-b")
+        claim_b1 = ResourceClaim("synthetic-host", "workspace", None, None, "/synthetic/plan-b/ws1", False, None, None)
+        claim_b2 = ResourceClaim("synthetic-host", "workspace", 7, 9001, "/synthetic/plan-b/ws2", False, None, None)
+        r_b1 = self.f.register(claim_b1, plan_b)
+        r_b2 = self.f.register(claim_b2, plan_b)
+
+        plan_a_path = "/api/plans/" + self.plan_id
+        coord_a_path = plan_a_path + "/coordination"
+        st1, h1, _ = self.request(plan_a_path, query=b"readiness=1")
+        self.assertEqual(st1, 200)
+        etag_a = dict(h1)["etag"]
+        fence_a = dict(h1)["x-plan-fence"]
+        cursor_a = json.loads(self.request(coord_a_path, query=b"limit=1")[2])["next_cursor"]
+
+        # Reconcile Plan B's two resources (creating a resource_redirects row).
+        canon_b = ResourceClaim("synthetic-host", "workspace", 7, 9001, "/synthetic/plan-b/ws2", False, None, None)
+        self.f.service.execute(self.f.command("reconcile_resources", {
+            "resource_ids": (r_b1, r_b2), "canonical_claim": canon_b,
+            "reason": "reconcile plan B workspaces", "device_correction": None,
+        }, receipt=plan_b))
+
+        # The response includes a fresh sequence, while A's paging fence is unchanged.
+        status_a, headers_a, body_a = self.request(plan_a_path, query=b"readiness=1",
+                                                   extra=(("if-none-match", etag_a.encode()),))
+        self.assertEqual(status_a, 200)
+        self.assertNotEqual(dict(headers_a)["etag"], etag_a)
+        self.assertEqual(dict(headers_a)["x-plan-fence"], fence_a)
+        self.assertEqual(json.loads(body_a)["coordination"]["store_sequence"], self.f.store.get_store_sequence())
+        st_c2, h_c2, b_c2 = self.request(coord_a_path, query=urlencode({"after": cursor_a, "limit": 1}).encode())
+        self.assertEqual(st_c2, 200)
+        self.assertEqual(dict(h_c2)["x-plan-fence"], fence_a)
+        self.assertEqual(json.loads(b_c2)["items"][0]["value"]["attempt_id"], "att-a2")
+
+        # Now give Plan C an active write attempt referencing r_c1, and reconcile r_c1 with r_c2 via Plan B!
+        plan_c = self.f.create(creation_id="redirect-scope-plan-c")
+        claim_c1 = ResourceClaim("synthetic-host", "workspace", None, None, "/synthetic/plan-c/ws1", False, None, None)
+        claim_c2 = ResourceClaim("synthetic-host", "workspace", 7, 9002, "/synthetic/plan-c/ws2", False, None, None)
+        r_c1 = self.f.register(claim_c1, plan_c)
+        r_c2 = self.f.register(claim_c2, plan_c)
+        self.f.service.execute(self.f.command("assign_step", {
+            "step_id": "a", "assignee": "worker-a", "context": make_context(r_c1),
+        }, receipt=plan_c))
+        self.f.assign(plan_c, "b")
+
+        plan_c_path = "/api/plans/" + plan_c.current_metadata.plan_id
+        coord_c_path = plan_c_path + "/coordination"
+        _, hc1, _ = self.request(plan_c_path, query=b"readiness=1")
+        etag_c = dict(hc1)["etag"]
+        fence_c = dict(hc1)["x-plan-fence"]
+        cursor_c = json.loads(self.request(coord_c_path, query=b"limit=1")[2])["next_cursor"]
+
+        # Reconcile Plan C's resource r_c1 with r_c2 from Plan B (Plan C itself gets no events).
+        self.f.service.execute(self.f.command("reconcile_resources", {
+            "resource_ids": (r_c1, r_c2), "canonical_claim": claim_c2,
+            "reason": "reconcile resource referenced by plan C", "device_correction": None,
+        }, receipt=plan_b))
+
+        # Plan C references r_c1, so Plan C's fence & ETag MUST rotate (200) and its cursor MUST conflict (409)!
+        st_c_after, hc2, _ = self.request(plan_c_path, query=b"readiness=1",
+                                          extra=(("if-none-match", etag_c.encode()),))
+        self.assertEqual(st_c_after, 200)
+        self.assertNotEqual(dict(hc2)["etag"], etag_c)
+        self.assertNotEqual(dict(hc2)["x-plan-fence"], fence_c)
+        self.assertEqual(self.request(coord_c_path, query=urlencode({"after": cursor_c, "limit": 1}).encode())[0], 409)
+        # A's cursor remains valid through the additional unrelated change.
+        status_a, headers_a2, _ = self.request(plan_a_path, query=b"readiness=1",
+                                              extra=(("if-none-match", dict(headers_a)["etag"].encode()),))
+        self.assertEqual(status_a, 200)
+        self.assertEqual(dict(headers_a2)["x-plan-fence"], fence_a)
+        self.assertEqual(self.request(coord_a_path, query=urlencode({"after": cursor_a}).encode())[0], 200)
+
+        # Finally, reconciling a resource referenced by an orphan use MUST rotate Plan A's fence too!
+        insert_orphan_use(self.f.store)  # references resource_id='res-1'
+        _, ha_orph, _ = self.request(plan_a_path, query=b"readiness=1")
+        etag_a_orph = dict(ha_orph)["etag"]
+        fence_a_orph = dict(ha_orph)["x-plan-fence"]
+        cursor_a_orph = json.loads(self.request(coord_a_path, query=b"limit=1")[2])["next_cursor"]
+        self.f.store.write(lambda db: (
+            db.execute("INSERT INTO resources (resource_id, host_id, kind, status, created_at) "
+                       "VALUES ('res-1-survivor', 'synthetic-host', 'workspace', 'active', 'ts')"),
+            db.execute("UPDATE resources SET status = 'retired' WHERE resource_id = 'res-1'"),
+            db.execute("INSERT INTO resource_redirects (retired_id, survivor_id, created_at) "
+                       "VALUES ('res-1', 'res-1-survivor', 'ts')"),
+        ))
+        st_orph2, ha_orph2, _ = self.request(plan_a_path, query=b"readiness=1",
+                                             extra=(("if-none-match", etag_a_orph.encode()),))
+        self.assertEqual(st_orph2, 200)
+        self.assertNotEqual(dict(ha_orph2)["x-plan-fence"], fence_a_orph)
+        self.assertEqual(self.request(coord_a_path,
+                                      query=urlencode({"after": cursor_a_orph, "limit": 1}).encode())[0], 409)
+
+    def test_event_pages_do_not_project_attempt_history(self):
+        self.f.store.write(lambda db: db.executemany(
+            "INSERT INTO attempts(plan_id,attempt_id,step_id,state) VALUES(?,?,'a','accepted')",
+            ((self.plan_id, f"past-{i}") for i in range(5000)),
+        ))
+        self.f.store.write(lambda db: db.executemany(
+            "INSERT INTO events(plan_id,kind,actor,published_at,payload) "
+            "VALUES(?,'report_activity','worker-a','2026-10-06T12:00:00+00:00','{}')",
+            [(self.plan_id,)] * 300,
+        ))
+        path = "/api/plans/" + self.plan_id
+        sequences = []
+        # The dashboard confirms the plan before publishing the assembled pages.
+        # Reading immutable event rows needs no aggregate query on attempts.
+        with mock.patch.object(plans, "plan_fence", wraps=plans.plan_fence) as fence:
+            for _ in range(4):
+                after = sequences[-1] if sequences else 0
+                status, _, body = self.request(path + "/events", query=f"after={after}&limit=100".encode())
+                self.assertEqual(status, 200)
+                sequences.extend(item["sequence"] for item in json.loads(body)["events"])
+            fence.assert_not_called()
+        expected = self.f.store.read(lambda db: [
+            row[0] for row in db.execute("SELECT sequence FROM events WHERE plan_id=? ORDER BY sequence",
+                                         (self.plan_id,))
+        ])
+        self.assertEqual(sequences, expected)
+
+    def test_tail_events_and_plan_fence_work_independent_of_older_history(self):
+        from starlette.applications import Starlette
+        from adaptive_planning.dashboard import dashboard_routes
+
+        def measure_store(older_count: int):
+            with make_service() as fx:
+                p = fx.create(creation_id=f"tail-history-{older_count}")
+                pid = p.current_metadata.plan_id
+                fx.store.write(lambda db: db.executemany(
+                    "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+                    "VALUES (?, 1, 'report_activity', 'worker-a', '2026-10-06T12:00:00+00:00', ?)",
+                    [(pid, json.dumps({"observed_activity": f"hist-{i}"})) for i in range(older_count + 10)],
+                ))
+                seqs = fx.store.read(lambda db: [
+                    row[0] for row in db.execute(
+                        "SELECT sequence FROM events WHERE plan_id = ? ORDER BY sequence DESC LIMIT 11", (pid,))
+                ])
+                cutoff = seqs[-1]  # strictly before the 10 newest events
+                expected_tail = list(reversed(seqs[:-1]))
+
+                app = Starlette(routes=dashboard_routes(fx.service))
+                ops_box = [0]
+                orig_run_read = fx.service._run_read
+
+                def counted_run_read(op):
+                    def wrapped(db):
+                        def handler():
+                            ops_box[0] += 1
+                            return 0
+                        db.set_progress_handler(handler, 1)
+                        try:
+                            return op(db)
+                        finally:
+                            db.set_progress_handler(None, 0)
+                    return orig_run_read(wrapped)
+
+                fx.service._run_read = counted_run_read  # type: ignore[method-assign]
+
+                def req(path, query=b"", extra=()):
+                    ops_box[0] = 0
+                    status, headers, body = call(app, "GET", path, headers=list(extra), query=query)
+                    return status, dict(headers), body, ops_box[0]
+
+                plan_path = f"/api/plans/{pid}"
+                st_ev, h_ev, b_ev, ev_ops = req(
+                    f"{plan_path}/events", query=f"after={cutoff}&limit=10".encode())
+                self.assertEqual(st_ev, 200)
+                self.assertNotIn("x-plan-fence", h_ev)
+                events = json.loads(b_ev)["events"]
+                self.assertEqual([ev["sequence"] for ev in events], expected_tail)
+                self.assertEqual(len(events), 10)
+
+                st_p1, h_p1, _, _ = req(plan_path, query=b"readiness=1")
+                self.assertEqual(st_p1, 200)
+                st_p304, _, b_p304, plan_304_ops = req(
+                    plan_path, query=b"readiness=1", extra=(("if-none-match", h_p1["etag"].encode()),))
+                self.assertEqual((st_p304, b_p304), (304, b""))
+
+                # A conditional index check must also avoid scanning retained
+                # non-event rows that are unrelated to the current page.
+                fx.store.write(lambda db: db.executemany(
+                    "INSERT INTO holds(hold_id,plan_id,reason,active) VALUES(?,?,'{}',0)",
+                    ((f"past-{i}", pid) for i in range(older_count)),
+                ))
+                st_i1, h_i1, _, _ = req("/api/plan-index")
+                self.assertEqual(st_i1, 200)
+                st_i304, _, b_i304, idx_304_ops = req(
+                    "/api/plan-index", extra=(("if-none-match", h_i1["etag"].encode()),))
+                self.assertEqual((st_i304, b_i304), (304, b""))
+
+                return ev_ops, plan_304_ops, idx_304_ops
+
+        small_ev, small_plan_304, small_idx_304 = measure_store(50)
+        large_ev, large_plan_304, large_idx_304 = measure_store(5000)
+
+        # 100x older history MUST NOT cause linear growth in SQLite VM ops on tail /events or 304 checks.
+        self.assertLessEqual(large_ev, int(small_ev * 1.5),
+                             f"Tail /events SQLite ops grew with older history: 50->{small_ev}, 5000->{large_ev}")
+        self.assertLessEqual(large_plan_304, int(small_plan_304 * 1.5),
+                             f"Plan 304 SQLite ops grew with older history: 50->{small_plan_304}, 5000->{large_plan_304}")
+        self.assertLessEqual(large_idx_304, int(small_idx_304 * 1.5),
+                             f"Index 304 SQLite ops grew with older history: 50->{small_idx_304}, 5000->{large_idx_304}")
+
+    def test_scoped_resource_redirects_uses_pk_indexes_without_table_scans(self):
+        import sqlite3
+        from adaptive_planning.schema import initialize_schema
+
+        def build_and_measure(num_pairs: int, num_unrelated_redirects: int):
+            db = sqlite3.connect(":memory:")
+            try:
+                initialize_schema(db)
+                db.execute(
+                    "INSERT INTO installation (id, epoch, schema_version, host_id, authority_kind, created_at) "
+                    "VALUES (1, 'e1', 2, 'h1', 'authority', '2026-10-06T12:00:00Z')"
+                )
+                db.executemany(
+                    "INSERT INTO resources (resource_id, host_id, kind, status, created_at) VALUES (?, 'h1', 'repository', 'active', 'ts')",
+                    [(f"repo-{i}",) for i in range(num_pairs)],
+                )
+                db.executemany(
+                    "INSERT INTO resources (resource_id, host_id, kind, repository_id, status, created_at) "
+                    "VALUES (?, 'h1', 'workspace', ?, 'active', 'ts')",
+                    [(f"ws-{i}", f"repo-{i}") for i in range(num_pairs)],
+                )
+                for i in range(num_unrelated_redirects):
+                    ret, surv = f"ws-{10 + i * 2}", f"ws-{10 + i * 2 + 1}"
+                    db.execute("UPDATE resources SET status='retired' WHERE resource_id=?", (ret,))
+                    db.execute("INSERT INTO resource_redirects (retired_id, survivor_id, created_at) VALUES (?, ?, 'ts')", (ret, surv))
+                # Connected component reachable from ws-0: ws-0 -> ws-1, repo-0, repo-1 -> repo-2.
+                db.execute("UPDATE resources SET status='retired' WHERE resource_id IN ('ws-0', 'repo-1')")
+                db.execute("INSERT INTO resource_redirects (retired_id, survivor_id, created_at) VALUES ('ws-0', 'ws-1', 'ts')")
+                db.execute("INSERT INTO resource_redirects (retired_id, survivor_id, created_at) VALUES ('repo-1', 'repo-2', 'ts')")
+
+                # Verify EXPLAIN QUERY PLAN uses PK indexes and never scans full tables.
+                for sql in (
+                    "SELECT resource_id, status, repository_id, physical_identity, canonical_path "
+                    "FROM resources WHERE resource_id IN (?)",
+                    "SELECT retired_id, survivor_id FROM resource_redirects WHERE retired_id IN (?)",
+                ):
+                    plan_text = " ".join(str(r[3]) for r in db.execute("EXPLAIN QUERY PLAN " + sql, ("ws-0",)).fetchall())
+                    self.assertIn("SEARCH", plan_text)
+                    self.assertNotIn("SCAN", plan_text)
+
+                ops = 0
+
+                def handler():
+                    nonlocal ops
+                    ops += 1
+                    return 0
+
+                db.set_progress_handler(handler, 1)
+                result = plans._scoped_resource_redirects(db, [(1, "ws-0", "att-1", "workspace", "active")], [])
+                db.set_progress_handler(None, 0)
+                return result, ops
+            finally:
+                db.close()
+
+        small_res, small_ops = build_and_measure(100, 20)
+        large_res, large_ops = build_and_measure(1000, 200)
+
+        self.assertEqual(small_res, large_res)
+        self.assertEqual(
+            small_res,
+            (
+                ("redirect", "repo-1", "repo-2"),
+                ("redirect", "ws-0", "ws-1"),
+                ("resource", "repo-0", "active", None, None, None),
+                ("resource", "repo-1", "retired", None, None, None),
+                ("resource", "repo-2", "active", None, None, None),
+                ("resource", "ws-0", "retired", "repo-0", None, None),
+                ("resource", "ws-1", "active", "repo-1", None, None),
+            ),
+        )
+        # 10x larger resource registry must not scale linearly for a single referenced resource.
+        self.assertLessEqual(large_ops, int(small_ops * 1.5),
+                             f"_scoped_resource_redirects ops scaled with registry size: 200->{small_ops}, 2000->{large_ops}")
+
+    def test_exhaustive_mutation_matrix_rotates_plan_fence_and_index_watermark(self):
+        from adaptive_planning import admin, lifecycle
+        from adaptive_planning.app import HANDLERS
+        from adaptive_planning.config import Config
+        from adaptive_planning.core import prepare_publication
+        from adaptive_planning.types import Availability, DocumentRef, ResourceClaim, Review
+        from tests.service_fixtures import (
+            checkpoint, context as make_context, legacy_proposal, step, workspace,
+        )
+
+        tested_handlers: set[str] = set()
+        tested_actions: set[str] = set()
+
+        def read_watermarks(fx, pid):
+            return fx.store.read(lambda db: (plans.plan_fence(db, pid), plans.plan_index_watermark(db)))
+
+        def assert_mutates(kind: str, fn, *, fx=None, pid=None, check_fence=True, unrelated_pid=None, is_action=False):
+            target_fx = fx or self.f
+            target_pid = pid or self.plan_id
+            f_before, wm_before = read_watermarks(target_fx, target_pid)
+            unrel_before = target_fx.store.read(lambda db: plans.plan_fence(db, unrelated_pid)) if unrelated_pid else None
+            result = fn()
+            f_after, wm_after = read_watermarks(target_fx, target_pid)
+            self.assertNotEqual(wm_after, wm_before, f"{kind} did not rotate plan_index_watermark")
+            if check_fence:
+                self.assertNotEqual(f_after, f_before, f"{kind} did not rotate plan_fence")
+            if unrelated_pid:
+                unrel_after = target_fx.store.read(lambda db: plans.plan_fence(db, unrelated_pid))
+                self.assertEqual(unrel_after, unrel_before, f"{kind} unexpectedly rotated unrelated plan_fence")
+            if is_action:
+                tested_actions.add(kind)
+            else:
+                tested_handlers.add(kind)
+            return result
+
+        # 1. create_plan (unrelated Plan A fence stays stable!)
+        plan_b = assert_mutates(
+            "create_plan",
+            lambda: self.f.create(steps=(step("a"), step("b"), step("c", ("a",))), creation_id="matrix-plan-b"),
+            check_fence=False,
+            unrelated_pid=self.plan_id,
+        )
+        pid_b = plan_b.current_metadata.plan_id
+
+        # 2. import_plan (unrelated Plan A fence stays stable!)
+        info = self.f.service.read_service_info()
+        source = prepare_publication(
+            legacy_proposal(), None, timestamp="2026-10-06T00:00:00Z",
+            generation="00000000-0000-4000-8000-000000000099", expected_revision=0,
+            expected_generation=None, authorization_note="synthetic matrix import",
+            max_file_bytes=10 * 1024 * 1024, max_history=100,
+        )
+        assert_mutates(
+            "import_plan",
+            lambda: self.f.service.execute(self.f.command("import_plan", {
+                "host_id": info.host_id, "source_directory_id": None,
+                "source_directory_claim": dataclasses.replace(workspace("/synthetic/matrix-import", 9901), host_id=info.host_id),
+                "original_task_id": source["taskId"], "original_snapshot": source,
+                "provenance": DocumentRef("legacy.json", None, None, "v1", None),
+                "writers_stopped": "confirmed synthetic handoff", "known_contexts": {},
+            })),
+            check_fence=False,
+            unrelated_pid=self.plan_id,
+        )
+
+        # 3. revise_plan (mutating Plan B rotates Plan B fence and leaves Plan A fence stable)
+        assert_mutates(
+            "revise_plan",
+            lambda: self.f.service.execute(self.f.command("revise_plan", {
+                "draft": dataclasses.replace(self.f.service.read_plan(pid_b).draft, next_check="Matrix revised check"),
+                "reason": "matrix revision", "authorization_change": None, "retire_steps": (),
+            }, receipt=plan_b)),
+            pid=pid_b,
+            unrelated_pid=self.plan_id,
+        )
+
+        # 4. register_resource
+        c1 = ResourceClaim("synthetic-host", "workspace", None, None, "/synthetic/matrix/ws1", False, None, None)
+        c2 = ResourceClaim("synthetic-host", "workspace", 7, 9910, "/synthetic/matrix/ws2", False, None, None)
+        c_ver = ResourceClaim("synthetic-host", "workspace", 7, 9911, "/synthetic/matrix/ws-ver", False, None, None)
+        r1 = assert_mutates("register_resource", lambda: self.f.register(c1, plan_b), pid=pid_b)
+        r2 = self.f.register(c2, plan_b)
+        r_ver = self.f.register(c_ver, plan_b)
+
+        # 5. reconcile_resources
+        assert_mutates(
+            "reconcile_resources",
+            lambda: self.f.service.execute(self.f.command("reconcile_resources", {
+                "resource_ids": (r1, r2), "canonical_claim": c2,
+                "reason": "matrix reconcile", "device_correction": None,
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+
+        # 6-12. assign_step -> start_step -> report_activity -> record_checkpoint (material) -> resolve_reassessment
+        #       -> reserve_verification -> record_review -> release_resource_use -> accept_step
+        att_a = assert_mutates(
+            "assign_step",
+            lambda: self.f.service.execute(self.f.command("assign_step", {
+                "step_id": "a", "assignee": "worker-a", "context": make_context(r2),
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+        if att_a.private and att_a.committed.get("attempt_id"):
+            self.f._cached_attempt_grants[att_a.committed["attempt_id"]] = att_a.private
+
+        att_a = assert_mutates("start_step", lambda: self.f.start(plan_b, att_a), pid=pid_b)
+
+        assert_mutates(
+            "report_activity",
+            lambda: self.f.service.execute(dataclasses.replace(
+                self.f.command("report_activity", {
+                    "origin_worker": "worker-a", "relay": None, "observed_activity": "matrix heartbeat",
+                }, receipt=plan_b, attempt=att_a),
+                expected_revision=None, ownership_version=None,
+            )),
+            pid=pid_b,
+        )
+
+        cp_val = checkpoint(affected=("b",), artifact_version="v1")
+        cp_rec = assert_mutates("record_checkpoint", lambda: self.f.submit(plan_b, att_a, cp_val), pid=pid_b)
+
+        assert_mutates(
+            "resolve_reassessment",
+            lambda: self.f.service.execute(self.f.command("resolve_reassessment", {
+                "checkpoint_id": cp_rec.committed["checkpoint_id"], "decision": "reject",
+                "draft": None, "reason": "matrix reassessment resolved",
+                "affected_steps": (), "unbounded": False,
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+
+        ver = assert_mutates(
+            "reserve_verification",
+            lambda: self.f.service.execute(self.f.command("reserve_verification", {
+                "step_id": "a", "verifier": "matrix-reviewer", "context": make_context(r_ver),
+                "handoff_from": None, "stopped_reason": None,
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+        ver_use_id = ver.committed["use_id"]
+
+        assert_mutates(
+            "record_review",
+            lambda: self.f.service.execute(self.f.command("record_review", {
+                "step_id": "a",
+                "review": Review("matrix-reviewer", cp_val.artifact, "passed", (), cp_val.evidence, ver_use_id),
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+
+        assert_mutates(
+            "release_resource_use",
+            lambda: self.f.service.execute(self.f.command("release_resource_use", {
+                "use_id": ver_use_id, "resource_ids": (r_ver,),
+                "reason": "matrix verification stopped", "stopped": True,
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+
+        accepted_a = assert_mutates(
+            "accept_step",
+            lambda: self.f.service.execute(self.f.command("accept_step", {
+                "step_id": "a", "artifact": cp_val.artifact,
+                "stopped_resource_ids": (r2,), "stopped_reason": "matrix implementation stopped",
+            }, receipt=plan_b, attempt=att_a)),
+            pid=pid_b,
+        )
+        rv_a = accepted_a.committed["result_version"]
+
+        # 13. bind_availability (on dependent step c)
+        att_c = self.f.assign(plan_b, "c")
+        assert_mutates(
+            "bind_availability",
+            lambda: self.f.service.execute(self.f.command("bind_availability", {
+                "bindings": (Availability("a", rv_a, "ancestor", "matrix-consumer-base",
+                                          cp_val.artifact.digest, cp_val.evidence[0]),),
+                "checked_base": "matrix-consumer-base",
+            }, receipt=plan_b, attempt=att_c)),
+            pid=pid_b,
+        )
+
+        # 14. reopen_attempt (assign, start, submit step b, then reopen it)
+        att_b = self.f.start(plan_b, self.f.assign(plan_b, "b"))
+        self.f.submit(plan_b, att_b, checkpoint(artifact_version="b-v1"))
+        assert_mutates(
+            "reopen_attempt",
+            lambda: self.f.service.execute(self.f.command("reopen_attempt", {
+                "reason": "matrix reopen",
+            }, receipt=plan_b, attempt=att_b)),
+            pid=pid_b,
+        )
+
+        # 15-17. sweep_stale -> resolve_attempt -> append_late_evidence
+        self.f.clock.advance(901)
+        assert_mutates(
+            "sweep_stale",
+            lambda: self.f.service.execute(self.f.command("sweep_stale", {}, receipt=plan_b)),
+            pid=pid_b,
+        )
+        assert_mutates(
+            "resolve_attempt",
+            lambda: self.f.service.execute(self.f.command("resolve_attempt", {
+                "resolution": "release", "reason": "matrix release stale",
+                "next_step_state": "pending", "stopped_resource_ids": (),
+                "replacement_assignee": None, "replacement_context": None, "attached_context": None,
+            }, receipt=plan_b, attempt=att_b)),
+            pid=pid_b,
+        )
+        assert_mutates(
+            "append_late_evidence",
+            lambda: self.f.service.execute(self.f.command("append_late_evidence", {
+                "origin_attempt_id": att_b.committed["attempt_id"],
+                "evidence": cp_val.evidence, "stopped_resource_ids": (), "reason": "matrix late observation",
+            }, receipt=plan_b, attempt=att_b)),
+            pid=pid_b,
+        )
+        # Release stale att_c too so plan_b has no stale blockers for invalidation resolution.
+        self.f.service.execute(self.f.command("resolve_attempt", {
+            "resolution": "release", "reason": "release stale c",
+            "next_step_state": "pending", "stopped_resource_ids": (),
+            "replacement_assignee": None, "replacement_context": None, "attached_context": None,
+        }, receipt=plan_b, attempt=att_c))
+
+        # 18-19. invalidate_result -> resolve_invalidation
+        inv = assert_mutates(
+            "invalidate_result",
+            lambda: self.f.service.execute(self.f.command("invalidate_result", {
+                "step_id": "a", "result_version": rv_a,
+                "reason": "matrix invalidation", "evidence": cp_val.evidence,
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+        assert_mutates(
+            "resolve_invalidation",
+            lambda: self.f.service.execute(self.f.command("resolve_invalidation", {
+                "invalidation_id": inv.committed["invalidation_id"], "affected_step_id": "a",
+                "disposition": "revalidated", "corrective_step_id": None,
+                "corrected_result_version": rv_a, "evidence": cp_val.evidence,
+                "reason": "matrix invalidation revalidated",
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+
+        # 20. takeover
+        plan_b_v2 = assert_mutates(
+            "takeover",
+            lambda: self.f.service.execute(self.f.command("takeover", {
+                "expected_ownership_version": self.f.service.read_plan(pid_b).metadata.ownership_version,
+                "reason": "matrix takeover",
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+        if plan_b_v2.private:
+            self.f._cached_grants[pid_b] = plan_b_v2.private
+
+        # 21. resolve_store_hold (on a restored store with an active store hold)
+        with TemporaryDirectory() as restore_dir:
+            rpath = Path(restore_dir)
+            with make_service(rpath) as orig_fx:
+                orig_fx.create(creation_id="hold-orig")
+                backup = rpath / "backup.sqlite"
+                admin.backup_database(orig_fx.store, backup)
+            admin.restore_database(Config(rpath), backup, preserve_current=rpath / "preserved.sqlite")
+            with make_service(rpath) as restored_fx:
+                hold_owner = restored_fx.create(creation_id="hold-owner")
+                hold_pid = hold_owner.current_metadata.plan_id
+                assert_mutates(
+                    "resolve_store_hold",
+                    lambda: restored_fx.service.execute(restored_fx.command("resolve_store_hold", {
+                        "backup_cutoff": restored_fx.service.read_service_info().restore_cutoff,
+                        "inventory_complete": True, "absent_work_inventory": (),
+                        "resource_resolutions": (), "reason": "matrix clear store hold",
+                    }, receipt=hold_owner)),
+                    fx=restored_fx,
+                    pid=hold_pid,
+                )
+
+        # Lifecycle manage_plan actions: pause, resume, archive, restore, finish!
+        def manage_target(receipt, key_suffix):
+            view = self.f.service.read_plan(receipt.current_metadata.plan_id)
+            return {
+                "plan_id": view.plan_id, "epoch": view.metadata.epoch,
+                "generation": view.metadata.generation, "revision": view.metadata.revision,
+                "ownership_version": view.metadata.ownership_version,
+                "orchestrator_token": self.f._cached_grants[view.plan_id].orchestrator_token,
+                "key": f"matrix-manage-{key_suffix}",
+            }
+
+        life_plan = self.f.create(steps=(step("only"),), creation_id="matrix-lifecycle")
+        life_pid = life_plan.current_metadata.plan_id
+        assert_mutates("pause", lambda: self.f.service.manage_plan("pause", manage_target(life_plan, "pause")),
+                       pid=life_pid, is_action=True)
+        assert_mutates("resume", lambda: self.f.service.manage_plan("resume", manage_target(life_plan, "resume")),
+                       pid=life_pid, is_action=True)
+        assert_mutates("archive", lambda: self.f.service.manage_plan("archive", manage_target(life_plan, "archive")),
+                       pid=life_pid, is_action=True)
+        assert_mutates("restore", lambda: self.f.service.manage_plan("restore", manage_target(life_plan, "restore")),
+                       pid=life_pid, is_action=True)
+        # finish transitions a paused plan whose steps are complete -> status='complete'.
+        from tests.service_fixtures import seed_accepted_result
+        with make_service() as fin_fx:
+            fin_plan = fin_fx.create(steps=(step("only"),), creation_id="matrix-finish")
+            fin_pid = fin_plan.current_metadata.plan_id
+
+            def fin_target(key_suffix):
+                view = fin_fx.service.read_plan(fin_pid)
+                return {
+                    "plan_id": view.plan_id, "epoch": view.metadata.epoch,
+                    "generation": view.metadata.generation, "revision": view.metadata.revision,
+                    "ownership_version": view.metadata.ownership_version,
+                    "orchestrator_token": fin_fx._cached_grants[view.plan_id].orchestrator_token,
+                    "key": f"matrix-finish-{key_suffix}",
+                }
+
+            fin_fx.service.manage_plan("pause", fin_target("pause"))
+            seed_accepted_result(fin_fx, fin_pid, "only", checkpoint(artifact_version="fin-v1").artifact)
+            assert_mutates(
+                "finish",
+                lambda: fin_fx.service.manage_plan("finish", fin_target("finish")),
+                fx=fin_fx, pid=fin_pid, is_action=True,
+            )
+
+        # Prove 100% coverage of EVERY mutating handler and lifecycle action!
+        self.assertEqual(tested_handlers, set(HANDLERS))
+        self.assertEqual(tested_actions, set(lifecycle._SUMMARIES))
+
     def test_gzip_negotiation_vary_threshold_and_uncompressed_size_cap(self):
         import gzip
 
