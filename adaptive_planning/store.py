@@ -7,6 +7,7 @@ import stat
 import threading
 import uuid
 import time
+import weakref
 import fcntl
 import hashlib
 import json
@@ -179,6 +180,39 @@ def inspect_image(path: Path, *, versions: tuple[int, ...] = (SCHEMA_VERSION,),
     """Inspect a disposable quiesced clone; never open SQLite on the source."""
     with admitted_image(path, versions=versions, authority_kind=authority_kind, host_id=host_id) as (_, metadata, _, _):
         return metadata
+
+
+class _OperationConnection(sqlite3.Connection):
+    """Finish outstanding statements before SQLite releases this operation's WAL locks."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cursors = weakref.WeakSet()
+
+    def cursor(self, *args, **kwargs):
+        cursor = super().cursor(*args, **kwargs)
+        self._cursors.add(cursor)
+        return cursor
+
+    # The C convenience methods otherwise construct their own untracked cursors.
+    def execute(self, *args, **kwargs):
+        return self.cursor().execute(*args, **kwargs)
+
+    def executemany(self, *args, **kwargs):
+        return self.cursor().executemany(*args, **kwargs)
+
+    def executescript(self, *args, **kwargs):
+        return self.cursor().executescript(*args, **kwargs)
+
+    def close(self):
+        # A traceback can keep a partially consumed statement alive past close_v2.
+        # Finalizing it after a fork could then unlink a fresh writer's WAL.
+        try:
+            for cursor in list(self._cursors):
+                cursor.close()
+        finally:
+            self._cursors.clear()
+            super().close()
 
 
 class Store:
@@ -411,7 +445,8 @@ class Store:
             old_umask = os.umask(0o077)
             try:
                 target = self.path.as_uri() + "?mode=rw" if self._require_existing else str(self.path)
-                conn = sqlite3.connect(target, uri=self._require_existing, timeout=2.0, isolation_level=None)
+                conn = sqlite3.connect(target, uri=self._require_existing, timeout=2.0,
+                                       isolation_level=None, factory=_OperationConnection)
                 if self._require_existing and conn.execute("SELECT 1 FROM installation WHERE id=1").fetchone() is None:
                     raise DomainError("not_initialized", "An existing authority singleton is required")
                 conn.execute("PRAGMA foreign_keys = ON")

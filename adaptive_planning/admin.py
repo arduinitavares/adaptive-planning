@@ -185,12 +185,18 @@ def _clone_image(authority: Path):
 
 
 def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def _logical_identity(path: Path) -> str:
+def _logical_identity(path: Path, *, original_metadata: dict | None = None) -> str:
     """Bind a quiesced main/WAL image across SQLite journal normalization."""
     with _clone_image(path) as clone,closing(sqlite3.connect(clone)) as db:
+        if original_metadata is not None:
+            # Compare a marked backup with the authority it claims to preserve.
+            # Only the disposable clone is changed.
+            db.execute("UPDATE installation SET authority_kind='authority',restore_cutoff=?",
+                       (original_metadata["restore_cutoff"],))
         schema=db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
         data=[]
         for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
@@ -234,14 +240,38 @@ def _complete_manifest(directory: Path, manifest: dict) -> None:
         raise
 
 
-def _replace_authority(authority: Path, stage: Path, preserved: Path, metadata: dict, kind: str) -> dict:
+def _retain_backup(directory: Path, source: Path, expected: str) -> Path:
+    """Keep an independent, durable image even after the serving fence is removed."""
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise DomainError("invalid", "Invalid preservation digest")
+    retained = directory / f".planning-preserved-{expected}.sqlite"
+    if not retained.exists():
+        if source.is_symlink() or not source.is_file():
+            raise DomainError("invalid", "Missing or unsafe preservation image")
+        stage = _stage(directory, ".planning-retain-")
+        try:
+            shutil.copyfile(source, stage)
+            if _digest(stage) != expected:
+                raise DomainError("invalid", "Preserved backup changed before publication")
+            _publish(stage, retained)
+        finally:
+            stage.unlink(missing_ok=True)
+    elif retained.is_symlink() or not retained.is_file() or _digest(retained) != expected:
+        raise DomainError("invalid", "Retained backup does not match the maintenance record")
+    return retained
+
+
+def _replace_authority(authority: Path, stage: Path, preserved: Path, metadata: dict, kind: str,
+                       preserved_digest: str) -> dict:
     from adaptive_planning.store import inspect_image
+    original_identity = _logical_identity(authority)
+    retained = _retain_backup(authority.parent, preserved, preserved_digest)
     manifest=dict(format=1,operation_id=uuid.uuid4().hex,kind=kind,host_id=metadata['host_id'],
                   target=str(authority),stage=str(stage),preserved=str(preserved),phase='prepared',
-                  original_metadata=metadata,original_identity=_logical_identity(authority),
+                  original_metadata=metadata,original_identity=original_identity,
                   original_file_identity=[authority.stat().st_dev,authority.stat().st_ino],
-                  preserved_sha256=_digest(preserved),stage_sha256=_digest(stage),
-                  stage_metadata=inspect_image(stage),preserved_metadata=inspect_image(preserved,versions=(1,2),authority_kind='backup'))
+                  preserved_sha256=preserved_digest,stage_sha256=_digest(stage),
+                  stage_metadata=inspect_image(stage),preserved_metadata=inspect_image(retained,versions=(1,2),authority_kind='backup'))
     _fsync_file(stage)
     _manifest_write(authority.parent,manifest)
     _normalize_target(authority)
@@ -268,10 +298,15 @@ def recover_maintenance(config: Config, *, operation_id: str, decision: str) -> 
                     manifest.get('resolution_decision',decision)!=decision):
                 raise ValueError('Operation mismatch')
             stage=Path(manifest['stage'])
-            preserved=Path(manifest['preserved'])
-            if stage.parent!=authority.parent or preserved.is_symlink() or _digest(preserved)!=manifest['preserved_sha256']:
+            if stage.parent!=authority.parent:
                 raise ValueError('Image mismatch')
+            # Older format-1 operations only recorded an operator-owned file.
+            # Pin its bytes before inspecting or replacing the authority. Earlier
+            # versions could have recorded an already rotated same-host backup.
+            preserved = _retain_backup(authority.parent, Path(manifest['preserved']), manifest['preserved_sha256'])
             inspect_image(preserved,versions=(1,2),authority_kind='backup',host_id=manifest['host_id'])
+            if _logical_identity(preserved, original_metadata=manifest['original_metadata']) != manifest['original_identity']:
+                raise ValueError('Preserved image is not the recorded original')
             inspect_image(authority,versions=(1,2),host_id=manifest['host_id'])
             current=_logical_identity(authority)
             is_original=current==manifest['original_identity']
@@ -335,16 +370,17 @@ def _copy(source, stage: Path, *, retain_cutoff: bool = False) -> dict:
     return inspect_image(stage, versions=(1, 2), authority_kind="backup")
 
 
-def _cold_backup(authority: Path, destination: Path) -> dict:
-    """Copy a quiesced image through SQLite recovery in a disposable clone."""
+def _cold_backup(authority: Path, destination: Path) -> str:
+    """Bind the completed backup before an operator can overwrite its destination."""
     destination = _destination(authority, destination)
     stage = _stage(destination.parent, ".planning-backup-")
     try:
         with _clone_image(authority) as clone:
             with closing(sqlite3.connect(clone)) as db:
-                metadata = _copy(db, stage)
+                _copy(db, stage)
+        digest = _digest(stage)
         _publish(stage, destination)
-        return metadata
+        return digest
     finally:
         stage.unlink(missing_ok=True)
 
@@ -416,13 +452,15 @@ def migrate_installation(config: Config, backup_directory: Path) -> None:
         backup_directory = Path(backup_directory)
         backup_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         backup = backup_directory / f"pre-migration-{uuid.uuid4().hex}.sqlite"
-        _cold_backup(authority, backup)
+        digest = _cold_backup(authority, backup)
         stage = _stage(authority.parent, ".planning-migration-")
         try:
             shutil.copyfile(backup, stage)
+            if _digest(stage) != digest:
+                raise DomainError("invalid", "Migration backup changed before staging")
             _migrate_stage(stage, metadata)
             inspect_image(stage)
-            _replace_authority(authority,stage,backup,metadata,'migration')
+            _replace_authority(authority,stage,backup,metadata,'migration',digest)
         finally:
             if not (authority.parent/MANIFEST_FILENAME).exists():
                 stage.unlink(missing_ok=True)
@@ -785,7 +823,7 @@ def restore_database(config: Config, source: Path, *, preserve_current: Path) ->
                     if previous is not None and len(previous[1]['lineage_restore_ids'])>=128:
                         raise DomainError('invalid','Restore ancestry exceeds 128 ancestors')
             preserve_current=_destination(authority,preserve_current)
-            _cold_backup(authority,preserve_current)
+            digest = _cold_backup(authority,preserve_current)
             stage=_stage(authority.parent,'.planning-restore-')
             try:
                 # Admission and bounded backup use the same private recovered
@@ -796,7 +834,7 @@ def restore_database(config: Config, source: Path, *, preserve_current: Path) ->
                     _migrate_stage(stage,source_metadata)
                 restore_id=_restore_stage(stage,source_metadata,source_digest,source_binding)
                 inspect_image(stage)
-                _replace_authority(authority,stage,preserve_current,metadata,'restore')
+                _replace_authority(authority,stage,preserve_current,metadata,'restore',digest)
                 return dict(restore_id=restore_id,restore_cutoff=source_metadata['restore_cutoff'])
             finally:
                 if not (authority.parent/MANIFEST_FILENAME).exists():

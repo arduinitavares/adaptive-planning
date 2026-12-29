@@ -405,7 +405,10 @@ block them. Use `with Store(...) as store:` or call `store.close()` explicitly.
 Close is idempotent, drains operations/callbacks, and rejects further use. An app
 created with `build_app` closes its Store on lifespan exit; call
 `app.state.close()` when disposing an app whose lifespan never started. A Store
-inherited across `fork` is fenced; construct a fresh one in the child.
+inherited across `fork` is fenced. Finish operations and close all Stores before
+forking, then construct a fresh Store in the child. Use the callback connection's
+`execute` or `cursor` methods for statements. Store closes these cursors at the end
+of the operation, even if an exception retains the callback's local variables.
 
 These guarantees require cooperative local processes and a filesystem supporting
 POSIX `flock`, SQLite locking, private regular files, hard links, same-filesystem
@@ -486,6 +489,17 @@ ancestors. A malformed, cyclic, missing, contradictory, or deeper lineage is
 refused before publishing `preserve_current` or replacing the authority; source
 and current installation entries remain unchanged. Valid deeper histories are
 conservatively unsupported and require an explicitly designed archival route.
+
+Before replacing the database, migration and restore also keep an independent
+private backup named `.planning-preserved-<sha256>.sqlite` in the data directory.
+Allow one extra database image per replacement on that filesystem. Recovery of an
+older pending operation saves the same independent copy before it proceeds.
+The digest in the filename matches the original operator backup at publication.
+If an external job overwrites that backup, the private copy still contains the
+pre-operation history. Treat it as sensitive. Keep it until maintenance is
+complete and you have verified a separate backup of that history. Then remove
+the corresponding private copy according to your retention policy. There is no
+automatic pruning.
 
 Publication records the exact operation, original/preserved/staged image
 identities and prepared/normalized/published phases in the private durable
