@@ -279,7 +279,7 @@ const response = (value, status = 200, headers = null) => ({
   json: async () => value === null ? null : JSON.parse(JSON.stringify(value))
 });
 
-function roadmapFixture(view, readiness = true) {
+function roadmapFixture(view, readiness = true, history = {state: null, replaceState(value) {this.state = value;}}) {
   const planUrl = '/api/plans/service-plan' + (readiness ? '?readiness=1' : '');
   view.coordination.store_sequence = 1;
   view.coordination.store_hold = false;
@@ -306,6 +306,7 @@ function roadmapFixture(view, readiness = true) {
     return response({events: state.events.filter(item => item.sequence > Number(query.get('after')))});
   }, {setup: ({el, body, context}) => {
     body.dataset.planUrl = planUrl;
+    context.history = history;
     body.ownerDocument = context.document;
     body.appendChild(el('roadmap-panel')).hidden = true;
     const scroll = el('roadmap-panel').appendChild(el('roadmap-scroll'));
@@ -313,6 +314,10 @@ function roadmapFixture(view, readiness = true) {
     scroll.appendChild(el('roadmap-completed')).appendChild(el('roadmap-completed-list'));
     body.appendChild(el('dependency-map')).open = true;
     el('dependency-map').appendChild(el('dependency-map-toggle')).hidden = true;
+    el('dependency-map').appendChild(el('graph-nodes'));
+    el('dependency-map').appendChild(el('map-views')).hidden = true;
+    el('map-views').appendChild(el('map-full'));
+    el('map-views').appendChild(el('map-executable'));
     body.appendChild(el('details-title'));
   }});
   return {h, state, planUrl};
@@ -334,6 +339,195 @@ function roadmapScope(view, steps, roadmap, next) {
 
 const roadmapRows = (h, list = 'roadmap-list') => h.el(list).children.map(row =>
   [row.querySelector('.roadmap-stage-title').textContent, row.querySelector('.badge').textContent]);
+
+async function testFullDependencyMap() {
+  const plan = serviceView();
+  const create = roadmapStep('create', 'Create workspace', 'pending');
+  const setup = roadmapStep('setup', 'Confirm setup', 'pending', ['create']);
+  const outline = [
+    {stage_id: 'inputs', title: 'Check inputs', dependencies: ['setup'], condition: 'A sample is available.'},
+    {stage_id: 'requirements', title: 'Verify requirements', dependencies: ['setup'], condition: 'We have a spec.'},
+    {stage_id: 'prototype', title: 'Build prototype', dependencies: ['inputs', 'requirements'], condition: 'Both checks passed.'}
+  ];
+  roadmapScope(plan, [create, setup], outline, 'setup');
+  plan.ready_step_ids = ['create'];
+  const {h, state} = roadmapFixture(plan);
+  h.el('graph-container').clientWidth = 286; // 320px screen, less page padding and panel borders.
+  await h.settle();
+  const nodes = () => h.el('graph-nodes').children;
+  const node = id => nodes().find(el => el.querySelector('.node-id').textContent === id);
+  const edges = () => h.el('graph-svg').querySelectorAll('.edge-path');
+  const provisionalEdges = () => edges().filter(edge => edge.classList.contains('edge-path--provisional'));
+  const details = h.el('details-container');
+  const full = h.el('map-full'), executable = h.el('map-executable');
+  const choose = radio => {
+    full.checked = radio === full;
+    executable.checked = radio === executable;
+    radio.listeners.change();
+  };
+  assert.equal(h.el('dependency-map').open, true);
+  assert.equal(h.el('map-views').hidden, false);
+  assert.equal(full.checked, true);
+  assert.equal(h.el('map-full-count').textContent, '5');
+  assert.equal(h.el('map-executable-count').textContent, '2');
+  assert.equal(nodes().length, 5);
+  assert.equal(edges().length, 5);
+  assert.equal(h.el('graph-viewport').style.width, '286px', 'Both branches fit on a phone');
+  const targets = edges().map(edge => edge.getAttribute('d').split(' ').slice(-2).join(' '));
+  assert.equal(new Set(targets).size, 5, 'Joining arrowheads are distinct');
+  assert.equal(provisionalEdges().length, 4);
+  assert.ok(provisionalEdges().every(edge => edge.getAttribute('marker-end') === 'url(#arrow-provisional)'));
+  assert.equal(node('create').getAttribute('aria-current'), 'step', 'Prefer readiness over a legacy hint');
+  assert.equal(node('create').querySelector('.node-current-badge').hidden, false);
+  assert.equal(node('setup').getAttribute('aria-current'), 'false');
+  const source = node('create');
+  const join = node('prototype');
+  assert.ok(join.classList.contains('step-node--provisional'));
+  assert.match(join.getAttribute('aria-label'), /Provisional/);
+  join.listeners.keydown({key: 'Enter', preventDefault() {}});
+  assert.equal(join.getAttribute('aria-pressed'), 'true');
+  assert.equal(source.getAttribute('aria-current'), 'step', 'Selection does not move current work');
+  assert.match(details.textContent, /Build prototype/);
+  assert.match(details.textContent, /Both checks passed/);
+  assert.doesNotMatch(details.textContent, /Verification Check|Awaiting step verification/);
+  const deps = details.querySelectorAll('.dep-tag');
+  assert.deepEqual(deps.map(dep => dep.querySelector('.dep-tag-title').textContent),
+    ['Check inputs', 'Verify requirements']);
+  deps[0].listeners.click();
+  assert.equal(h.context.document.activeElement, node('inputs'));
+  assert.match(details.textContent, /A sample is available/);
+  const calls = h.calls.length;
+  choose(executable);
+  assert.deepEqual(nodes().map(el => el.querySelector('.node-id').textContent), ['create', 'setup']);
+  assert.equal(edges().length, 1);
+  assert.equal(source, node('create'));
+  assert.equal(source.getAttribute('aria-pressed'), 'true');
+  assert.match(details.textContent, /Create workspace/);
+  assert.equal(h.calls.length, calls, 'View changes stay local');
+
+  // A new publication and a reload preserve the filter, without persisting plan contents.
+  state.view.coordination.store_sequence++;
+  await h.tick();
+  assert.equal(nodes().length, 2);
+  assert.equal(executable.checked, true);
+  assert.equal(h.el('map-provisional-key').hidden, true);
+  const reload = roadmapFixture(structuredClone(state.view), true, h.context.history).h;
+  await reload.settle();
+  assert.equal(reload.el('map-executable').checked, true);
+  assert.equal(reload.el('graph-nodes').children.length, 2);
+  choose(full);
+  const inputs = node('inputs');
+  inputs.listeners.keydown({key: ' ', preventDefault() {}});
+  const oldEdges = edges();
+  const promoted = roadmapStep('inputs', 'Check inputs', 'pending', ['setup']);
+  promoted.check = 'Inspect the sample file.';
+  roadmapScope(state.view, [create, setup, promoted], outline.slice(1), 'setup');
+  state.view.metadata.revision = state.view.legacy_snapshot.revision = 2;
+  state.view.coordination.store_sequence++;
+  await h.tick();
+  assert.equal(inputs, node('inputs'), 'Promotion keeps the selected node');
+  assert.equal(inputs.getAttribute('aria-pressed'), 'true');
+  assert.ok(inputs.classList.contains('step-node--pending'));
+  assert.match(details.textContent, /Inspect the sample file/);
+  assert.doesNotMatch(details.textContent, /A sample is available/);
+  assert.equal(nodes().length, 5);
+  assert.equal(edges().length, 5);
+  assert.ok(edges().every((edge, i) => edge === oldEdges[i]), 'Same connections keep their paths');
+  assert.equal(provisionalEdges().length, 3);
+  assert.equal(h.el('map-executable-count').textContent, '3');
+  assert.equal(h.el('roadmap-count').textContent, '5 stages · 2 provisional');
+  assert.deepEqual(h.errors, []);
+}
+
+async function testLongDependencyMap() {
+  // A direct prerequisite across intervening stages needs its own visible path.
+  const create = roadmapStep('create', 'Create workspace', 'pending');
+  const setup = roadmapStep('setup', 'Confirm setup', 'pending', ['create']);
+  const chain = Array.from({length: 11}, (_, i) => ({
+    stage_id: 'stage-' + i, title: 'Future step ' + i, condition: 'Review complete',
+    dependencies: i === 0 ? ['setup'] : ['stage-' + (i - 1)]
+  }));
+  chain[3].dependencies.push('setup');
+  const large = serviceView();
+  roadmapScope(large, [create, setup], chain, 'create');
+  large.ready_step_ids = ['create'];
+  const {h} = roadmapFixture(large);
+  h.el('graph-container').clientWidth = 286;
+  await h.settle();
+  const links = h.el('graph-svg').querySelectorAll('.edge-path');
+  assert.equal(h.el('graph-nodes').children.length, 13);
+  assert.equal(links.length, 13);
+  assert.equal(new Set(links.map(link => link.getAttribute('d').split(' ').slice(-2).join(' '))).size, 13);
+  assert.deepEqual(h.errors, []);
+
+  const future = (stage_id, ...dependencies) => ({
+    stage_id, title: 'Stage ' + stage_id, dependencies, condition: 'Ready for review.'
+  });
+  async function paths(width, roots, stages) {
+    const view = serviceView();
+    roadmapScope(view, roots.map(id => roadmapStep(id, id, 'pending')), stages, roots[0]);
+    view.ready_step_ids = roots;
+    const {h} = roadmapFixture(view);
+    h.el('graph-container').clientWidth = width;
+    await h.settle();
+    assert.deepEqual(h.errors, []);
+    return h.el('graph-svg').querySelectorAll('.edge-path').map(el => el.getAttribute('d'));
+  }
+
+  const bypasses = lines => lines.filter(d => !d.includes(' C ')).map(d => {
+    const [x, y, leave, track, arrival] = d.match(/-?[\d.]+/g).map(Number);
+    return {departure: (d.includes(' h ') ? x : y) + leave, track, arrival};
+  });
+
+  // Trace independent branches through both turns and along the margin.
+  for (const width of [900, 286]) {
+    const parallel = await paths(width, ['a', 'b', 'c'], [
+      future('d', 'c'), future('x', 'a', 'd'), future('y', 'b', 'd')
+    ]);
+    const long = bypasses(parallel);
+    assert.equal(long.length, 2);
+    for (const part of ['departure', 'track', 'arrival']) {
+      assert.ok(Math.abs(long[0][part] - long[1][part]) >= 2,
+        `Independent paths overlap at ${part} at ${width}px`);
+    }
+  }
+
+  // Three long prerequisites and an adjacent one all terminate on the same card.
+  const fanIn = await paths(286, ['a'], [
+    future('b', 'a'), future('c', 'b'), future('d', 'c'), future('e', 'a', 'b', 'c', 'd')
+  ]);
+  assert.equal(fanIn.length, 7);
+  const heads = fanIn.slice(-4).map(d => Number(d.split(' ').at(-2))).sort((a, b) => a - b);
+  for (let i = 1; i < heads.length; i++) {
+    assert.ok(heads[i] - heads[i - 1] >= 12, `Overlapping 12px arrow markers at ${heads}`);
+  }
+
+  // At the busiest layer all ten long prerequisites run beside one another.
+  // A second root leaves only the minimum margin on a phone.
+  const sequence = Array.from({length: 12}, (_, i) => future('s' + (i + 1), 's' + i));
+  for (let i = 0; i < 10; i++) sequence[10 + i % 2].dependencies.push('s' + i);
+  const dense = await paths(286, ['s0', 'secondary'], sequence);
+  const roots = Array.from({length: 10}, (_, i) => 's' + i);
+  const wide = await paths(900, roots, [
+    future('mid', 's0'), future('x', 'mid', ...roots.slice(0, 5)), future('y', 'mid', ...roots.slice(5))
+  ]);
+  const tracks = lines => bypasses(lines).map(edge => edge.track);
+  for (const lines of [dense, wide]) {
+    const crowded = tracks(lines).sort((a, b) => a - b);
+    assert.equal(crowded.length, 10);
+    assert.ok(crowded[0] >= 1, 'Keep outermost stroke inside the viewport');
+    for (let i = 1; i < crowded.length; i++) {
+      assert.ok(crowded[i] - crowded[i - 1] >= 2, `Overlapping 2px strokes at ${crowded}`);
+    }
+  }
+
+  // Reuse the same margin space for successive, non-overlapping dependencies.
+  const sparse = await paths(286, ['a', 'secondary'], [
+    future('b', 'a'), future('c', 'a', 'b'), future('d', 'c'), future('e', 'd', 'c')
+  ]);
+  assert.equal(tracks(sparse).length, 2);
+  assert.equal(new Set(tracks(sparse)).size, 1);
+}
 
 async function testRoadmapRevision() {
   const initial = serviceView();
@@ -362,11 +556,11 @@ async function testRoadmapRevision() {
   assert.deepEqual(list.children[2].querySelectorAll('dd').map(dd => dd.textContent), [build.title, outline[0].condition]);
   assert.deepEqual(list.children[3].querySelectorAll('dd').map(dd => dd.textContent), [outline[0].title, outline[1].condition]);
   assert.equal(list.querySelectorAll('button').length, 2);
-  assert.equal(h.el('graph-nodes').children.length, 2);
+  assert.equal(h.el('graph-nodes').children.length, 4);
   assert.equal(h.el('next-step-meta').hidden, true);
-  assert.ok(h.el('graph-nodes').querySelectorAll('.node-next-badge').every(badge => badge.hidden));
+  assert.equal(h.el('graph-nodes').querySelector('.node-next-badge'), null);
   assert.equal(h.el('dependency-map-toggle').hidden, false);
-  assert.equal(h.el('dependency-map').open, false);
+  assert.equal(h.el('dependency-map').open, true);
   assert.deepEqual(h.calls, [planUrl, '/api/plans/service-plan/coordination?limit=100',
     '/api/plans/service-plan/events?after=0&limit=100', planUrl]);
 
@@ -402,7 +596,11 @@ async function testRoadmapRevision() {
   assert.equal(h.el('roadmap-change').hidden, false);
   assert.equal(h.el('roadmap-change-revision').textContent, 'Latest plan change · Rev #2');
   assert.equal(h.el('roadmap-change-reason').textContent, reason);
-  assert.equal(h.el('graph-nodes').children.length, 3);
+  assert.equal(h.el('graph-nodes').children.length, 5);
+  assert.equal(h.el('map-full-count').textContent, '5');
+  assert.equal(h.el('map-executable-count').textContent, '3');
+  assert.equal(h.el('graph-nodes').querySelector('.step-node--in-progress').getAttribute('aria-current'), 'step');
+  assert.equal(h.el('graph-nodes').querySelector('.step-node--blocked').getAttribute('aria-current'), 'false');
   assert.equal(h.el('retired-count').textContent, '1');
   assert.equal(h.el('dependency-map').open, true, 'A revision preserves the user’s open dependency map');
   assert.match(h.el('history-list').children[0].textContent, /missing calibration file.*Obtain the source file/);
@@ -435,6 +633,10 @@ async function testRoadmapRevision() {
   assert.equal(list.children[2].querySelector('dd').textContent, build.title);
   assert.equal(h.el('roadmap-count').textContent, '4 stages');
   assert.equal(h.el('graph-nodes').children.length, 4);
+  assert.equal(h.el('map-full-count').textContent, '4');
+  assert.equal(h.el('map-executable-count').textContent, '4');
+  assert.equal(h.el('map-provisional-key').hidden, true);
+  assert.equal(h.el('graph-svg').querySelectorAll('.edge-path--provisional').length, 0);
   assert.deepEqual(h.errors, []);
 }
 
@@ -448,7 +650,7 @@ async function testRoadmapHostileAndLegacy() {
   assert.equal(h.el('dependency-map-toggle').hidden, true);
   assert.equal(h.el('dependency-map').open, true);
   assert.equal(h.el('graph-nodes').children.length, 3);
-  assert.ok(h.el('graph-nodes').querySelectorAll('.node-next-badge').every(badge => badge.hidden));
+  assert.equal(h.el('graph-nodes').querySelector('.node-next-badge'), null);
 
   const longTitle = '<img onerror="globalThis.executed=true">' + 'X'.repeat(9950);
   roadmapScope(state.view, [...completed, current], [
@@ -463,6 +665,11 @@ async function testRoadmapHostileAndLegacy() {
   assert.equal(list.children[2].querySelector('dd').textContent, 'follow-up');
   assert.equal(list.querySelectorAll('img').length, 0);
   assert.equal(list.querySelectorAll('script').length, 0);
+  const provisional = h.el('graph-nodes').querySelector('.step-node--provisional');
+  provisional.listeners.click();
+  assert.ok(h.el('details-container').textContent.includes(hostile));
+  assert.equal(h.el('details-container').querySelectorAll('script').length, 0);
+  assert.equal(provisional.querySelectorAll('img').length, 0);
   assert.equal(h.context.executed, undefined);
   assert.deepEqual(h.errors, []);
 }
@@ -4529,6 +4736,8 @@ function testCavemanLinearParityAndPerformance() {
 (async () => {
   if (process.argv[2] === '--case' && process.argv[3] === 'roadmap') {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
+    await testFullDependencyMap();
+    await testLongDependencyMap();
     await testRoadmapRevision();
     await testRoadmapHostileAndLegacy();
     console.log('Service roadmap regressions passed');
@@ -4573,6 +4782,8 @@ function testCavemanLinearParityAndPerformance() {
   testLegacy(); // Absent body mode remains legacy.
   testLegacy('legacy');
   await testService();
+  await testFullDependencyMap();
+  await testLongDependencyMap();
   await testRoadmapRevision();
   await testRoadmapHostileAndLegacy();
   await testServiceIndex();

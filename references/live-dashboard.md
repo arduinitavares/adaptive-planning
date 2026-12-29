@@ -28,6 +28,13 @@ known dependencies and expansion conditions. It also shows the objective, active
 assignments, checks, evidence, retired steps, and revision history. It updates when
 the service commits a mutation.
 
+The dependency map opens on **Full route**. Dashed outlines and incoming
+arrows mark provisional stages. Select one to inspect its prerequisites and
+what would make it ready for planning. **Executable only** shows all concrete
+steps, including those still waiting. Both counts exclude retired steps.
+The filter stays selected when you refresh the page. Changing views leaves
+the plan and its permissions unchanged.
+
 Publish the known route with the first draft. Provisional stages are visible on
 the plan page and never count toward the executable horizon or appear in
 `list_ready` or assignments. Visibility grants no execution permission. A plan
