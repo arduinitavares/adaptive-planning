@@ -21,6 +21,25 @@ from adaptive_planning.types import DomainError, ResourceClaim, Review
 from tests.service_fixtures import FakeClock, checkpoint, context, make_service, step, workspace
 
 
+def _set_default_digit_limit(test):
+    test.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+    sys.set_int_max_str_digits(4300)
+
+
+def _check_audit_plan(test, db, pid):
+    sql = resources._use_audit_query()
+    if sqlite3.sqlite_version_info < (3, 38, 0) or 0 < sys.get_int_max_str_digits() < 4300:
+        test.assertEqual(sql, resources._USE_AUDIT_FULL_SQL)
+        return
+    test.assertEqual(sql, resources._USE_AUDIT_SQL)
+    eqp = db.execute(f"EXPLAIN QUERY PLAN {sql}", (pid,)).fetchall()
+    plan = "\n".join(row[3] for row in eqp)
+    test.assertEqual(len(eqp), 1, plan)
+    test.assertIn("SEARCH events USING INDEX idx_events_plan_use_audit (plan_id=? AND <expr>=?)", plan)
+    test.assertNotIn("SCAN", plan)
+    test.assertNotIn("USE TEMP B-TREE", plan)
+
+
 def _reference_canon_eq(a, b) -> bool:
     try:
         ca = json.dumps(a, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -51,13 +70,7 @@ class TestVerifierAuditIndexDDLAndQueryPlan(unittest.TestCase):
                 indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
                 self.assertIn("idx_events_plan_use_audit", indexes)
                 self.assertIn("idx_events_plan_use_audit", dict(schema.NONUNIQUE_INDEX_STATEMENTS))
-                sql = resources._use_audit_query()
-                eqp = db.execute(f"EXPLAIN QUERY PLAN {sql}", (pid,)).fetchall()
-                plan_txt = "\n".join(row[3] for row in eqp)
-                self.assertEqual(len(eqp), 1, plan_txt)
-                self.assertIn("SEARCH events USING INDEX idx_events_plan_use_audit (plan_id=? AND <expr>=?)", plan_txt)
-                self.assertNotIn("SCAN", plan_txt)
-                self.assertNotIn("USE TEMP B-TREE", plan_txt)
+                _check_audit_plan(self, db, pid)
 
             f.store.read(check)
 
@@ -164,7 +177,7 @@ class TestVerifierAuditIndexDDLAndQueryPlan(unittest.TestCase):
             expected_ns, expected_owned = f.store.read(lambda db: resources.execution_uses(db, pid, aid))
 
             # Drop the partial expression index to simulate an unindexed / memory database.
-            f.store.write(lambda db: db.execute("DROP INDEX idx_events_plan_use_audit"))
+            f.store.write(lambda db: db.execute("DROP INDEX IF EXISTS idx_events_plan_use_audit"))
             ns_no_idx, owned_no_idx = f.store.read(lambda db: resources.execution_uses(db, pid, aid))
             self.assertEqual(ns_no_idx, expected_ns)
             self.assertEqual(owned_no_idx, expected_owned)
@@ -210,6 +223,7 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
         return f, pid, a0.committed["attempt_id"], v0.committed["use_id"]
 
     def test_28_tricky_fail_closed_payloads_on_report_activity_all_enter_index_and_fail_closed(self):
+        _set_default_digit_limit(self)
         base_f, base_pid, base_aid, base_anchor = self._seed_verified_attempt()
         cases = [
             ("dup_top_diff", '{"a":1,"a":2}'),
@@ -335,6 +349,7 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
                 self.assertIn(anchor, ns["groups"])
 
     def test_custom_int_max_str_digits_forces_full_scan_and_fails_closed(self):
+        _set_default_digit_limit(self)
         f, pid, aid, anchor = self._seed_verified_attempt()
         hb_seq = f.store.read(lambda db: db.execute(
             "SELECT sequence FROM events WHERE plan_id=? AND kind='report_activity' ORDER BY sequence LIMIT 1",
@@ -354,21 +369,16 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
         ns, _ = f.store.read(lambda db: resources.execution_uses(db, pid, aid))
         self.assertIn(anchor, ns["groups"])
 
-        old_limit = sys.get_int_max_str_digits()
-        try:
-            sys.set_int_max_str_digits(640)
-            self.assertEqual(resources._use_audit_query(), resources._USE_AUDIT_FULL_SQL)
-            with self.assertRaises(DomainError) as err:
-                f.store.read(lambda db: resources.execution_uses(db, pid, aid))
-            self.assertEqual(err.exception.code, "invalid")
+        sys.set_int_max_str_digits(640)
+        self.assertEqual(resources._use_audit_query(), resources._USE_AUDIT_FULL_SQL)
+        with self.assertRaises(DomainError) as err:
+            f.store.read(lambda db: resources.execution_uses(db, pid, aid))
+        self.assertEqual(err.exception.code, "invalid")
 
-            # Unlimited (0) keeps the indexed query enabled and succeeds.
-            sys.set_int_max_str_digits(0)
-            self.assertEqual(resources._use_audit_query(), resources._USE_AUDIT_SQL)
-            ns_unlim, _ = f.store.read(lambda db: resources.execution_uses(db, pid, aid))
-            self.assertIn(anchor, ns_unlim["groups"])
-        finally:
-            sys.set_int_max_str_digits(old_limit)
+        sys.set_int_max_str_digits(0)
+        f.store.read(lambda db: _check_audit_plan(self, db, pid))
+        ns_unlim, _ = f.store.read(lambda db: resources.execution_uses(db, pid, aid))
+        self.assertIn(anchor, ns_unlim["groups"])
 
     def test_invalid_utf8_text_before_and_after_verifier_events_matches_base_operational_error(self):
         # Invalid UTF-8 stored as SQLite TEXT passes SQLite's json_valid()=1 and PRAGMA integrity_check=ok,
@@ -640,16 +650,13 @@ class TestVerifierAuditIndexTrickyJsonParity(unittest.TestCase):
             ).fetchone()[0]
             self.assertEqual(total, 50_000)
             self.assertEqual(indexed, 0)
-            eqp = con.execute(f"EXPLAIN QUERY PLAN {resources._use_audit_query()}", ("p1",)).fetchall()
-            plan_txt = "\n".join(row[3] for row in eqp)
-            self.assertEqual(len(eqp), 1, plan_txt)
-            self.assertIn("SEARCH events USING INDEX idx_events_plan_use_audit (plan_id=? AND <expr>=?)", plan_txt)
-            self.assertNotIn("SCAN", plan_txt)
-            self.assertNotIn("USE TEMP B-TREE", plan_txt)
+            _check_audit_plan(self, con, "p1")
 
 
 class TestStrictJsonEqParity(unittest.TestCase):
     def test_exhaustive_strict_json_eq_matches_canon_bytes(self):
+        _set_default_digit_limit(self)
+
         class MyIntEnum(IntEnum):
             ONE = 1
 
@@ -793,13 +800,9 @@ class TestStrictJsonEqParity(unittest.TestCase):
 
         # Lowered int_max_str_digits parity on 700-digit int
         big_700 = 10**700
-        old_limit = sys.get_int_max_str_digits()
-        try:
-            sys.set_int_max_str_digits(640)
-            self.assertFalse(_reference_canon_eq(big_700, big_700))
-            self.assertFalse(resources._strict_json_eq(big_700, big_700))
-        finally:
-            sys.set_int_max_str_digits(old_limit)
+        sys.set_int_max_str_digits(640)
+        self.assertFalse(_reference_canon_eq(big_700, big_700))
+        self.assertFalse(resources._strict_json_eq(big_700, big_700))
 
     def test_group_proof_rejects_type_and_signed_zero_mismatches(self):
         with make_service() as f:
