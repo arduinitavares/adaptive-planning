@@ -7,7 +7,6 @@ import random
 import shutil
 import sqlite3
 import sys
-import time
 import unittest
 from contextlib import closing
 from dataclasses import replace
@@ -794,25 +793,29 @@ class TestEventsBadJsonExprShortCircuit(unittest.TestCase):
             mismatches = [r for r in rows if r[1] != r[2]]
             self.assertEqual(mismatches, [])
 
-    def test_five_mb_event_insert_is_fast_and_indexed(self):
-        with make_service() as f:
-            pid = f.create().current_metadata.plan_id
-            big_payload = json.dumps({"summary": "large", "chunks": ["x" * 1024 for _ in range(5000)]}, sort_keys=True)
-            with closing(sqlite3.connect(f.store.path, isolation_level=None)) as conn:
-                # Warm up page cache, then time 5 inserts.
-                times_ms = []
-                for _ in range(5):
-                    conn.execute("BEGIN")
-                    t0 = time.perf_counter()
-                    conn.execute(
-                        "INSERT INTO events(plan_id,kind,actor,published_at,payload) VALUES(?,'revise_plan','owner','2026-10-06T00:00:00Z',?)",
-                        (pid, big_payload),
-                    )
-                    times_ms.append((time.perf_counter() - t0) * 1000.0)
-                    conn.execute("ROLLBACK")
-                times_ms.sort()
-                # Length-first short-circuit avoids double 5 MB JSON parse (~0.5-2 ms vs ~90 ms before).
-                self.assertLess(times_ms[2], 35.0, f"5MB event INSERT too slow: {times_ms}")
+    def test_five_mb_event_is_indexed_without_parsing_json(self):
+        # Count parser calls in the real partial index. A wall-clock threshold
+        # also measured unrelated disk latency and contention on shared runners.
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE events(plan_id TEXT, sequence INTEGER PRIMARY KEY, payload TEXT)")
+            parsed = []
+            def valid(payload):
+                parsed.append(len(payload))
+                return 1
+
+            db.create_function("json_valid", 1, valid, deterministic=True)
+            db.execute(dict(schema.NONUNIQUE_INDEX_STATEMENTS)["idx_events_plan_bad_json"])
+            db.execute("INSERT INTO events VALUES('p', 1, '{}')")
+            self.assertEqual(parsed, [2])  # Confirm SQLite uses the probe.
+            parsed.clear()
+            large = json.dumps({"summary": "large", "chunks": ["x" * 1024] * 5000})
+            db.execute("INSERT INTO events VALUES('p', 2, ?)", (large,))
+            self.assertEqual(parsed, [])
+            rows = db.execute(
+                "SELECT sequence FROM events INDEXED BY idx_events_plan_bad_json "
+                f"WHERE plan_id='p' AND {schema.EVENTS_BAD_JSON_EXPR} = 1"
+            ).fetchall()
+            self.assertEqual(rows, [(2,)])
 
 
 class TestRecoveryAndRestoreDifferentialParity(unittest.TestCase):
@@ -1220,7 +1223,10 @@ class TestRecoveryAndRestoreDifferentialParity(unittest.TestCase):
                 with mock.patch.object(admin.sqlite3, "connect", side_effect=traced_connect):
                     admin._restore_stage(stage_ok, src_meta, src_digest, src_binding)
 
-                self.assertTrue(any("journal_mode = DELETE" in s for s in pragmas_seen[-4:]), pragmas_seen)
+                journal_changes = [s.split("=")[-1].strip().lower() for s in pragmas_seen
+                                   if "journal_mode" in s.lower() and "=" in s]
+                self.assertTrue(journal_changes)
+                self.assertEqual(set(journal_changes), {"delete"})
                 self.assertTrue(any("synchronous = FULL" in s for s in pragmas_seen[-4:]), pragmas_seen)
                 for suffix in ("-wal", "-shm", "-journal"):
                     self.assertFalse(Path(str(stage_ok) + suffix).exists())

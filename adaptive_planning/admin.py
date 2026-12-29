@@ -743,7 +743,9 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
     with closing(sqlite3.connect(stage, isolation_level=None)) as db:
         try:
             db.execute("PRAGMA synchronous = OFF")
-            db.execute("PRAGMA journal_mode = MEMORY")
+            # Rewriting every plan generation can journal most of the backup.
+            # Keep the rollback pages on disk even for this disposable stage.
+            db.execute("PRAGMA journal_mode = DELETE")
             db.execute("PRAGMA temp_store = MEMORY")
             db.execute("PRAGMA cache_size = -65536")
             db.execute("BEGIN IMMEDIATE")
