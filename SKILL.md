@@ -229,6 +229,11 @@ Preserve the selected execution workflow and its review gates.
      reversibility, and uncertainty reduced, following the user's outcome
      preferences. Use qualitative comparisons unless an actual scoring model
      is supplied; never fabricate reward estimates.
+   - Before dispatch, check exposed worker slots, compute pressure and provider
+     allowance. Leave room for required independent review. If a limit blocks
+     work, record what would clear it and continue eligible work elsewhere in
+     the plan. Retry only after capacity changes. Never close unrelated sessions,
+     switch providers or spend extra to get around a limit.
    - Assign the next ready step to a bounded worker with its declared
      execution context and resource obligations.
    - Worker begins with an explicit `start_step` call recording observed
@@ -242,6 +247,12 @@ Preserve the selected execution workflow and its review gates.
 3. **Act and verify.**
    - Execute one bounded step with checkable verification.
    - Run the specified completion check and collect concrete evidence.
+   - For fast feedback, run the smallest check that exercises the change.
+     Coordinate shared checks by revision, environment and command. Before
+     launching another copy, check for a matching run and its result. Keep
+     failure details privately so a retry can target the failing case.
+     Always run required final checks and independent reviews on the exact
+     candidate. A focused pass cannot establish full coverage.
    - Do not batch subsequent dependent steps. If material evidence invalidates
      the approach mid-step, pause and reassess before further dependent actions.
    - A successful tool call is not proof of the intended outcome. Failed
