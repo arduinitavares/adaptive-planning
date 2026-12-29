@@ -269,8 +269,8 @@
     const historyList = document.getElementById('history-list');
 
     // Application State
-    let currentPlan = null;
-    let renderedPlan = null;
+    let currentPlan = null; // displayed (rendered) plan snapshot
+    let acceptedPlan = null; // latest accepted snapshot for SSE ordering
     let lastRawText = null;
     let selectedStepId = null;
     let nodeElementsMap = new Map(); // stepId -> { nodeEl, idEl, nextBadge, badgeEl, titleEl, ... }
@@ -282,6 +282,7 @@
     let hasResizeObserver = false;
     let pendingLegacyRafId = null;
     let pendingIdentityReset = false;
+    let pendingSelectedStepId = null;
     let pendingResizeRafId = null;
     let lastUpdatedAt = null;
     let lastUpdatedAtMs = NaN;
@@ -1096,6 +1097,10 @@
     function selectStep(stepId) {
       const prevSelectedId = selectedStepId;
       selectedStepId = stepId;
+      if (pendingLegacyRafId !== null && !pendingIdentityReset && acceptedPlan &&
+          (acceptedPlan.steps || []).some(s => s.id === stepId)) {
+        pendingSelectedStepId = stepId;
+      }
 
       if (prevSelectedId && prevSelectedId !== stepId) {
         const prevRec = nodeElementsMap.get(prevSelectedId);
@@ -1661,44 +1666,44 @@
       ));
     }
 
-    function reconcileSelectedStep(plan, readySteps) {
+    function resolveSelectedStepId(candidateId, plan, readySteps) {
       const steps = plan.steps || [];
       const stepIds = new Set();
       for (let i = 0; i < steps.length; i++) stepIds.add(steps[i].id);
 
-      if (!selectedStepId || !stepIds.has(selectedStepId)) {
-        const inProg = steps.find(s => s.status === 'in-progress');
-        if (inProg) {
-          selectedStepId = inProg.id;
-        } else if (!serviceMode && plan.nextStepId && stepIds.has(plan.nextStepId)) {
-          selectedStepId = plan.nextStepId;
-        } else if (steps.length > 0) {
-          const firstIncomplete = steps.find(s => readySteps?.has(s.id) && s.status === 'pending') ||
-            steps.find(s => s.status !== 'complete' && s.status !== 'retired');
-          selectedStepId = firstIncomplete ? firstIncomplete.id : steps[0].id;
-        } else {
-          selectedStepId = null;
-        }
+      if (candidateId && stepIds.has(candidateId)) return candidateId;
+      const inProg = steps.find(s => s.status === 'in-progress');
+      if (inProg) return inProg.id;
+      if (!serviceMode && plan.nextStepId && stepIds.has(plan.nextStepId)) return plan.nextStepId;
+      if (steps.length > 0) {
+        const firstIncomplete = steps.find(s => readySteps?.has(s.id) && s.status === 'pending') ||
+          steps.find(s => s.status !== 'complete' && s.status !== 'retired');
+        return firstIncomplete ? firstIncomplete.id : steps[0].id;
       }
+      return null;
     }
 
     function scheduleLegacyRender(plan, rawText) {
-      if (isPlanIdentityChange(currentPlan, plan)) {
+      if (isPlanIdentityChange(acceptedPlan, plan)) {
         pendingIdentityReset = true;
-        selectedStepId = null;
+        pendingSelectedStepId = resolveSelectedStepId(null, plan);
+      } else {
+        const baseSelection = pendingLegacyRafId !== null ? pendingSelectedStepId : selectedStepId;
+        pendingSelectedStepId = resolveSelectedStepId(baseSelection, plan);
       }
-      currentPlan = plan;
+      acceptedPlan = plan;
       lastRawText = rawText;
-      reconcileSelectedStep(currentPlan);
 
       if (pendingLegacyRafId === null) {
         pendingLegacyRafId = requestAnimationFrame(() => {
           pendingLegacyRafId = null;
           const forceReset = pendingIdentityReset;
+          const nextSelected = pendingSelectedStepId;
           pendingIdentityReset = false;
+          pendingSelectedStepId = null;
           updateBanner();
-          if (currentPlan) {
-            renderAcceptedPlan(currentPlan, lastRawText, undefined, undefined, forceReset, true);
+          if (acceptedPlan) {
+            renderAcceptedPlan(acceptedPlan, lastRawText, undefined, undefined, forceReset, nextSelected);
           }
         });
       }
@@ -1706,7 +1711,7 @@
 
     function onIncomingPlanEvent(rawText) {
       const decision = evaluatePlanUpdate(rawText, {
-        currentPlan,
+        currentPlan: acceptedPlan,
         lastRawText,
         consistencyWarning,
         availabilityWarning
@@ -1738,7 +1743,7 @@
       }
     }
 
-    function renderAcceptedPlan(plan, rawText, publicationIdentity, readySteps, forceIdentityReset, fromRafFlush) {
+    function renderAcceptedPlan(plan, rawText, publicationIdentity, readySteps, forceIdentityReset, preResolvedSelection) {
       if (pendingResizeRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(pendingResizeRafId);
         pendingResizeRafId = null;
@@ -1747,10 +1752,10 @@
       const availableGraphWidth = readGraphContainerWidth();
 
       const identityChanged = Boolean(forceIdentityReset) ||
-        isPlanIdentityChange(renderedPlan, plan) ||
+        isPlanIdentityChange(currentPlan, plan) ||
         (publicationIdentity !== undefined && publicationIdentity !== renderedPublicationIdentity);
       if (identityChanged) {
-        if (!fromRafFlush) selectedStepId = null;
+        selectedStepId = null;
         clearGraphNodesAndEdges();
         detailsDom = null;
         renderedDetailsEmptyState = null;
@@ -1760,13 +1765,14 @@
       }
       if (publicationIdentity !== undefined) renderedPublicationIdentity = publicationIdentity;
       currentPlan = plan;
-      renderedPlan = plan;
+      acceptedPlan = plan;
       lastRawText = rawText;
 
       renderHeader(currentPlan);
 
       // Preserve selection only when meaningful for new state
-      reconcileSelectedStep(currentPlan, readySteps);
+      const baseSelection = preResolvedSelection !== undefined ? preResolvedSelection : selectedStepId;
+      selectedStepId = resolveSelectedStepId(baseSelection, currentPlan, readySteps);
 
       renderGraph(currentPlan, availableGraphWidth);
       renderDetails();
@@ -3203,7 +3209,7 @@
           if (pendingResizeRafId === null) {
             pendingResizeRafId = requestAnimationFrame(() => {
               pendingResizeRafId = null;
-              if (renderedPlan) renderGraph(renderedPlan, lastObservedGraphWidth);
+              if (currentPlan) renderGraph(currentPlan, lastObservedGraphWidth);
             });
           }
         } else {

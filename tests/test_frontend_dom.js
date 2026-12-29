@@ -2477,9 +2477,70 @@ function testResizeObserverAndRafCoalescing() {
   assert.equal(finalNodes.get('B').getAttribute('aria-pressed'), 'false');
   assert.equal(finalNodes.get('B').querySelector('.node-title').textContent, 'Publish release notes');
 
+  // Stale Enter/click on focused graph node after replacement plan arrives but before next rAF:
+  // Focus S2 in task A, hold rAF, deliver task B reusing S2 with default S1, press Enter on focused S2.
+  // Before flush, details remain bound to displayed task A; after flush, task B selects S1 with S1 details.
+  const hReplace = createPerfLegacyHarness({enableResizeObserver: true, enableRaf: true});
+  const taskA = {
+    ...plan, generation: 'gen-task-a', revision: 1, taskId: 'task-a', nextStepId: 'S1',
+    steps: [
+      {id: 'S1', title: 'Task A step 1', status: 'in-progress', dependsOn: [], check: 'Check A-S1', evidence: ['Ev A-S1']},
+      {id: 'S2', title: 'Task A step 2', status: 'pending', dependsOn: ['S1'], check: 'Check A-S2', evidence: ['Ev A-S2']}
+    ]
+  };
+  hReplace.send(taskA);
+  assert.equal(hReplace.flushRaf(), 1);
+  const taskANodeS2 = hReplace.el('graph-nodes').children.find(n => n.querySelector('.node-id').textContent === 'S2');
+  taskANodeS2.focus();
+
+  const taskB = {
+    ...plan, generation: 'gen-task-b', revision: 1, taskId: 'task-b', nextStepId: 'S1',
+    steps: [
+      {id: 'S1', title: 'Task B default step 1', status: 'in-progress', dependsOn: [], check: 'Check B-S1', evidence: ['Ev B-S1']},
+      {id: 'S2', title: 'Task B unrelated step 2', status: 'pending', dependsOn: ['S1'], check: 'Check B-S2', evidence: ['Ev B-S2']}
+    ]
+  };
+  hReplace.send(taskB); // accepted, waiting for rAF
+
+  // Press Enter on the still-displayed, focused task A node S2 before the frame commits task B
+  let prevented = false;
+  taskANodeS2.listeners.keydown({key: 'Enter', preventDefault() { prevented = true; }});
+  assert.equal(prevented, true);
+  assert.match(hReplace.el('details-container').textContent, /Check A-S2/,
+    'Pre-flush interaction must stay bound to displayed task A');
+  assert.doesNotMatch(hReplace.el('details-container').textContent, /Check B-S2/,
+    'Pre-flush interaction must not leak unpainted task B details');
+
+  // Flush the animation frame: task B commits and selects default S1 with S1 details
+  assert.equal(hReplace.flushRaf(), 1);
+  assert.equal(hReplace.el('details-container').querySelector('.task-id-code').textContent, 'S1',
+    'Replacement plan must select its default step S1, not stale task A S2');
+  assert.match(hReplace.el('details-container').textContent, /Check B-S1.*Ev B-S1/);
+  assert.doesNotMatch(hReplace.el('details-container').textContent, /Check B-S2/);
+  const taskBNodes = new Map(hReplace.el('graph-nodes').children.map(n => [n.querySelector('.node-id').textContent, n]));
+  assert.ok(taskBNodes.get('S1').classList.contains('step-node--selected'));
+  assert.equal(taskBNodes.get('S1').getAttribute('aria-pressed'), 'true');
+  assert.ok(!taskBNodes.get('S2').classList.contains('step-node--selected'));
+  assert.equal(taskBNodes.get('S2').getAttribute('aria-pressed'), 'false');
+
+  // Same-plan pre-flush click on a valid step still survives the frame redraw
+  const taskBRev2 = {
+    ...taskB, revision: 2, changeSummary: 'Advance B',
+    steps: [
+      {...taskB.steps[0], status: 'complete'},
+      {...taskB.steps[1], status: 'pending'}
+    ]
+  };
+  hReplace.send(taskBRev2);
+  taskBNodes.get('S2').listeners.click();
+  assert.equal(hReplace.flushRaf(), 1);
+  assert.equal(hReplace.el('details-container').querySelector('.task-id-code').textContent, 'S2',
+    'Explicit same-plan click on an existing step before rAF stays selected');
+
   assert.deepEqual(hRo.errors, []);
   assert.deepEqual(hRaf.errors, []);
   assert.deepEqual(hReuse.errors, []);
+  assert.deepEqual(hReplace.errors, []);
   console.log('ResizeObserver unchanged-width skip and legacy rAF burst coalescing regressions passed');
 }
 
