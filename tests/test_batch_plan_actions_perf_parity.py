@@ -730,16 +730,10 @@ class TestBatchPlanActionsParity(unittest.TestCase):
 
             def compute_bound(db: sqlite3.Connection, p=pid, v=view) -> int:
                 epoch, _, restore_cutoff = lifecycle._installation_state(db)
-                plan_payload = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p,)).fetchone()[0]
-                steps_bytes = sum(
-                    len(row[0].encode("utf-8"))
-                    for row in db.execute("SELECT payload FROM steps WHERE plan_id = ?", (p,))
-                )
                 plan = plans._load_plan(db, p)
                 actor, _ = lifecycle.current_ownership(db, p)
                 return lifecycle._projection_size_upper_bound(
-                    db, plan, plan.revision, len(plan_payload.encode("utf-8")), steps_bytes,
-                    epoch, restore_cutoff, actor, v.metadata.dashboard_url,
+                    db, plan, plan.revision, epoch, restore_cutoff, actor, v.metadata.dashboard_url,
                 )
 
             with plans.service_context("http://127.0.0.1:8790", fix.clock):

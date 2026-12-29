@@ -1,7 +1,6 @@
 """Owner-authorized lifecycle actions for the local dashboard."""
 from __future__ import annotations
 
-import json
 import sqlite3
 import uuid
 from dataclasses import dataclass, field, replace
@@ -10,7 +9,7 @@ from typing import Any
 from adaptive_planning import plans
 from adaptive_planning.core import PlanValidationError, validate_service_graph
 from adaptive_planning.ownership import current_ownership, require_orchestrator
-from adaptive_planning.types import DomainError, Metadata, MutationReceipt
+from adaptive_planning.types import DomainError, MutationReceipt
 
 _SUMMARIES = {
     "finish": "Plan marked finished",
@@ -48,7 +47,7 @@ REQUIREMENT_MESSAGES = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Target:
     plan_id: str
     epoch: str
@@ -275,8 +274,6 @@ def _projection_size_upper_bound(
     db: sqlite3.Connection,
     plan: plans._Plan,
     revision: int,
-    plan_payload_bytes: int,
-    steps_payload_bytes: int,
     epoch: str,
     restore_cutoff: str | None,
     actor: str,
@@ -300,10 +297,9 @@ def _projection_size_upper_bound(
     ).fetchone()
 
     step_count = len(plan.steps)
-    draft_upper = plan_payload_bytes + steps_payload_bytes + 256 * step_count + 2048
+    draft_upper = plan.raw_bytes + 256 * step_count + 2048
     snapshot_upper = (
-        plan_payload_bytes
-        + steps_payload_bytes
+        plan.raw_bytes
         + 256 * step_count
         + history_bytes
         + 512
@@ -382,21 +378,7 @@ def _manage_plan(
     if request.epoch != epoch:
         raise DomainError("stale_epoch", "The installation epoch has changed")
     require_orchestrator(db, request)
-    plan_row = db.execute(
-        "SELECT generation, revision, ownership_version, created_at, updated_at, payload "
-        "FROM plans WHERE plan_id = ?",
-        (request.plan_id,),
-    ).fetchone()
-    if plan_row is None:
-        raise DomainError("not_found", f"Plan {request.plan_id!r} does not exist")
-    metadata = Metadata(
-        epoch=epoch,
-        plan_id=request.plan_id,
-        generation=plan_row[0],
-        revision=plan_row[1],
-        ownership_version=plan_row[2],
-        dashboard_url=f"{plans._context().base_url}/plans/{request.plan_id}",
-    )
+    metadata = plans._metadata(db, request.plan_id)
     if request.ownership_version != metadata.ownership_version:
         raise DomainError("conflict", "Plan ownership has changed")
 
@@ -418,23 +400,7 @@ def _manage_plan(
     if request.revision != metadata.revision:
         raise DomainError("conflict", "The plan revision has changed")
 
-    steps = []
-    steps_payload_bytes = 0
-    for step_id, state, payload in db.execute(
-        "SELECT step_id, state, payload FROM steps WHERE plan_id = ?", (request.plan_id,)
-    ):
-        steps_payload_bytes += len(payload.encode("utf-8"))
-        data = json.loads(payload)
-        steps.append(plans._Step(
-            step_id, state, data["definition"], list(data.get("evidence", [])),
-            data.get("retired_reason"), data.get("ordinal", 0),
-        ))
-    steps.sort(key=lambda s: s.ordinal)
-    plan_payload_bytes = len(plan_row[5].encode("utf-8"))
-    plan = plans._Plan(
-        request.plan_id, plan_row[0], plan_row[1], plan_row[2], plan_row[3], plan_row[4],
-        json.loads(plan_row[5])["draft"], steps,
-    )
+    plan = plans._load_plan(db, request.plan_id)
     facts, claims, active_uses, unresolved_uses = _lifecycle_facts(db, plan, store_hold, restore_cutoff)
     status = plans._derive_status(plan, facts)
     archived = is_archived(db, plan.plan_id)
@@ -447,8 +413,7 @@ def _manage_plan(
         revision = metadata.revision + 1
         actor, _ = current_ownership(db, plan.plan_id)
         upper_bound = _projection_size_upper_bound(
-            db, plan, revision, plan_payload_bytes, steps_payload_bytes,
-            epoch, restore_cutoff, actor, metadata.dashboard_url,
+            db, plan, revision, epoch, restore_cutoff, actor, metadata.dashboard_url,
         )
         if upper_bound > plans.MAX_PAGE_BYTES:
             if stop_changed:

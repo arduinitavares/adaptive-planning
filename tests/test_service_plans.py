@@ -498,17 +498,17 @@ class TestRevisionsAndRetries(PlanServiceTestCase):
 
     def test_injected_rollback_after_projection_leaves_no_state(self):
         import adaptive_planning.plans as plans
-        original = plans.project_plan
+        original = plans._commit_projection
 
-        def failing(connection, plan_id):
-            original(connection, plan_id)
+        def failing(connection, plan_id, previous):
+            original(connection, plan_id, previous)
             raise RuntimeError("injected after projection")
 
         before = counts(self.f.store)
         create = self.f.command("create_plan", {"creation_id": "rollback", "draft": dataclasses.replace(
             draft(), objective="Rollback objective"), "new_plan_intent": "x"})
         revise = self.revise("rollback revise")
-        with mock.patch.object(plans, "project_plan", failing):
+        with mock.patch.object(plans, "_commit_projection", failing):
             for command in (create, revise):
                 with self.assertRaises(RuntimeError):
                     self.f.service.execute(command)
@@ -530,8 +530,10 @@ class TestProjection(PlanServiceTestCase):
         ):
             with self.subTest(name), mock.patch.object(plans, "_load_plan", wraps=plans._load_plan) as load, \
                     mock.patch.object(resources, "reservation_projections", wraps=resources.reservation_projections) as uses:
-                operation()
-                self.assertEqual(load.call_count, 1)
+                result = operation()
+                if name == "index":
+                    self.assertEqual([item["plan_id"] for item in result["plans"]], [self.plan_id])
+                self.assertEqual(load.call_count, 0 if name == "index" else 1)
                 self.assertEqual(uses.call_count, 0 if name == "index" else 1)
 
     def test_compact_status_tracks_unreleased_resources_without_projecting_them(self):
