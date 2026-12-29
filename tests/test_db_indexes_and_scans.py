@@ -868,6 +868,31 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
             ))
             self.assertFalse(f.store.read(lambda db: checkpoints._material_correction_classified(db, pid, int(cp_id))))
 
+    def test_matching_reviews_streams_distinct_evidence_for_one_artifact(self):
+        with make_service() as f:
+            _, pid, _, cp, first = self._seed_submitted_with_review(f)
+            def load_reviews(db):
+                producer = db.execute(
+                    "SELECT attempt_id,step_id,assignee FROM attempts WHERE plan_id=?", (pid,)).fetchone()
+                rows = 96
+                size = 64 * 1024
+                evidence = plans.to_jsonable(cp.evidence)
+                for n in range(rows):
+                    evidence[0]["summary"] = str(n) + "x" * size
+                    db.execute(
+                        "INSERT INTO reviews(review_id,plan_id,attempt_id,step_id,reviewer,verdict,findings,evidence,artifact) "
+                        "SELECT ?,plan_id,attempt_id,step_id,?,'passed','[]',?,artifact FROM reviews WHERE review_id=?",
+                        (f"review-{n}", f"peer-{n}", json.dumps(evidence), first))
+                tracemalloc.start()
+                try:
+                    matched = attempts._matching_reviews(db, pid, producer, cp.artifact)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(set(matched), {first} | {f"review-{n}" for n in range(rows)})
+                self.assertLess(peak, rows * size // 2)
+            f.store.write(load_reviews)
+
     def test_multiple_invalidations_require_revalidation_and_fresh_review_after_latest(self):
         with make_service() as f:
             p = f.create(steps=(step("a", review_required=True), step("c", ("a",))))
@@ -935,6 +960,20 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
                 f.store.read(lambda db: attempts._accepted_output(db, plans._load_plan(db, pid), "a", rv)),
                 cp.artifact,
             )
+
+            # Later events cannot change the first link for any matched review.
+            def check_tail(db):
+                latest_review = db.execute(
+                    "SELECT MAX(sequence) FROM events WHERE plan_id=? AND kind='record_review'", (pid,)).fetchone()[0]
+                through_review = db.execute(
+                    "SELECT COUNT(*) FROM events WHERE plan_id=? AND sequence<=?", (pid, latest_review)).fetchone()[0]
+                db.executemany("INSERT INTO events(plan_id, kind, published_at, payload) VALUES(?, 'heartbeat', ?, '{}')",
+                               [(pid, f.clock().isoformat())] * 250)
+                with mock.patch.object(attempts, "_object", wraps=attempts._object) as decoded:
+                    self.assertEqual(attempts._accepted_output(db, plans._load_plan(db, pid), "a", rv), cp.artifact)
+                audit_reads = sum(call.args[1] == "review audit event" for call in decoded.call_args_list)
+                self.assertEqual(audit_reads, through_review)
+            f.store.write(check_tail)
 
             # Duplicate invalidation_id in events must fail closed in _accepted_cycle.
             def duplicate_inv(db: sqlite3.Connection):

@@ -255,31 +255,24 @@ def _audit_event(connection, plan_id, sequence, **links):
 
 def _matching_reviews(connection, plan_id, producer, artifact):
     matched = {}
-    artifact_ok: dict[str, bool] = {}
-    evidence_ok: dict[str, bool] = {}
+    # Adjacent reviews often repeat the same proof. Keep at most one validated
+    # pair so distinct evidence never accumulates for the duration of the scan.
+    last_proof = None
     for review_id, reviewer, verdict, raw_evidence, raw_artifact in connection.execute(
             "SELECT review_id,reviewer,verdict,evidence,artifact FROM reviews "
             "WHERE plan_id=? AND attempt_id=? AND step_id=?", (plan_id, producer[0], producer[1])):
         if verdict != "passed" or not _nonblank(reviewer) or reviewer == producer[2]:
             continue
-        ok = artifact_ok.get(raw_artifact)
-        if ok is None:
+        proof = (raw_artifact, raw_evidence)
+        if proof != last_proof:
             try:
-                ok = _artifact(json.loads(raw_artifact)) == artifact
+                if (_artifact(json.loads(raw_artifact)) != artifact
+                        or not _passing_evidence(json.loads(raw_evidence), artifact)):
+                    continue
             except (ValueError, TypeError, DomainError):
-                ok = False
-            artifact_ok[raw_artifact] = ok
-        if not ok:
-            continue
-        ev_ok = evidence_ok.get(raw_evidence)
-        if ev_ok is None:
-            try:
-                ev_ok = _passing_evidence(json.loads(raw_evidence), artifact)
-            except (ValueError, TypeError, DomainError):
-                ev_ok = False
-            evidence_ok[raw_evidence] = ev_ok
-        if ev_ok:
-            matched[review_id] = reviewer
+                continue
+            last_proof = proof
+        matched[review_id] = reviewer
     return matched
 
 
@@ -315,6 +308,9 @@ def _max_valid_review_sequence(connection, plan_id, reviews, links) -> int:
         seen.add(review_id)
         if _audit_links(data, **links) and sequence > max_seq:
             max_seq = sequence
+        # The first link is authoritative even when its other fields disagree.
+        if len(seen) == len(reviews):
+            break
     return max_seq
 
 
