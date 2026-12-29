@@ -303,6 +303,56 @@ class TestVerifierProvenanceAndSingleScan(unittest.TestCase):
         self.assertEqual(by_use[self.anchors[0]].actor, "reviewer-0")
         self.assertEqual(by_use[self.anchors[3]].actor, "")
 
+    def test_unpaired_utf16_surrogate_in_verifier_activation_reason_fails_closed(self):
+        # Release the verifier on attempts[0] so the released group stays in namespace history,
+        # then replace its original reserve_verification activation reason with an unpaired surrogate.
+        target_attempt = self.attempts[0]
+        target_anchor = self.anchors[0]
+        ver_rid = self.f.store.read(lambda db: db.execute(
+            "SELECT resource_id FROM resource_uses WHERE use_id=?", (target_anchor,)
+        ).fetchone()[0])
+        self.f.service.execute(self.f.command(
+            "release_resource_use",
+            {"use_id": target_anchor, "resource_ids": (ver_rid,), "reason": "done verifying", "stopped": True},
+            receipt=self.p,
+        ))
+        def plant_surrogate(db):
+            seq, raw = db.execute(
+                "SELECT sequence, payload FROM events WHERE plan_id=? AND kind='reserve_verification' "
+                "AND json_extract(payload,'$.use_id')=?", (self.pid, target_anchor)
+            ).fetchone()
+            payload = json.loads(raw)
+            for tr in payload["execution_transitions"]:
+                if tr.get("role") == "verification":
+                    tr["reason"] = "bad-\ud800-reason"
+            # ensure_ascii=True emits valid JSON text with an escaped unpaired UTF-16 surrogate (\ud800).
+            db.execute("UPDATE events SET payload=? WHERE sequence=?", (json.dumps(payload, ensure_ascii=True), seq))
+
+        self.f.store.write(plant_surrogate)
+        # Direct proof fails closed with invalid.
+        with self.assertRaises(DomainError) as err:
+            self.f.store.read(lambda db: resources.execution_uses(db, self.pid, target_attempt))
+        self.assertEqual(err.exception.code, "invalid")
+        # reservation_projections falls back conservatively for that attempt's live implementation use.
+        projected = self.f.store.read(lambda db: resources.reservation_projections(db, self.pid)[0])
+        impl_uses = self.f.store.read(lambda db: [
+            r[0] for r in db.execute(
+                "SELECT use_id FROM resource_uses WHERE plan_id=? AND attempt_id=? AND status='active'",
+                (self.pid, target_attempt),
+            )
+        ])
+        self.assertEqual(len(impl_uses), 1)
+        by_use = {v.use_id: v for v in projected.values()}
+        self.assertEqual(by_use[impl_uses[0]].actor, "")
+        self.assertEqual(by_use[self.anchors[1]].actor, "reviewer-1")
+        # Restore of a backup containing the unpaired surrogate must also fail closed.
+        directory = Path(self.tmp.name)
+        bkp = directory / "surrogate-bkp.sqlite"
+        admin.backup_database(self.f.store, bkp)
+        self.f.store.close()
+        with self.assertRaises(DomainError):
+            admin.restore_database(Config(directory), bkp, preserve_current=directory / "surrogate-pres.sqlite")
+
 
 class TestOrphanMultiDeclarationAndCorruption(unittest.TestCase):
     def restored_fixture(self, directory: Path):
@@ -728,6 +778,139 @@ class TestRestoreAncestryAndStageParity(unittest.TestCase):
                 with self.assertRaises(DomainError) as err:
                     f.store.read(lambda db: recovery.restored_proof(db, pid, aid))
                 self.assertEqual(err.exception.code, "invalid")
+
+    def test_native_restore_rejects_contradictory_duplicate_generation_capability(self):
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            with make_service(directory) as f:
+                p = f.create(steps=(step("a"),))
+                pid = p.current_metadata.plan_id
+                gen = p.current_metadata.generation
+                att = f.assign(p, "a")
+                aid = att.committed["attempt_id"]
+                base_bkp = directory / "base.sqlite"
+                admin.backup_database(f.store, base_bkp)
+
+            contradictory_payloads = (
+                f'{{"attempt_id":"{aid}","generation":"wrong-gen","generation":"{gen}"}}',
+                f'{{"attempt_id":"{aid}","generation":"{gen}","generation":"wrong-gen"}}',
+                f'{{"attempt_id":"other","attempt_id":"{aid}","generation":"{gen}"}}',
+                f'{{"attempt_id":"{aid}","attempt_id":"other","generation":"{gen}"}}',
+            )
+            for idx, bad_payload in enumerate(contradictory_payloads):
+                src = directory / f"native-bad-{idx}.sqlite"
+                shutil.copyfile(base_bkp, src)
+                with closing(sqlite3.connect(src)) as db, db:
+                    db.execute("UPDATE capabilities SET payload=? WHERE plan_id=? AND role='attempt'", (bad_payload, pid))
+                    # Standalone _native_origin must also reject this contradictory payload.
+                    plan = recovery.plans._load_plan(db, pid)
+                    row = recovery.attempts._attempt_row(db, pid, aid)
+                    data = json.loads(row[7])
+                    with self.assertRaises(DomainError) as err:
+                        recovery._native_origin(db, plan, row, data)
+                    self.assertEqual(err.exception.code, "unsupported")
+                # Full restore_database (using _restore_stage batch capability load) must fail closed.
+                with self.assertRaises(DomainError):
+                    admin.restore_database(Config(directory), src, preserve_current=directory / f"pres-{idx}.sqlite")
+
+    def test_imported_restore_rejects_forbidden_duplicate_key_capability(self):
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            shutil.copyfile(Path(__file__).parent / "fixtures/service_v1.sqlite", directory / "planning.sqlite")
+            admin.migrate_installation(Config(directory), directory / "backups")
+            provenance = json.loads((Path(__file__).parent / "fixtures/service_v1_provenance.json").read_text())
+            imp_pid = provenance["named_ids"]["imported_plans"][0]
+            with make_service(directory) as f:
+                imp_aid = f.service.read_plan(imp_pid).coordination.attempts[0].attempt_id
+                epoch = f.store.read(lambda db: db.execute("SELECT epoch FROM installation").fetchone()[0])
+                base_bkp = directory / "imp-base.sqlite"
+                admin.backup_database(f.store, base_bkp)
+
+            forbidden_payloads = (
+                f'{{"attempt_id":"{imp_aid}","attempt_id":"other-attempt"}}',
+                f'{{"attempt_id":"other-attempt","attempt_id":"{imp_aid}"}}',
+            )
+            for idx, bad_payload in enumerate(forbidden_payloads):
+                src = directory / f"imp-bad-{idx}.sqlite"
+                shutil.copyfile(base_bkp, src)
+                with closing(sqlite3.connect(src)) as db, db:
+                    db.execute(
+                        "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,valid_until,revoked,payload) "
+                        "VALUES(?,?,?,?,?,NULL,0,?)",
+                        (f"forbid-{idx}", epoch, imp_pid, "attempt", "a" * 64, bad_payload),
+                    )
+                    # Standalone _imported_proof rejects in both key orders.
+                    with self.assertRaises(DomainError) as err:
+                        recovery._imported_proof(db, imp_pid, imp_aid)
+                    self.assertEqual(err.exception.code, "invalid")
+                # Full restore_database (using _restore_stage batch capability load) rejects in both key orders.
+                with self.assertRaises(DomainError):
+                    admin.restore_database(Config(directory), src, preserve_current=directory / f"imp-pres-{idx}.sqlite")
+
+    def test_repeated_restore_scans_origins_events_and_holds_linearly(self):
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            n_attempts = 12
+            with make_service(directory) as f:
+                p = f.create(steps=tuple(step(f"s{i}") for i in range(n_attempts)))
+                pid = p.current_metadata.plan_id
+                r = f.register(workspace("/synthetic/repeat-shared", 8800), p)
+                aids = []
+                for i in range(n_attempts):
+                    a = f.service.execute(f.command(
+                        "assign_step",
+                        {"step_id": f"s{i}", "assignee": f"worker-{i}", "context": context(r, writes=False)},
+                        receipt=p,
+                    ))
+                    aids.append(a.committed["attempt_id"])
+            cfg = Config(directory)
+            for k in range(3):
+                with make_service(directory) as f:
+                    bkp = directory / f"r-{k}.sqlite"
+                    admin.backup_database(f.store, bkp)
+                admin.restore_database(cfg, bkp, preserve_current=directory / f"p-{k}.sqlite")
+
+            # Prepare 4th restore stage and trace every SQL statement inside _restore_stage.
+            with make_service(directory) as f:
+                bkp4 = directory / "r-4.sqlite"
+                admin.backup_database(f.store, bkp4)
+            from adaptive_planning.store import admitted_image, inspect_image
+            authority = directory / "planning.sqlite"
+            meta = inspect_image(authority)
+            stage = directory / "stage-4.sqlite"
+            with admitted_image(bkp4, versions=(1, 2), authority_kind="backup", host_id=meta["host_id"]) as (clone, src_meta, src_digest, src_binding):
+                with closing(sqlite3.connect(clone)) as db:
+                    admin._copy(db, stage, retain_cutoff=True)
+
+            statements: list[str] = []
+            real_connect = admin.sqlite3.connect
+            def traced_connect(*args, **kwargs):
+                conn = real_connect(*args, **kwargs)
+                conn.set_trace_callback(statements.append)
+                return conn
+
+            with patch.object(admin.sqlite3, "connect", side_effect=traced_connect):
+                admin._restore_stage(stage, src_meta, src_digest, src_binding)
+
+            origin_scans = [s for s in statements if "FROM restore_attempt_origins" in s]
+            restore_event_scans = [s for s in statements if "FROM events" in s and "restore_attempt" in s]
+            hold_scans = [s for s in statements if "FROM holds" in s]
+            self.assertEqual(len(origin_scans), 1)
+            self.assertEqual(len(restore_event_scans), 1)
+            self.assertEqual(len(hold_scans), 1)
+
+            # Verify every restored attempt passes standalone restored_proof without full-table holds/event scans.
+            with closing(sqlite3.connect(stage)) as db:
+                standalone_stmts: list[str] = []
+                db.set_trace_callback(standalone_stmts.append)
+                try:
+                    recovery.restored_proof(db, pid, aids[0])
+                finally:
+                    db.set_trace_callback(None)
+                self.assertFalse(any("kind='restore_attempt'" in s for s in standalone_stmts))
+                self.assertFalse(any("FROM holds WHERE plan_id=" in s and "hold_id" not in s for s in standalone_stmts))
+                for aid in aids[1:]:
+                    recovery.restored_proof(db, pid, aid)
 
 
 if __name__ == "__main__":

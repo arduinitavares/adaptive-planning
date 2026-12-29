@@ -1055,7 +1055,7 @@ def _group_proof(connection, source, anchor, group, owned, original_ids, first, 
                 "checkpoint_sequence": group["cycle"].get("checkpoint_sequence")}
     try:
         def _canon(value):
-            return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+            return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
         links_match = (all(key in original and _canon(original[key]) == _canon(value)
                            for key, value in required.items())
                        and all(key not in original or _canon(original[key]) == _canon(value)
