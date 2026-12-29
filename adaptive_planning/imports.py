@@ -17,19 +17,30 @@ from adaptive_planning.types import (
     DomainError,
     ExecutionContext,
     ExecutionContextClaims,
+    FrozenDict,
     JSONValue,
     MutationReceipt,
     PlanDraft,
     ResourceId,
     StepDefinition,
 )
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
+
+_JSON_SCALARS = frozenset((str, int, bool, type(None), float))
 
 
 def _unfreeze_json(val: Any) -> Any:
+    t = type(val)
+    if t in _JSON_SCALARS:
+        return val
+    if t is dict or t is FrozenDict:
+        return {k: _unfreeze_json(v) for k, v in val.items()}
+    if t is list or t is tuple:
+        return [_unfreeze_json(x) for x in val]
     if isinstance(val, (list, tuple)):
         return [_unfreeze_json(x) for x in val]
-    if isinstance(val, (dict, Mapping)):
+    if isinstance(val, Mapping):
         return {k: _unfreeze_json(v) for k, v in val.items()}
     return val
 

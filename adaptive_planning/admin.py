@@ -820,7 +820,7 @@ def resolve_store_hold(db,command):
     restore_id=origins[0][0]
     origin=recovery.restore_origin(db,restore_id)
     allowed={restore_id,*origin['lineage_restore_ids']}
-    previous=plans.project_plan(db,plan.plan_id)
+    previous=plans._snapshot_proposal(plan)
     ts=plans._timestamp(plan.updated_at)
     declared={work.work_id for work in payload['absent_work_inventory']}
     if len(declared)!=len(payload['absent_work_inventory']):
@@ -874,7 +874,7 @@ def resolve_store_hold(db,command):
         if resolution.use_id is not None and resolution.absent_work_id is None and resolution.resolution in ('stopped','unresolved'):
             reviews.release_resource_use(db,recovery._internal_command(db,command,'release_resource_use',dict(use_id=resolution.use_id,resource_ids=resolution.resource_ids,stopped=resolution.resolution=='stopped',reason=resolution.reason)))
             plan=plans._load_plan(db,plan.plan_id)
-            previous=plans.project_plan(db,plan.plan_id)
+            previous=plans._snapshot_proposal(plan)
             continue
         if resolution.absent_work_id is None or resolution.use_id is not None or resolution.resolution!='stopped':
             raise DomainError('unsupported','This inventory resolution is not an explicit orphan stop')

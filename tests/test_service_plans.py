@@ -498,17 +498,17 @@ class TestRevisionsAndRetries(PlanServiceTestCase):
 
     def test_injected_rollback_after_projection_leaves_no_state(self):
         import adaptive_planning.plans as plans
-        original = plans.project_plan
+        original = plans._commit_projection
 
-        def failing(connection, plan_id):
-            original(connection, plan_id)
+        def failing(connection, plan_id, previous):
+            original(connection, plan_id, previous)
             raise RuntimeError("injected after projection")
 
         before = counts(self.f.store)
         create = self.f.command("create_plan", {"creation_id": "rollback", "draft": dataclasses.replace(
             draft(), objective="Rollback objective"), "new_plan_intent": "x"})
         revise = self.revise("rollback revise")
-        with mock.patch.object(plans, "project_plan", failing):
+        with mock.patch.object(plans, "_commit_projection", failing):
             for command in (create, revise):
                 with self.assertRaises(RuntimeError):
                     self.f.service.execute(command)

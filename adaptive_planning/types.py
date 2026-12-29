@@ -4,13 +4,15 @@ Standard-library only (Python 3.10+ compatible). Does not require external SDK d
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import copy
 import dataclasses
 from dataclasses import dataclass
 from datetime import datetime
+import functools
 import math
 import re
-from typing import Any, Callable, Literal, Mapping, Sequence, TypedDict, Union
+from typing import Any, Literal, TypedDict, Union
 
 
 # Primitive string aliases
@@ -41,12 +43,28 @@ class DomainError(ValueError):
         return f"DomainError(code={self.code!r}, message={self.message!r}, current_metadata={self.current_metadata!r})"
 
 
+_MAPPING_TYPES = (dict, Mapping)
+_SAFE_SCALARS = frozenset((str, int, bool, type(None)))
+
+
+@functools.cache
+def _dataclass_field_names(cls: type) -> tuple[str, ...]:
+    return tuple(f.name for f in dataclasses.fields(cls))
+
+
 def _freeze_value(val: Any) -> Any:
+    t = type(val)
+    if t in _SAFE_SCALARS or t is float or t is FrozenDict:
+        return val
+    if t is dict:
+        return FrozenDict._from_frozen({k: _freeze_value(v) for k, v in val.items()})
+    if t is list or t is tuple:
+        return tuple(_freeze_value(x) for x in val)
     if isinstance(val, FrozenDict):
         return val
-    if isinstance(val, Mapping):
-        return FrozenDict(val)
-    elif isinstance(val, (list, tuple)):
+    if isinstance(val, _MAPPING_TYPES):
+        return FrozenDict._from_frozen({k: _freeze_value(v) for k, v in val.items()})
+    if isinstance(val, (list, tuple)):
         return tuple(_freeze_value(x) for x in val)
     return val
 
@@ -56,12 +74,21 @@ class FrozenDict(dict):
 
     _initialized = False
 
+    @classmethod
+    def _from_frozen(cls, mapping: dict[Any, Any]) -> FrozenDict:
+        obj = cls.__new__(cls)
+        dict.__init__(obj, mapping)
+        obj._initialized = True
+        return obj
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         if getattr(self, "_initialized", False):
             raise TypeError(f"'{self.__class__.__name__}' object is immutable")
         super().__init__(*args, **kwargs)
         for k, v in list(self.items()):
-            super().__setitem__(k, _freeze_value(v))
+            frozen = _freeze_value(v)
+            if frozen is not v:
+                super().__setitem__(k, frozen)
         self._initialized = True
 
     def __setitem__(self, key: Any, value: Any) -> None:
@@ -102,15 +129,16 @@ class FrozenDict(dict):
 
 
 def _validate_and_freeze_json_tree(val: Any, seen: set[int] | None = None) -> Any:
-    if seen is None:
-        seen = set()
-    if val is None or isinstance(val, (bool, int, str)):
+    t = type(val)
+    if t in _SAFE_SCALARS:
         return val
-    if isinstance(val, float):
+    if t is float:
         if not math.isfinite(val):
             raise DomainError("invalid", "Non-finite float values are not permitted in JSON tree")
         return val
-    if isinstance(val, Mapping):
+    if seen is None:
+        seen = set()
+    if t is dict or t is FrozenDict:
         ptr = id(val)
         if ptr in seen:
             raise DomainError("invalid", "Cyclic reference detected in JSON tree")
@@ -118,10 +146,40 @@ def _validate_and_freeze_json_tree(val: Any, seen: set[int] | None = None) -> An
         try:
             res = {}
             for k, v in val.items():
-                if not isinstance(k, str):
+                if type(k) is not str and not isinstance(k, str):
                     raise DomainError("invalid", f"Mapping keys in JSON tree must be strings, got {type(k).__name__}")
-                res[k] = _validate_and_freeze_json_tree(v, seen)
-            return FrozenDict(res)
+                res[k] = v if type(v) in _SAFE_SCALARS else _validate_and_freeze_json_tree(v, seen)
+            return FrozenDict._from_frozen(res)
+        except RecursionError as e:
+            raise DomainError("invalid", f"Maximum nesting depth exceeded or cycle detected: {e}") from e
+        finally:
+            seen.remove(ptr)
+    if t is list or t is tuple:
+        ptr = id(val)
+        if ptr in seen:
+            raise DomainError("invalid", "Cyclic reference detected in JSON tree")
+        seen.add(ptr)
+        try:
+            return tuple(
+                item if type(item) in _SAFE_SCALARS else _validate_and_freeze_json_tree(item, seen)
+                for item in val
+            )
+        except RecursionError as e:
+            raise DomainError("invalid", f"Maximum nesting depth exceeded or cycle detected: {e}") from e
+        finally:
+            seen.remove(ptr)
+    if isinstance(val, _MAPPING_TYPES):
+        ptr = id(val)
+        if ptr in seen:
+            raise DomainError("invalid", "Cyclic reference detected in JSON tree")
+        seen.add(ptr)
+        try:
+            res = {}
+            for k, v in val.items():
+                if type(k) is not str and not isinstance(k, str):
+                    raise DomainError("invalid", f"Mapping keys in JSON tree must be strings, got {type(k).__name__}")
+                res[k] = v if type(v) in _SAFE_SCALARS else _validate_and_freeze_json_tree(v, seen)
+            return FrozenDict._from_frozen(res)
         except RecursionError as e:
             raise DomainError("invalid", f"Maximum nesting depth exceeded or cycle detected: {e}") from e
         finally:
@@ -132,11 +190,20 @@ def _validate_and_freeze_json_tree(val: Any, seen: set[int] | None = None) -> An
             raise DomainError("invalid", "Cyclic reference detected in JSON tree")
         seen.add(ptr)
         try:
-            return tuple(_validate_and_freeze_json_tree(item, seen) for item in val)
+            return tuple(
+                item if type(item) in _SAFE_SCALARS else _validate_and_freeze_json_tree(item, seen)
+                for item in val
+            )
         except RecursionError as e:
             raise DomainError("invalid", f"Maximum nesting depth exceeded or cycle detected: {e}") from e
         finally:
             seen.remove(ptr)
+    if isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise DomainError("invalid", "Non-finite float values are not permitted in JSON tree")
+        return val
     raise DomainError("invalid", f"Invalid JSON leaf of type {type(val).__name__}: {val!r}")
 
 
@@ -275,7 +342,7 @@ class Authorization:
     claimed: StepId | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RetirementRequest:
     step_id: StepId
     reason: str
@@ -294,13 +361,13 @@ class ReservationView:
     repository_exclusive: bool
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AuthorizationChange:
     mode: Literal["plan-only", "first-step", "complete-task"]
     note: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ResourceClaim:
     host_id: str
     kind: Literal["repository", "workspace", "external"]
@@ -323,7 +390,7 @@ class ExecutionContext:
     checked_base: str | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ExecutionContextClaims:
     kind: Literal["repository", "non-repository", "external-only", "read-only"]
     repository_claim: ResourceClaim | None
@@ -345,13 +412,13 @@ class Evidence:
     blockers: tuple[str, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DeviceCorrection:
     expected_identity_digest: str
     evidence: Evidence
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HostWork:
     work_id: str
     actor: str
@@ -361,7 +428,7 @@ class HostWork:
     evidence: tuple[Evidence, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ResourceResolution:
     use_id: str | None
     absent_work_id: str | None
@@ -390,13 +457,13 @@ class PlanDraft:
 
     def __post_init__(self) -> None:
         if self.workflow is not None:
-            if not isinstance(self.workflow, Mapping):
+            if not isinstance(self.workflow, _MAPPING_TYPES):
                 raise DomainError("invalid", "PlanDraft workflow must be a mapping or null")
             for k, v in self.workflow.items():
                 if not isinstance(k, str) or not isinstance(v, str):
                     raise DomainError("invalid", "PlanDraft workflow keys and values must be strings")
-            if not isinstance(self.workflow, FrozenDict):
-                object.__setattr__(self, "workflow", FrozenDict(self.workflow))
+            if type(self.workflow) is not FrozenDict and not isinstance(self.workflow, FrozenDict):
+                object.__setattr__(self, "workflow", FrozenDict._from_frozen(dict(self.workflow)))
 
 
 @dataclass(frozen=True)
@@ -559,7 +626,7 @@ class ReadyStep:
     reasons: tuple[str, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PrivateGrant:
     orchestrator_token: str | None
     attempt_token: str | None
@@ -570,7 +637,7 @@ class PrivateGrant:
         return f"PrivateGrant(orchestrator_token={orch_rep}, attempt_token={att_rep})"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MutationReceipt:
     committed: Mapping[str, JSONValue]
     committed_metadata: Metadata
@@ -579,7 +646,7 @@ class MutationReceipt:
     private: PrivateGrant | None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.committed, Mapping):
+        if not isinstance(self.committed, _MAPPING_TYPES):
             raise DomainError("invalid", f"MutationReceipt committed must be a mapping, got {type(self.committed).__name__}")
         object.__setattr__(self, "committed", _validate_and_freeze_json_tree(self.committed))
 
@@ -768,7 +835,7 @@ CommandPayload = Union[
 ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CommandEnvelope:
     kind: CommandKind
     epoch: Epoch
@@ -801,14 +868,14 @@ class CommandEnvelope:
 Command = CommandEnvelope
 
 
-_PAYLOAD_ALLOWED_FIELDS: dict[str, set[str]] = {
-    "create_plan": {"creation_id", "draft", "new_plan_intent"},
-    "revise_plan": {"draft", "reason", "authorization_change", "retire_steps"},
-    "takeover": {"expected_ownership_version", "reason"},
-    "register_resource": {"claim"},
-    "reconcile_resources": {"resource_ids", "canonical_claim", "reason", "device_correction"},
-    "invalidate_result": {"step_id", "result_version", "reason", "evidence"},
-    "resolve_invalidation": {
+_PAYLOAD_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
+    "create_plan": frozenset({"creation_id", "draft", "new_plan_intent"}),
+    "revise_plan": frozenset({"draft", "reason", "authorization_change", "retire_steps"}),
+    "takeover": frozenset({"expected_ownership_version", "reason"}),
+    "register_resource": frozenset({"claim"}),
+    "reconcile_resources": frozenset({"resource_ids", "canonical_claim", "reason", "device_correction"}),
+    "invalidate_result": frozenset({"step_id", "result_version", "reason", "evidence"}),
+    "resolve_invalidation": frozenset({
         "invalidation_id",
         "affected_step_id",
         "disposition",
@@ -816,25 +883,25 @@ _PAYLOAD_ALLOWED_FIELDS: dict[str, set[str]] = {
         "corrected_result_version",
         "evidence",
         "reason",
-    },
-    "assign_step": {"step_id", "assignee", "context"},
-    "bind_availability": {"bindings", "checked_base"},
-    "start_step": {"origin_worker", "relay", "observed_activity"},
-    "report_activity": {"origin_worker", "relay", "observed_activity"},
-    "record_checkpoint": {"checkpoint"},
-    "resolve_reassessment": {
+    }),
+    "assign_step": frozenset({"step_id", "assignee", "context"}),
+    "bind_availability": frozenset({"bindings", "checked_base"}),
+    "start_step": frozenset({"origin_worker", "relay", "observed_activity"}),
+    "report_activity": frozenset({"origin_worker", "relay", "observed_activity"}),
+    "record_checkpoint": frozenset({"checkpoint"}),
+    "resolve_reassessment": frozenset({
         "checkpoint_id",
         "decision",
         "reason",
         "draft",
         "affected_steps",
         "unbounded",
-    },
-    "reopen_attempt": {"reason"},
-    "sweep_stale": set(),
-    "record_review": {"step_id", "review"},
-    "accept_step": {"step_id", "artifact", "stopped_resource_ids", "stopped_reason"},
-    "resolve_attempt": {
+    }),
+    "reopen_attempt": frozenset({"reason"}),
+    "sweep_stale": frozenset(),
+    "record_review": frozenset({"step_id", "review"}),
+    "accept_step": frozenset({"step_id", "artifact", "stopped_resource_ids", "stopped_reason"}),
+    "resolve_attempt": frozenset({
         "resolution",
         "reason",
         "next_step_state",
@@ -842,11 +909,11 @@ _PAYLOAD_ALLOWED_FIELDS: dict[str, set[str]] = {
         "replacement_assignee",
         "replacement_context",
         "attached_context",
-    },
-    "reserve_verification": {"step_id", "verifier", "context", "handoff_from", "stopped_reason"},
-    "release_resource_use": {"use_id", "resource_ids", "reason", "stopped"},
-    "append_late_evidence": {"origin_attempt_id", "evidence", "stopped_resource_ids", "reason"},
-    "import_plan": {
+    }),
+    "reserve_verification": frozenset({"step_id", "verifier", "context", "handoff_from", "stopped_reason"}),
+    "release_resource_use": frozenset({"use_id", "resource_ids", "reason", "stopped"}),
+    "append_late_evidence": frozenset({"origin_attempt_id", "evidence", "stopped_resource_ids", "reason"}),
+    "import_plan": frozenset({
         "host_id",
         "source_directory_id",
         "source_directory_claim",
@@ -855,24 +922,24 @@ _PAYLOAD_ALLOWED_FIELDS: dict[str, set[str]] = {
         "provenance",
         "writers_stopped",
         "known_contexts",
-    },
-    "resolve_store_hold": {
+    }),
+    "resolve_store_hold": frozenset({
         "backup_cutoff",
         "inventory_complete",
         "absent_work_inventory",
         "resource_resolutions",
         "reason",
-    },
+    }),
 }
 
-_PAYLOAD_REQUIRED_FIELDS: dict[str, set[str]] = {
-    "create_plan": {"creation_id", "draft", "new_plan_intent"},
-    "revise_plan": {"draft", "reason", "authorization_change"},  # retire_steps defaults to ()
-    "takeover": {"expected_ownership_version", "reason"},
-    "register_resource": {"claim"},
-    "reconcile_resources": {"resource_ids", "canonical_claim", "reason"},
-    "invalidate_result": {"step_id", "result_version", "reason", "evidence"},
-    "resolve_invalidation": {
+_PAYLOAD_REQUIRED_FIELDS: dict[str, frozenset[str]] = {
+    "create_plan": frozenset({"creation_id", "draft", "new_plan_intent"}),
+    "revise_plan": frozenset({"draft", "reason", "authorization_change"}),  # retire_steps defaults to ()
+    "takeover": frozenset({"expected_ownership_version", "reason"}),
+    "register_resource": frozenset({"claim"}),
+    "reconcile_resources": frozenset({"resource_ids", "canonical_claim", "reason"}),
+    "invalidate_result": frozenset({"step_id", "result_version", "reason", "evidence"}),
+    "resolve_invalidation": frozenset({
         "invalidation_id",
         "affected_step_id",
         "disposition",
@@ -880,36 +947,36 @@ _PAYLOAD_REQUIRED_FIELDS: dict[str, set[str]] = {
         "corrected_result_version",
         "evidence",
         "reason",
-    },
-    "assign_step": {"step_id", "assignee", "context"},
-    "bind_availability": {"bindings", "checked_base"},
-    "start_step": {"origin_worker", "relay", "observed_activity"},
-    "report_activity": {"origin_worker", "relay", "observed_activity"},
-    "record_checkpoint": {"checkpoint"},
-    "resolve_reassessment": {
+    }),
+    "assign_step": frozenset({"step_id", "assignee", "context"}),
+    "bind_availability": frozenset({"bindings", "checked_base"}),
+    "start_step": frozenset({"origin_worker", "relay", "observed_activity"}),
+    "report_activity": frozenset({"origin_worker", "relay", "observed_activity"}),
+    "record_checkpoint": frozenset({"checkpoint"}),
+    "resolve_reassessment": frozenset({
         "checkpoint_id",
         "decision",
         "reason",
         "draft",
         "affected_steps",
         "unbounded",
-    },
-    "reopen_attempt": {"reason"},
-    "sweep_stale": set(),
-    "record_review": {"step_id", "review"},
-    "accept_step": {"step_id", "artifact", "stopped_resource_ids", "stopped_reason"},
-    "resolve_attempt": {
+    }),
+    "reopen_attempt": frozenset({"reason"}),
+    "sweep_stale": frozenset(),
+    "record_review": frozenset({"step_id", "review"}),
+    "accept_step": frozenset({"step_id", "artifact", "stopped_resource_ids", "stopped_reason"}),
+    "resolve_attempt": frozenset({
         "resolution",
         "reason",
         "next_step_state",
         "stopped_resource_ids",
         "replacement_assignee",
         "replacement_context",
-    },  # attached_context defaults to None
-    "reserve_verification": {"step_id", "verifier", "context", "handoff_from", "stopped_reason"},
-    "release_resource_use": {"use_id", "resource_ids", "reason", "stopped"},
-    "append_late_evidence": {"origin_attempt_id", "evidence", "stopped_resource_ids", "reason"},
-    "import_plan": {
+    }),  # attached_context defaults to None
+    "reserve_verification": frozenset({"step_id", "verifier", "context", "handoff_from", "stopped_reason"}),
+    "release_resource_use": frozenset({"use_id", "resource_ids", "reason", "stopped"}),
+    "append_late_evidence": frozenset({"origin_attempt_id", "evidence", "stopped_resource_ids", "reason"}),
+    "import_plan": frozenset({
         "host_id",
         "source_directory_id",
         "source_directory_claim",
@@ -918,17 +985,17 @@ _PAYLOAD_REQUIRED_FIELDS: dict[str, set[str]] = {
         "provenance",
         "writers_stopped",
         "known_contexts",
-    },
-    "resolve_store_hold": {
+    }),
+    "resolve_store_hold": frozenset({
         "backup_cutoff",
         "inventory_complete",
         "absent_work_inventory",
         "resource_resolutions",
         "reason",
-    },
+    }),
 }
 
-_ENVELOPE_ALLOWED_FIELDS: set[str] = {
+_ENVELOPE_ALLOWED_FIELDS: frozenset[str] = frozenset({
     "kind",
     "epoch",
     "key",
@@ -943,27 +1010,92 @@ _ENVELOPE_ALLOWED_FIELDS: set[str] = {
     "attempt_version",
     "definition_version",
     "payload",
-}
+})
 
 _ALL_KINDS = BOOTSTRAP_KINDS | WORKER_KINDS | ORCHESTRATOR_KINDS
 
+_FROZEN_DTO_TYPES = frozenset({
+    InstallationView, Metadata, ArtifactRef, DocumentRef, StepDefinition, RoadmapStage,
+    Authorization, RetirementRequest, ReservationView, AuthorizationChange, ResourceClaim,
+    ExecutionContext, ExecutionContextClaims, Evidence, DeviceCorrection, HostWork,
+    ResourceResolution, PlanDraft, Reassessment, Checkpoint, Availability, Review,
+    ReviewView, AttemptView, HoldView, InvalidationView, CoordinationItem, CoordinationPage,
+    CoordinationView, PlanView, Event, ReadyStep, PrivateGrant, MutationReceipt, CommandEnvelope,
+})
+
+_ARTIFACT_REF_FIELDS = frozenset({"kind", "identity", "version", "digest", "summary"})
+_DOCUMENT_REF_FIELDS = frozenset({"path", "branch", "commit", "version", "task_id"})
+_STEP_DEF_FIELDS = frozenset({"step_id", "title", "dependencies", "completion_check", "document", "definition_version", "review_required", "final_gate"})
+_AUTH_FIELDS = frozenset({"mode", "interval", "since_revision", "note", "baseline", "claimed"})
+_AUTH_CHANGE_FIELDS = frozenset({"mode", "note"})
+_RETIREMENT_FIELDS = frozenset({"step_id", "reason"})
+_RESOURCE_CLAIM_FIELDS = frozenset({"host_id", "kind", "device", "inode", "canonical_path", "case_insensitive", "repository_id", "external_identity"})
+_EXEC_CTX_FIELDS = frozenset({"kind", "repository_id", "workspace_id", "repository_exclusive", "external_ids", "writes", "checked_base"})
+_EXEC_CTX_CLAIMS_FIELDS = frozenset({"kind", "repository_claim", "workspace_claim", "repository_exclusive", "external_claims", "writes", "checked_base"})
+_EVIDENCE_FIELDS = frozenset({"summary", "artifact", "workspace_id", "check", "result", "limitations", "blockers"})
+_PLAN_DRAFT_ALLOWED = frozenset({
+    "objective", "acceptance_criteria", "constraints", "facts", "assumptions",
+    "next_check", "authorization", "steps", "documents", "workspace_refs",
+    "workflow", "horizon", "stop_reason", "block_reason", "roadmap",
+})
+_PLAN_DRAFT_REQUIRED = frozenset({
+    "objective", "acceptance_criteria", "constraints", "facts", "assumptions",
+    "next_check", "authorization", "steps", "documents", "workspace_refs",
+    "workflow", "stop_reason", "block_reason",
+})
+_REASSESSMENT_FIELDS = frozenset({"summary", "facts", "assumptions", "disposition", "reason", "affected_steps", "unbounded", "proposed_draft"})
+_CHECKPOINT_FIELDS = frozenset({"outcome", "check", "evidence", "reassessment", "origin_worker", "relay", "artifact"})
+_AVAILABILITY_FIELDS = frozenset({"prerequisite", "result_version", "method", "checked_base", "artifact_digest", "evidence"})
+_REVIEW_FIELDS = frozenset({"reviewer", "artifact", "verdict", "findings", "evidence", "verification_use_id"})
+_HOST_WORK_FIELDS = frozenset({"work_id", "actor", "state", "resource_ids", "resource_claims", "evidence"})
+_RESOURCE_RESOLUTION_FIELDS = frozenset({"use_id", "absent_work_id", "resource_ids", "resolution", "reason"})
+
 
 def _check_finite_floats(val: Any, seen: set[int] | None = None) -> None:
-    if seen is None:
-        seen = set()
-    if isinstance(val, float):
+    t = type(val)
+    if t in _SAFE_SCALARS:
+        return
+    if t is float:
         if not math.isfinite(val):
             raise DomainError("invalid", "Non-finite float values are not permitted")
-    elif isinstance(val, Mapping):
+        return
+    if seen is None:
+        seen = set()
+    if t is dict or t is FrozenDict:
         ptr = id(val)
         if ptr in seen:
             raise DomainError("invalid", "Cyclic reference detected")
         seen.add(ptr)
         try:
             for k, v in val.items():
-                if not isinstance(k, str):
+                if type(k) is not str and not isinstance(k, str):
                     raise DomainError("invalid", "Mapping keys must be strings")
-                _check_finite_floats(v, seen)
+                if type(v) not in _SAFE_SCALARS:
+                    _check_finite_floats(v, seen)
+        finally:
+            seen.remove(ptr)
+    elif t is list or t is tuple:
+        ptr = id(val)
+        if ptr in seen:
+            raise DomainError("invalid", "Cyclic reference detected")
+        seen.add(ptr)
+        try:
+            for item in val:
+                if type(item) not in _SAFE_SCALARS:
+                    _check_finite_floats(item, seen)
+        finally:
+            seen.remove(ptr)
+    elif isinstance(val, _MAPPING_TYPES):
+        ptr = id(val)
+        if ptr in seen:
+            raise DomainError("invalid", "Cyclic reference detected")
+        seen.add(ptr)
+        try:
+            for k, v in val.items():
+                if type(k) is not str and not isinstance(k, str):
+                    raise DomainError("invalid", "Mapping keys must be strings")
+                if type(v) not in _SAFE_SCALARS:
+                    _check_finite_floats(v, seen)
         finally:
             seen.remove(ptr)
     elif isinstance(val, (list, tuple)):
@@ -973,33 +1105,60 @@ def _check_finite_floats(val: Any, seen: set[int] | None = None) -> None:
         seen.add(ptr)
         try:
             for item in val:
-                _check_finite_floats(item, seen)
+                if type(item) not in _SAFE_SCALARS:
+                    _check_finite_floats(item, seen)
         finally:
             seen.remove(ptr)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            raise DomainError("invalid", "Non-finite float values are not permitted")
     elif dataclasses.is_dataclass(val) and not isinstance(val, type):
         ptr = id(val)
         if ptr in seen:
             raise DomainError("invalid", "Cyclic reference detected")
         seen.add(ptr)
         try:
-            for f in dataclasses.fields(val):
-                _check_finite_floats(getattr(val, f.name), seen)
+            for name in _dataclass_field_names(t):
+                fv = getattr(val, name)
+                if type(fv) not in _SAFE_SCALARS:
+                    _check_finite_floats(fv, seen)
         finally:
             seen.remove(ptr)
 
 
-def _freeze_nested(val: Any) -> Any:
+def _freeze_nested(val: Any, *, _checked: bool = False) -> Any:
     """Recursively freeze lists to tuples and mappings to FrozenDict for immutability."""
-    _check_finite_floats(val)
-    if isinstance(val, Mapping):
-        return FrozenDict({k: _freeze_nested(v) for k, v in val.items()})
+    if not _checked:
+        _check_finite_floats(val)
+    t = type(val)
+    if t in _SAFE_SCALARS or t is float or t is FrozenDict or t in _FROZEN_DTO_TYPES:
+        return val
+    if t is dict:
+        return FrozenDict._from_frozen({k: _freeze_nested(v, _checked=True) for k, v in val.items()})
+    if t is list or t is tuple:
+        return tuple(_freeze_nested(item, _checked=True) for item in val)
+    if isinstance(val, FrozenDict):
+        return val
+    if isinstance(val, _MAPPING_TYPES):
+        return FrozenDict._from_frozen({k: _freeze_nested(v, _checked=True) for k, v in val.items()})
     if isinstance(val, (list, tuple)):
-        return tuple(_freeze_nested(item) for item in val)
+        return tuple(_freeze_nested(item, _checked=True) for item in val)
     return val
 
 
+def _check_exact_fields(val: Mapping[Any, Any], allowed: frozenset[str], name: str) -> None:
+    keys = val.keys()
+    if keys != allowed:
+        unknown = keys - allowed
+        if unknown:
+            raise DomainError("invalid", f"{name} contains unknown field(s): {sorted(unknown)}")
+        missing = allowed - keys
+        if missing:
+            raise DomainError("invalid", f"{name} missing required field(s): {sorted(missing)}")
+
+
 def _to_artifact_ref(val: Any) -> ArtifactRef:
-    if isinstance(val, ArtifactRef):
+    if type(val) is ArtifactRef or isinstance(val, ArtifactRef):
         if val.kind not in ("code", "document", "data", "observation"):
             raise DomainError("invalid", f"Invalid ArtifactRef kind: {val.kind!r}")
         if not isinstance(val.identity, str) or not isinstance(val.version, str) or not isinstance(val.summary, str):
@@ -1007,13 +1166,8 @@ def _to_artifact_ref(val: Any) -> ArtifactRef:
         if val.digest is not None and not isinstance(val.digest, str):
             raise DomainError("invalid", "ArtifactRef digest must be a string or null")
         return val
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"kind", "identity", "version", "digest", "summary"}
-        if unknown:
-            raise DomainError("invalid", f"ArtifactRef contains unknown field(s): {sorted(unknown)}")
-        missing = {"kind", "identity", "version", "digest", "summary"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"ArtifactRef missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _ARTIFACT_REF_FIELDS, "ArtifactRef")
         kind = val["kind"]
         if kind not in ("code", "document", "data", "observation"):
             raise DomainError("invalid", f"Invalid ArtifactRef kind: {kind!r}")
@@ -1027,24 +1181,12 @@ def _to_artifact_ref(val: Any) -> ArtifactRef:
 
 
 def _to_document_ref(val: Any) -> DocumentRef:
-    if isinstance(val, DocumentRef):
-        if not isinstance(val.path, str) or not isinstance(val.version, str):
-            raise DomainError("invalid", "DocumentRef path and version must be strings")
-        if val.branch is not None and not isinstance(val.branch, str):
-            raise DomainError("invalid", "DocumentRef branch must be a string or null")
-        if val.commit is not None and not isinstance(val.commit, str):
-            raise DomainError("invalid", "DocumentRef commit must be a string or null")
-        if val.task_id is not None and not isinstance(val.task_id, str):
-            raise DomainError("invalid", "DocumentRef task_id must be a string or null")
-        return val
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"path", "branch", "commit", "version", "task_id"}
-        if unknown:
-            raise DomainError("invalid", f"DocumentRef contains unknown field(s): {sorted(unknown)}")
-        missing = {"path", "branch", "commit", "version", "task_id"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"DocumentRef missing required field(s): {sorted(missing)}")
-        if not isinstance(val["path"], str) or not isinstance(val["version"], str):
+    t = type(val)
+    if t is dict or t is FrozenDict or (t is not DocumentRef and isinstance(val, _MAPPING_TYPES)):
+        _check_exact_fields(val, _DOCUMENT_REF_FIELDS, "DocumentRef")
+        path = val["path"]
+        version = val["version"]
+        if not isinstance(path, str) or not isinstance(version, str):
             raise DomainError("invalid", "DocumentRef path and version must be strings")
         branch = val["branch"]
         if branch is not None and not isinstance(branch, str):
@@ -1055,12 +1197,50 @@ def _to_document_ref(val: Any) -> DocumentRef:
         task_id = val["task_id"]
         if task_id is not None and not isinstance(task_id, str):
             raise DomainError("invalid", "DocumentRef task_id must be a string or null")
-        return DocumentRef(path=val["path"], branch=branch, commit=commit, version=val["version"], task_id=task_id)
-    raise DomainError("invalid", f"Expected DocumentRef or mapping, got {type(val).__name__}")
+        return DocumentRef(path=path, branch=branch, commit=commit, version=version, task_id=task_id)
+    if t is DocumentRef or isinstance(val, DocumentRef):
+        if not isinstance(val.path, str) or not isinstance(val.version, str):
+            raise DomainError("invalid", "DocumentRef path and version must be strings")
+        if val.branch is not None and not isinstance(val.branch, str):
+            raise DomainError("invalid", "DocumentRef branch must be a string or null")
+        if val.commit is not None and not isinstance(val.commit, str):
+            raise DomainError("invalid", "DocumentRef commit must be a string or null")
+        if val.task_id is not None and not isinstance(val.task_id, str):
+            raise DomainError("invalid", "DocumentRef task_id must be a string or null")
+        return val
+    raise DomainError("invalid", f"Expected DocumentRef or mapping, got {t.__name__}")
 
 
 def _to_step_definition(val: Any) -> StepDefinition:
-    if isinstance(val, StepDefinition):
+    t = type(val)
+    if t is dict or t is FrozenDict or (t is not StepDefinition and isinstance(val, _MAPPING_TYPES)):
+        _check_exact_fields(val, _STEP_DEF_FIELDS, "StepDefinition")
+        step_id = val["step_id"]
+        title = val["title"]
+        completion_check = val["completion_check"]
+        definition_version = val["definition_version"]
+        if not isinstance(step_id, str) or not isinstance(title, str) or not isinstance(completion_check, str) or not isinstance(definition_version, str):
+            raise DomainError("invalid", "StepDefinition step_id, title, completion_check, and definition_version must be strings")
+        review_required = val["review_required"]
+        final_gate = val["final_gate"]
+        if type(review_required) is not bool or type(final_gate) is not bool:
+            raise DomainError("invalid", "StepDefinition review_required and final_gate must be booleans")
+        deps = val["dependencies"]
+        if not isinstance(deps, (tuple, list)) or not all(isinstance(d, str) for d in deps):
+            raise DomainError("invalid", "StepDefinition dependencies must be a sequence of strings")
+        raw_doc = val["document"]
+        doc = _to_document_ref(raw_doc) if raw_doc is not None else None
+        return StepDefinition(
+            step_id=step_id,
+            title=title,
+            dependencies=tuple(deps),
+            completion_check=completion_check,
+            document=doc,
+            definition_version=definition_version,
+            review_required=review_required,
+            final_gate=final_gate,
+        )
+    if t is StepDefinition or isinstance(val, StepDefinition):
         if not isinstance(val.step_id, str) or not isinstance(val.title, str) or not isinstance(val.completion_check, str) or not isinstance(val.definition_version, str):
             raise DomainError("invalid", "StepDefinition step_id, title, completion_check, and definition_version must be strings")
         if type(val.review_required) is not bool or type(val.final_gate) is not bool:
@@ -1078,32 +1258,7 @@ def _to_step_definition(val: Any) -> StepDefinition:
             review_required=val.review_required,
             final_gate=val.final_gate,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"step_id", "title", "dependencies", "completion_check", "document", "definition_version", "review_required", "final_gate"}
-        if unknown:
-            raise DomainError("invalid", f"StepDefinition contains unknown field(s): {sorted(unknown)}")
-        missing = {"step_id", "title", "dependencies", "completion_check", "document", "definition_version", "review_required", "final_gate"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"StepDefinition missing required field(s): {sorted(missing)}")
-        if not isinstance(val["step_id"], str) or not isinstance(val["title"], str) or not isinstance(val["completion_check"], str) or not isinstance(val["definition_version"], str):
-            raise DomainError("invalid", "StepDefinition step_id, title, completion_check, and definition_version must be strings")
-        if type(val["review_required"]) is not bool or type(val["final_gate"]) is not bool:
-            raise DomainError("invalid", "StepDefinition review_required and final_gate must be booleans")
-        deps = val["dependencies"]
-        if not isinstance(deps, (tuple, list)) or not all(isinstance(d, str) for d in deps):
-            raise DomainError("invalid", "StepDefinition dependencies must be a sequence of strings")
-        doc = _to_document_ref(val["document"]) if val["document"] is not None else None
-        return StepDefinition(
-            step_id=val["step_id"],
-            title=val["title"],
-            dependencies=tuple(deps),
-            completion_check=val["completion_check"],
-            document=doc,
-            definition_version=val["definition_version"],
-            review_required=val["review_required"],
-            final_gate=val["final_gate"],
-        )
-    raise DomainError("invalid", f"Expected StepDefinition or mapping, got {type(val).__name__}")
+    raise DomainError("invalid", f"Expected StepDefinition or mapping, got {t.__name__}")
 
 
 def _to_authorization(val: Any) -> Authorization:
@@ -1126,13 +1281,8 @@ def _to_authorization(val: Any) -> Authorization:
             baseline=tuple(val.baseline),
             claimed=val.claimed,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"mode", "interval", "since_revision", "note", "baseline", "claimed"}
-        if unknown:
-            raise DomainError("invalid", f"Authorization contains unknown field(s): {sorted(unknown)}")
-        missing = {"mode", "interval", "since_revision", "note", "baseline", "claimed"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"Authorization missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _AUTH_FIELDS, "Authorization")
         mode = val["mode"]
         if mode not in ("plan-only", "first-step", "complete-task"):
             raise DomainError("invalid", f"Invalid Authorization mode: {mode!r}")
@@ -1164,13 +1314,8 @@ def _to_authorization_change(val: Any) -> AuthorizationChange:
         if not isinstance(val.note, str) or not val.note.strip():
             raise DomainError("invalid", "AuthorizationChange note must be a non-empty string")
         return val
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"mode", "note"}
-        if unknown:
-            raise DomainError("invalid", f"AuthorizationChange contains unknown field(s): {sorted(unknown)}")
-        missing = {"mode", "note"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"AuthorizationChange missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _AUTH_CHANGE_FIELDS, "AuthorizationChange")
         mode = val["mode"]
         if mode not in ("plan-only", "first-step", "complete-task"):
             raise DomainError("invalid", f"Invalid AuthorizationChange mode: {mode!r}")
@@ -1185,13 +1330,8 @@ def _to_retirement_request(val: Any) -> RetirementRequest:
         if not isinstance(val.step_id, str) or not isinstance(val.reason, str):
             raise DomainError("invalid", "RetirementRequest step_id and reason must be strings")
         return val
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"step_id", "reason"}
-        if unknown:
-            raise DomainError("invalid", f"RetirementRequest contains unknown field(s): {sorted(unknown)}")
-        missing = {"step_id", "reason"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"RetirementRequest missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _RETIREMENT_FIELDS, "RetirementRequest")
         if not isinstance(val["step_id"], str) or not isinstance(val["reason"], str):
             raise DomainError("invalid", "RetirementRequest step_id and reason must be strings")
         return RetirementRequest(step_id=val["step_id"], reason=val["reason"])
@@ -1217,13 +1357,8 @@ def _to_resource_claim(val: Any) -> ResourceClaim:
         if val.external_identity is not None and not isinstance(val.external_identity, str):
             raise DomainError("invalid", "ResourceClaim external_identity must be a string or null")
         return val
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"host_id", "kind", "device", "inode", "canonical_path", "case_insensitive", "repository_id", "external_identity"}
-        if unknown:
-            raise DomainError("invalid", f"ResourceClaim contains unknown field(s): {sorted(unknown)}")
-        missing = {"host_id", "kind", "device", "inode", "canonical_path", "case_insensitive", "repository_id", "external_identity"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"ResourceClaim missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _RESOURCE_CLAIM_FIELDS, "ResourceClaim")
         if not isinstance(val["host_id"], str):
             raise DomainError("invalid", "ResourceClaim host_id must be a string")
         kind = val["kind"]
@@ -1282,13 +1417,8 @@ def _to_execution_context(val: Any) -> ExecutionContext:
             writes=val.writes,
             checked_base=val.checked_base,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"kind", "repository_id", "workspace_id", "repository_exclusive", "external_ids", "writes", "checked_base"}
-        if unknown:
-            raise DomainError("invalid", f"ExecutionContext contains unknown field(s): {sorted(unknown)}")
-        missing = {"kind", "repository_id", "workspace_id", "repository_exclusive", "external_ids", "writes", "checked_base"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"ExecutionContext missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _EXEC_CTX_FIELDS, "ExecutionContext")
         kind = val["kind"]
         if kind not in ("repository", "non-repository", "external-only", "read-only"):
             raise DomainError("invalid", f"Invalid ExecutionContext kind: {kind!r}")
@@ -1338,13 +1468,8 @@ def _to_execution_context_claims(val: Any) -> ExecutionContextClaims:
             writes=val.writes,
             checked_base=val.checked_base,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"kind", "repository_claim", "workspace_claim", "repository_exclusive", "external_claims", "writes", "checked_base"}
-        if unknown:
-            raise DomainError("invalid", f"ExecutionContextClaims contains unknown field(s): {sorted(unknown)}")
-        missing = {"kind", "repository_claim", "workspace_claim", "repository_exclusive", "external_claims", "writes", "checked_base"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"ExecutionContextClaims missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _EXEC_CTX_CLAIMS_FIELDS, "ExecutionContextClaims")
         kind = val["kind"]
         if kind not in ("repository", "non-repository", "external-only", "read-only"):
             raise DomainError("invalid", f"Invalid ExecutionContextClaims kind: {kind!r}")
@@ -1393,13 +1518,8 @@ def _to_evidence(val: Any) -> Evidence:
             limitations=tuple(val.limitations),
             blockers=tuple(val.blockers),
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"summary", "artifact", "workspace_id", "check", "result", "limitations", "blockers"}
-        if unknown:
-            raise DomainError("invalid", f"Evidence contains unknown field(s): {sorted(unknown)}")
-        missing = {"summary", "artifact", "workspace_id", "check", "result", "limitations", "blockers"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"Evidence missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _EVIDENCE_FIELDS, "Evidence")
         if not isinstance(val["summary"], str) or not isinstance(val["check"], str):
             raise DomainError("invalid", "Evidence summary and check must be strings")
         art = _to_artifact_ref(val["artifact"]) if val["artifact"] is not None else None
@@ -1431,13 +1551,13 @@ def _to_evidence(val: Any) -> Evidence:
 _ROADMAP_ID_MAX_LENGTH = 128
 _ROADMAP_TEXT_MAX_LENGTH = 10000
 _MAX_ROADMAP_STAGES = 200
-_ROADMAP_FIELDS = {"stage_id", "title", "dependencies", "condition"}
+_ROADMAP_FIELDS = frozenset({"stage_id", "title", "dependencies", "condition"})
 
 
 def _to_roadmap_stage(val: Any) -> RoadmapStage:
     if isinstance(val, RoadmapStage):
         stage_id, title, dependencies, condition = val.stage_id, val.title, val.dependencies, val.condition
-    elif isinstance(val, Mapping) and val.keys() == _ROADMAP_FIELDS:
+    elif isinstance(val, _MAPPING_TYPES) and val.keys() == _ROADMAP_FIELDS:
         stage_id = val["stage_id"]
         title = val["title"]
         dependencies = val["dependencies"]
@@ -1513,12 +1633,12 @@ def _to_plan_draft(val: Any) -> PlanDraft:
         if val.block_reason is not None and not isinstance(val.block_reason, str):
             raise DomainError("invalid", "PlanDraft block_reason must be a string or null")
         if val.workflow is not None:
-            if not isinstance(val.workflow, Mapping):
+            if not isinstance(val.workflow, _MAPPING_TYPES):
                 raise DomainError("invalid", "PlanDraft workflow must be a mapping or null")
             for k, v in val.workflow.items():
                 if not isinstance(k, str) or not isinstance(v, str):
                     raise DomainError("invalid", "PlanDraft workflow keys and values must be strings")
-            wf = FrozenDict(val.workflow)
+            wf = val.workflow if type(val.workflow) is FrozenDict else FrozenDict._from_frozen(dict(val.workflow))
         else:
             wf = None
         return PlanDraft(
@@ -1538,21 +1658,15 @@ def _to_plan_draft(val: Any) -> PlanDraft:
             block_reason=val.block_reason,
             roadmap=_to_roadmap(val.roadmap, steps) if val.roadmap is not None else None,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {
-            "objective", "acceptance_criteria", "constraints", "facts", "assumptions",
-            "next_check", "authorization", "steps", "documents", "workspace_refs",
-            "workflow", "horizon", "stop_reason", "block_reason", "roadmap"
-        }
-        if unknown:
-            raise DomainError("invalid", f"PlanDraft contains unknown field(s): {sorted(unknown)}")
-        missing = {
-            "objective", "acceptance_criteria", "constraints", "facts", "assumptions",
-            "next_check", "authorization", "steps", "documents", "workspace_refs",
-            "workflow", "stop_reason", "block_reason"
-        } - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"PlanDraft missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        keys = val.keys()
+        if not (_PLAN_DRAFT_REQUIRED <= keys <= _PLAN_DRAFT_ALLOWED):
+            unknown = keys - _PLAN_DRAFT_ALLOWED
+            if unknown:
+                raise DomainError("invalid", f"PlanDraft contains unknown field(s): {sorted(unknown)}")
+            missing = _PLAN_DRAFT_REQUIRED - keys
+            if missing:
+                raise DomainError("invalid", f"PlanDraft missing required field(s): {sorted(missing)}")
         if not isinstance(val["objective"], str) or not isinstance(val["next_check"], str):
             raise DomainError("invalid", "PlanDraft objective and next_check must be strings")
         ac = val["acceptance_criteria"]
@@ -1584,12 +1698,12 @@ def _to_plan_draft(val: Any) -> PlanDraft:
             raise DomainError("invalid", "PlanDraft horizon must be a non-negative integer")
         wf_raw = val["workflow"]
         if wf_raw is not None:
-            if not isinstance(wf_raw, Mapping):
+            if not isinstance(wf_raw, _MAPPING_TYPES):
                 raise DomainError("invalid", "PlanDraft workflow must be a mapping or null")
             for k, v in wf_raw.items():
                 if not isinstance(k, str) or not isinstance(v, str):
                     raise DomainError("invalid", "PlanDraft workflow keys and values must be strings")
-            wf = FrozenDict(wf_raw)
+            wf = wf_raw if type(wf_raw) is FrozenDict else FrozenDict._from_frozen(dict(wf_raw))
         else:
             wf = None
         stop_r = val["stop_reason"]
@@ -1643,13 +1757,8 @@ def _to_reassessment(val: Any) -> Reassessment:
             unbounded=val.unbounded,
             proposed_draft=pd,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"summary", "facts", "assumptions", "disposition", "reason", "affected_steps", "unbounded", "proposed_draft"}
-        if unknown:
-            raise DomainError("invalid", f"Reassessment contains unknown field(s): {sorted(unknown)}")
-        missing = {"summary", "facts", "assumptions", "disposition", "reason", "affected_steps", "unbounded", "proposed_draft"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"Reassessment missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _REASSESSMENT_FIELDS, "Reassessment")
         if not isinstance(val["summary"], str) or not isinstance(val["reason"], str):
             raise DomainError("invalid", "Reassessment summary and reason must be strings")
         disp = val["disposition"]
@@ -1702,13 +1811,8 @@ def _to_checkpoint(val: Any) -> Checkpoint:
             relay=val.relay,
             artifact=art,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"outcome", "check", "evidence", "reassessment", "origin_worker", "relay", "artifact"}
-        if unknown:
-            raise DomainError("invalid", f"Checkpoint contains unknown field(s): {sorted(unknown)}")
-        missing = {"outcome", "check", "evidence", "reassessment", "origin_worker", "relay", "artifact"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"Checkpoint missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _CHECKPOINT_FIELDS, "Checkpoint")
         outcome = val["outcome"]
         if outcome not in ("passed", "failed", "blocked"):
             raise DomainError("invalid", f"Invalid Checkpoint outcome: {outcome!r}")
@@ -1752,13 +1856,8 @@ def _to_availability(val: Any) -> Availability:
             artifact_digest=val.artifact_digest,
             evidence=ev,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"prerequisite", "result_version", "method", "checked_base", "artifact_digest", "evidence"}
-        if unknown:
-            raise DomainError("invalid", f"Availability contains unknown field(s): {sorted(unknown)}")
-        missing = {"prerequisite", "result_version", "method", "checked_base", "artifact_digest", "evidence"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"Availability missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _AVAILABILITY_FIELDS, "Availability")
         if not isinstance(val["prerequisite"], str) or not isinstance(val["result_version"], str) or not isinstance(val["checked_base"], str):
             raise DomainError("invalid", "Availability prerequisite, result_version, and checked_base must be strings")
         method = val["method"]
@@ -1801,13 +1900,8 @@ def _to_review(val: Any) -> Review:
             evidence=evs,
             verification_use_id=val.verification_use_id,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"reviewer", "artifact", "verdict", "findings", "evidence", "verification_use_id"}
-        if unknown:
-            raise DomainError("invalid", f"Review contains unknown field(s): {sorted(unknown)}")
-        missing = {"reviewer", "artifact", "verdict", "findings", "evidence", "verification_use_id"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"Review missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _REVIEW_FIELDS, "Review")
         if not isinstance(val["reviewer"], str):
             raise DomainError("invalid", "Review reviewer must be a string")
         art = _to_artifact_ref(val["artifact"])
@@ -1853,13 +1947,8 @@ def _to_host_work(val: Any) -> HostWork:
             resource_claims=claims,
             evidence=evs,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"work_id", "actor", "state", "resource_ids", "resource_claims", "evidence"}
-        if unknown:
-            raise DomainError("invalid", f"HostWork contains unknown field(s): {sorted(unknown)}")
-        missing = {"work_id", "actor", "state", "resource_ids", "resource_claims", "evidence"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"HostWork missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _HOST_WORK_FIELDS, "HostWork")
         if not isinstance(val["work_id"], str) or not isinstance(val["actor"], str):
             raise DomainError("invalid", "HostWork work_id and actor must be strings")
         state = val["state"]
@@ -1906,13 +1995,8 @@ def _to_resource_resolution(val: Any) -> ResourceResolution:
             resolution=val.resolution,
             reason=val.reason,
         )
-    if isinstance(val, Mapping):
-        unknown = set(val.keys()) - {"use_id", "absent_work_id", "resource_ids", "resolution", "reason"}
-        if unknown:
-            raise DomainError("invalid", f"ResourceResolution contains unknown field(s): {sorted(unknown)}")
-        missing = {"use_id", "absent_work_id", "resource_ids", "resolution", "reason"} - set(val.keys())
-        if missing:
-            raise DomainError("invalid", f"ResourceResolution missing required field(s): {sorted(missing)}")
+    if isinstance(val, _MAPPING_TYPES):
+        _check_exact_fields(val, _RESOURCE_RESOLUTION_FIELDS, "ResourceResolution")
         use_id = val["use_id"]
         if use_id is not None and not isinstance(use_id, str):
             raise DomainError("invalid", "ResourceResolution use_id must be a string or null")
@@ -1942,7 +2026,7 @@ def _is_execution_context_claims(val: Any) -> bool:
         return True
     if isinstance(val, ExecutionContext):
         return False
-    if isinstance(val, Mapping):
+    if isinstance(val, _MAPPING_TYPES):
         has_claim_fields = any(k in val for k in ("repository_claim", "workspace_claim", "external_claims"))
         has_id_fields = any(k in val for k in ("repository_id", "workspace_id", "external_ids"))
         if has_claim_fields and not has_id_fields:
@@ -1965,15 +2049,15 @@ def parse_command(raw: Mapping[str, JSONValue]) -> Command:
 
 def _parse_command_impl(raw: Mapping[str, JSONValue]) -> Command:
     """Validate and parse a raw dictionary into a typed, immutable CommandEnvelope."""
-    if not isinstance(raw, Mapping):
+    if not isinstance(raw, _MAPPING_TYPES):
         raise DomainError("invalid", "Command must be a JSON mapping")
 
     # Reject non-finite floats in entire raw command
     _check_finite_floats(raw)
 
     # Reject unknown fields in envelope
-    unknown_env = set(raw.keys()) - _ENVELOPE_ALLOWED_FIELDS
-    if unknown_env:
+    if not (raw.keys() <= _ENVELOPE_ALLOWED_FIELDS):
+        unknown_env = raw.keys() - _ENVELOPE_ALLOWED_FIELDS
         raise DomainError("invalid", f"Command envelope contains unknown field(s): {sorted(unknown_env)}")
 
     kind = raw.get("kind")
@@ -2030,28 +2114,28 @@ def _parse_command_impl(raw: Mapping[str, JSONValue]) -> Command:
         raise DomainError("invalid", "Field 'definition_version' must be a non-empty string or null")
 
     payload_raw = raw.get("payload")
-    if not isinstance(payload_raw, Mapping):
+    if not isinstance(payload_raw, _MAPPING_TYPES):
         raise DomainError("invalid", f"Command payload must be a mapping for kind '{kind}'")
 
-    payload: dict[str, Any] = dict(payload_raw)
+    payload: Mapping[str, Any] = payload_raw
     allowed_payload_keys = _PAYLOAD_ALLOWED_FIELDS[kind]
     required_payload_keys = _PAYLOAD_REQUIRED_FIELDS[kind]
 
     # Defaults specified by contract
     if kind == "revise_plan" and "retire_steps" not in payload:
-        payload["retire_steps"] = ()
-    if kind == "resolve_attempt" and "attached_context" not in payload:
-        payload["attached_context"] = None
+        payload = {**payload_raw, "retire_steps": ()}
+    elif kind == "resolve_attempt" and "attached_context" not in payload:
+        payload = {**payload_raw, "attached_context": None}
 
-    # Check unknown payload fields
-    unknown_pld = set(payload.keys()) - allowed_payload_keys
-    if unknown_pld:
-        raise DomainError("invalid", f"Payload for kind '{kind}' contains unknown field(s): {sorted(unknown_pld)}")
-
-    # Check required payload fields
-    missing_pld = required_payload_keys - set(payload.keys())
-    if missing_pld:
-        raise DomainError("invalid", f"Payload for kind '{kind}' is missing required field(s): {sorted(missing_pld)}")
+    # Check unknown and required payload fields
+    pld_keys = payload.keys()
+    if not (required_payload_keys <= pld_keys <= allowed_payload_keys):
+        unknown_pld = pld_keys - allowed_payload_keys
+        if unknown_pld:
+            raise DomainError("invalid", f"Payload for kind '{kind}' contains unknown field(s): {sorted(unknown_pld)}")
+        missing_pld = required_payload_keys - pld_keys
+        if missing_pld:
+            raise DomainError("invalid", f"Payload for kind '{kind}' is missing required field(s): {sorted(missing_pld)}")
 
     # Validate each kind's payload fields and convert nested DTOs
     validated_payload: dict[str, Any] = {}
@@ -2114,7 +2198,7 @@ def _parse_command_impl(raw: Mapping[str, JSONValue]) -> Command:
             if isinstance(correction, DeviceCorrection):
                 correction = {"expected_identity_digest": correction.expected_identity_digest,
                               "evidence": correction.evidence}
-            if not isinstance(correction, Mapping) or set(correction) != {"expected_identity_digest", "evidence"}:
+            if not isinstance(correction, _MAPPING_TYPES) or correction.keys() != {"expected_identity_digest", "evidence"}:
                 raise DomainError("invalid", "Device correction requires a bound identity and operator evidence")
             digest = correction["expected_identity_digest"]
             if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
@@ -2390,7 +2474,7 @@ def _parse_command_impl(raw: Mapping[str, JSONValue]) -> Command:
         if not isinstance(orig_task, str) or not orig_task.strip():
             raise DomainError("invalid", "import_plan requires non-empty string original_task_id")
         orig_snap = payload.get("original_snapshot")
-        if not isinstance(orig_snap, Mapping):
+        if not isinstance(orig_snap, _MAPPING_TYPES):
             raise DomainError("invalid", "import_plan requires mapping original_snapshot")
         orig_snap_val = _validate_and_freeze_json_tree(orig_snap)
         prov = _to_document_ref(payload.get("provenance"))
@@ -2398,7 +2482,7 @@ def _parse_command_impl(raw: Mapping[str, JSONValue]) -> Command:
         if not isinstance(ws_stopped, str) or not ws_stopped.strip():
             raise DomainError("invalid", "import_plan requires non-empty string writers_stopped")
         known_ctx_raw = payload.get("known_contexts")
-        if not isinstance(known_ctx_raw, Mapping):
+        if not isinstance(known_ctx_raw, _MAPPING_TYPES):
             raise DomainError("invalid", "import_plan requires mapping known_contexts")
         known_ctx = {}
         for k, v in known_ctx_raw.items():
@@ -2466,8 +2550,8 @@ def _parse_command_impl(raw: Mapping[str, JSONValue]) -> Command:
         if attempt_token is not None:
             raise DomainError("invalid", f"Orchestrator kind '{kind}' forbids attempt token")
 
-    # Freeze payload contents
-    frozen_payload = _freeze_nested(validated_payload)
+    # Freeze payload contents (raw was already checked for finite floats above)
+    frozen_payload = _freeze_nested(validated_payload, _checked=True)
 
     cmd = CommandEnvelope(
         kind=kind,  # type: ignore[arg-type]
