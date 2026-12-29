@@ -48,13 +48,6 @@ def _decimal(value: object) -> bool:
             and (value == "0" or not value.startswith("0")))
 
 
-_CANONICAL_ATTESTATION_RE = re.compile(
-    r'\{"case_insensitive":(true|false),"device":(?:"(0|[1-9][0-9]{0,1023})"|null),'
-    r'"external_identity":null,"inode":(?:"(0|[1-9][0-9]{0,1023})"|null),"v":1\}',
-    re.ASCII,
-)
-
-
 def _canonical_path(path: object) -> bool:
     if not isinstance(path, str) or not path or len(path) > MAX_TEXT_LEN or "\0" in path:
         return False
@@ -79,13 +72,6 @@ def _decode(raw: str | None) -> _Attestation | None:
     """Unknown/legacy evidence is never positively decoded or overwritten by reads."""
     if raw is None:
         return None
-    if isinstance(raw, str):
-        match = _CANONICAL_ATTESTATION_RE.fullmatch(raw)
-        if match is not None:
-            case_str, device, inode = match.groups()
-            if (device is None) == (inode is None):
-                return _Attestation(device, inode, case_str == "true", None)
-            return None
     try:
         value = json.loads(raw, object_pairs_hook=_unique_object)
     except (ValueError, TypeError, RecursionError):

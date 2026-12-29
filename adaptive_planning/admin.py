@@ -486,35 +486,63 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                     plan_cache[pid] = entry
                 return entry
 
+            live_keys_json = json.dumps([[c[0], c[1]] for c in live_attempts])
+            live_plans_json = json.dumps(sorted({c[0] for c in live_attempts}))
+
             origin_meta = {
                 r_rid: (r_new_ep, r_host)
                 for r_rid, r_new_ep, r_host in db.execute(
                     "SELECT restore_id, new_epoch, host_id FROM restore_origins"
                 )
             }
+            prior_restore_ids = [r_rid for r_rid in origin_meta if r_rid != restore_id]
             restored_origins_by_attempt: dict[tuple[str, str], dict[str, list[str]]] = {}
             current_saved_by_attempt: dict[tuple[str, str], list[tuple[str, str]]] = {}
-            for r_rid, r_pid, r_aid, r_raw in db.execute(
-                "SELECT restore_id, plan_id, attempt_id, payload FROM restore_attempt_origins"
-            ):
-                key = (r_pid, r_aid)
-                restored_origins_by_attempt.setdefault(key, {}).setdefault(r_rid, []).append(r_raw)
-                meta = origin_meta.get(r_rid)
-                if meta is not None and meta[0] == current_inst_epoch:
-                    current_saved_by_attempt.setdefault(key, []).append((r_rid, meta[1]))
+            if prior_restore_ids:
+                for r_rid, r_pid, r_aid, r_raw in db.execute(
+                    "SELECT o.restore_id, o.plan_id, o.attempt_id, o.payload "
+                    "FROM (SELECT json_extract(value, '$[0]') AS plan_id, json_extract(value, '$[1]') AS attempt_id "
+                    "      FROM json_each(?)) la "
+                    "CROSS JOIN (SELECT value AS restore_id FROM json_each(?)) ro "
+                    "CROSS JOIN restore_attempt_origins o "
+                    "WHERE o.restore_id = ro.restore_id AND o.plan_id = la.plan_id AND o.attempt_id = la.attempt_id",
+                    (live_keys_json, json.dumps(prior_restore_ids)),
+                ):
+                    key = (r_pid, r_aid)
+                    restored_origins_by_attempt.setdefault(key, {}).setdefault(r_rid, []).append(r_raw)
+                    meta = origin_meta.get(r_rid)
+                    if meta is not None and meta[0] == current_inst_epoch:
+                        current_saved_by_attempt.setdefault(key, []).append((r_rid, meta[1]))
 
             restore_events_by_plan: dict[str, dict[int, tuple[str, str, str]]] = {}
             if current_saved_by_attempt:
-                for ev_pid, seq, ev_kind, ev_actor, ev_raw in db.execute(
-                    "SELECT plan_id, sequence, kind, actor, payload FROM events "
-                    "WHERE plan_id IS NOT NULL AND kind='restore_attempt'"
-                ):
-                    restore_events_by_plan.setdefault(ev_pid, {})[seq] = (ev_kind, ev_actor, ev_raw)
+                needed_event_seqs: set[int] = set()
+                for key in current_saved_by_attempt:
+                    for raw_list in restored_origins_by_attempt.get(key, {}).values():
+                        for r_raw in raw_list:
+                            try:
+                                rec_obj = json.loads(r_raw)
+                            except (ValueError, TypeError, RecursionError):
+                                continue
+                            if isinstance(rec_obj, dict):
+                                tr_obj = rec_obj.get("transition")
+                                if isinstance(tr_obj, dict) and type(tr_obj.get("event_id")) is int:
+                                    needed_event_seqs.add(tr_obj["event_id"])
+                if needed_event_seqs:
+                    for ev_pid, seq, ev_kind, ev_actor, ev_raw in db.execute(
+                        "SELECT plan_id, sequence, kind, actor, payload FROM events "
+                        "WHERE sequence IN (SELECT value FROM json_each(?))",
+                        (json.dumps(sorted(needed_event_seqs)),),
+                    ):
+                        if ev_pid is not None:
+                            restore_events_by_plan.setdefault(ev_pid, {})[seq] = (ev_kind, ev_actor, ev_raw)
 
             holds_by_id: dict[str, tuple[str, str, int]] = {}
             holds_by_plan_source: dict[tuple[str, str], list[tuple[str, str, int]]] = {}
             for hid, h_pid, h_reason, h_active in db.execute(
-                "SELECT hold_id, plan_id, reason, active FROM holds"
+                "SELECT hold_id, plan_id, reason, active FROM holds "
+                "WHERE plan_id IN (SELECT value FROM json_each(?))",
+                (live_plans_json,),
             ):
                 holds_by_id[hid] = (h_pid, h_reason, h_active)
                 h_obj = recovery._hold_json(h_reason)
@@ -530,7 +558,9 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                 "json_valid(payload), "
                 "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
                 "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
-                "FROM capabilities"
+                "FROM capabilities "
+                "WHERE plan_id IN (SELECT value FROM json_each(?))",
+                (live_plans_json,),
             ):
                 cap = row_cap[:8]
                 cap_by_id[cap[0]] = cap
@@ -541,7 +571,15 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
 
             uses_by_plan_attempt: dict[tuple[str, str], list[tuple]] = {}
             owned_by_plan_attempt: dict[tuple[str, str], dict[str, tuple]] = {}
-            for urow in db.execute("SELECT rowid,* FROM resource_uses WHERE plan_id IS NOT NULL ORDER BY rowid"):
+            for urow in db.execute(
+                "SELECT u.rowid, u.* "
+                "FROM (SELECT json_extract(value, '$[0]') AS plan_id, json_extract(value, '$[1]') AS attempt_id "
+                "      FROM json_each(?)) la "
+                "CROSS JOIN resource_uses u "
+                "WHERE u.plan_id = la.plan_id AND u.attempt_id = la.attempt_id "
+                "ORDER BY u.rowid",
+                (live_keys_json,),
+            ):
                 key = (urow[3], urow[4])
                 uses_by_plan_attempt.setdefault(key, []).append(urow)
                 owned_by_plan_attempt.setdefault(key, {})[urow[1]] = urow[1:] + (urow[0],)
@@ -677,14 +715,17 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                             )
                             kind='imported'
                     if kind=='native':
-                        retained_caps = [cap for cap, sql_aid, _ in attempt_rows if sql_aid == aid]
+                        if len(attempt_rows) != 1 or attempt_rows[0][1] != aid:
+                            raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
+                        retained_cap = attempt_rows[0][0]
                         if current_saved:
                             expected_grant = list(prior_record['source']['capabilities'][0])
                             expected_grant[6] = 1
-                            if len(retained_caps) != 1 or list(retained_caps[0]) != expected_grant:
+                            if list(retained_cap) != expected_grant:
                                 raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
-                        elif len(retained_caps) != 1 or retained_caps[0] != validated_grant[0]:
+                        elif retained_cap != validated_grant[0]:
                             raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
+                        retained_caps = [retained_cap]
                     else:
                         retained_caps = []
                     record=dict(format=1,source=dict(attempt_row=list(complete),
