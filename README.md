@@ -234,12 +234,34 @@ In plan-only mode, a finished plan retains status `planning` and records
 
 ## Verification
 
-From the repository root, with Python and Node.js available:
+For a quick local check, run the relevant module or individual test. For
+example, after changing receipt accounting, run this from the repository root.
 
 ```sh
-python -B -m unittest discover -s tests -p "test_*.py" -v
+uv run --frozen --python 3.13 python -B -m unittest tests.test_measurements
+```
+
+Run required checks and independent reviews on the exact candidate in
+their declared environments. If a required check cannot run, record a
+blocker. If an optional check cannot run, note the skip in the evidence
+limitations. The required checks determine the verification outcome.
+
+Reuse a result only for optional feedback when the candidate, command,
+environment and all relevant inputs match, including uncommitted changes
+and untracked inputs.
+
+Keep raw logs private. In the checkpoint, name the failing test and
+assertion when available. Summarize what you expected and what happened
+without exposing sensitive data.
+
+For full local verification with the locked dependencies and Node.js 22, run
+the following checks. The Python summary lists the ten slowest tests.
+
+```sh
+uv run --frozen --python 3.13 python -B -m unittest discover -s tests -p "test_*.py" --durations 10
 node --check assets/dashboard/app.js
 node --check tests/test_frontend_dom.js
+node --test tests/test_frontend_dom.js tests/test_issue_triage.mjs
 ```
 
 The suite covers publishing, scope accounting, migration, recovery, server

@@ -229,6 +229,13 @@ Preserve the selected execution workflow and its review gates.
      reversibility, and uncertainty reduced, following the user's outcome
      preferences. Use qualitative comparisons unless an actual scoring model
      is supplied; never fabricate reward estimates.
+   - Check available worker slots, compute pressure and provider allowance
+     before dispatch. When review follows implementation, let the worker
+     finish and release its slot, then dispatch a fresh independent reviewer
+     in that slot. Reserve a separate slot only if the two must overlap.
+   - If a limit blocks work, record what would clear it and continue other
+     eligible work. Retry only after capacity changes. Never close unrelated
+     sessions, switch providers or spend extra to get around a limit.
    - Assign the next ready step to a bounded worker with its declared
      execution context and resource obligations.
    - Worker begins with an explicit `start_step` call recording observed
@@ -252,6 +259,9 @@ Preserve the selected execution workflow and its review gates.
    - Use `record_checkpoint` to publish a structured checkpoint with outcome (`passed`, `failed`,
      or `blocked`), the executed check, full artifact references,
      verifiable evidence, and a comprehensive `reassessment`.
+     For a failed check, identify the failing test and assertion when
+     available. Summarize expected and observed behavior in the checkpoint
+     evidence. Redact sensitive values and keep raw logs private.
    - Reassess every pending step in the remaining horizon, including indirect
      dependencies, against updated facts. Note any
      material downstream effects, reordering, additions, or retirements.
