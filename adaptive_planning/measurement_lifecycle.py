@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator
 import json
 import sqlite3
 import sys
@@ -14,7 +13,6 @@ from adaptive_planning.types import DomainError
 
 _LIVE_STATES = frozenset(plans.LIVE_ATTEMPT_STATES)
 _EVENT_CHUNK = 500
-_ATTEMPT_PAYLOAD_CHUNK = 16
 _PROOF_PLAN_CHUNK = 10
 _INDEX_INT_STR_DIGITS_FLOOR = 4300
 _ARTIFACT_KEYS = frozenset({"kind", "identity", "version", "digest", "summary"})
@@ -90,139 +88,15 @@ def _can_use_json_index_expr() -> bool:
     return limit == 0 or limit >= _INDEX_INT_STR_DIGITS_FLOOR
 
 
-def _attempt_payloads(db: sqlite3.Connection, rowids: list[int]) -> Iterator[Any]:
-    """Read distinct attempt rows in caller order, retaining at most one chunk."""
-    for idx in range(0, len(rowids), _ATTEMPT_PAYLOAD_CHUNK):
-        chunk = rowids[idx:idx + _ATTEMPT_PAYLOAD_CHUNK]
-        payloads = dict(db.execute(
-            "SELECT rowid,payload FROM attempts WHERE rowid IN (SELECT value FROM json_each(?))",
-            (json.dumps(chunk),),
-        ))
-        for rid in chunk:
-            yield payloads.pop(rid)
-
-
-def _load_attempt_summary(
-    db: sqlite3.Connection,
-    plan_ids: list[str],
-    rv_created: dict[tuple[str, str], str],
-    complete_step_raw: dict[tuple[str, str], str],
-    *,
-    step_rv_override: dict[tuple[str, str], Any] | None = None,
-) -> tuple[
-    dict[tuple[str, str], tuple[str, Any]],
-    dict[str, int],
-    dict[str, list[float]],
-    set[tuple[str, str]],
-    dict[tuple[str, str], list[tuple[str, str, str, Any]]],
-]:
-    """Read payloads only for index fallbacks and potential completion proofs."""
-    in_plans = _in_clause(len(plan_ids))
-    latest_attempt: dict[tuple[str, str], tuple[str, Any]] = {}
-    attempt_count: dict[str, int] = defaultdict(int)
-    closed_by_plan: dict[str, list[float]] = defaultdict(list)
-    live_steps: set[tuple[str, str]] = set()
-    accepted_attempt_parsed: dict[tuple[str, str], list[tuple[str, str, str, Any]]] = defaultdict(list)
-
-    # SQLite 3.40 may prefer the narrower step-history index after ANALYZE.
-    # That forces a payload read per attempt. Older snapshots without the
-    # summary index still use the ordered, streaming Python reader.
-    if not _can_use_json_index_expr() or db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_attempts_meas_summary'"
-    ).fetchone() is None:
-        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in db.execute(
-            f"SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
-            f"FROM attempts WHERE plan_id IN ({in_plans}) ORDER BY plan_id, rowid",
-            plan_ids,
-        ):
-            data = json.loads(raw)
-            rv = data.get("result_version") if isinstance(data, dict) else None
-            latest_attempt[(pid, sid)] = (aid, rv)
-            attempt_count[pid] += 1
-            rv_key = (pid, rv) if isinstance(rv, str) and rv else None
-            end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
-            seconds = _span(start, end_ts)
-            if seconds is not None:
-                closed_by_plan[pid].append(seconds)
-            if state in _LIVE_STATES:
-                live_steps.add((pid, sid))
-            elif state == "accepted" and (pid, sid) in complete_step_raw:
-                accepted_attempt_parsed[(pid, sid)].append((aid, assignee, def_ver, data))
-        return latest_attempt, attempt_count, closed_by_plan, live_steps, accepted_attempt_parsed
-
-    cursor = db.execute(
-        "SELECT rowid,plan_id,attempt_id,step_id,assignee,state,definition_version,"
-        f"started_at,stopped_at,{schema.ATTEMPT_RESULT_VERSION_EXPR} "
-        "FROM attempts INDEXED BY idx_attempts_meas_summary "
-        f"WHERE plan_id IN ({in_plans}) AND typeof(plan_id) <> 'null' ORDER BY plan_id, rowid",
+def _attempt_rows(db: sqlite3.Connection, plan_ids: list[str]) -> sqlite3.Cursor:
+    # The partial index supplies rowid order within each plan without sorting
+    # payloads. Old snapshots can still use the same query without the index.
+    return db.execute(
+        "SELECT plan_id,attempt_id,step_id,assignee,state,definition_version,started_at,stopped_at,payload "
+        f"FROM attempts WHERE plan_id IN ({_in_clause(len(plan_ids))}) AND typeof(plan_id) <> 'null' "
+        "ORDER BY plan_id, rowid",
         plan_ids,
     )
-    parsed_by_rowid: dict[int, Any] = {}
-    accepted_meta: dict[tuple[str, str], list[tuple[int, str, str, str, Any, bool]]] = defaultdict(list)
-
-    # Preserve insertion order for latest-attempt selection and elapsed spans
-    # without keeping a second, sorted copy of the history in Python.
-    while rows := cursor.fetchmany(_ATTEMPT_PAYLOAD_CHUNK):
-        fallback = _attempt_payloads(db, [r[0] for r in rows if r[9] is None])
-        for rid, pid, aid, sid, assignee, state, def_ver, start, stop, rv_enc in rows:
-            if rv_enc is None:
-                obj = json.loads(next(fallback))
-                rv = obj.get("result_version") if isinstance(obj, dict) else None
-            else:
-                rv = None if type(rv_enc) is int else rv_enc
-            latest_attempt[(pid, sid)] = (aid, rv)
-            attempt_count[pid] += 1
-            rv_key = (pid, rv) if isinstance(rv, str) and rv else None
-            end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
-            seconds = _span(start, end_ts)
-            if seconds is not None:
-                closed_by_plan[pid].append(seconds)
-            if state in _LIVE_STATES:
-                live_steps.add((pid, sid))
-            elif state == "accepted" and (pid, sid) in complete_step_raw:
-                if rv_enc is None:
-                    parsed_by_rowid[rid] = obj
-                accepted_meta[(pid, sid)].append((rid, aid, assignee, def_ver, rv, rv_enc is None))
-
-    to_fetch_rowids: list[int] = []
-    pending_winners: list[tuple[tuple[str, str], tuple[int, str, str, str]]] = []
-    for key, cands in accepted_meta.items():
-        if key in live_steps:
-            continue
-        if step_rv_override is not None:
-            target_rv = step_rv_override.get(key)
-        else:
-            cur = latest_attempt.get(key)
-            target_rv = cur[1] if cur else None
-        if not target_rv:
-            continue
-        poisoned = False
-        matches: list[tuple[int, str, str, str, bool]] = []
-        for rid, aid, assignee, def_ver, cand_rv, was_fallback in cands:
-            if was_fallback and type(parsed_by_rowid[rid]) is not dict:
-                poisoned = True
-                break
-            if cand_rv == target_rv:
-                matches.append((rid, aid, assignee, def_ver, was_fallback))
-        if poisoned or len(matches) != 1:
-            continue
-        rid, aid, assignee, def_ver, was_fallback = matches[0]
-        if was_fallback:
-            accepted_attempt_parsed[key].append((aid, assignee, def_ver, parsed_by_rowid[rid]))
-        else:
-            to_fetch_rowids.append(rid)
-            pending_winners.append((key, (rid, aid, assignee, def_ver)))
-
-    for (key, (_, aid, assignee, def_ver)), raw in zip(
-        pending_winners, _attempt_payloads(db, to_fetch_rowids), strict=True,
-    ):
-        try:
-            obj = json.loads(raw)
-        except (ValueError, TypeError):
-            obj = None
-        accepted_attempt_parsed[key].append((aid, assignee, def_ver, obj))
-
-    return latest_attempt, attempt_count, closed_by_plan, live_steps, accepted_attempt_parsed
 
 
 def _fetch_events_by_seq(db: sqlite3.Connection, seqs: set[int], target: dict[tuple[str, int], tuple[str, str]]) -> None:
@@ -245,7 +119,7 @@ def _validate_plan_chunk(
     accepted_by_plan: dict[str, list[dict[str, Any]]],
     complete_step_raw: dict[tuple[str, str], str],
     live_steps: set[tuple[str, str]],
-    accepted_attempt_parsed: dict[tuple[str, str], list[tuple[str, str, str, Any]]],
+    accepted_attempt_raw: dict[tuple[str, str], list[tuple[str, str, str, str]]],
     rv_meta: dict[tuple[str, str, str], tuple[str, str, str, str | None]],
     review_counts: dict[str, tuple[int, int]],
 ) -> None:
@@ -258,11 +132,15 @@ def _validate_plan_chunk(
         for step in accepted_by_plan[pid]:
             key = (pid, step["step_id"])
             rv = step.get("result_version")
-            candidates = accepted_attempt_parsed.pop(key, ())
+            candidates = accepted_attempt_raw.pop(key, ())
             if not rv or key in live_steps:
                 continue
             producer = None
-            for aid, assignee, def_ver, obj in candidates:
+            for aid, assignee, def_ver, raw in candidates:
+                try:
+                    obj = json.loads(raw)
+                except (ValueError, TypeError):
+                    obj = None
                 if type(obj) is not dict:
                     producer = None
                     break
@@ -506,18 +384,8 @@ def derive_batch(db: sqlite3.Connection, cases: list[dict[str, Any]], *,
         attempt_count: dict[str, int] = preloaded["attempt_count"]
         closed_by_plan: dict[str, list[float]] = preloaded["closed_by_plan"]
         live_steps: set[tuple[str, str]] = preloaded["live_steps"]
+        accepted_attempt_raw: dict[tuple[str, str], list[tuple[str, str, str, str]]] = preloaded["accepted_attempt_raw"]
         rv_meta: dict[tuple[str, str, str], tuple[str, str, str, str | None]] = preloaded["rv_meta"]
-        if "accepted_attempt_parsed" in preloaded:
-            accepted_attempt_parsed: dict[tuple[str, str], list[tuple[str, str, str, Any]]] = preloaded["accepted_attempt_parsed"]
-        else:
-            accepted_attempt_parsed = defaultdict(list)
-            for key, raw_cands in preloaded.get("accepted_attempt_raw", {}).items():
-                for aid, assignee, def_ver, raw in raw_cands:
-                    try:
-                        obj = json.loads(raw)
-                    except (ValueError, TypeError):
-                        obj = None
-                    accepted_attempt_parsed[key].append((aid, assignee, def_ver, obj))
     else:
         complete_step_raw = {
             (pid, sid): raw
@@ -536,15 +404,23 @@ def derive_batch(db: sqlite3.Connection, cases: list[dict[str, Any]], *,
             rv_created[(pid, rv)] = created
             rv_meta[(pid, sid, rv)] = (kind, ident, summ, dig)
 
-        step_rv_override = {
-            (case["plan_id"], step["step_id"]): step.get("result_version")
-            for case in cases
-            for step in case["steps"]
-            if step["state"] == "complete"
-        }
-        _, attempt_count, closed_by_plan, live_steps, accepted_attempt_parsed = _load_attempt_summary(
-            db, plan_ids, rv_created, complete_step_raw, step_rv_override=step_rv_override,
-        )
+        attempt_count = defaultdict(int)
+        closed_by_plan = defaultdict(list)
+        live_steps = set()
+        accepted_attempt_raw = defaultdict(list)
+        for pid, aid, sid, assignee, state, def_ver, start, stop, raw in _attempt_rows(db, plan_ids):
+            data = json.loads(raw)
+            rv = data.get("result_version") if isinstance(data, dict) else None
+            attempt_count[pid] += 1
+            rv_key = (pid, rv) if isinstance(rv, str) and rv else None
+            end_ts = rv_created[rv_key] if (rv_key is not None and rv_key in rv_created) else stop
+            seconds = _span(start, end_ts)
+            if seconds is not None:
+                closed_by_plan[pid].append(seconds)
+            if state in _LIVE_STATES:
+                live_steps.add((pid, sid))
+            elif state == "accepted":
+                accepted_attempt_raw[(pid, sid)].append((aid, assignee, def_ver, raw))
 
     # 2. Event counters & min/max timestamps per plan
     counters: dict[str, dict[str, int]] = defaultdict(dict)
@@ -644,7 +520,7 @@ def derive_batch(db: sqlite3.Connection, cases: list[dict[str, Any]], *,
         chunk_pids = accepted_plan_ids[idx:idx + _PROOF_PLAN_CHUNK]
         _validate_plan_chunk(
             db, chunk_pids, accepted_by_plan, complete_step_raw,
-            live_steps, accepted_attempt_parsed, rv_meta, review_counts,
+            live_steps, accepted_attempt_raw, rv_meta, review_counts,
         )
 
     # 7. Assemble per-plan lifecycle dictionaries

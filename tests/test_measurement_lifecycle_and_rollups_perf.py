@@ -164,32 +164,25 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                     f"{phase} cp fallback: {qp_fb}",
                 )
 
-                # 3. Attempt summary covering index scan with rowid (zero table cursor 0 reads)
-                rv_expr = schema.ATTEMPT_RESULT_VERSION_EXPR
+                # 3. Ordered attempt reads need no temporary B-tree.
                 for n in (1, 5, len(pids)):
-                    sub = pids[:n]
-                    in_c = ",".join("?" * n)
-                    att_sql = (
-                        "SELECT rowid,plan_id,attempt_id,step_id,assignee,state,definition_version,"
-                        f"started_at,stopped_at,{rv_expr} "
-                        f"FROM attempts INDEXED BY idx_attempts_meas_summary "
-                        f"WHERE plan_id IN ({in_c}) AND typeof(plan_id) <> 'null' ORDER BY plan_id, rowid"
-                    )
-                    qp = _eqp_lines(db, att_sql, sub)
-                    self.assertTrue(
-                        any("INDEX idx_attempts_meas_summary (plan_id=?)" in line for line in qp),
-                        f"{phase} att(n={n}): {qp}",
-                    )
-                    self.assertEqual(_cursor0_column_ops(db, att_sql, sub), [], f"{phase} att(n={n}) read table cursor 0")
+                    captured = []
+                    db.set_trace_callback(captured.append)
+                    try:
+                        measurement_lifecycle._attempt_rows(db, pids[:n]).close()
+                    finally:
+                        db.set_trace_callback(None)
+                    qp = _eqp_lines(db, captured[-1])
+                    self.assertFalse(any("TEMP B-TREE" in line for line in qp), f"{phase} att(n={n}): {qp}")
 
-                # 3b. Planning queries on attempts MUST keep original planning indexes (never displaced by idx_attempts_meas_summary)
+                # 3b. Planning queries on attempts MUST keep original planning indexes (never displaced by idx_attempts_meas_order)
                 live_state_qp = _eqp_lines(
                     db,
                     f"SELECT step_id, state FROM attempts WHERE plan_id=? AND state IN ({plans._LIVE_SQL})",
                     (pids[0],),
                 )
                 self.assertTrue(any("idx_attempts_live_plan" in line for line in live_state_qp), f"{phase} live_state: {live_state_qp}")
-                self.assertFalse(any("idx_attempts_meas_summary" in line for line in live_state_qp), f"{phase} live_state: {live_state_qp}")
+                self.assertFalse(any("idx_attempts_meas_order" in line for line in live_state_qp), f"{phase} live_state: {live_state_qp}")
 
                 live_unclaimed_qp = _eqp_lines(
                     db,
@@ -200,7 +193,7 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                     any("idx_attempts_live_plan" in line or "idx_attempts_step_history" in line for line in live_unclaimed_qp),
                     f"{phase} live_unclaimed: {live_unclaimed_qp}",
                 )
-                self.assertFalse(any("idx_attempts_meas_summary" in line for line in live_unclaimed_qp), f"{phase} live_unclaimed: {live_unclaimed_qp}")
+                self.assertFalse(any("idx_attempts_meas_order" in line for line in live_unclaimed_qp), f"{phase} live_unclaimed: {live_unclaimed_qp}")
 
                 accepted_exists_qp = _eqp_lines(
                     db,
@@ -208,7 +201,7 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                     (pids[0], "b"),
                 )
                 self.assertTrue(any("idx_attempts_step_history" in line for line in accepted_exists_qp), f"{phase} accepted_exists: {accepted_exists_qp}")
-                self.assertFalse(any("idx_attempts_meas_summary" in line for line in accepted_exists_qp), f"{phase} accepted_exists: {accepted_exists_qp}")
+                self.assertFalse(any("idx_attempts_meas_order" in line for line in accepted_exists_qp), f"{phase} accepted_exists: {accepted_exists_qp}")
 
                 # 4. Partial covering index idx_checkpoints_passed lookup in _validate_plan_chunk
                 passed_sql = (
@@ -270,7 +263,7 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
 
             with closing(sqlite3.connect(db_path)) as raw:
                 raw.execute("DROP INDEX IF EXISTS idx_checkpoints_plan_outcome_disp")
-                raw.execute("DROP INDEX IF EXISTS idx_attempts_meas_summary")
+                raw.execute("DROP INDEX IF EXISTS idx_attempts_meas_order")
                 raw.commit()
                 raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
@@ -279,16 +272,12 @@ class TestCoveringIndexesAndQueryPlans(unittest.TestCase):
                     lambda db: {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
                 )
                 self.assertIn("idx_checkpoints_plan_outcome_disp", indexes)
-                self.assertIn("idx_attempts_meas_summary", indexes)
+                self.assertIn("idx_attempts_meas_order", indexes)
                 # All corrupt rows must evaluate to NULL (fail-closed fallback sentinel) in the indexes.
                 disp_vals = upgraded.read(
                     lambda db: [r[0] for r in db.execute(f"SELECT {schema.CHECKPOINT_DISPOSITION_EXPR} FROM checkpoints")]
                 )
-                rv_vals = upgraded.read(
-                    lambda db: [r[0] for r in db.execute(f"SELECT {schema.ATTEMPT_RESULT_VERSION_EXPR} FROM attempts")]
-                )
                 self.assertEqual(disp_vals, [None, None])
-                self.assertEqual(rv_vals, [None, None])
 
 
 class TestCheckpointDispositionParityAndCorruption(unittest.TestCase):
@@ -402,10 +391,10 @@ class TestCheckpointDispositionParityAndCorruption(unittest.TestCase):
                 sys.set_int_max_str_digits(prev_limit)
 
 
-class TestAttemptSummaryRowidOrderSingleParseAndCorruption(unittest.TestCase):
-    def test_large_attempt_history_keeps_only_a_batch_of_metadata(self):
+class TestAttemptHistory(unittest.TestCase):
+    def test_summary_streams_in_insertion_order_without_a_temporary_sort(self):
         with make_service() as f:
-            plan = f.create(steps=(step("a"), step("b")), creation_id="large-history")
+            plan = f.create(steps=(step("a"), step("b")), creation_id="ordered-summary")
             pid = plan.current_metadata.plan_id
             start = f.clock()
             count = 8000
@@ -417,71 +406,65 @@ class TestAttemptSummaryRowidOrderSingleParseAndCorruption(unittest.TestCase):
                     ((pid, f"att-{count - i}", "ab"[i % 2], start.isoformat(),
                       (start + timedelta(seconds=i % 61)).isoformat()) for i in range(count)),
                 )
+                db.execute("ANALYZE")
 
             f.store.write(seed)
 
-            def read(db):
-                return measurement_lifecycle._load_attempt_summary(db, [pid], {}, {})
+            def check_order(db):
+                queries = []
+                db.set_trace_callback(queries.append)
+                try:
+                    rows = measurement_lifecycle._attempt_rows(db, [pid])
+                    self.assertEqual(next(rows)[1], f"att-{count}")
+                    for i, row in enumerate(rows, 1):
+                        self.assertEqual(row[1], f"att-{count - i}")
+                finally:
+                    db.set_trace_callback(None)
+                qp = _eqp_lines(db, queries[-1])
+                self.assertFalse(any("TEMP B-TREE" in line for line in qp), qp)
 
-            with patch.object(measurement_lifecycle, "_can_use_json_index_expr", return_value=False):
-                legacy = f.store.read(read)
-            gc.collect()
-            tracemalloc.start()
-            try:
-                current = f.store.read(read)
-                peak = tracemalloc.get_traced_memory()[1]
-            finally:
-                tracemalloc.stop()
-            self.assertEqual(current, legacy)
-            self.assertEqual(current[0][pid, "b"], ("att-1", None))
-            self.assertEqual(current[1][pid], count)
-            self.assertEqual(len(current[2][pid]), count)
-            # The output durations grow with history. The metadata need not.
-            self.assertLess(peak, 2 * 1024 * 1024)
+            f.store.read(check_order)
+            life = f.service.read_measurements(None)["plans"][0]["lifecycle"]
+            self.assertEqual(life["attempts"], count)
+            self.assertEqual(life["closed_attempt_elapsed_seconds"], [i % 61 for i in range(count)])
 
-    def test_fallback_history_releases_old_payloads_and_keeps_completion_proof(self):
+    def test_unicode_proofs_are_decoded_within_their_validation_chunk(self):
         with make_service() as f:
-            plan = f.create(steps=(step("a", review_required=True),), creation_id="fallback-history")
-            pid = plan.current_metadata.plan_id
-            attempt = f.start(plan, f.assign(plan))
-            cp = checkpoint()
-            f.submit(plan, attempt, cp)
-            review = Review("other-reviewer", cp.artifact, "passed", (), cp.evidence, None)
-            f.service.execute(f.command("record_review", {"step_id": "a", "review": review}, receipt=plan))
-            f.accept(plan, attempt, cp)
-            now = f.clock().isoformat()
-            raw = json.dumps({"note": "café", "pad": "a" * 32768})
+            count = measurement_lifecycle._PROOF_PLAN_CHUNK + 1
+            for i in range(count):
+                plan = f.create(steps=(step("a", review_required=True),), creation_id=f"reviewed-{i}")
+                att = f.start(plan, f.assign(plan))
+                cp = checkpoint()
+                f.submit(plan, att, cp)
+                review = Review("other-reviewer", cp.artifact, "passed", (), cp.evidence, None)
+                f.service.execute(f.command("record_review", {"step_id": "a", "review": review}, receipt=plan))
+                f.accept(plan, att, cp)
 
             def seed(db):
-                db.executemany(
-                    "INSERT INTO attempts(rowid,plan_id,attempt_id,step_id,assignee,state,version,"
-                    "definition_version,started_at,stopped_at,payload) "
-                    "VALUES(?,?,?,'a','w','rejected',1,'v1',?,?,?)",
-                    ((-i, pid, f"old-{i}", now, now, raw) for i in range(1, 129)),
-                )
-                # The accepted attempt must also take the Unicode fallback.
-                db.execute(
-                    "UPDATE attempts SET payload=substr(payload,1,length(payload)-1) || ? "
-                    "WHERE plan_id=? AND state='accepted'",
-                    (', "note": "caf\\u00e9"}', pid),
-                )
+                for pid, raw in db.execute("SELECT plan_id,payload FROM attempts").fetchall():
+                    data = json.loads(raw)
+                    data["observed_activity"] = "révision terminée"
+                    db.execute("UPDATE attempts SET payload=? WHERE plan_id=?", (json.dumps(data), pid))
 
             f.store.write(seed)
-            gc.collect()
-            tracemalloc.start()
-            try:
-                life = f.service.read_measurements(None)["plans"][0]["lifecycle"]
-                peak = tracemalloc.get_traced_memory()[1]
-            finally:
-                tracemalloc.stop()
-            self.assertEqual(life["attempts"], 129)
-            self.assertEqual(life["accepted_with_linked_review"], 1)
-            self.assertEqual(life["unresolved_review_bindings"], 0)
-            # Allow three chunks plus overview overhead, less than one full raw copy.
-            self.assertLess(peak, 2 * 1024 * 1024)
+            chunks = []
+            validate = measurement_lifecycle._validate_plan_chunk
 
-            f.store.write(lambda db: db.execute("DROP INDEX idx_attempts_meas_summary"))
-            self.assertEqual(f.service.read_measurements(None)["plans"][0]["lifecycle"], life)
+            def observe(db, pids, accepted, steps, live, candidates, *args):
+                chunks.append(len(pids))
+                # No decoded evidence from a different plan should survive into this chunk.
+                for (pid, _), records in candidates.items():
+                    if pid not in pids:
+                        self.assertTrue(all(not isinstance(record[-1], dict) for record in records))
+                return validate(db, pids, accepted, steps, live, candidates, *args)
+
+            with patch.object(measurement_lifecycle, "_validate_plan_chunk", observe):
+                plans = f.service.read_measurements(None)["plans"]
+            self.assertEqual(chunks, [count - 1, 1])
+            self.assertEqual(len(plans), count)
+            for plan in plans:
+                self.assertEqual(plan["lifecycle"]["accepted_with_linked_review"], 1)
+                self.assertEqual(plan["lifecycle"]["unresolved_review_bindings"], 0)
 
     def test_rowid_order_preserved_when_attempt_id_lexical_order_contradicts_rowid(self):
         with make_service() as f:
@@ -513,203 +496,6 @@ class TestAttemptSummaryRowidOrderSingleParseAndCorruption(unittest.TestCase):
             self.assertEqual(rep_overview["lifecycle"], rep_single["lifecycle"])
             # Closed elapsed spans MUST be in exact rowid order [10.0, 20.0, 30.0], NOT lexical [20.0, 30.0, 10.0]!
             self.assertEqual(rep_overview["lifecycle"]["closed_attempt_elapsed_seconds"], [10.0, 20.0, 30.0])
-
-            # Verify latest_attempt picked att-10 (rowid 30) with rv-latest, not att-99 (lexically last).
-            latest = f.store.read(
-                lambda db: measurement_lifecycle._load_attempt_summary(db, [pid], {}, {})[0]
-            )
-            self.assertEqual(latest[(pid, "a")], ("att-10", "rv-latest"))
-
-    def test_accepted_attempt_parsed_once_and_non_winning_attempts_never_decoded(self):
-        with make_service() as f:
-            p = f.create(steps=(step("a", review_required=True),), creation_id="single-parse")
-            pid = p.current_metadata.plan_id
-            att = f.start(p, f.assign(p))
-            cp = checkpoint()
-            f.submit(p, att, cp)
-            rev = Review("other-reviewer", cp.artifact, "passed", (), cp.evidence, None)
-            f.service.execute(f.command("record_review", {"step_id": "a", "review": rev}, receipt=p))
-            acc = f.accept(p, att, cp)
-            win_aid = att.committed["attempt_id"]
-            win_rv = acc.committed["result_version"]
-
-            def seed_extra_attempts(db: sqlite3.Connection):
-                now = f.clock().isoformat()
-                # Tag winning accepted attempt payload so we can count exact json.loads calls on it.
-                raw_win = db.execute("SELECT payload FROM attempts WHERE plan_id=? AND attempt_id=?", (pid, win_aid)).fetchone()[0]
-                obj_win = json.loads(raw_win)
-                obj_win["test_marker"] = "WINNER_ATTEMPT"
-                db.execute("UPDATE attempts SET payload=? WHERE plan_id=? AND attempt_id=?", (json.dumps(obj_win), pid, win_aid))
-                # Insert 20 rejected/cancelled attempts and 1 older superseded accepted attempt with negative rowids.
-                for k in range(20):
-                    db.execute(
-                        "INSERT INTO attempts(rowid,plan_id,attempt_id,step_id,assignee,state,version,definition_version,started_at,stopped_at,payload) "
-                        "VALUES(?,?,?,?,?,?,1,'v1',?,?,?)",
-                        (-(k + 2), pid, f"old-rej-{k}", "a", "w", "rejected" if k % 2 == 0 else "cancelled",
-                         now, now, json.dumps({"test_marker": f"REJECTED_{k}", "pad": "z" * 4096})),
-                    )
-                db.execute(
-                    "INSERT INTO attempts(rowid,plan_id,attempt_id,step_id,assignee,state,version,definition_version,started_at,stopped_at,payload) "
-                    "VALUES(-100,?,?,'a','w','accepted',1,'v1',?,?,?)",
-                    (pid, "old-accepted", now, now, json.dumps({"test_marker": "OLD_ACCEPTED", "result_version": "rv-superseded"})),
-                )
-
-            f.store.write(seed_extra_attempts)
-
-            markers_seen: list[str] = []
-            real_loads = json.loads
-
-            def spy(raw, *args, **kwargs):
-                obj = real_loads(raw, *args, **kwargs)
-                if isinstance(obj, dict) and "test_marker" in obj:
-                    markers_seen.append(obj["test_marker"])
-                return obj
-
-            with patch.object(measurement_lifecycle.json, "loads", side_effect=spy):
-                life = f.service.read_measurements(None)["plans"][0]["lifecycle"]
-
-            self.assertEqual(life["attempts"], 22)
-            self.assertEqual(life["accepted_steps"], 1)
-            self.assertEqual(life["accepted_with_linked_review"], 1)
-            self.assertEqual(life["unresolved_review_bindings"], 0)
-            # Winning accepted attempt decoded EXACTLY ONCE; zero non-winning / superseded attempts decoded!
-            self.assertEqual(markers_seen, ["WINNER_ATTEMPT"])
-            self.assertTrue(win_rv)
-
-    def test_attempt_rv_expr_edge_cases_and_corruption_fallback(self):
-        with closing(sqlite3.connect(":memory:")) as db:
-            schema.initialize_schema(db)
-            now = "2026-10-18T00:00:00+00:00"
-            db.execute("INSERT INTO plans VALUES('p1','g1',1,'running','P1',1,?,?,?)", (now, now, "{}"))
-            db.execute("INSERT INTO steps VALUES('p1','a','A','complete','v1','{}')")
-
-            cases = [
-                ("a01", "{}", 0, None),
-                ("a02", '{"result_version":null}', 0, None),
-                ("a03", '{"result_version":""}', "", ""),
-                ("a04", '{"result_version":"rv-1"}', "rv-1", "rv-1"),
-                ("a05", '{"result_version":"rv\\n\\"\\\\1"}', 'rv\n"\\1', 'rv\n"\\1'),
-                # Fail-closed NULL fallback cases (valid JSON for Python):
-                ("a06", '{"result_version":"first","result_version":"second"}', None, "second"),
-                ("a07", '{"result_\\u0076ersion":"rv-esc"}', None, "rv-esc"),
-                ("a08", '{"result_version":123}', None, 123),
-                ("a09", '{"result_version":true}', None, True),
-                ("a10", "[]", None, None),
-                # JSON-encoded string whose text looks like JSON must NOT be double-decoded!
-                ("a11", json.dumps('{"result_version":"fake"}'), None, None),
-                ("a12", '{"note":"caf\u00e9","result_version":"rv-uni"}', None, "rv-uni"),
-                ("a13", b'{"result_version":"rv-blob"}', None, "rv-blob"),
-            ]
-            for idx, (aid, raw, _, _) in enumerate(cases, 1):
-                db.execute(
-                    "INSERT INTO attempts(rowid,plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
-                    "VALUES(?,'p1',?,'a','w','rejected',1,'v1',?)",
-                    (idx, aid, raw),
-                )
-
-            expr_rows = dict(
-                db.execute(f"SELECT attempt_id, {schema.ATTEMPT_RESULT_VERSION_EXPR} FROM attempts").fetchall()
-            )
-            for aid, _, expected_expr, _ in cases:
-                with self.subTest(expr_aid=aid):
-                    self.assertEqual(expr_rows[aid], expected_expr)
-                    self.assertIs(type(expr_rows[aid]), type(expected_expr))
-
-            # Verify each attempt's decoded rv via _load_attempt_summary when it is the sole attempt.
-            for aid, raw, _, expected_rv in cases:
-                with self.subTest(summary_aid=aid):
-                    with closing(sqlite3.connect(":memory:")) as sub_db:
-                        schema.initialize_schema(sub_db)
-                        sub_db.execute("INSERT INTO plans VALUES('p1','g1',1,'running','P1',1,?,?,?)", (now, now, "{}"))
-                        sub_db.execute("INSERT INTO steps VALUES('p1','a','A','complete','v1','{}')")
-                        sub_db.execute(
-                            "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
-                            "VALUES('p1',?,'a','w','accepted',1,'v1',?)",
-                            (aid, raw),
-                        )
-                        latest, cnt, _, _, accepted_parsed = measurement_lifecycle._load_attempt_summary(
-                            sub_db, ["p1"], {}, {("p1", "a"): "{}"},
-                        )
-                        self.assertEqual(cnt["p1"], 1)
-                        self.assertEqual(latest[("p1", "a")], (aid, expected_rv))
-                        if aid == "a11":
-                            # Non-dict JSON string must NOT produce a dict producer!
-                            self.assertEqual(accepted_parsed.get(("p1", "a"), []), [])
-
-        # Corrupt / malformed / huge-int attempt payloads must raise identically.
-        for label, bad_raw, exc_type in (
-            ("empty", "", json.JSONDecodeError),
-            ("malformed", "{bad", json.JSONDecodeError),
-            ("trailing_nul", '{"result_version":"rv"}\x00junk', json.JSONDecodeError),
-            ("int_4301", '{"x":' + ("5" * 4301) + ',"result_version":"rv"}', ValueError),
-        ):
-            with self.subTest(corrupt=label), closing(sqlite3.connect(":memory:")) as db:
-                schema.initialize_schema(db)
-                now = "2026-10-18T00:00:00+00:00"
-                db.execute("INSERT INTO plans VALUES('p1','g1',1,'running','P1',1,?,?,?)", (now, now, "{}"))
-                db.execute("INSERT INTO steps VALUES('p1','a','A','in-progress','v1','{}')")
-                db.execute(
-                    "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
-                    "VALUES('p1','a1','a','w','rejected',1,'v1',?)",
-                    (bad_raw,),
-                )
-                self.assertIsNone(db.execute(f"SELECT {schema.ATTEMPT_RESULT_VERSION_EXPR} FROM attempts").fetchone()[0])
-                with self.assertRaises(exc_type):
-                    measurement_lifecycle._load_attempt_summary(db, ["p1"], {}, {})
-
-        # Runtime lowered sys.get_int_max_str_digits() (< 4300) must fall back and raise ValueError.
-        with closing(sqlite3.connect(":memory:")) as db:
-            schema.initialize_schema(db)
-            now = "2026-10-18T00:00:00+00:00"
-            db.execute("INSERT INTO plans VALUES('p1','g1',1,'running','P1',1,?,?,?)", (now, now, "{}"))
-            db.execute("INSERT INTO steps VALUES('p1','a','A','in-progress','v1','{}')")
-            db.execute(
-                "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
-                "VALUES('p1','a1','a','w','rejected',1,'v1',?)",
-                ('{"x":' + ("8" * 700) + '}',),
-            )
-            prev_limit = sys.get_int_max_str_digits()
-            try:
-                sys.set_int_max_str_digits(640)
-                with self.assertRaises(ValueError):
-                    measurement_lifecycle._load_attempt_summary(db, ["p1"], {}, {})
-            finally:
-                sys.set_int_max_str_digits(prev_limit)
-
-    def test_blob_attempt_id_with_fallback_payloads_preserves_base_parity(self):
-        # BLOB attempt_id (X'6131' = b'a1') with fallback payloads must fetch by integer rowid
-        # instead of failing json.dumps() with TypeError: Object of type bytes is not JSON serializable.
-        now = "2026-10-18T00:00:00+00:00"
-        blob_aid = b"a1"
-        for raw_payload, expected_rv in (("[]", None), ('{"note":"\u00e9"}', None), ('{"note":"\u00e9","result_version":"rv-uni"}', "rv-uni")):
-            with self.subTest(raw_payload=raw_payload), closing(sqlite3.connect(":memory:")) as db:
-                schema.initialize_schema(db)
-                db.execute("INSERT INTO plans VALUES('p1','g1',1,'running','P1',1,?,?,?)", (now, now, "{}"))
-                db.execute("INSERT INTO steps VALUES('p1','a','A','in-progress','v1','{}')")
-                db.execute(
-                    "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
-                    "VALUES('p1',?,'a','w','rejected',1,'v1',?)",
-                    (blob_aid, raw_payload),
-                )
-                latest, cnt, _, _, _ = measurement_lifecycle._load_attempt_summary(db, ["p1"], {}, {})
-                self.assertEqual(cnt["p1"], 1)
-                self.assertEqual(latest[("p1", "a")], (blob_aid, expected_rv))
-                # Full derive_batch must also succeed cleanly.
-                case = {"plan_id": "p1", "title": "P1", "status": "running", "created_at": now, "steps": []}
-                life = measurement_lifecycle.derive_batch(db, [case])["p1"]
-                self.assertEqual(life["attempts"], 1)
-
-        with closing(sqlite3.connect(":memory:")) as db:
-            schema.initialize_schema(db)
-            db.execute("INSERT INTO plans VALUES('p1','g1',1,'running','P1',1,?,?,?)", (now, now, "{}"))
-            db.execute("INSERT INTO steps VALUES('p1','a','A','in-progress','v1','{}')")
-            db.execute(
-                "INSERT INTO attempts(plan_id,attempt_id,step_id,assignee,state,version,definition_version,payload) "
-                "VALUES('p1',?,'a','w','rejected',1,'v1','{')",
-                (blob_aid,),
-            )
-            with self.assertRaises(json.JSONDecodeError):
-                measurement_lifecycle._load_attempt_summary(db, ["p1"], {}, {})
 
 
 class TestValidatePlanChunkPassedIndexAndParity(unittest.TestCase):

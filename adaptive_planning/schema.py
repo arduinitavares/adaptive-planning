@@ -163,7 +163,7 @@ STEPS_BAD_PAYLOAD_EXPR: str = f"""(CASE
     ELSE 0
 END)"""
 
-# Covering expression index predicates for read-only measurement summaries.
+# Covering expression for checkpoint summaries.
 # Every expression fails closed to NULL (triggering Python json.loads fallback) on
 # non-TEXT, raw NUL, non-printable/non-ASCII/invalid UTF-8, \u escapes, >=4300-byte
 # 16-digit runs (Python int_max_str_digits default 4300), duplicate keys, invalid JSON,
@@ -187,27 +187,6 @@ CHECKPOINT_DISPOSITION_EXPR: str = (
     "AND json_extract(reassessment, '$.disposition') IN ('material', 'unchanged') "
     "THEN json_extract(reassessment, '$.disposition') "
     "ELSE '' END "
-    "ELSE NULL END "
-    "ELSE NULL END "
-    "ELSE NULL END "
-    "ELSE NULL END"
-)
-
-ATTEMPT_RESULT_VERSION_EXPR: str = (
-    "CASE WHEN typeof(payload) = 'text' THEN "
-    "CASE WHEN instr(payload, char(0)) = 0 "
-    "AND payload NOT GLOB '*[^ -~]*' "
-    "AND instr(payload, char(92) || 'u') = 0 "
-    f"AND NOT (length(payload) >= 4300 AND payload GLOB '*{_INT_MAX_STR_DIGIT_RUN_SQL}*') "
-    "AND (instr(payload, '\"result_version\"') = 0 "
-    "OR instr(substr(payload, instr(payload, '\"result_version\"') + 1), '\"result_version\"') = 0) "
-    "THEN CASE WHEN json_valid(payload) THEN "
-    "CASE WHEN json_type(payload) = 'object' THEN "
-    "CASE WHEN json_type(payload, '$.result_version') IS NULL "
-    "OR json_type(payload, '$.result_version') = 'null' THEN 0 "
-    "WHEN json_type(payload, '$.result_version') = 'text' "
-    "THEN json_extract(payload, '$.result_version') "
-    "ELSE NULL END "
     "ELSE NULL END "
     "ELSE NULL END "
     "ELSE NULL END "
@@ -328,8 +307,9 @@ WHERE {STEPS_BAD_PAYLOAD_EXPR} = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_step_history ON attempts (plan_id, step_id);""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_live_plan ON attempts (plan_id, state)
 WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
-    f"""CREATE INDEX IF NOT EXISTS idx_attempts_meas_summary
-ON attempts (plan_id, attempt_id, step_id, assignee, state, definition_version, started_at, stopped_at, {ATTEMPT_RESULT_VERSION_EXPR})
+    # Isolate measurement ordering from the live and step-history queries.
+    # SQLite orders equal index keys by rowid.
+    """CREATE INDEX IF NOT EXISTS idx_attempts_meas_order ON attempts (plan_id)
 WHERE typeof(plan_id) <> 'null';""",
     # 5. capabilities
     """CREATE TABLE IF NOT EXISTS capabilities (
