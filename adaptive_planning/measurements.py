@@ -1008,6 +1008,29 @@ class Ledger:
             except Exception:
                 pass
 
+    def _fence_stale_readers_for_writer(self, expected_ident: tuple[int, int] | None) -> None:
+        with self._pool_lock:
+            with self._watermark_lock:
+                has_stale_readers = any(
+                    expected_ident is None or self._conn_inode.get(r) != expected_ident
+                    for r in self._read_pool
+                )
+        if has_stale_readers:
+            self._fence_ledger_on_identity_change(expected_ident, holding_write_lock=True)
+
+    def _verify_writer_identity(self, conn: sqlite3.Connection, *, rollback_on_mismatch: bool) -> None:
+        current_ident = self._path_identity()
+        if current_ident is not None and current_ident == self._writer_inode:
+            return
+        if rollback_on_mismatch:
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except Exception:
+                pass
+        self._fence_ledger_on_identity_change(current_ident, holding_write_lock=True)
+        raise DomainError("busy", "Measurement ledger path changed during write")
+
     def _ensure_writer(self, *, check_identity: bool = True) -> sqlite3.Connection:
         if self._fork_fenced:
             raise DomainError(
@@ -1032,23 +1055,9 @@ class Ledger:
                 # Path was replaced or became invalid: fence the entire ledger (writer + pooled readers + ETag state).
                 self._fence_ledger_on_identity_change(current_ident, holding_write_lock=True)
                 conn = None
-        if conn is None:
-            current_ident = self._path_identity()
-            with self._pool_lock:
-                with self._watermark_lock:
-                    has_stale_readers = any(
-                        current_ident is None or self._conn_inode.get(r) != current_ident
-                        for r in self._read_pool
-                    )
-            if has_stale_readers:
-                self._fence_ledger_on_identity_change(current_ident, holding_write_lock=True)
+        self._fence_stale_readers_for_writer(self._path_identity())
         conn, ident = self._open_raw_connection(readonly=False, holding_write_lock=True)
-        # Re-check in case another thread pooled a stale reader while we opened.
-        with self._pool_lock:
-            with self._watermark_lock:
-                has_stale_readers = any(self._conn_inode.get(r) != ident for r in self._read_pool)
-        if has_stale_readers:
-            self._fence_ledger_on_identity_change(ident, holding_write_lock=True)
+        self._fence_stale_readers_for_writer(ident)
         self._write_conn = conn
         with self._watermark_lock:
             self._writer_inode = ident
@@ -1080,22 +1089,17 @@ class Ledger:
             try:
                 conn = self._ensure_writer(check_identity=outer)
                 yield conn
-                if outer and conn.in_transaction:
-                    current_ident = self._path_identity()
-                    if current_ident is None or current_ident != self._writer_inode:
-                        try:
-                            conn.rollback()
-                        except Exception:
-                            pass
-                        self._fence_ledger_on_identity_change(current_ident, holding_write_lock=True)
-                        raise DomainError("busy", "Measurement ledger path changed during write")
-                    with self._watermark_lock:
-                        self._watermark_gen += 1
-                    conn.commit()
-                    with self._watermark_lock:
-                        self._watermark_gen += 1
+                if outer:
+                    if conn.in_transaction:
+                        self._verify_writer_identity(conn, rollback_on_mismatch=True)
+                        with self._watermark_lock:
+                            self._watermark_gen += 1
+                        conn.commit()
+                        with self._watermark_lock:
+                            self._watermark_gen += 1
+                    self._verify_writer_identity(conn, rollback_on_mismatch=False)
             except BaseException as exc:
-                if outer and conn is not None:
+                if outer and conn is not None and self._write_conn is conn:
                     try:
                         if conn.in_transaction:
                             conn.rollback()

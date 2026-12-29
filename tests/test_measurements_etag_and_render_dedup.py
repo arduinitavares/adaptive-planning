@@ -860,6 +860,113 @@ class MeasurementsEtagConditionalTests(unittest.TestCase):
             ]
         self.assertEqual(persisted_ids, ["restored-c-base", "direct-write-c"])
 
+    def test_commit_window_same_path_replacement_fails_closed_fences_writer_and_recovers(self):
+        svc = self.app.state.service
+        led = measurement_service.ledger(svc)
+        _wait_db_quiescent(self.f.store.path)
+
+        def make_ctx(record_id: str, model_id: str) -> dict:
+            return {
+                "source_record_id": record_id,
+                "epoch": self.f.epoch,
+                "plan_id": self.plan_id,
+                "kind": "context",
+                "step_id": None,
+                "attempt_id": None,
+                "checkpoint_sequence": None,
+                "observed_at": self.f.clock().isoformat(),
+                "data": {"case_kind": "operational", "model_id": model_id},
+            }
+
+        # Seed initial ledger (inode A) with cached writer + pooled reader + ETag.
+        svc.record_measurement(make_ctx("orig-cw-1", "model-a"))
+        st0, h0, _ = self.request("/api/measurements")
+        self.assertEqual(st0, 200)
+        etag_a = dict(h0)["etag"]
+        old_writer = led._write_conn
+        self.assertIsNotNone(old_writer)
+        self.assertTrue(led._read_pool)
+
+        # Build clean restored ledger DB (inode B) ready to swap in during the commit window.
+        restored_b = self._build_restored_ledger_db(
+            self.root / "restored-commit-window.sqlite",
+            [make_ctx("restored-cw-base", "model-b-base")],
+        )
+
+        # Inject same-path ledger replacement RIGHT AFTER the pre-commit _path_identity() check
+        # succeeds (call #2: call #1 is _ensure_writer, call #2 is pre-commit check) and BEFORE
+        # conn.commit() runs, while monitoring zero Python open()/os.open() on live SQLite files.
+        real_path_identity = led._path_identity
+        ident_calls = [0]
+        replaced = [False]
+
+        def racing_path_identity():
+            ident_calls[0] += 1
+            ident = real_path_identity()
+            if ident_calls[0] == 2 and not replaced[0]:
+                replaced[0] = True
+                self._checkpoint_and_replace_ledger(led.path, restored_b)
+                return ident  # Pre-commit check sees old inode A; conn.commit() hits unlinked A!
+            return ident
+
+        opened_db_paths: list[str] = []
+        real_open = builtins.open
+        real_os_open = os.open
+
+        def is_db_file(target) -> bool:
+            s = os.fspath(target) if isinstance(target, (str, bytes, os.PathLike)) else ""
+            if isinstance(s, bytes):
+                s = s.decode("utf-8", "replace")
+            return any(s.endswith(suffix) for suffix in (".sqlite", "-wal", "-shm", "-journal"))
+
+        with (
+            patch("builtins.open", side_effect=lambda f, *a, **kw: (opened_db_paths.append(str(f)) if is_db_file(f) else None, real_open(f, *a, **kw))[1]),
+            patch("os.open", side_effect=lambda p, *a, **kw: (opened_db_paths.append(str(p)) if is_db_file(p) else None, real_os_open(p, *a, **kw))[1]),
+        ):
+            with patch.object(led, "_path_identity", side_effect=racing_path_identity):
+                with self.assertRaises(DomainError) as err:
+                    svc.record_measurement(make_ctx("commit-window-obs", "model-race"))
+            self.assertEqual(err.exception.code, "busy")
+            self.assertTrue(replaced[0])
+            self.assertGreaterEqual(ident_calls[0], 3)
+
+            # Stale writer handle and stale pooled readers MUST be fenced and closed immediately.
+            self.assertIsNone(led._write_conn)
+            self.assertIsNone(led._writer_inode)
+            self.assertEqual(led._read_pool, [])
+            with self.assertRaises(sqlite3.ProgrammingError):
+                old_writer.execute("SELECT 1")
+
+            # Stale ETag from inode A MUST NOT return 304; restored DB omits the unacknowledged write.
+            st_after_fail, _, b_after_fail = self.request(
+                "/api/measurements", extra=(("if-none-match", etag_a.encode()),)
+            )
+            self.assertEqual(st_after_fail, 200)
+            self.assertEqual(
+                [o["source_record_id"] for o in json.loads(b_after_fail)["observations"]],
+                ["restored-cw-base"],
+            )
+
+            # Subsequent record_measurement() cleanly opens the restored DB and persists durably!
+            ack = svc.record_measurement(make_ctx("commit-window-obs", "model-recovered"))
+            self.assertFalse(ack["replayed"])
+            st_after_retry, _, b_after_retry = self.request("/api/measurements")
+            self.assertEqual(st_after_retry, 200)
+            self.assertEqual(
+                [o["source_record_id"] for o in json.loads(b_after_retry)["observations"]],
+                ["restored-cw-base", "commit-window-obs"],
+            )
+
+        self.assertEqual(opened_db_paths, [], f"Unexpected Python FD opens on SQLite files: {opened_db_paths}")
+
+        # Survives clean shutdown on disk in the restored SQLite database.
+        self.app.state.close()
+        with closing(sqlite3.connect(led.path)) as fresh:
+            persisted_ids = [
+                row[0] for row in fresh.execute("SELECT source_record_id FROM observations ORDER BY sequence")
+            ]
+        self.assertEqual(persisted_ids, ["restored-cw-base", "commit-window-obs"])
+
 
 class RenderDeduplicationAndCssTests(unittest.TestCase):
     def test_raw_bytes_passthrough_is_byte_for_byte_identical_and_single_json_dumps(self):
