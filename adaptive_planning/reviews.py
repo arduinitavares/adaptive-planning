@@ -7,7 +7,7 @@ import json
 import sqlite3
 import uuid
 
-from adaptive_planning import attempts, checkpoints, plans, resources
+from adaptive_planning import attempts, checkpoints, plans, resources, schema
 from adaptive_planning.core import MAX_EVIDENCE_ITEMS
 from adaptive_planning.types import (
     ArtifactRef, AttemptId, Command, DefinitionVersion, DomainError, MutationReceipt, PlanDraft, PlanId, StepId, _to_review,
@@ -39,11 +39,34 @@ class _Target:
 def _checkpoint_sequences(connection, plan_id, attempt_id):
     sequences = {row[0] for row in connection.execute(
         "SELECT sequence FROM checkpoints WHERE plan_id=? AND attempt_id=?", (plan_id, attempt_id))}
-    for sequence, raw in connection.execute(
-            "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence", (plan_id,)):
-        data = attempts._object(raw, "checkpoint publication")
-        if data.get("attempt_id") == attempt_id:
-            sequences.add(sequence)
+    if type(attempt_id) is not str or checkpoints._int_str_digits_below_limit():
+        sql = (
+            "SELECT sequence,payload FROM events "
+            "WHERE plan_id=? AND kind='record_checkpoint' ORDER BY sequence"
+        )
+        params = (plan_id,)
+    elif attempt_id.isascii() and "\x00" not in attempt_id:
+        sql = (
+            "SELECT sequence,payload FROM events "
+            f"WHERE plan_id=? AND kind='record_checkpoint' AND ({schema.EVENTS_CHECKPOINT_ATTEMPT_EXPR})=? "
+            "UNION ALL "
+            "SELECT sequence,payload FROM events "
+            f"WHERE plan_id=? AND kind='record_checkpoint' AND ({schema.EVENTS_CHECKPOINT_ATTEMPT_EXPR}) IS NULL "
+            "ORDER BY sequence"
+        )
+        params = (plan_id, attempt_id, plan_id)
+    else:
+        sql = (
+            "SELECT sequence,payload FROM events "
+            f"WHERE plan_id=? AND kind='record_checkpoint' AND ({schema.EVENTS_CHECKPOINT_ATTEMPT_EXPR}) IS NULL "
+            "ORDER BY sequence"
+        )
+        params = (plan_id,)
+    with contextlib.closing(connection.execute(sql, params)) as cursor:
+        for sequence, raw in cursor:
+            data = attempts._object(raw, "checkpoint publication")
+            if data.get("attempt_id") == attempt_id:
+                sequences.add(sequence)
     return sorted(sequences)
 
 
@@ -240,15 +263,36 @@ def _validate_review_cycle(connection, source, cycle, supplied_artifact, before_
     elif cycle.get("kind") == "accepted-invalidation":
         if set(cycle) != {"kind", *scoped, "result_version", "boundary", "invalidations"} or type(cycle["boundary"]) is not int:
             raise DomainError("invalid", "Verifier invalidation cycle is malformed")
-        plan = plans._load_plan(connection, source["plan_id"])
-        hist = attempts._accepted_history(connection, plan, source["step_id"], cycle["result_version"])
-        accepted, aid, definition, _ = hist
-        expected, _ = _accepted_cycle(connection, plan, source["step_id"], aid, definition,
-                                      cycle["result_version"], boundary=cycle["boundary"],
-                                      accepted_cache={(source["step_id"], cycle["result_version"]): hist})
+        plan_id, step_id = source["plan_id"], source["step_id"]
+        result_version, boundary = cycle["result_version"], cycle["boundary"]
+        cacheable = type(plan_id) is str and type(step_id) is str and type(result_version) is str
+        cycle_key = ("_accepted_cycle", plan_id, step_id, result_version, boundary) if cacheable else None
+        cached = submissions.get(cycle_key) if cycle_key is not None else None
+        if cached is None:
+            plan_key = ("_plan", plan_id) if type(plan_id) is str else None
+            plan = submissions.get(plan_key) if plan_key is not None else None
+            if plan is None:
+                plan = plans._load_plan(connection, plan_id)
+                if plan_key is not None:
+                    submissions[plan_key] = plan
+            hist_key = ("_accepted_history", plan_id, step_id, result_version) if cacheable else None
+            hist = submissions.get(hist_key) if hist_key is not None else None
+            if hist is None:
+                hist = attempts._accepted_history(connection, plan, step_id, result_version)
+                if hist_key is not None:
+                    submissions[hist_key] = hist
+            accepted, aid, definition, _ = hist
+            expected, _ = _accepted_cycle(connection, plan, step_id, aid, definition,
+                                          result_version, boundary=boundary,
+                                          accepted_cache={(step_id, result_version): hist})
+            cached = (accepted, aid, definition, expected)
+            if cycle_key is not None:
+                submissions[cycle_key] = cached
+        else:
+            accepted, aid, definition, expected = cached
         if accepted != artifact or aid != source["attempt_id"] or definition != source["definition"] or cycle != expected:
             raise DomainError("invalid", "Verifier artifact contradicts accepted invalidation history")
-        sequence = cycle["boundary"]
+        sequence = boundary
     else:
         raise DomainError("invalid", "Verifier review cycle is unknown")
     if sequence >= before_sequence:
