@@ -5,6 +5,23 @@ import sqlite3
 
 SCHEMA_VERSION: int = 2
 
+# Review-provenance partial expression index predicates. Placing each 0/1 CASE
+# expression as the second index key column lets SQLite seek directly without
+# ANALYZE or INDEXED BY while remaining portable to unindexed :memory: tables.
+# The 4300-byte threshold matches Python's default sys.get_int_max_str_digits();
+# readers fall back to a full scan if a process lowers that limit below 4300.
+EVENTS_BAD_JSON_BYTE_LIMIT: int = 4300
+EVENTS_BAD_JSON_EXPR: str = (
+    "CASE WHEN typeof(payload) != 'text' OR NOT json_valid(payload) "
+    "OR json_type(payload) != 'object' "
+    "OR instr(CAST(payload AS BLOB), X'00') > 0 "
+    f"OR length(CAST(payload AS BLOB)) >= {EVENTS_BAD_JSON_BYTE_LIMIT} THEN 1 ELSE 0 END"
+)
+EVENTS_REVIEW_REF_EXPR: str = (
+    "CASE WHEN typeof(payload) = 'text' AND (instr(payload, 'review_id') > 0 "
+    r"OR instr(payload, '\u') > 0) THEN 1 ELSE 0 END"
+)
+
 # Identity indexes decode only the strictly shaped v1 attestation. CASE, rather
 # than AND evaluation order, keeps historical opaque/malformed text readable.
 _RESOURCE_ATTESTATION = "CASE WHEN json_valid(physical_identity) THEN physical_identity ELSE '{}' END"
@@ -129,6 +146,13 @@ WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
     """CREATE INDEX IF NOT EXISTS idx_capabilities_lookup ON capabilities (plan_id, role, epoch, secret_hash);""",
     """CREATE INDEX IF NOT EXISTS idx_capabilities_active_orch ON capabilities (plan_id, role, revoked)
 WHERE revoked = 0;""",
+    """CREATE INDEX IF NOT EXISTS idx_capabilities_active_attempt ON capabilities (
+    epoch,
+    plan_id,
+    json_extract(payload, '$.attempt_id'),
+    json_extract(payload, '$.generation')
+)
+WHERE role = 'attempt' AND revoked = 0 AND valid_until IS NULL AND json_valid(payload);""",
     # 6. resources
     """CREATE TABLE IF NOT EXISTS resources (
     resource_id TEXT PRIMARY KEY,
@@ -439,6 +463,12 @@ WHERE active = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_bad_json
+ON events (plan_id, {EVENTS_BAD_JSON_EXPR}, sequence)
+WHERE {EVENTS_BAD_JSON_EXPR} = 1;""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_review_ref
+ON events (plan_id, {EVENTS_REVIEW_REF_EXPR}, sequence)
+WHERE {EVENTS_REVIEW_REF_EXPR} = 1;""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,

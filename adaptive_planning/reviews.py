@@ -349,8 +349,7 @@ def _selected_review(connection: sqlite3.Connection, target: _Target) -> tuple[s
         links = _links(target)
         namespace = None
         latest, seen = None, set()
-        for sequence, raw in connection.execute(
-            "SELECT sequence,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
+        for sequence, raw in attempts._iter_review_provenance_events(connection, plan_id):
             event = attempts._object(raw, "review provenance")
             identity = event.get("review_id")
             if not isinstance(identity, str) or identity not in rows or identity in seen:

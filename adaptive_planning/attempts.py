@@ -1,6 +1,7 @@
 """Transaction-local assignment, accepted input availability and semantic worker progress."""
 from __future__ import annotations
 
+import contextlib
 from dataclasses import replace
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -8,9 +9,10 @@ from datetime import datetime
 import json
 import secrets
 import sqlite3
+import sys
 import uuid
 
-from adaptive_planning import plans, resources
+from adaptive_planning import plans, resources, schema
 from adaptive_planning.config import DEFAULT_STALE_SECONDS
 from adaptive_planning.core import MAX_TEXT_LEN, PlanValidationError, validate_execution_scope, validate_service_graph
 from adaptive_planning.ownership import (
@@ -498,31 +500,473 @@ def _accepted_output(connection: sqlite3.Connection, plan, prerequisite: str, re
     return artifact
 
 
+_SQLITE_IN_CHUNK: int = 200
+
+
+def _iter_review_provenance_events(connection: sqlite3.Connection, plan_id: PlanId):
+    """Yield (sequence, payload) in ascending sequence order covering all review mentions and invalid/large payloads."""
+    int_limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if 0 < int_limit < schema.EVENTS_BAD_JSON_BYTE_LIMIT:
+        with contextlib.closing(connection.execute(
+            "SELECT sequence, payload FROM events WHERE plan_id=? ORDER BY sequence",
+            (plan_id,),
+        )) as cursor:
+            yield from cursor
+        return
+    with (
+        contextlib.closing(connection.execute(
+            f"SELECT sequence, payload FROM events WHERE plan_id=? AND {schema.EVENTS_BAD_JSON_EXPR} = 1 ORDER BY sequence",
+            (plan_id,),
+        )) as bad_cur,
+        contextlib.closing(connection.execute(
+            f"SELECT sequence, payload FROM events WHERE plan_id=? AND {schema.EVENTS_REVIEW_REF_EXPR} = 1 ORDER BY sequence",
+            (plan_id,),
+        )) as ref_cur,
+    ):
+        bad_row = bad_cur.fetchone()
+        ref_row = ref_cur.fetchone()
+        while bad_row is not None and ref_row is not None:
+            if bad_row[0] < ref_row[0]:
+                yield bad_row
+                bad_row = bad_cur.fetchone()
+            elif ref_row[0] < bad_row[0]:
+                yield ref_row
+                ref_row = ref_cur.fetchone()
+            else:
+                yield bad_row
+                bad_row = bad_cur.fetchone()
+                ref_row = ref_cur.fetchone()
+        while bad_row is not None:
+            yield bad_row
+            bad_row = bad_cur.fetchone()
+        while ref_row is not None:
+            yield ref_row
+            ref_row = ref_cur.fetchone()
+
+
+def _validate_bindings(connection, plan, definition, execution, bindings):
+    """Validate prerequisite bindings in batched queries with exact sequential order and error parity."""
+    if not bindings:
+        return
+    plan_id = plan.plan_id
+    deps = set(definition["dependencies"])
+    steps_by_id = {node.step_id: node for node in plan.steps}
+
+    # Phase 1: find the maximal prefix passing pure-Python header and step checks.
+    prefix_end = 0
+    for binding in bindings:
+        if (not all(_nonblank(value) for value in (binding.prerequisite, binding.result_version, binding.checked_base))
+                or binding.prerequisite not in deps
+                or binding.checked_base != execution.checked_base):
+            break
+        step = steps_by_id.get(binding.prerequisite)
+        if (step is None or step.state != "complete" or not step.evidence
+                or not all(_nonblank(item) for item in step.evidence)):
+            break
+        prefix_end += 1
+
+    # Batch-load live attempts, result_versions, and accepted attempts for the valid prefix.
+    live_prereqs: set[str] = set()
+    result_versions_map: dict[tuple[str, str], tuple] = {}
+    accepted_attempts_by_step: dict[str, list[tuple]] = {}
+    if prefix_end:
+        prereq_ids = list(dict.fromkeys(bindings[i].prerequisite for i in range(prefix_end)))
+        rv_ids = list(dict.fromkeys(bindings[i].result_version for i in range(prefix_end)))
+        for offset in range(0, len(prereq_ids), _SQLITE_IN_CHUNK):
+            chunk = prereq_ids[offset:offset + _SQLITE_IN_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            for (sid,) in connection.execute(
+                f"SELECT DISTINCT step_id FROM attempts "
+                f"WHERE plan_id=? AND step_id IN ({placeholders}) AND state IN ({plans._LIVE_SQL})",
+                (plan_id, *chunk),
+            ):
+                live_prereqs.add(sid)
+            for row in connection.execute(
+                f"SELECT attempt_id,step_id,assignee,state,version,definition_version,started_at,payload "
+                f"FROM attempts WHERE plan_id=? AND step_id IN ({placeholders}) AND state='accepted'",
+                (plan_id, *chunk),
+            ):
+                accepted_attempts_by_step.setdefault(row[1], []).append(row)
+        for offset in range(0, len(rv_ids), _SQLITE_IN_CHUNK):
+            chunk = rv_ids[offset:offset + _SQLITE_IN_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            for step_id, result_version, kind, identity, summary, digest in connection.execute(
+                f"SELECT step_id,result_version,artifact_kind,identity,summary,digest "
+                f"FROM result_versions WHERE plan_id=? AND result_version IN ({placeholders})",
+                (plan_id, *chunk),
+            ):
+                result_versions_map[(step_id, result_version)] = (kind, identity, summary, digest)
+
+    # Phase 2: resolve unique accepted producers without raising ahead of earlier bindings.
+    producers_by_idx: dict[int, tuple] = {}
+    phase2_error: tuple[int, DomainError] | None = None
+    for idx in range(prefix_end):
+        binding = bindings[idx]
+        prerequisite = binding.prerequisite
+        result_version = binding.result_version
+        step = steps_by_id[prerequisite]
+        if prerequisite in live_prereqs:
+            phase2_error = (idx, DomainError("invalid", "A live prerequisite claim contradicts accepted output"))
+            break
+        result = result_versions_map.get((prerequisite, result_version))
+        producers = []
+        try:
+            for row in accepted_attempts_by_step.get(prerequisite, ()):
+                data = _object(row[7], "accepted attempt")
+                if data.get("result_version") == result_version:
+                    producers.append((row, data))
+        except DomainError as err:
+            phase2_error = (idx, err)
+            break
+        if result is None or len(producers) != 1:
+            phase2_error = (idx, DomainError("invalid", "The exact accepted output has no unique coherent producer"))
+            break
+        producer, data = producers[0]
+        if data.get("definition") != step.definition or producer[5] != step.definition["definition_version"]:
+            phase2_error = (idx, DomainError("invalid", "Accepted output does not match its frozen prerequisite definition"))
+            break
+        try:
+            artifact = _artifact(data.get("artifact"))
+        except DomainError as err:
+            phase2_error = (idx, err)
+            break
+        if tuple(result) != (artifact.kind, artifact.identity, artifact.summary, artifact.digest):
+            phase2_error = (idx, DomainError("invalid", "Accepted output metadata contradicts its full artifact"))
+            break
+        links = dict(step_id=prerequisite, attempt_id=producer[0], result_version=result_version,
+                     artifact=artifact, definition=step.definition)
+        producers_by_idx[idx] = (step, producer, data, artifact, links)
+
+    # Phase 3: batch-load checkpoints, matching reviews, and referenced audit events.
+    candidate_cp_seqs: dict[int, list[int]] = {idx: [] for idx in producers_by_idx}
+    matched_reviews: dict[int, dict[str, str]] = {idx: {} for idx in producers_by_idx}
+    audit_events: dict[int, str | None] = {}
+    if producers_by_idx:
+        attempt_to_indices: dict[str, list[int]] = {}
+        for idx, (_, producer, _, _, _) in producers_by_idx.items():
+            attempt_to_indices.setdefault(producer[0], []).append(idx)
+        attempt_ids = list(attempt_to_indices)
+
+        needed_event_seqs: set[int] = set()
+        for offset in range(0, len(attempt_ids), _SQLITE_IN_CHUNK):
+            chunk = attempt_ids[offset:offset + _SQLITE_IN_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            with contextlib.closing(connection.execute(
+                f"SELECT attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
+                f"FROM checkpoints WHERE plan_id=? AND attempt_id IN ({placeholders}) "
+                f"ORDER BY attempt_id, sequence",
+                (plan_id, *chunk),
+            )) as cursor:
+                for attempt_id, sequence, outcome, check, raw_evidence, origin, raw_artifact in cursor:
+                    if outcome != "passed" or not _nonblank(check):
+                        continue
+                    try:
+                        supplied = _artifact(json.loads(raw_artifact))
+                        ev_decoded = json.loads(raw_evidence)
+                    except (ValueError, TypeError, DomainError):
+                        continue
+                    for idx in attempt_to_indices[attempt_id]:
+                        _, producer, _, artifact, _ = producers_by_idx[idx]
+                        if origin == producer[2] and supplied == artifact and _passing_evidence(ev_decoded, artifact):
+                            candidate_cp_seqs[idx].append(sequence)
+                            if type(sequence) is int and sequence >= 1:
+                                needed_event_seqs.add(sequence)
+
+            last_proof_by_idx: dict[int, tuple[str, str]] = {}
+            with contextlib.closing(connection.execute(
+                f"SELECT attempt_id,step_id,review_id,reviewer,verdict,evidence,artifact "
+                f"FROM reviews WHERE plan_id=? AND attempt_id IN ({placeholders})",
+                (plan_id, *chunk),
+            )) as cursor:
+                for attempt_id, step_id, review_id, reviewer, verdict, raw_evidence, raw_artifact in cursor:
+                    if verdict != "passed" or not _nonblank(reviewer):
+                        continue
+                    proof = (raw_artifact, raw_evidence)
+                    decoded_pair = None
+                    for idx in attempt_to_indices[attempt_id]:
+                        _, producer, _, artifact, _ = producers_by_idx[idx]
+                        if step_id != producer[1] or reviewer == producer[2]:
+                            continue
+                        if proof != last_proof_by_idx.get(idx):
+                            if decoded_pair is None:
+                                try:
+                                    decoded_pair = (_artifact(json.loads(raw_artifact)), json.loads(raw_evidence))
+                                except (ValueError, TypeError, DomainError):
+                                    break
+                            if decoded_pair[0] != artifact or not _passing_evidence(decoded_pair[1], artifact):
+                                continue
+                            last_proof_by_idx[idx] = proof
+                        matched_reviews[idx][review_id] = reviewer
+            last_proof_by_idx.clear()
+
+        for _, _, data, _, _ in producers_by_idx.values():
+            for key in ("checkpoint_sequence", "review_sequence", "accepted_sequence"):
+                if key in data:
+                    seq = data[key]
+                    if type(seq) is int and seq >= 1:
+                        needed_event_seqs.add(seq)
+
+        if needed_event_seqs:
+            seq_list = sorted(needed_event_seqs)
+            for seq in seq_list:
+                audit_events[seq] = None
+            for offset in range(0, len(seq_list), _SQLITE_IN_CHUNK):
+                chunk = seq_list[offset:offset + _SQLITE_IN_CHUNK]
+                placeholders = ",".join("?" * len(chunk))
+                for seq, raw in connection.execute(
+                    f"SELECT sequence,payload FROM events WHERE plan_id=? AND sequence IN ({placeholders})",
+                    (plan_id, *chunk),
+                ):
+                    audit_events[seq] = raw
+
+    def _audit_event_cached(sequence, **links):
+        if type(sequence) is not int or sequence < 1:
+            raise DomainError("invalid", "Accepted output has an invalid audit pointer")
+        if sequence not in audit_events:
+            row = connection.execute(
+                "SELECT payload FROM events WHERE plan_id=? AND sequence=?", (plan_id, sequence)
+            ).fetchone()
+            audit_events[sequence] = None if row is None else row[0]
+        raw = audit_events[sequence]
+        if raw is None:
+            raise DomainError("invalid", "Accepted output has a missing scoped audit event")
+        data_ev = _object(raw, "accepted output audit event")
+        if not _audit_links(data_ev, **links):
+            raise DomainError("invalid", "Accepted output audit links contradict its retained history")
+        return data_ev
+
+    def _validate_proof_pointers_cached(source, checkpoints_set, reviews_map, links):
+        if "checkpoint_sequence" in source:
+            seq = source["checkpoint_sequence"]
+            _audit_event_cached(seq, **links)
+            if seq not in checkpoints_set:
+                raise DomainError("invalid", "Accepted output requires its artifact-bound passing checkpoint")
+        if "review_sequence" in source:
+            review_event = _audit_event_cached(source["review_sequence"], **links)
+            review_id = review_event.get("review_id")
+            if not _nonblank(review_id) or review_id not in reviews_map:
+                raise DomainError("invalid", "Accepted output review pointer does not identify a matching passing review")
+
+    invs_loaded = False
+    invs_by_key: dict[tuple[str, str], list[tuple[int, object]]] = {}
+    resolutions_loaded = False
+    max_bad_res_seq = 0
+    unresolved_by_idx: dict[int, set[str]] = {}
+    review_prov_loaded = False
+    review_after_inv_ok: dict[int, bool] = {}
+    resolved_resources: dict[str, str] = {}
+
+    def _ensure_invalidations():
+        nonlocal invs_loaded
+        if invs_loaded:
+            return
+        invs_loaded = True
+        batch_keys = {(bindings[i].prerequisite, bindings[i].result_version) for i in producers_by_idx}
+        with contextlib.closing(connection.execute(
+            "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='invalidate_result' ORDER BY sequence",
+            (plan_id,),
+        )) as cursor:
+            for sequence, raw in cursor:
+                inv_data = _object(raw, "invalidation history")
+                producer_step = inv_data.get("producer_step_id", inv_data.get("step_id"))
+                rv = inv_data.get("result_version")
+                if isinstance(producer_step, str) and isinstance(rv, str) and (producer_step, rv) in batch_keys:
+                    invs_by_key.setdefault((producer_step, rv), []).append((sequence, inv_data.get("invalidation_id")))
+
+    def _ensure_resolutions():
+        nonlocal resolutions_loaded, max_bad_res_seq
+        if resolutions_loaded:
+            return
+        resolutions_loaded = True
+        targets_by_step_iid: dict[tuple[str, str], list[tuple[int, int, str, ArtifactRef, dict]]] = {}
+        min_inv_seq: int | None = None
+        for i, (_, _, _, art_i, links_i) in producers_by_idx.items():
+            b_i = bindings[i]
+            invs_i = invs_by_key.get((b_i.prerequisite, b_i.result_version))
+            if not invs_i:
+                continue
+            ids_i = [identity for _, identity in invs_i]
+            if any(not _nonblank(identity) for identity in ids_i) or len(ids_i) != len(set(ids_i)):
+                continue
+            first_seq = invs_i[0][0]
+            if min_inv_seq is None or first_seq < min_inv_seq:
+                min_inv_seq = first_seq
+            unresolved_by_idx[i] = set(ids_i)
+            for inv_seq, iid in invs_i:
+                targets_by_step_iid.setdefault((b_i.prerequisite, iid), []).append(
+                    (i, inv_seq, b_i.result_version, art_i, links_i)
+                )
+        if min_inv_seq is None:
+            return
+        with contextlib.closing(connection.execute(
+            "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='resolve_invalidation' "
+            "AND sequence>? ORDER BY sequence",
+            (plan_id, min_inv_seq),
+        )) as cursor:
+            for res_seq, raw in cursor:
+                try:
+                    candidate = _object(raw, "invalidation resolution")
+                except DomainError:
+                    max_bad_res_seq = res_seq
+                    continue
+                iid = candidate.get("invalidation_id")
+                aff = candidate.get("affected_step_id")
+                if not isinstance(iid, str) or not isinstance(aff, str):
+                    continue
+                targets = targets_by_step_iid.get((aff, iid))
+                if not targets:
+                    continue
+                for i, inv_seq, rv_i, art_i, links_i in targets:
+                    if res_seq <= inv_seq:
+                        continue
+                    if (candidate.get("disposition") == "revalidated"
+                            and candidate.get("corrected_result_version") == rv_i
+                            and _audit_links(candidate, **links_i)
+                            and _passing_evidence(candidate.get("evidence"), art_i)):
+                        unresolved_by_idx[i].discard(iid)
+                    else:
+                        unresolved_by_idx[i].add(iid)
+
+    def _ensure_review_provenance():
+        nonlocal review_prov_loaded
+        if review_prov_loaded:
+            return
+        review_prov_loaded = True
+        review_waiters: dict[str, list[int]] = {}
+        seen_by_idx: dict[int, set[str]] = {}
+        last_inv_by_idx: dict[int, int] = {}
+        links_by_idx: dict[int, dict] = {}
+        total_reviews_by_idx: dict[int, int] = {}
+        pending_indices: set[int] = set()
+        for i, (step_i, _, _, _, links_i) in producers_by_idx.items():
+            if not step_i.definition["review_required"]:
+                continue
+            b_i = bindings[i]
+            invs_i = invs_by_key.get((b_i.prerequisite, b_i.result_version))
+            if not invs_i or i not in unresolved_by_idx or unresolved_by_idx[i]:
+                continue
+            revs_i = matched_reviews[i]
+            if not revs_i:
+                review_after_inv_ok[i] = False
+                continue
+            review_after_inv_ok[i] = False
+            pending_indices.add(i)
+            seen_by_idx[i] = set()
+            last_inv_by_idx[i] = invs_i[-1][0]
+            links_by_idx[i] = links_i
+            total_reviews_by_idx[i] = len(revs_i)
+            for rid in revs_i:
+                review_waiters.setdefault(rid, []).append(i)
+        if not pending_indices:
+            return
+        for sequence, raw in _iter_review_provenance_events(connection, plan_id):
+            try:
+                ev_data = _object(raw, "review audit event")
+            except DomainError:
+                continue
+            review_id = ev_data.get("review_id")
+            if not _nonblank(review_id):
+                continue
+            waiters = review_waiters.get(review_id)
+            if not waiters:
+                continue
+            for i in waiters:
+                if i not in pending_indices:
+                    continue
+                seen_i = seen_by_idx[i]
+                if review_id in seen_i:
+                    continue
+                seen_i.add(review_id)
+                if sequence > last_inv_by_idx[i] and _audit_links(ev_data, **links_by_idx[i]):
+                    review_after_inv_ok[i] = True
+                    pending_indices.discard(i)
+                elif len(seen_i) == total_reviews_by_idx[i]:
+                    pending_indices.discard(i)
+            if not pending_indices:
+                break
+
+    def _resolve_resource_cached(rid: str) -> str:
+        resolved = resolved_resources.get(rid)
+        if resolved is None:
+            resolved = resources.resolve_resource_id(connection, rid)
+            resolved_resources[rid] = resolved
+        return resolved
+
+    # Phase 4: validate each binding in exact sequential order.
+    for idx, binding in enumerate(bindings):
+        if (not all(_nonblank(value) for value in (binding.prerequisite, binding.result_version, binding.checked_base))
+                or binding.prerequisite not in deps
+                or binding.checked_base != execution.checked_base):
+            raise DomainError("invalid", "Availability must name a dependency at this consumer's exact final base")
+        step = steps_by_id.get(binding.prerequisite)
+        if (step is None or step.state != "complete" or not step.evidence
+                or not all(_nonblank(item) for item in step.evidence)):
+            raise DomainError("invalid", "Availability requires a completed prerequisite with retained evidence")
+        if phase2_error is not None and idx == phase2_error[0]:
+            raise phase2_error[1]
+        step, producer, data, artifact, links = producers_by_idx[idx]
+
+        checkpoints_set = set()
+        for seq in candidate_cp_seqs[idx]:
+            _audit_event_cached(seq, **links)
+            checkpoints_set.add(seq)
+        if not checkpoints_set:
+            raise DomainError("invalid", "Accepted output requires its artifact-bound passing checkpoint")
+        reviews_map = matched_reviews[idx]
+        if step.definition["review_required"] and not reviews_map:
+            raise DomainError("invalid", "Accepted output requires a distinct matching passing review")
+        _validate_proof_pointers_cached(data, checkpoints_set, reviews_map, links)
+        if "accepted_sequence" in data:
+            accepted_event = _audit_event_cached(data["accepted_sequence"], **links)
+            _validate_proof_pointers_cached(accepted_event, checkpoints_set, reviews_map, links)
+            for name in ("checkpoint_sequence", "review_sequence"):
+                if name in accepted_event and name in data and accepted_event[name] != data[name]:
+                    raise DomainError("invalid", "Accepted output contains contradictory audit pointers")
+            if "review_id" in accepted_event and (not _nonblank(accepted_event["review_id"])
+                                                  or accepted_event["review_id"] not in reviews_map):
+                raise DomainError("invalid", "Accepted output contains a contradictory review link")
+
+        _ensure_invalidations()
+        invs = invs_by_key.get((binding.prerequisite, binding.result_version))
+        if invs:
+            ids = [identity for _, identity in invs]
+            if any(not _nonblank(identity) for identity in ids) or len(ids) != len(set(ids)):
+                raise DomainError("held", "The accepted result has ambiguous invalidation history")
+            _ensure_resolutions()
+            if max_bad_res_seq > invs[0][0]:
+                raise DomainError("invalid", "The invalidation resolution is malformed")
+            if unresolved_by_idx[idx]:
+                raise DomainError("held", "The original accepted result requires explicit producer revalidation")
+            if step.definition["review_required"]:
+                if not reviews_map:
+                    raise DomainError("held", "The original accepted result requires explicit producer revalidation")
+                _ensure_review_provenance()
+                if not review_after_inv_ok.get(idx, False):
+                    raise DomainError("held", "The original accepted result requires explicit producer revalidation")
+
+        evidence = binding.evidence
+        if not _nonblank(evidence.summary) or not _nonblank(evidence.check) or evidence.blockers:
+            raise DomainError("invalid", "Availability requires meaningful successful evidence without unresolved blockers")
+        if evidence.workspace_id is not None:
+            if (execution.workspace_id is None
+                    or _resolve_resource_cached(evidence.workspace_id) != _resolve_resource_cached(execution.workspace_id)):
+                raise DomainError("invalid", "Availability evidence refers to an unrelated consumer workspace")
+        supplied = _artifact(evidence.artifact)
+        if binding.method in ("ancestor", "merge", "cherry-pick"):
+            valid = artifact.kind == "code" and supplied == artifact and evidence.result == "passed"
+        elif binding.method == "equivalent":
+            valid = (supplied.kind == artifact.kind and _nonblank(supplied.digest)
+                     and binding.artifact_digest == supplied.digest and evidence.result == "passed")
+        elif binding.method == "observation":
+            valid = artifact.kind != "code" and supplied == artifact and evidence.result in ("passed", "observation")
+        else:
+            valid = False
+        if not valid:
+            raise DomainError("invalid", "Availability method does not attest the exact accepted output at the final base")
+
+
 def _validate_binding(connection, plan, definition, execution, binding: Availability):
-    if (not all(_nonblank(value) for value in (binding.prerequisite, binding.result_version, binding.checked_base))
-            or binding.prerequisite not in definition["dependencies"]
-            or binding.checked_base != execution.checked_base):
-        raise DomainError("invalid", "Availability must name a dependency at this consumer's exact final base")
-    accepted = _accepted_output(connection, plan, binding.prerequisite, binding.result_version)
-    evidence = binding.evidence
-    if not _nonblank(evidence.summary) or not _nonblank(evidence.check) or evidence.blockers:
-        raise DomainError("invalid", "Availability requires meaningful successful evidence without unresolved blockers")
-    if evidence.workspace_id is not None:
-        if (execution.workspace_id is None or resources.resolve_resource_id(connection, evidence.workspace_id)
-                != resources.resolve_resource_id(connection, execution.workspace_id)):
-            raise DomainError("invalid", "Availability evidence refers to an unrelated consumer workspace")
-    supplied = _artifact(evidence.artifact)
-    if binding.method in ("ancestor", "merge", "cherry-pick"):
-        valid = accepted.kind == "code" and supplied == accepted and evidence.result == "passed"
-    elif binding.method == "equivalent":
-        valid = (supplied.kind == accepted.kind and _nonblank(supplied.digest)
-                 and binding.artifact_digest == supplied.digest and evidence.result == "passed")
-    elif binding.method == "observation":
-        valid = accepted.kind != "code" and supplied == accepted and evidence.result in ("passed", "observation")
-    else:
-        valid = False
-    if not valid:
-        raise DomainError("invalid", "Availability method does not attest the exact accepted output at the final base")
+    _validate_bindings(connection, plan, definition, execution, (binding,))
 
 
 def _new_target(connection, command, *, binding=False):
@@ -625,8 +1069,7 @@ def bind_availability(connection: sqlite3.Connection, command: Command) -> Mutat
     if not bindings or not _nonblank(checked_base) or len({binding.prerequisite for binding in bindings}) != len(bindings):
         raise DomainError("invalid", "Binding requires a nonempty set of distinct prerequisite attestations")
     prepared = replace(execution, checked_base=checked_base)
-    for binding in bindings:
-        _validate_binding(connection, plan, step.definition, prepared, binding)
+    _validate_bindings(connection, plan, step.definition, prepared, bindings)
     existing = data.get("availability_bindings", {}) if execution.checked_base == checked_base else {}
     if not isinstance(existing, dict):
         raise DomainError("invalid", "The consumer has malformed retained input bindings")
@@ -660,13 +1103,24 @@ def _worker_progress(connection, command, *, start):
         bindings = data.get("availability_bindings", {})
         if not isinstance(bindings, dict):
             raise DomainError("invalid", "The consumer has malformed retained input bindings")
+        ordered_bindings = []
+        binding_error = None
         for prerequisite in step.definition["dependencies"]:
             if prerequisite not in bindings:
-                raise DomainError("invalid", "Every accepted prerequisite needs this consumer's final-base binding")
-            binding = _to_availability(bindings[prerequisite])
+                binding_error = DomainError("invalid", "Every accepted prerequisite needs this consumer's final-base binding")
+                break
+            try:
+                binding = _to_availability(bindings[prerequisite])
+            except DomainError as err:
+                binding_error = err
+                break
             if binding.prerequisite != prerequisite:
-                raise DomainError("invalid", "The consumer binding names a different prerequisite")
-            _validate_binding(connection, plan, step.definition, execution, binding)
+                binding_error = DomainError("invalid", "The consumer binding names a different prerequisite")
+                break
+            ordered_bindings.append(binding)
+        _validate_bindings(connection, plan, step.definition, execution, ordered_bindings)
+        if binding_error is not None:
+            raise binding_error
     previous = plans._snapshot_proposal(plan)
     activity_ts = plans._timestamp(data["last_activity"])
     version, revision, ts = row[4] + 1, plan.revision + 1, plans._timestamp(plan.updated_at)
