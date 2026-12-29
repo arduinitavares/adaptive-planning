@@ -28,6 +28,13 @@ known dependencies and expansion conditions. It also shows the objective, active
 assignments, checks, evidence, retired steps, and revision history. It updates when
 the service commits a mutation.
 
+The dependency map opens on **Full route**. Dashed outlines and incoming
+arrows mark provisional stages. Select one to inspect its prerequisites and
+what would make it ready for planning. **Executable only** shows all concrete
+steps, including those still waiting. Both counts exclude retired steps.
+The filter stays selected when you refresh the page. Changing views leaves
+the plan and its permissions unchanged.
+
 Publish the known route with the first draft. Provisional stages are visible on
 the plan page and never count toward the executable horizon or appear in
 `list_ready` or assignments. Visibility grants no execution permission. A plan
@@ -139,6 +146,50 @@ explicit takeover, which changes coordination authority without renewing scope.
 The service enforces declared coordination and capability fences; it does not enforce filesystem permissions or stop host processes.
 Workers and operators remain responsible for actual isolation, resource declarations,
 and supported stopped-use evidence.
+
+### Human progress between turns
+
+Suppose a user must check availability, reserve a slot, then verify a workspace.
+The owner maintains a `plan-only` plan. Only the user can act on the target.
+Before giving the next instruction, follow the [handoff in the skill](../SKILL.md#human-progress-between-turns).
+
+If the user finds a listing without a slot count, keep availability pending
+and ask for the missing confirmation. Once the calendar confirms a free slot,
+record the user's check and its source in `draft.facts`. Retire `availability`
+with a reason, remove that dependency from `reserve`, update its definition
+version and set `draft.next_check` to reserving the slot. Keep `verify`
+dependent on `reserve`. Read back the revision before recommending the
+reservation. Repeated proof needs no new revision.
+
+On resume, check the service binding, events, ownership and current plan
+again. When the user's receipt confirms the reservation, retain earlier
+facts and add the observation below. Name the receipt as the source. Leave
+the booking code and email out of the plan and all revision and retirement
+reasons.
+
+Keep the step IDs. Remove the satisfied dependency from `verify`, update
+its definition version, and set the next check to verifying the workspace.
+Include these fields alongside the full updated
+`draft` in the same `revise_plan` payload.
+
+```json
+{
+  "reason": "The user reserved the slot. The booking receipt confirms the reservation.",
+  "authorization_change": null,
+  "retire_steps": [
+    {"step_id": "reserve", "reason": "The confirmed reservation makes another booking unnecessary."}
+  ]
+}
+```
+
+Keep prior definitions for retired actions. No remaining step or provisional
+stage can depend on a retired action. Preserve unrelated prerequisites.
+Verify with `read_plan` that the facts, dependencies and next check agree
+with the first remaining action in the roadmap. Here `verify` is pending.
+No worker is eligible in `plan-only` and no step was formally accepted.
+If publication conflicts, reread and reconcile before retrying. If the
+revision cannot be confirmed, identify the stale check and the blocker.
+Do not direct the user to repeat a verified action or advance on stale state.
 
 ### Correct an evidence classification
 

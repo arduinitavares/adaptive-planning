@@ -10,7 +10,13 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 
-from adaptive_planning.lifecycle import OutstandingRequirements
+from adaptive_planning.lifecycle import (
+    ITEM_MESSAGES as _ITEM_MESSAGES,
+    OutstandingRequirements,
+    REQUIREMENT_MESSAGES as _REQUIREMENT_MESSAGES,
+    domain_failure as _domain_failure,
+    item_error as _item_error,
+)
 from adaptive_planning.types import DomainError
 
 if TYPE_CHECKING:
@@ -25,31 +31,7 @@ _GRANT_FIELD = "orchestrator_token"
 _UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _PLAN_STATUSES = {"planning", "running", "stopped", "blocked", "complete"}
 _HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
-_ITEM_MESSAGES = {
-    "invalid": "The plan action is invalid.",
-    "not_found": "The plan could not be found.",
-    "conflict": "The action conflicts with the current plan state. Refresh the plan and try again.",
-    "forbidden": "A current owner grant is required for this plan.",
-    "fenced": "The owner grant has been superseded.",
-    "stale": "The plan metadata has changed. Refresh the plan and try again.",
-    "stale_epoch": "The installation epoch has changed. Refresh the plan and use a current owner grant.",
-    "held": "Resolve the active hold before trying again.",
-    "resource_conflict": "Resolve the plan's outstanding resource use before trying again.",
-    "busy": "The planning store is busy. Try again.",
-    "unsupported": "The plan action is unavailable.",
-    "internal_error": "The plan action could not be completed.",
-}
-_REQUIREMENT_MESSAGES = {
-    "required plan step": "Add at least one step to the plan.",
-    "unfinished step": "Complete or retire the remaining steps.",
-    "provisional stage": "Expand or remove the remaining provisional stages before finishing.",
-    "explicit plan block": "Clear the plan's block control.",
-    "live attempt": "Resolve active worker attempts.",
-    "active reservation": "Release active reservations.",
-    "unresolved resource use": "Resolve outstanding resource use.",
-    "active plan hold": "Resolve active plan holds.",
-    "active store hold": "Resolve active store holds.",
-}
+_ALLOWED_REQUIREMENT_MESSAGES = frozenset(_REQUIREMENT_MESSAGES.values())
 
 
 def _request_error(status: int, code: str, message: str) -> JSONResponse:
@@ -102,20 +84,6 @@ def _validate(payload) -> tuple[str, list[dict]]:
     return action, targets
 
 
-def _item_error(plan_id: str, code: str, *, message: str | None = None) -> dict:
-    if code not in _ITEM_MESSAGES:
-        code = "internal_error"
-    return {"plan_id": plan_id, "ok": False, "code": code, "message": message or _ITEM_MESSAGES[code]}
-
-
-def _domain_failure(plan_id: str, error: DomainError) -> dict:
-    code = error.code if isinstance(error.code, str) else "internal_error"
-    if isinstance(error, OutstandingRequirements) and all(k in _REQUIREMENT_MESSAGES for k in error.labels):
-        message = " ".join(_REQUIREMENT_MESSAGES[k] for k in error.labels)
-        return _item_error(plan_id, code, message=message)
-    return _item_error(plan_id, code)
-
-
 def _item_success(plan_id: str, action: str, receipt: dict) -> dict:
     status, archived, revision, replayed = (receipt[field] for field in ("status", "archived", "revision", "replayed"))
     if (receipt["plan_id"] != plan_id or receipt["action"] != action or receipt["ok"] is not True
@@ -124,6 +92,35 @@ def _item_success(plan_id: str, action: str, receipt: dict) -> dict:
         return _item_error(plan_id, "internal_error")
     return {"plan_id": plan_id, "ok": True, "action": action, "status": status,
             "archived": archived, "revision": revision, "replayed": replayed}
+
+
+def _is_allowlisted_requirement_message(message: object) -> bool:
+    if not isinstance(message, str) or not message.endswith("."):
+        return False
+    parts = message[:-1].split(". ")
+    return bool(parts) and all((part + ".") in _ALLOWED_REQUIREMENT_MESSAGES for part in parts)
+
+
+def _sanitize_batch_item(plan_id: str, action: str, item: object) -> dict:
+    if not isinstance(item, dict):
+        return _item_error(plan_id, "internal_error")
+    ok = item.get("ok")
+    if ok is True:
+        try:
+            return _item_success(plan_id, action, item)
+        except (KeyError, TypeError):
+            return _item_error(plan_id, "internal_error")
+    if ok is False:
+        if item.get("plan_id") != plan_id:
+            return _item_error(plan_id, "internal_error")
+        code = item.get("code")
+        if not isinstance(code, str) or code not in _ITEM_MESSAGES:
+            return _item_error(plan_id, "internal_error")
+        message = item.get("message")
+        if message == _ITEM_MESSAGES[code] or _is_allowlisted_requirement_message(message):
+            return _item_error(plan_id, code, message=message)
+        return _item_error(plan_id, code)
+    return _item_error(plan_id, "internal_error")
 
 
 def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[JSONResponse]]:
@@ -145,6 +142,35 @@ def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[J
             action, targets = _validate(json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object))
         except (ValueError, RecursionError, ClientDisconnect):
             return _request_error(400, "invalid", "The plan action request is invalid.")
+
+        manage_plans = getattr(service, "manage_plans", None)
+        if callable(manage_plans):
+            results: list[dict | None] = [None] * len(targets)
+            runnable_indices: list[int] = []
+            runnable_targets: list[dict] = []
+            for idx, target in enumerate(targets):
+                if not target.get(_GRANT_FIELD):
+                    results[idx] = _item_error(target["plan_id"], "forbidden")
+                else:
+                    runnable_indices.append(idx)
+                    runnable_targets.append(target)
+            if runnable_targets:
+                try:
+                    batch_results = await run_in_threadpool(manage_plans, action, runnable_targets)
+                except DomainError as error:
+                    for idx, target in zip(runnable_indices, runnable_targets):
+                        results[idx] = _domain_failure(target["plan_id"], error)
+                except Exception:
+                    for idx, target in zip(runnable_indices, runnable_targets):
+                        results[idx] = _item_error(target["plan_id"], "internal_error")
+                else:
+                    if not isinstance(batch_results, list) or len(batch_results) != len(runnable_targets):
+                        for idx, target in zip(runnable_indices, runnable_targets):
+                            results[idx] = _item_error(target["plan_id"], "internal_error")
+                    else:
+                        for idx, target, item in zip(runnable_indices, runnable_targets, batch_results):
+                            results[idx] = _sanitize_batch_item(target["plan_id"], action, item)
+            return JSONResponse({"results": results}, headers=_HEADERS)
 
         results = []
         for target in targets:
