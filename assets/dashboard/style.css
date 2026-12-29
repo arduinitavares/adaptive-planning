@@ -958,10 +958,17 @@ body {
 
 .graph-viewport {
   position: relative;
-  min-width: 100%;
+  margin-inline: auto;
   min-height: 100%;
   padding: 0;
   box-sizing: border-box;
+}
+
+@media screen {
+  /* Let the compositor move the fixed-size graph as the margins change. */
+  .graph-viewport[data-fixed-width="true"] {
+    transform: translateZ(0);
+  }
 }
 
 .graph-svg {
@@ -992,43 +999,10 @@ body {
   stroke-dasharray: 4 2;
 }
 
-.edge-path--compound {
-  transition: none;
-}
-
-.edge-arrow-compound {
-  stroke: none;
-}
-
-.edge-arrow-compound--default {
-  fill: #8c827a;
-}
-
-.edge-arrow-compound--complete {
-  fill: #166534;
-}
-
-.edge-arrow-compound--active {
-  fill: #92400e;
-}
-
-.edge-arrow-compound--provisional {
-  fill: #4338ca;
-}
-
-.graph-svg--has-selection .edge-path--compound:not(.edge-path--highlighted),
-.graph-svg--has-selection .edge-arrow-compound:not(.edge-arrow-compound--highlighted) {
-  opacity: 0.28;
-}
-
 .edge-path--provisional {
   stroke: var(--color-planning);
   stroke-width: 2;
   stroke-dasharray: 6 4;
-}
-
-.edge-path--highlighted {
-  stroke-width: 2.5;
 }
 
 .graph-nodes {
@@ -1958,28 +1932,6 @@ body {
   line-height: 1.45;
 }
 
-.coordination-filter:not([hidden]) {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-}
-
-.coordination-filter input {
-  width: min(100%, 320px);
-  padding: 8px 10px;
-  color: inherit;
-  font: inherit;
-  background: var(--bg-surface-elevated);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-}
-
-.coordination-filter input:focus-visible {
-  outline: 2px solid var(--color-selection);
-  outline-offset: 2px;
-}
-
 .coordination-list {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
@@ -2017,31 +1969,6 @@ body {
 .coordination-item--hold {
   border-color: var(--color-blocked-border);
   background: var(--color-blocked-bg);
-}
-
-.coordination-load-more {
-  grid-column: 1 / -1;
-  width: 100%;
-  padding: 8px 12px;
-  background: var(--bg-surface);
-  color: var(--ink-primary);
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--radius-sm);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.coordination-load-more:hover {
-  background: var(--bg-surface-elevated);
-  border-color: var(--color-selection);
-  color: var(--color-selection);
-}
-
-.coordination-load-more:focus-visible {
-  outline: 2px solid var(--color-selection);
-  outline-offset: -2px;
 }
 
 .service-events {
@@ -2093,7 +2020,6 @@ body {
 }
 
 @supports not (content-visibility: auto) {
-  .step-node,
   .event-item,
   .coordination-item,
   .history-item,
@@ -2175,7 +2101,6 @@ body {
 }
 
 @media print {
-  .step-node,
   .event-item,
   .coordination-item,
   .history-item,
