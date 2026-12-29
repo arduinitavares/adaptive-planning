@@ -972,7 +972,8 @@ class TestProductionEntry(unittest.TestCase):
         self.assertNotIn(b"content-encoding", start_headers)
         self.assertEqual(start_headers.get(b"x-accel-buffering"), b"no")
 
-        # 2. Real built app GET /mcp SSE emits http.response.start immediately with Accept-Encoding: gzip.
+        # 2. Real built app rejects stateless GET /mcp with 405 Allow: POST (never opens a leaking SSE stream),
+        # while the same RequestBoundary + GZipResponseMiddleware stack still streams SSE unbuffered.
         self.data_dir.mkdir(mode=0o700, exist_ok=True)
         initialize_installation(Config(self.data_dir))
         cfg = Config(self.data_dir)
@@ -980,23 +981,14 @@ class TestProductionEntry(unittest.TestCase):
         host, _ = http_allowlist(cfg)
         app = build_app(cfg)
 
-        async def run_real_sse():
+        async def run_real_mcp_get():
             msgs = []
-            got_start = asyncio.Event()
-            sent_request = False
 
             async def receive():
-                nonlocal sent_request
-                if not sent_request:
-                    sent_request = True
-                    return {"type": "http.request", "body": b"", "more_body": False}
-                await asyncio.wait_for(got_start.wait(), timeout=2.0)
-                return {"type": "http.disconnect"}
+                return {"type": "http.request", "body": b"", "more_body": False}
 
             async def send(message):
                 msgs.append(message)
-                if message["type"] == "http.response.start":
-                    got_start.set()
 
             async with app.router.lifespan_context(app):
                 scope = make_scope(
@@ -1013,15 +1005,56 @@ class TestProductionEntry(unittest.TestCase):
             return msgs
 
         try:
-            real_msgs = asyncio.run(run_real_sse())
+            real_msgs = asyncio.run(run_real_mcp_get())
         finally:
             app.state.close()
         real_start = next(m for m in real_msgs if m["type"] == "http.response.start")
         real_headers = dict((k.lower(), v) for k, v in real_start["headers"])
-        self.assertEqual(real_start["status"], 200)
-        self.assertTrue(real_headers[b"content-type"].startswith(b"text/event-stream"))
-        self.assertEqual(real_headers.get(b"x-accel-buffering"), b"no")
+        self.assertEqual(real_start["status"], 405)
+        self.assertEqual(real_headers.get(b"allow"), b"POST")
         self.assertNotIn(b"content-encoding", real_headers)
+
+        bounded_sent = []
+
+        async def bounded_sse(scope, receive, send):
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"text/event-stream; charset=utf-8"),
+                    (b"cache-control", b"no-cache, no-transform"),
+                    (b"x-accel-buffering", b"no"),
+                ],
+            })
+            self.assertEqual(len(bounded_sent), 1, "SSE response headers were buffered behind RequestBoundary")
+            await send({"type": "http.response.body", "body": b"data: " + b"x" * 1024 + b"\n\n", "more_body": False})
+
+        async def run_bounded_sse():
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                bounded_sent.append(message)
+
+            stack = RequestBoundary(GZipResponseMiddleware(bounded_sse), cfg, token)
+            scope = make_scope(
+                "GET",
+                "/mcp",
+                [
+                    (b"host", host.encode()),
+                    (b"authorization", f"Bearer {token}".encode()),
+                    (b"accept", b"text/event-stream"),
+                    (b"accept-encoding", b"gzip"),
+                ],
+            )
+            await stack(scope, receive, send)
+
+        asyncio.run(run_bounded_sse())
+        bounded_headers = dict((k.lower(), v) for k, v in bounded_sent[0]["headers"])
+        self.assertEqual(bounded_sent[0]["status"], 200)
+        self.assertTrue(bounded_headers[b"content-type"].startswith(b"text/event-stream"))
+        self.assertEqual(bounded_headers.get(b"x-accel-buffering"), b"no")
+        self.assertNotIn(b"content-encoding", bounded_headers)
 
         # 3. Multi-chunk compressible streaming response produces valid gzip stream and propagates cancellation.
         async def chunked_json(scope, receive, send):

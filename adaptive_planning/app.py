@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 import uuid
 import zlib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -12,7 +12,7 @@ import anyio.lowlevel
 import anyio.to_thread
 from starlette.applications import Starlette
 from starlette.datastructures import Headers, MutableHeaders
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -401,6 +401,53 @@ class GZipResponseMiddleware:
         await self.app(scope, receive, compressed_send)
 
 
+_ANYIO_THREAD_LIMIT = 2
+_THREAD_LIMIT_STATE: anyio.lowlevel.RunVar[list[int | float | None]] = anyio.lowlevel.RunVar(
+    "_adaptive_planning_thread_limit"
+)
+
+
+@contextmanager
+def _bounded_thread_limiter(limit: int = _ANYIO_THREAD_LIMIT):
+    """Cap AnyIO's default worker pool during lifespan to prevent CPython SQLite GIL convoying.
+
+    Refcounted per event loop via RunVar so overlapping lifespans keep the cap until the
+    final app exits, then restore the exact prior token limit cleanly.
+    """
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    try:
+        state = _THREAD_LIMIT_STATE.get()
+    except LookupError:
+        state = [0, None]
+        _THREAD_LIMIT_STATE.set(state)
+    if state[0] == 0 and limiter.total_tokens > limit:
+        state[1] = limiter.total_tokens
+        limiter.total_tokens = limit
+    state[0] += 1
+    try:
+        yield limiter
+    finally:
+        state[0] -= 1
+        if state[0] == 0 and state[1] is not None:
+            limiter.total_tokens = state[1]
+            state[1] = None
+
+
+class _StatelessMCPMethodGuard:
+    """Reject non-POST requests on stateless JSON-response /mcp without spawning SDK tasks."""
+
+    def __init__(self, app: ASGIApp, *, path: str = "/mcp") -> None:
+        self.app = app
+        self.path = path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("path") == self.path and scope.get("method", "").upper() != "POST":
+            response = Response(status_code=405, headers={"Allow": "POST", "Cache-Control": "no-store"})
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 def build_app(config: Config) -> Starlette:
     """Compose one service authority, its dashboard and the official MCP app."""
     # Credential loading precedes even Store construction: ordinary startup never initializes it.
@@ -435,7 +482,7 @@ def _compose_app(config, token, clock, store):
     @asynccontextmanager
     async def lifespan(app):
         try:
-            with mcp_server_diagnostics():
+            with _bounded_thread_limiter(), mcp_server_diagnostics():
                 async with server.session_manager.run():
                     yield
         finally:
@@ -448,8 +495,8 @@ def _compose_app(config, token, clock, store):
                             status_code=500, headers={"Cache-Control": "no-store"})
 
     app = Starlette(routes=[*dashboard_routes(service),
-                            Mount("/", app=MCPHttpErrors(MCPServerDiagnostics(mcp_app)))], lifespan=lifespan,
-                    exception_handlers={500: public_server_error})
+                            Mount("/", app=MCPHttpErrors(MCPServerDiagnostics(_StatelessMCPMethodGuard(mcp_app))))],
+                    lifespan=lifespan, exception_handlers={500: public_server_error})
     app.state.service = service
     app.state.mcp = server
     app.state.close = store.close
