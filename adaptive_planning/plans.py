@@ -725,19 +725,31 @@ def _next_step_id(plan: _Plan) -> str | None:
 # Legacy snapshot projection
 # --------------------------------------------------------------------------------------
 def _history_for(connection: sqlite3.Connection, plan_id: PlanId, revision: int) -> list[dict[str, Any]]:
-    rows = connection.execute(
-        "SELECT plan_revision, published_at, kind, payload FROM events "
-        "WHERE plan_id = ? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
-        (plan_id, revision)).fetchall()
-    if not any(rev == revision for rev, *_ in rows):
-        raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
+    # Bound and check the window using only event IDs and revisions. Stream payloads
+    # in chronological order so a missing revision wins over any JSON decode error.
     history = []
-    for rev, published_at, kind, payload in reversed(rows):
-        data = json.loads(payload)
-        entry = {"revision": rev, "timestamp": published_at, "summary": data.get("summary") or kind}
-        if data.get("authorization_note"):
-            entry["authorizationNote"] = data["authorization_note"]
-        history.append(entry)
+    with contextlib.closing(connection.execute(
+        """
+        WITH recent AS (
+            SELECT sequence, plan_revision FROM events
+            WHERE plan_id = ?1 AND plan_revision BETWEEN 1 AND ?2
+            ORDER BY sequence DESC LIMIT 100
+        )
+        SELECT plan_revision, published_at, kind, payload FROM events
+        WHERE sequence IN (SELECT sequence FROM recent)
+          AND EXISTS (SELECT 1 FROM recent WHERE plan_revision = ?2)
+        ORDER BY sequence
+        """, (plan_id, revision),
+    )) as rows:
+        for rev, published_at, kind, payload in rows:
+            data = json.loads(payload)
+            entry = {"revision": rev, "timestamp": published_at, "summary": data.get("summary") or kind}
+            if data.get("authorization_note"):
+                entry["authorizationNote"] = data["authorization_note"]
+            history.append(entry)
+            del payload, data
+    if not history:
+        raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
     return history
 
 
@@ -2204,10 +2216,11 @@ def create_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
     from adaptive_planning.reviews import validate_final_gate
     validate_final_gate(draft)
 
-    candidates = _duplicate_candidates(connection, draft)
-    if candidates and not (intent and intent.strip()):
-        raise DomainError("duplicate_candidate", "Possible duplicate of existing plan(s): " + ", ".join(candidates)
-                          + "; supply new_plan_intent to create a separate plan")
+    if not (intent and intent.strip()):
+        candidates = _duplicate_candidates(connection, draft)
+        if candidates:
+            raise DomainError("duplicate_candidate", "Possible duplicate of existing plan(s): " + ", ".join(candidates)
+                              + "; supply new_plan_intent to create a separate plan")
 
     plan_id, generation, ts = str(uuid.uuid4()), str(uuid.uuid4()), _timestamp()
     authorization = Authorization(
@@ -2318,6 +2331,8 @@ def _apply_steps(connection: sqlite3.Connection, plan: _Plan, draft: PlanDraft) 
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (plan.plan_id, step.step_id, definition.title, step.state, definition.definition_version,
                  _step_payload(step)))
+            continue
+        if current.definition == data and current.ordinal == ordinal:
             continue
         if current.state in ("complete", "retired") and current.definition != data:
             raise DomainError("invalid", f"{current.state.capitalize()} step {current.step_id!r} cannot be altered")
