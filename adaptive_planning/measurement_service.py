@@ -258,12 +258,16 @@ def read(service, plan_id=None, after=0, limit=100):
         raise DomainError("busy", "Measurement ledger unavailable") from None
 
 
+def record_drop(service) -> None:
+    with _DROPS_LOCK:
+        service._measurement_drops = getattr(service, "_measurement_drops", 0) + 1
+    logging.getLogger(__name__).warning("MCP measurement trace could not be retained")
+
+
 def trace(service, tool, duration_ms, outcome):
     try:
         with _measurement_op(service):
             store = ledger(service)
             store.call(tool, duration_ms, outcome, service._measurement_version["code"])
     except Exception:
-        with _DROPS_LOCK:
-            service._measurement_drops = getattr(service, "_measurement_drops", 0) + 1
-        logging.getLogger(__name__).warning("MCP measurement trace could not be retained")
+        record_drop(service)

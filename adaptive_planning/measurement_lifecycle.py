@@ -429,12 +429,17 @@ def derive_batch(db: sqlite3.Connection, cases: list[dict[str, Any]], *,
             (plan_ids[0],),
         )
     else:
+        # Rank only (plan_id, sequence) via covering index idx_events_plan, then fetch
+        # payloads solely for the <=40 newest events per plan.
         trace_cursor = db.execute(
-            "SELECT plan_id,sequence,kind,published_at,payload FROM ("
-            "  SELECT plan_id,sequence,kind,published_at,payload,"
-            "         ROW_NUMBER() OVER (PARTITION BY plan_id ORDER BY sequence DESC) AS rn "
-            f"  FROM events WHERE plan_id IN ({in_plans})"
-            ") WHERE rn <= 40 ORDER BY plan_id, sequence DESC",
+            "SELECT e.plan_id,e.sequence,e.kind,e.published_at,e.payload FROM ("
+            "  SELECT sequence FROM ("
+            "    SELECT plan_id,sequence,"
+            "           ROW_NUMBER() OVER (PARTITION BY plan_id ORDER BY sequence DESC) AS rn "
+            f"    FROM events WHERE plan_id IN ({in_plans})"
+            "  ) WHERE rn <= 40"
+            ") top JOIN events e ON e.sequence = top.sequence "
+            "ORDER BY e.plan_id, e.sequence DESC",
             plan_ids,
         )
     for pid, seq, kind, at, raw in trace_cursor:

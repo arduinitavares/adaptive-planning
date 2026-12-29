@@ -931,6 +931,85 @@ class Measurements(unittest.TestCase):
             ["parent-1", "child-a", "parent-active-tx", "parent-after-fork"],
         )
 
+        # Part C: Contended fork during an active rows() read -> active checked-out reader handle
+        # is parked in _FORK_ABANDONED (zero ResourceWarnings) and child is fenced with DomainError("unsupported").
+        in_read = threading.Event()
+        release_read = threading.Event()
+        read_res = []
+        read_err = []
+        paused_once = [False]
+
+        def pause_in_rows():
+            if not paused_once[0]:
+                paused_once[0] = True
+                in_read.set()
+                release_read.wait(timeout=10.0)
+            return 0
+
+        # Ensure a pooled reader exists and attach progress handler to pause mid-rows()
+        self.ledger.rows("epoch-test", "p1")
+        self.assertTrue(self.ledger._read_pool)
+        pooled_reader = self.ledger._read_pool[-1]
+        pooled_reader.set_progress_handler(pause_in_rows, 1)
+
+        def active_reader():
+            try:
+                read_res.append(self.ledger.rows("epoch-test", "p1"))
+            except BaseException as exc:
+                read_err.append(exc)
+
+        reader_thread = threading.Thread(target=active_reader)
+        reader_thread.start()
+        self.assertTrue(in_read.wait(timeout=3.0))
+        r3, w3 = os.pipe()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid3 = os.fork()
+            if pid3 == 0:
+                os.close(r3)
+                try:
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", ResourceWarning)
+                        assert len(mod._FORK_ABANDONED) >= 1, "active checked-out reader must be parked"
+                        assert pooled_reader in mod._FORK_ABANDONED, "exact active reader conn must be parked"
+                        for label, op in (
+                            ("read", lambda: self.ledger.rows("epoch-test", "p1")),
+                            ("write", lambda: self.ledger.record(
+                                observation("child-reader-fenced"), "orchestrator", "2026-10-18T00:04:00Z", {"code": "c"}
+                            )),
+                        ):
+                            try:
+                                op()
+                                raise AssertionError(f"Expected DomainError('unsupported') on {label}")
+                            except DomainError as exc:
+                                assert exc.code == "unsupported", (label, exc.code)
+                        self.ledger.close()
+                        gc.collect()
+                        assert not caught, [str(w.message) for w in caught]
+                    os.write(w3, b"reader-fenced-ok")
+                    os.close(w3)
+                    os._exit(0)
+                except BaseException as exc:
+                    os.write(w3, repr(exc).encode())
+                    os.close(w3)
+                    os._exit(1)
+        finally:
+            release_read.set()
+            reader_thread.join(timeout=5.0)
+            try:
+                pooled_reader.set_progress_handler(None, 0)
+            except sqlite3.ProgrammingError:
+                pass
+        os.close(w3)
+        payload3 = os.read(r3, 4096)
+        os.close(r3)
+        _, status3 = os.waitpid(pid3, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status3), 0, payload3.decode(errors="replace"))
+        self.assertEqual(payload3, b"reader-fenced-ok")
+        self.assertEqual(read_err, [])
+        self.assertEqual(len(read_res[0]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

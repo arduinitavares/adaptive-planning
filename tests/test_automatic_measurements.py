@@ -179,6 +179,70 @@ class AutomaticMeasurements(unittest.TestCase):
                 return derive(db, {"plan_id": pid, "title": row[0], "status": row[1], "created_at": row[2], "steps": steps})
             self.assertEqual(life, self.f.store.read(run_single))
 
+    def test_overview_trace_fetches_only_newest_40_payloads_per_plan(self):
+        from unittest.mock import patch
+        from adaptive_planning import measurement_lifecycle
+
+        p1 = self.f.create(steps=(step("a"),), creation_id="trace-cap-1").current_metadata.plan_id
+        p2 = self.f.create(steps=(step("a"),), creation_id="trace-cap-2").current_metadata.plan_id
+
+        def seed_events(db):
+            ts = self.f.clock().isoformat()
+            for i in range(55):
+                for pid in (p1, p2):
+                    db.execute(
+                        "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) VALUES(?,?,?,?,?,?)",
+                        (pid, 1, "report_activity", "worker", ts, json.dumps({"step_id": f"ev-{i}", "marker": f"trace-payload-{pid}-{i}"})),
+                    )
+        self.f.store.write(seed_events)
+
+        # Capture the actual trace SQL emitted by overview read_measurements(None) -> derive_batch(),
+        # verify its EXPLAIN QUERY PLAN ranks via covering index before PK payload lookup, and
+        # instrument payload reads to assert only the newest 40 per plan are decoded.
+        captured_trace_sql = []
+        qplans = []
+        decoded_markers = []
+        real_loads = json.loads
+        real_derive_batch = measurement_lifecycle.derive_batch
+
+        def tracking_loads(raw, *args, **kwargs):
+            obj = real_loads(raw, *args, **kwargs)
+            if isinstance(obj, dict) and isinstance(obj.get("marker"), str) and obj["marker"].startswith("trace-payload-"):
+                decoded_markers.append(obj["marker"])
+            return obj
+
+        def wrapped_derive_batch(db, *args, **kwargs):
+            def on_sql(sql):
+                if "ROW_NUMBER()" in sql and "events" in sql:
+                    captured_trace_sql.append(sql)
+            db.set_trace_callback(on_sql)
+            try:
+                res = real_derive_batch(db, *args, **kwargs)
+            finally:
+                db.set_trace_callback(None)
+            for sql in captured_trace_sql:
+                qplans.append([r[3] for r in db.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()])
+            return res
+
+        with (
+            patch.object(measurement_lifecycle, "derive_batch", side_effect=wrapped_derive_batch),
+            patch.object(measurement_lifecycle.json, "loads", side_effect=tracking_loads),
+        ):
+            overview = self.f.service.read_measurements(None)
+
+        self.assertEqual(len(captured_trace_sql), 1)
+        self.assertEqual(len(qplans), 1)
+        self.assertTrue(any("COVERING INDEX idx_events_plan" in line for line in qplans[0]), qplans[0])
+        self.assertTrue(any("INTEGER PRIMARY KEY" in line for line in qplans[0]), qplans[0])
+        self.assertEqual(len(decoded_markers), 80)  # 40 per plan, NOT 110
+        by_id = {p["plan_id"]: p["lifecycle"]["trace"] for p in overview["plans"]}
+        for pid in (p1, p2):
+            trace = by_id[pid]
+            self.assertEqual(len(trace), 40)
+            seqs = [row["sequence"] for row in trace]
+            self.assertEqual(seqs, sorted(seqs, reverse=True))
+            self.assertEqual([row["step_id"] for row in trace], [f"ev-{i}" for i in range(54, 14, -1)])
+
 
 if __name__ == "__main__":
     unittest.main()

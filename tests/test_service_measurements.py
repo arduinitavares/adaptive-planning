@@ -235,6 +235,7 @@ class ServiceMeasurements(unittest.TestCase):
         self.assertEqual(self.f.service.read_measurements(self.plan_id)["plans"][0]["outcomes"]["verified"], 0)
 
     def test_anyio_cancellation_after_dispatch_still_records_trace_and_propagates(self):
+        import time
         import anyio
         from adaptive_planning import measurement_service
         from adaptive_planning.transport import build_mcp
@@ -259,8 +260,89 @@ class ServiceMeasurements(unittest.TestCase):
             return cancelled
 
         was_cancelled = asyncio.run(exercise())
-        self.assertTrue(was_cancelled, "AnyIO cancellation must still propagate after shielded trace")
+        self.assertTrue(was_cancelled, "AnyIO cancellation must still propagate after trace submission")
+        deadline = time.monotonic() + 2.0
+        while led.calls()["count"] < before_count + 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(led.calls()["count"], before_count + 1)
+
+    def test_native_asyncio_cancel_while_trace_slots_occupied_propagates_and_records_once(self):
+        import threading
+        import time
+        from adaptive_planning import measurement_service, transport
+
+        led = measurement_service.ledger(self.f.service)
+        before_count = led.calls()["count"]
+        drops_before = getattr(self.f.service, "_measurement_drops", 0)
+        server = transport.build_mcp(self.f.service)
+
+        with transport._TRACE_LOCK:
+            executor = transport._get_trace_executor()
+        workers = transport._MAX_TRACE_WORKERS
+        entered = threading.Barrier(workers + 1)
+        release = threading.Event()
+        blockers = []
+
+        def occupy_slot():
+            entered.wait(timeout=5.0)
+            release.wait(timeout=10.0)
+
+        for _ in range(workers):
+            blockers.append(executor.submit(occupy_slot))
+        entered.wait(timeout=5.0)
+
+        real_submit = transport._submit_trace
+
+        async def exercise():
+            submitted = asyncio.Event()
+
+            def tracked_submit(*args, **kwargs):
+                fut = real_submit(*args, **kwargs)
+                submitted.set()
+                return fut
+
+            with patch.object(transport, "_submit_trace", side_effect=tracked_submit):
+                task = asyncio.create_task(server.call_tool("read_service_info", {}))
+                await submitted.wait()
+                # Yield once so call_tool enters `await waiter` while all worker slots are occupied
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                # Cancellation propagated IMMEDIATELY while worker slots are still occupied
+                self.assertFalse(release.is_set())
+
+        try:
+            asyncio.run(exercise())
+            # Release worker slots; the queued trace must still execute exactly once
+            release.set()
+            for fut in blockers:
+                fut.result(timeout=5.0)
+        finally:
+            release.set()
+            for fut in blockers:
+                try:
+                    fut.result(timeout=5.0)
+                except Exception:
+                    pass
+
+        deadline = time.monotonic() + 2.0
+        while (led.calls()["count"] < before_count + 1 or transport._TRACE_PENDING > 0) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(led.calls()["count"], before_count + 1)
+        self.assertEqual(getattr(self.f.service, "_measurement_drops", 0), drops_before)
+        self.assertEqual(transport._TRACE_PENDING, 0)
+
+    def test_trace_submission_overflow_records_drop_without_blocking(self):
+        from adaptive_planning import transport
+
+        server = transport.build_mcp(self.f.service)
+        drops_before = getattr(self.f.service, "_measurement_drops", 0)
+        with patch.object(transport, "_MAX_PENDING_TRACES", 0):
+            res = asyncio.run(server.call_tool("read_service_info", {}))
+        self.assertFalse(res.is_error)
+        self.assertEqual(self.f.service._measurement_drops, drops_before + 1)
 
     def test_store_close_prevents_paused_read_record_trace_from_leaking_connections(self):
         import sqlite3

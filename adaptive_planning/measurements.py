@@ -638,7 +638,8 @@ class Ledger:
         self._write_depth = 0
         self._pool_lock = threading.Lock()
         self._read_pool: list[sqlite3.Connection] = []
-        self._active_readers = 0
+        self._active_reader_conns: set[sqlite3.Connection] = set()
+        self._opening_readers = 0
         self._close_gen = 0
         self._permanently_closed = False
         self._fork_fenced = False
@@ -814,20 +815,25 @@ class Ledger:
         # Must NEVER acquire inherited locks or call sqlite3_close() on inherited handles.
         writer = self._write_conn
         readers = self._read_pool
+        active_readers = list(self._active_reader_conns)
         inherited_live = (
             writer is not None
             or bool(readers)
-            or self._active_readers > 0
+            or bool(active_readers)
+            or self._opening_readers > 0
             or self._write_depth > 0
         )
         if writer is not None:
             _FORK_ABANDONED.append(writer)
         if readers:
             _FORK_ABANDONED.extend(readers)
+        if active_readers:
+            _FORK_ABANDONED.extend(active_readers)
         self._write_conn = None
         self._write_depth = 0
         self._read_pool = []
-        self._active_readers = 0
+        self._active_reader_conns = set()
+        self._opening_readers = 0
         self._write_lock = threading.RLock()
         self._pool_lock = threading.Lock()
         self._close_gen += 1
@@ -942,6 +948,7 @@ class Ledger:
     @contextmanager
     def _read_connect(self):
         self._check_fork()
+        opening = False
         with self._pool_lock:
             if self._fork_fenced:
                 raise DomainError(
@@ -953,20 +960,39 @@ class Ledger:
             gen = self._close_gen
             owner_pid = self._pid
             conn = self._read_pool.pop() if self._read_pool else None
-            self._active_readers += 1
+            if conn is not None:
+                self._active_reader_conns.add(conn)
+            else:
+                self._opening_readers += 1
+                opening = True
         broken = False
         try:
             if conn is not None:
                 try:
                     _ = conn.in_transaction
                 except sqlite3.Error:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+                    dead = conn
                     conn = None
+                    if os.getpid() == owner_pid:
+                        with self._pool_lock:
+                            self._active_reader_conns.discard(dead)
+                            self._opening_readers += 1
+                            opening = True
+                        try:
+                            dead.close()
+                        except Exception:
+                            pass
+                    else:
+                        _FORK_ABANDONED.append(dead)
             if conn is None:
-                conn = self._open_raw_connection(readonly=True)
+                new_conn = self._open_raw_connection(readonly=True)
+                if os.getpid() == owner_pid:
+                    with self._pool_lock:
+                        self._active_reader_conns.add(new_conn)
+                        if opening:
+                            self._opening_readers -= 1
+                            opening = False
+                conn = new_conn
             conn.execute("BEGIN")
             yield conn
         except sqlite3.Error:
@@ -982,7 +1008,11 @@ class Ledger:
             reused = False
             if os.getpid() == owner_pid:
                 with self._pool_lock:
-                    self._active_readers -= 1
+                    if conn is not None:
+                        self._active_reader_conns.discard(conn)
+                    if opening:
+                        self._opening_readers -= 1
+                        opening = False
                     if (conn is not None and not broken and not self._permanently_closed
                             and not self._fork_fenced and gen == self._close_gen
                             and len(self._read_pool) < _READ_POOL_MAX):
@@ -993,7 +1023,7 @@ class Ledger:
                         conn.close()
                     except Exception:
                         pass
-            elif conn is not None:
+            elif conn is not None and conn not in _FORK_ABANDONED:
                 # Forked while this reader was active: never call sqlite3_close() in child.
                 _FORK_ABANDONED.append(conn)
 

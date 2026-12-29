@@ -1,7 +1,9 @@
 """Typed semantic tools over the official MCP server and the shared service authority."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -9,8 +11,9 @@ from dataclasses import is_dataclass
 import json
 import logging
 import math
+import os
 import time
-from threading import RLock
+from threading import Lock, RLock
 from types import FunctionType
 from typing import Annotated, Any, Literal, TYPE_CHECKING
 import weakref
@@ -719,22 +722,121 @@ class _ServiceToolError(ToolError):
         super().__init__(self.payload["error"]["message"])
 
 
+_TRACE_LOCK = Lock()
+_TRACE_EXECUTOR: ThreadPoolExecutor | None = None
+_TRACE_EXECUTOR_PID = os.getpid()
+_TRACE_PENDING = 0
+_MAX_TRACE_WORKERS = 4
+_MAX_PENDING_TRACES = 1024
+
+
+def _reset_trace_executor_after_fork() -> None:
+    global _TRACE_LOCK, _TRACE_EXECUTOR, _TRACE_EXECUTOR_PID, _TRACE_PENDING
+    _TRACE_LOCK = Lock()
+    _TRACE_EXECUTOR = None
+    _TRACE_EXECUTOR_PID = os.getpid()
+    _TRACE_PENDING = 0
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_trace_executor_after_fork)
+
+
+def _note_trace_drop(sink: Callable) -> None:
+    owner = getattr(sink, "__self__", None)
+    if owner is not None and hasattr(owner, "trace_measurement_call"):
+        from adaptive_planning.measurement_service import record_drop
+        record_drop(owner)
+    else:
+        _LOG.warning("MCP measurement trace could not be retained")
+
+
+def _get_trace_executor() -> ThreadPoolExecutor:
+    global _TRACE_EXECUTOR, _TRACE_EXECUTOR_PID, _TRACE_PENDING
+    pid = os.getpid()
+    if _TRACE_EXECUTOR is None or _TRACE_EXECUTOR_PID != pid:
+        _TRACE_EXECUTOR = ThreadPoolExecutor(max_workers=_MAX_TRACE_WORKERS, thread_name_prefix="mcp-trace")
+        _TRACE_EXECUTOR_PID = pid
+        _TRACE_PENDING = 0
+    return _TRACE_EXECUTOR
+
+
+def _run_trace_task(sink: Callable, public_name: str, elapsed_ms: float, outcome: str) -> None:
+    global _TRACE_PENDING
+    try:
+        sink(public_name, elapsed_ms, outcome)
+    except Exception:
+        _note_trace_drop(sink)
+    finally:
+        with _TRACE_LOCK:
+            if _TRACE_PENDING > 0:
+                _TRACE_PENDING -= 1
+
+
+def _submit_trace(sink: Callable, public_name: str, elapsed_ms: float, outcome: str) -> Future | None:
+    """Submit a trace to a bounded request-independent worker; count failed/overflow submissions as drops."""
+    global _TRACE_PENDING
+    dropped = False
+    fut: Future | None = None
+    with _TRACE_LOCK:
+        if _TRACE_PENDING >= _MAX_PENDING_TRACES:
+            dropped = True
+        else:
+            try:
+                executor = _get_trace_executor()
+                _TRACE_PENDING += 1
+                try:
+                    fut = executor.submit(_run_trace_task, sink, public_name, elapsed_ms, outcome)
+                except Exception:
+                    _TRACE_PENDING -= 1
+                    dropped = True
+            except Exception:
+                dropped = True
+    if dropped:
+        _note_trace_drop(sink)
+    return fut
+
+
+def _resolve_waiter(waiter: asyncio.Future) -> None:
+    if not waiter.done():
+        waiter.set_result(None)
+
+
 class _PlanningMCPServer(MCPServer):
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> CallToolResult:
         started = time.perf_counter()
         outcome = "internal_error"
+        cancelled = False
         try:
             result = await self._dispatch_tool(name, arguments, context)
             outcome = "tool_error" if result.is_error else "ok"
             return result
+        except anyio.get_cancelled_exc_class():
+            cancelled = True
+            raise
         finally:
             sink = getattr(self, "measurement_sink", None)
             if sink is not None:
                 public_name = name if isinstance(name, str) and name in _ARGUMENTS else "unknown"
                 elapsed_ms = (time.perf_counter() - started) * 1000
-                with anyio.CancelScope(shield=True):
-                    await anyio.to_thread.run_sync(sink, public_name, elapsed_ms, outcome)
-                await anyio.lowlevel.checkpoint_if_cancelled()
+                # Submit synchronously before awaiting so native asyncio or AnyIO cancellation
+                # propagates immediately without cancelling the queued trace.
+                fut = _submit_trace(sink, public_name, elapsed_ms, outcome)
+                if not cancelled and fut is not None and not fut.done():
+                    loop = asyncio.get_running_loop()
+                    waiter = loop.create_future()
+
+                    def _on_done(_f: Future) -> None:
+                        if not loop.is_closed():
+                            try:
+                                loop.call_soon_threadsafe(_resolve_waiter, waiter)
+                            except RuntimeError:
+                                pass
+
+                    fut.add_done_callback(_on_done)
+                    await waiter
+                if not cancelled:
+                    await anyio.lowlevel.checkpoint_if_cancelled()
 
     async def _dispatch_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> CallToolResult:
         # The SDK's public dispatch method owns schema validation. Returning an official
