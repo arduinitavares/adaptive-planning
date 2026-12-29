@@ -280,7 +280,28 @@ class TestService(unittest.TestCase):
         self.assertIn(("USER", "10001:10001"), instructions)
         self.assertIn(("ENTRYPOINT", '["/app/.venv/bin/adaptive-planning"]'), instructions)
         self.assertIn(("CMD", '["serve"]'), instructions)
-        commands = [shlex.split(value) for name, value in instructions if name == "RUN"]
+
+        stages: list[list[tuple[str, str]]] = []
+        for instruction in instructions:
+            if instruction[0] == "FROM":
+                stages.append([])
+            stages[-1].append(instruction)
+        self.assertEqual(
+            [value for name, value in instructions if name == "FROM"],
+            [PYTHON_IMAGE + " AS sqlite-builder", PYTHON_IMAGE + " AS venv-builder", PYTHON_IMAGE],
+        )
+        _, venv_stage, runtime_stage = stages
+
+        def run_tokens(stage: list[tuple[str, str]]) -> list[list[str]]:
+            return [shlex.split(value) for name, value in stage if name == "RUN"]
+
+        def strip_run_flags(tokens: list[str]) -> list[str]:
+            index = 0
+            while index < len(tokens) and tokens[index].startswith("--"):
+                index += 1
+            return tokens[index:]
+
+        commands = [strip_run_flags(tokens) for tokens in run_tokens(instructions)]
         self.assertTrue(any(command[:2] == ["uv", "sync"] and {"--frozen", "--no-dev", "--no-editable"}.issubset(command)
                             for command in commands), "Image must install the frozen production package")
         self.assertFalse(any("init" in command for command in commands), "Build must never initialize credentials")
@@ -288,10 +309,84 @@ class TestService(unittest.TestCase):
         uv_copy = [copy for copy in copies if copy[0].startswith("--from=ghcr.io/")]
         self.assertEqual(uv_copy, [["--from=ghcr.io/astral-sh/uv:0.10.12", "/uv", "/usr/local/bin/uv"]])
         owned_copy = [copy for copy in copies if copy[0].startswith("--from=") and not copy[0].startswith("--from=ghcr.io/")]
-        self.assertEqual(owned_copy, [["--from=sqlite-builder", "/sqlite-library/libsqlite3.so.0", "/usr/local/lib/libsqlite3.so.0"]])
-        self.assertEqual([value for name,value in instructions if name=='FROM'],[PYTHON_IMAGE+' AS sqlite-builder',PYTHON_IMAGE])
+        self.assertEqual(
+            owned_copy,
+            [
+                ["--from=sqlite-builder", "/sqlite-library/libsqlite3.so.0", "/usr/local/lib/libsqlite3.so.0"],
+                ["--from=venv-builder", "/app/.venv", "/app/.venv"],
+            ],
+        )
         sources = {source for copy in copies if not copy[0].startswith("--from=") for source in copy[:-1]}
         self.assertEqual(sources, {"pyproject.toml", "uv.lock", "adaptive_planning", "assets/dashboard"})
+
+        # Layer caching contract in venv-builder: dependencies install before source copies.
+        lock_copy_idx = next(
+            i for i, (name, value) in enumerate(venv_stage)
+            if name == "COPY" and {"pyproject.toml", "uv.lock"}.issubset(shlex.split(value)[:-1])
+        )
+        deps_sync_idx = next(
+            i for i, (name, value) in enumerate(venv_stage)
+            if name == "RUN"
+            and "--mount=type=cache,target=/root/.cache/uv" in shlex.split(value)
+            and strip_run_flags(shlex.split(value))[:2] == ["uv", "sync"]
+            and {"--frozen", "--no-dev", "--no-editable", "--no-install-project", "--compile-bytecode"}.issubset(
+                strip_run_flags(shlex.split(value))
+            )
+        )
+        pkg_copy_idx = next(
+            i for i, (name, value) in enumerate(venv_stage)
+            if name == "COPY" and "adaptive_planning" in shlex.split(value)[:-1]
+        )
+        assets_copy_idx = next(
+            i for i, (name, value) in enumerate(venv_stage)
+            if name == "COPY" and "assets/dashboard" in shlex.split(value)[:-1]
+        )
+        project_sync_idx = next(
+            i for i, (name, value) in enumerate(venv_stage)
+            if name == "RUN"
+            and "--mount=type=cache,target=/root/.cache/uv" in shlex.split(value)
+            and strip_run_flags(shlex.split(value))[:2] == ["uv", "sync"]
+            and {"--frozen", "--no-dev", "--no-editable", "--compile-bytecode", "--refresh-package"}.issubset(
+                strip_run_flags(shlex.split(value))
+            )
+            and "--no-install-project" not in strip_run_flags(shlex.split(value))
+            and strip_run_flags(shlex.split(value))[
+                strip_run_flags(shlex.split(value)).index("--refresh-package") + 1
+            ] == "adaptive-planning"
+        )
+        self.assertLess(lock_copy_idx, deps_sync_idx)
+        self.assertLess(deps_sync_idx, pkg_copy_idx)
+        self.assertLess(deps_sync_idx, assets_copy_idx)
+        self.assertLess(pkg_copy_idx, project_sync_idx)
+        self.assertLess(assets_copy_idx, project_sync_idx)
+
+        # Final runtime stage excludes uv and raw source trees, and precompiles stdlib bytecode.
+        runtime_copies = [shlex.split(value) for name, value in runtime_stage if name == "COPY"]
+        self.assertEqual(
+            runtime_copies,
+            [
+                ["--from=sqlite-builder", "/sqlite-library/libsqlite3.so.0", "/usr/local/lib/libsqlite3.so.0"],
+                ["--from=venv-builder", "/app/.venv", "/app/.venv"],
+            ],
+        )
+        runtime_runs = run_tokens(runtime_stage)
+        self.assertFalse(any("uv" in tokens for tokens in runtime_runs), "Final runtime stage must not invoke uv")
+        self.assertTrue(
+            any("compileall" in tokens and "/usr/local/lib/python3.13" in tokens for tokens in runtime_runs),
+            "Final runtime stage must precompile Python stdlib bytecode",
+        )
+
+        # CI workflow enables uv caching and precompiles bytecode before parallel test workers run.
+        ci_workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("enable-cache: true", ci_workflow)
+        self.assertNotIn("enable-cache: false", ci_workflow)
+        self.assertIn('UV_COMPILE_BYTECODE: "1"', ci_workflow)
+        compileall_cmd = "uv run --frozen --python 3.13 python -m compileall -q adaptive_planning scripts tests"
+        tests_cmd = "uv run --frozen --python 3.13 python -B -m scripts.ci_tests"
+        self.assertIn(compileall_cmd, ci_workflow)
+        self.assertIn(tests_cmd, ci_workflow)
+        self.assertLess(ci_workflow.index(compileall_cmd), ci_workflow.index(tests_cmd))
+
         docker_environment = [item for name, value in instructions if name == "ENV" for item in shlex.split(value)]
         self.assertFalse(any("TOKEN" in item.upper() or "SECRET" in item.upper() for item in docker_environment))
         ignores = [line.strip() for line in (ROOT / ".dockerignore").read_text().splitlines()
