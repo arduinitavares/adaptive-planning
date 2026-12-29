@@ -809,6 +809,183 @@ def dashboard_plan(connection: sqlite3.Connection, plan_id: PlanId) -> dict:
     return {**vars(view), **extra}
 
 
+def dashboard_plan_bundle(
+    connection: sqlite3.Connection,
+    plan_id: PlanId,
+    *,
+    coordination_limit: int = COORDINATION_PAGE_MAX,
+    events_limit: int = EVENTS_LIMIT_MAX,
+    stale_seconds: int | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Assemble plan, first coordination page, first events page and recovery warnings in one snapshot.
+
+    Runs inside the caller's single read transaction so every section shares one consistent SQLite
+    snapshot and store_sequence. If the combined payload would exceed MAX_PAGE_BYTES, coordination
+    and events pages (and, if necessary, recovery_warnings) are gracefully trimmed with valid
+    continuation cursors/watermarks so the client can drain overflow pages without failing with 413.
+    """
+    from adaptive_planning import recovery
+    from adaptive_planning.config import DEFAULT_STALE_SECONDS
+    from adaptive_planning.lifecycle import is_archived
+
+    if type(coordination_limit) is not int or not 1 <= coordination_limit <= COORDINATION_PAGE_MAX:
+        raise DomainError("invalid", f"coordination_limit must be an integer between 1 and {COORDINATION_PAGE_MAX}")
+    if type(events_limit) is not int or not 1 <= events_limit <= EVENTS_LIMIT_MAX:
+        raise DomainError("invalid", f"events_limit must be an integer between 1 and {EVENTS_LIMIT_MAX}")
+
+    plan = _load_plan(connection, plan_id)
+    agg = _aggregates(connection, plan)
+    status = _derive_status(plan, agg)
+    snapshot = _snapshot(connection, plan, status)
+    epoch = _installation_epoch(connection)
+    sequence = _store_sequence(connection)
+    metadata = _metadata(connection, plan_id)
+    ready_step_ids = [] if is_archived(connection, plan_id) else list(agg.ready_step_ids)
+
+    # Omit unused legacy_publication (duplicate of legacy_snapshot) and redundant 50-item summary
+    # preview arrays on plan.coordination because bundle["coordination"]["items"] carries the page.
+    plan_view = PlanView(
+        plan_id=plan_id,
+        metadata=metadata,
+        draft=plan.draft(),
+        legacy_snapshot=snapshot,
+        legacy_publication=None,
+        coordination=_coordination_view(connection, plan, agg, [], None),
+        status=status,
+        published_at=snapshot["updatedAt"],
+    )
+    plan_payload = to_jsonable({**vars(plan_view), "ready_step_ids": ready_step_ids})
+
+    observed_now = _now() if now is None else now
+    threshold = DEFAULT_STALE_SECONDS if stale_seconds is None else stale_seconds
+    warnings_payload: dict[str, Any] | None = recovery.recovery_warnings(connection, plan_id, observed_now, threshold)
+
+    empty_coordination: dict[str, Any] = {
+        "plan_id": plan_id,
+        "revision": plan.revision,
+        "store_sequence": sequence,
+        "items": [],
+        "next_cursor": None,
+        "total_counts": dict(agg.counts),
+    }
+    empty_events: dict[str, Any] = {
+        "events": [],
+        "has_more": False,
+        "next_after": 0,
+    }
+    start_cursor_growth = len(encode_cursor(epoch, plan_id, plan.revision, sequence, _START_KEY)) - 2
+
+    def _envelope_bytes(warnings_value: dict[str, Any] | None) -> int:
+        return len(
+            json.dumps(
+                {
+                    "plan": plan_payload,
+                    "coordination": empty_coordination,
+                    "events": empty_events,
+                    "recovery_warnings": warnings_value,
+                },
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        )
+
+    base_size = _envelope_bytes(warnings_payload)
+    if warnings_payload is not None and base_size + max(0, start_cursor_growth) > MAX_PAGE_BYTES:
+        warnings_payload = None
+        base_size = _envelope_bytes(None)
+    if base_size > MAX_PAGE_BYTES:
+        raise DomainError("limit_exceeded", "The plan bundle exceeds the 10MB response limit")
+
+    coord_items, next_cursor = _coordination_page(
+        connection,
+        plan,
+        _START_KEY,
+        coordination_limit,
+        base_size,
+        agg=agg,
+        strict=False,
+        per_kind_arrays=False,
+    )
+    coordination_payload: dict[str, Any] = {
+        "plan_id": plan_id,
+        "revision": plan.revision,
+        "store_sequence": sequence,
+        "items": [to_jsonable(item) for item in coord_items],
+        "next_cursor": next_cursor,
+        "total_counts": dict(agg.counts),
+    }
+
+    bundle_without_events = {
+        "plan": plan_payload,
+        "coordination": coordination_payload,
+        "events": empty_events,
+        "recovery_warnings": warnings_payload,
+    }
+    empty_events_bytes = len(
+        json.dumps(empty_events, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    )
+    non_events_bytes = (
+        len(
+            json.dumps(bundle_without_events, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+                "utf-8"
+            )
+        )
+        - empty_events_bytes
+    )
+
+    event_rows = connection.execute(
+        "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+        "FROM events WHERE plan_id = ? AND sequence > 0 ORDER BY sequence LIMIT ?",
+        (plan_id, events_limit + 1),
+    ).fetchall()
+    has_more_events = False
+    included_events: list[dict[str, Any]] = []
+    included_events_bytes = 0
+    next_after = 0
+
+    for index, row in enumerate(event_rows[:events_limit]):
+        event_dict = {
+            "sequence": row[0],
+            "plan_revision": row[1],
+            "plan_id": row[2],
+            "kind": row[3],
+            "actor": row[4],
+            "origin_worker": row[5],
+            "relay": row[6],
+            "published_at": row[7],
+            "payload": json.loads(row[8]),
+        }
+        event_size = len(
+            json.dumps(event_dict, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        ) + (1 if included_events else 0)
+        more_after = index < len(event_rows) - 1
+        wrapper_size = len(
+            f'{{"events":[],"has_more":{"true" if more_after else "false"},"next_after":{row[0]}}}'
+        )
+        if non_events_bytes + wrapper_size + included_events_bytes + event_size > MAX_PAGE_BYTES:
+            has_more_events = True
+            break
+        included_events.append(event_dict)
+        included_events_bytes += event_size
+        next_after = row[0]
+    else:
+        if len(event_rows) > events_limit:
+            has_more_events = True
+
+    return {
+        "plan": plan_payload,
+        "coordination": coordination_payload,
+        "events": {
+            "events": included_events,
+            "has_more": has_more_events,
+            "next_after": next_after,
+        },
+        "recovery_warnings": warnings_payload,
+    }
+
+
 def list_plans(connection: sqlite3.Connection, include_terminal: bool = False) -> tuple[PlanView, ...]:
     from adaptive_planning.lifecycle import is_archived
 

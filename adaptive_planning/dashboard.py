@@ -517,7 +517,9 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
         def read():
             plan_id = service.check_plan_shell(request.path_params["plan_id"])
             base = "/api/plans/" + quote(plan_id, safe="")
+            bundle_url = base + "/bundle"
             attrs = {"mode": "service", "plan-id": plan_id, "plan-url": base + "?readiness=1",
+                     "bundle-url": bundle_url,
                      "coordination-url": base + "/coordination", "events-url": base + "/events",
                      "recovery-warnings-url": base + "/recovery-warnings"}
             body = "<body " + " ".join(f'data-{key}="{escape(value, quote=True)}"'
@@ -525,6 +527,13 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             template = _asset("index.html").decode("utf-8")
             report = "/measurements?" + urlencode({"plan_id": plan_id})
             template = template.replace('href="/measurements"', f'href="{escape(report, quote=True)}"', 1)
+            if "</head>" not in template:
+                raise RuntimeError("Packaged dashboard head marker is missing")
+            preload = (
+                f'  <link rel="preload" as="fetch" href="{escape(bundle_url, quote=True)}" '
+                'crossorigin="anonymous">\n</head>'
+            )
+            template = template.replace("</head>", preload, 1)
             if '<body data-mode="legacy">' not in template:
                 raise RuntimeError("Packaged dashboard body marker is missing")
             marker = '<p id="recovery-state"></p>'
@@ -559,6 +568,34 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             if values["readiness"] != "1":
                 raise DomainError("invalid", "Unknown readiness option")
             return _bounded_json(service._run_read(lambda db: projections.dashboard_plan(db, plan_id)))
+        return _public_read(read)
+
+    def api_plan_bundle(request):
+        def read():
+            plan_id = request.path_params["plan_id"]
+            values = _query(request, {"coordination_limit", "events_limit"})
+            coord_limit = _integer(values, "coordination_limit", projections.COORDINATION_PAGE_MAX)
+            events_limit = _integer(values, "events_limit", projections.EVENTS_LIMIT_MAX)
+            data = service._run_read(
+                lambda db: projections.dashboard_plan_bundle(
+                    db,
+                    plan_id,
+                    coordination_limit=coord_limit,
+                    events_limit=events_limit,
+                    stale_seconds=service._stale_seconds,
+                )
+            )
+            encoded = json.dumps(
+                data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
+            if len(encoded) > projections.MAX_PAGE_BYTES:
+                raise DomainError("limit_exceeded", "The public result exceeds the response limit")
+            if request.method == "HEAD":
+                return Response(
+                    media_type="application/json",
+                    headers={**HEADERS, "Content-Length": str(len(encoded))},
+                )
+            return Response(content=encoded, media_type="application/json", headers=HEADERS)
         return _public_read(read)
 
     def api_coordination(request):
@@ -601,6 +638,7 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             Route("/api/plans", api_plans, methods=["GET", "HEAD"]),
             Route("/api/plan-index", api_plan_index, methods=["GET", "HEAD"]),
             Route("/api/plans/{plan_id}", api_plan, methods=["GET", "HEAD"]),
+            Route("/api/plans/{plan_id}/bundle", api_plan_bundle, methods=["GET", "HEAD"]),
             Route("/api/plans/{plan_id}/coordination", api_coordination, methods=["GET", "HEAD"]),
             Route("/api/plans/{plan_id}/events", api_events, methods=["GET", "HEAD"]),
             Route("/api/plans/{plan_id}/recovery-warnings", api_recovery_warnings, methods=["GET", "HEAD"]),
