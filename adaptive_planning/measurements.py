@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import math
 import os
 from pathlib import Path
@@ -12,7 +11,7 @@ import sqlite3
 import stat
 import threading
 import weakref
-from collections import defaultdict, deque
+from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -32,363 +31,12 @@ _INT64_MIN = -(1 << 63)
 _ROLLUP_VERSION = 2
 _CATCHUP_CHUNK = 1000
 _READ_POOL_MAX = 8
-_MAX_PENDING_CALLS = 4096
-_READ_FLUSH_TIMEOUT_S = 0.025
-_READ_FLUSH_BUSY_TIMEOUT_MS = 25
-_FLUSH_RETRY_BACKOFF_S = 0.025
-_LOG = logging.getLogger("adaptive_planning.measurements")
 
 _LEDGERS_LOCK = threading.Lock()
 _LIVE_LEDGERS: weakref.WeakSet[Ledger] = weakref.WeakSet()
-_BATCHERS_LOCK = threading.Lock()
-_CALL_BATCHERS: dict[tuple[int, str], _CallBatcher] = {}
 # Inherited connections from a contended parent fork are parked here in the child
 # so SQLite's sqlite3_close() is never invoked on a parent's active handle.
 _FORK_ABANDONED: list[object] = []
-
-
-class _PendingCall:
-    __slots__ = ("row", "owner")
-
-    def __init__(self, row: tuple[str, str, float, str, str], owner: weakref.ReferenceType[Ledger]) -> None:
-        self.row = row
-        self.owner = owner
-
-
-class _CallBatcher:
-    """In-process coalesced call-trace queue shared by all Ledgers for one (pid, realpath)."""
-
-    def __init__(self, key: tuple[int, str]) -> None:
-        self._key = key
-        self._pid = key[0]
-        self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
-        self._flush_lock = threading.Lock()
-        self._pending_calls: deque[_PendingCall] = deque()
-        self._in_flight: list[_PendingCall] = []
-        self._in_flight_seq_range: tuple[int, int] | None = None
-        self._recent_committed: list[tuple[int, int, list[tuple[str, str, float, str, str]]]] = []
-        self._active_fold_readers = 0
-        self._flush_scheduled = False
-        self._flush_threads: list[threading.Thread] = []
-        self._active_ledger: Ledger | None = None
-        self._ledgers: weakref.WeakSet[Ledger] = weakref.WeakSet()
-
-    def register(self, ledger: Ledger) -> None:
-        with self._lock:
-            self._ledgers.add(ledger)
-
-    def _pick_ledger_locked(self) -> Ledger | None:
-        for led in list(self._ledgers):
-            if (
-                led._pid == os.getpid()
-                and not led._fork_fenced
-                and not led._permanently_closed
-                and not led._closing_permanent
-                and led._closing_callers == 0
-            ):
-                return led
-        return None
-
-    def _start_flush_locked(self, *, delay_s: float = 0.0) -> None:
-        """Start one coalesced background daemon flusher. Caller must hold _lock."""
-        self._flush_threads = [t for t in self._flush_threads if t.is_alive()]
-        thread = threading.Thread(
-            target=self._flush_worker,
-            args=(delay_s,),
-            name="ledger-call-flush",
-            daemon=True,
-        )
-        self._flush_scheduled = True
-        try:
-            thread.start()
-        except BaseException:
-            self._flush_scheduled = False
-            raise
-        self._flush_threads.append(thread)
-
-    def _account_background_drops(self, batch: list[_PendingCall]) -> None:
-        if not batch:
-            return
-        by_owner: dict[Ledger, int] = defaultdict(int)
-        for item in batch:
-            owner = item.owner()
-            if owner is not None:
-                by_owner[owner] += 1
-        callbacks: list[tuple[object, int]] = []
-        with self._lock:
-            for owner, cnt in by_owner.items():
-                owner._bg_dropped_calls += cnt
-                cb = owner._on_background_drop
-                if cb is not None:
-                    callbacks.append((cb, cnt))
-        _LOG.warning("Measurement call trace batch could not be retained: count=%d", len(batch))
-        for cb, cnt in callbacks:
-            try:
-                cb(cnt)
-            except Exception:
-                pass
-
-    def enqueue(self, ledger: Ledger, row: tuple[str, str, float, str, str]) -> None:
-        owner_ref = weakref.ref(ledger)
-        with self._lock:
-            if ledger._fork_fenced:
-                raise DomainError(
-                    "unsupported",
-                    "Measurement ledger cannot be reused after forking during an active database operation",
-                )
-            if ledger._permanently_closed or ledger._closing_permanent:
-                raise DomainError("closed", "Measurement ledger is closed")
-            if len(self._pending_calls) + len(self._in_flight) >= _MAX_PENDING_CALLS:
-                ledger._sync_dropped_calls += 1
-                raise DomainError("busy", "Measurement call trace queue is full")
-            self._pending_calls.append(_PendingCall(row, owner_ref))
-            if not self._flush_scheduled and self._pick_ledger_locked() is not None:
-                self._start_flush_locked()
-
-    def _flush_worker(self, initial_delay_s: float = 0.0) -> None:
-        delay = initial_delay_s
-        completed_cleanly = False
-        try:
-            while True:
-                if delay > 0:
-                    with self._cond:
-                        if self._pid != os.getpid() or not self._pending_calls or self._pick_ledger_locked() is None:
-                            self._flush_scheduled = False
-                            completed_cleanly = True
-                            return
-                        self._cond.wait(timeout=delay)
-                    delay = 0.0
-                if self._pid != os.getpid():
-                    with self._lock:
-                        self._flush_scheduled = False
-                        completed_cleanly = True
-                    return
-                with self._flush_lock:
-                    with self._lock:
-                        if not self._pending_calls:
-                            self._flush_scheduled = False
-                            completed_cleanly = True
-                            return
-                        led = self._pick_ledger_locked()
-                        if led is None:
-                            self._flush_scheduled = False
-                            completed_cleanly = True
-                            return
-                        batch = list(self._pending_calls)
-                        self._pending_calls.clear()
-                        self._in_flight = batch
-                        self._in_flight_seq_range = None
-                        self._active_ledger = led
-                    rows = [item.row for item in batch]
-
-                    def _mark_before_commit(s_start: int, s_end: int) -> None:
-                        with self._lock:
-                            self._in_flight_seq_range = (s_start, s_end)
-
-                    try:
-                        max_seq = led._flush_batch_locked(rows, on_before_commit=_mark_before_commit)
-                    except Exception:
-                        with self._cond:
-                            self._in_flight = []
-                            self._in_flight_seq_range = None
-                            self._active_ledger = None
-                            self._cond.notify_all()
-                            has_more = bool(self._pending_calls) and self._pick_ledger_locked() is not None
-                            if not has_more:
-                                self._flush_scheduled = False
-                                completed_cleanly = True
-                        self._account_background_drops(batch)
-                        if not has_more:
-                            return
-                        delay = _FLUSH_RETRY_BACKOFF_S
-                        continue
-                    with self._cond:
-                        if self._active_fold_readers > 0 and rows:
-                            s_start = max_seq - len(rows) + 1
-                            self._recent_committed.append((s_start, max_seq, rows))
-                        self._in_flight = []
-                        self._in_flight_seq_range = None
-                        self._active_ledger = None
-                        self._cond.notify_all()
-                        if not self._pending_calls or self._pick_ledger_locked() is None:
-                            self._flush_scheduled = False
-                            completed_cleanly = True
-                            return
-        finally:
-            if not completed_cleanly:
-                with self._cond:
-                    self._in_flight = []
-                    self._in_flight_seq_range = None
-                    self._active_ledger = None
-                    self._flush_scheduled = False
-                    self._cond.notify_all()
-                    if (
-                        self._pid == os.getpid()
-                        and self._pending_calls
-                        and self._pick_ledger_locked() is not None
-                    ):
-                        try:
-                            self._start_flush_locked(delay_s=_FLUSH_RETRY_BACKOFF_S)
-                        except Exception:
-                            pass
-
-    def _flush_pending_locked(
-        self,
-        ledger: Ledger,
-        *,
-        suppress_errors: bool = False,
-        drop_on_error: bool = True,
-        busy_timeout_ms: int | None = None,
-    ) -> bool:
-        """Drain and commit all queued call traces. Caller must hold _flush_lock and ledger._write_lock.
-
-        Returns True if the queue was completely flushed, False if contention/error prevented flushing.
-        """
-        while True:
-            with self._lock:
-                if not self._pending_calls:
-                    return True
-                batch = list(self._pending_calls)
-                self._pending_calls.clear()
-                self._in_flight = batch
-                self._in_flight_seq_range = None
-                self._active_ledger = ledger
-            rows = [item.row for item in batch]
-
-            def _mark_before_commit(s_start: int, s_end: int) -> None:
-                with self._lock:
-                    self._in_flight_seq_range = (s_start, s_end)
-
-            try:
-                max_seq = ledger._flush_batch_locked(
-                    rows,
-                    busy_timeout_ms=busy_timeout_ms,
-                    on_before_commit=_mark_before_commit,
-                )
-            except Exception:
-                with self._cond:
-                    self._in_flight = []
-                    self._in_flight_seq_range = None
-                    self._active_ledger = None
-                    if not drop_on_error:
-                        self._pending_calls.extendleft(reversed(batch))
-                        if not self._flush_scheduled and self._pick_ledger_locked() is not None:
-                            try:
-                                self._start_flush_locked(delay_s=_FLUSH_RETRY_BACKOFF_S)
-                            except Exception:
-                                pass
-                    self._cond.notify_all()
-                if drop_on_error:
-                    self._account_background_drops(batch)
-                if not suppress_errors:
-                    raise
-                return False
-            with self._cond:
-                if self._active_fold_readers > 0 and rows:
-                    s_start = max_seq - len(rows) + 1
-                    self._recent_committed.append((s_start, max_seq, rows))
-                self._in_flight = []
-                self._in_flight_seq_range = None
-                self._active_ledger = None
-                self._cond.notify_all()
-
-    def try_flush_for_read(self, ledger: Ledger) -> bool:
-        """Best-effort short-timeout flush before a read; never drops traces or stalls on lock contention."""
-        with self._lock:
-            if not self._pending_calls and not self._in_flight and not self._flush_scheduled:
-                return True
-        if not self._flush_lock.acquire(timeout=_READ_FLUSH_TIMEOUT_S):
-            return False
-        try:
-            if not ledger._write_lock.acquire(timeout=_READ_FLUSH_TIMEOUT_S):
-                return False
-            try:
-                return self._flush_pending_locked(
-                    ledger,
-                    suppress_errors=True,
-                    drop_on_error=False,
-                    busy_timeout_ms=_READ_FLUSH_BUSY_TIMEOUT_MS,
-                )
-            finally:
-                ledger._write_lock.release()
-        finally:
-            self._flush_lock.release()
-
-    @contextmanager
-    def fold_read_scope(self):
-        with self._lock:
-            self._active_fold_readers += 1
-        try:
-            yield
-        finally:
-            with self._lock:
-                self._active_fold_readers -= 1
-                if self._active_fold_readers == 0:
-                    self._recent_committed.clear()
-
-    def uncommitted_after_seq(self, db_max_seq: int) -> list[tuple[int, tuple[str, str, float, str, str]]]:
-        """Return rows committed after db_max_seq plus currently in-flight and queued rows (oldest first)."""
-        with self._lock:
-            if not self._recent_committed and not self._in_flight and not self._pending_calls:
-                return []
-            extra: list[tuple[int, tuple[str, str, float, str, str]]] = []
-            last_seq = db_max_seq
-            for s_start, s_end, rows in self._recent_committed:
-                if s_end <= db_max_seq:
-                    continue
-                for offset, row in enumerate(rows):
-                    seq = s_start + offset
-                    if seq > db_max_seq:
-                        extra.append((seq, row))
-                        if seq > last_seq:
-                            last_seq = seq
-            next_seq = last_seq + 1
-            if self._in_flight:
-                if self._in_flight_seq_range is not None:
-                    s_start, s_end = self._in_flight_seq_range
-                    if s_end > db_max_seq:
-                        for offset, item in enumerate(self._in_flight):
-                            seq = s_start + offset
-                            if seq > db_max_seq:
-                                extra.append((seq, item.row))
-                                if seq > last_seq:
-                                    last_seq = seq
-                        next_seq = last_seq + 1
-                else:
-                    for item in self._in_flight:
-                        extra.append((next_seq, item.row))
-                        next_seq += 1
-            for item in self._pending_calls:
-                extra.append((next_seq, item.row))
-                next_seq += 1
-            return extra
-
-
-def _get_call_batcher(path: Path, ledger: Ledger, *, pid: int | None = None) -> _CallBatcher:
-    actual_pid = os.getpid() if pid is None else pid
-    key = (actual_pid, os.path.realpath(path))
-    with _BATCHERS_LOCK:
-        batcher = _CALL_BATCHERS.get(key)
-        if batcher is None:
-            batcher = _CallBatcher(key)
-            _CALL_BATCHERS[key] = batcher
-        batcher.register(ledger)
-    return batcher
-
-
-def _maybe_evict_batcher(key: tuple[int, str], batcher: _CallBatcher) -> None:
-    with _BATCHERS_LOCK:
-        if _CALL_BATCHERS.get(key) is not batcher:
-            return
-        with batcher._lock:
-            if (
-                not batcher._ledgers
-                and not batcher._pending_calls
-                and not batcher._in_flight
-                and not batcher._flush_scheduled
-            ):
-                del _CALL_BATCHERS[key]
 
 
 def _at_fork_before() -> None:
@@ -405,11 +53,9 @@ def _at_fork_before() -> None:
 
 def _at_fork_after_in_child() -> None:
     """Reset inherited locks and abandon any in-flight parent handles in the child."""
-    global _LEDGERS_LOCK, _BATCHERS_LOCK
+    global _LEDGERS_LOCK
     # Single-threaded right after fork: never acquire any inherited lock.
     _LEDGERS_LOCK = threading.Lock()
-    _BATCHERS_LOCK = threading.Lock()
-    _CALL_BATCHERS.clear()
     if _store_module._UMASK_LOCK.locked():
         _store_module._UMASK_LOCK = threading.Lock()
     child_pid = os.getpid()
@@ -982,7 +628,7 @@ _ROLLUP_TABLES = (
 
 
 class Ledger:
-    def __init__(self, path, *, on_background_drop=None):
+    def __init__(self, path):
         self.path = Path(path)
         self._validate_file_security(create_main=True)
         self._enforce_sidecar_permissions()
@@ -997,13 +643,6 @@ class Ledger:
         self._close_gen = 0
         self._permanently_closed = False
         self._fork_fenced = False
-        self._closing_callers = 0
-        self._closing_permanent = False
-        self._sync_dropped_calls = 0
-        self._bg_dropped_calls = 0
-        self._on_background_drop = on_background_drop
-        self._batcher = _get_call_batcher(self.path, self, pid=self._pid)
-        self._batcher_key = self._batcher._key
         with _LEDGERS_LOCK:
             _LIVE_LEDGERS.add(self)
         with self._connect() as db:
@@ -1148,38 +787,7 @@ class Ledger:
     def _close_idle_before_fork(self) -> None:
         if getattr(self, "_pid", None) != os.getpid():
             return
-        batcher = getattr(self, "_batcher", None)
-        flushed = False
-        if batcher is not None and batcher._flush_lock.acquire(blocking=False):
-            try:
-                if self._write_lock.acquire(blocking=False):
-                    try:
-                        if self._write_depth == 0:
-                            if not self._permanently_closed and not self._fork_fenced:
-                                if batcher._lock.acquire(blocking=False):
-                                    try:
-                                        batch = list(batcher._pending_calls)
-                                        batcher._pending_calls.clear()
-                                    finally:
-                                        batcher._lock.release()
-                                    if batch:
-                                        try:
-                                            self._flush_batch_locked([item.row for item in batch])
-                                        except Exception:
-                                            batcher._account_background_drops(batch)
-                            if self._write_conn is not None:
-                                writer = self._write_conn
-                                self._write_conn = None
-                                try:
-                                    writer.close()
-                                except Exception:
-                                    pass
-                            flushed = True
-                    finally:
-                        self._write_lock.release()
-            finally:
-                batcher._flush_lock.release()
-        if not flushed and self._write_lock.acquire(blocking=False):
+        if self._write_lock.acquire(blocking=False):
             try:
                 if self._write_depth == 0 and self._write_conn is not None:
                     writer = self._write_conn
@@ -1228,16 +836,10 @@ class Ledger:
         self._opening_readers = 0
         self._write_lock = threading.RLock()
         self._pool_lock = threading.Lock()
-        self._closing_callers = 0
-        self._closing_permanent = self._permanently_closed
-        self._sync_dropped_calls = 0
-        self._bg_dropped_calls = 0
         self._close_gen += 1
         if inherited_live:
             self._fork_fenced = True
         self._pid = new_pid
-        self._batcher = _get_call_batcher(self.path, self, pid=new_pid)
-        self._batcher_key = self._batcher._key
 
     def _check_fork(self) -> None:
         pid = os.getpid()
@@ -1261,77 +863,15 @@ class Ledger:
             if permanent:
                 self._permanently_closed = True
             return
-        batcher = getattr(self, "_batcher", None)
-        if batcher is None:
-            return
-        with batcher._cond:
-            if self._permanently_closed:
-                return
+        with self._write_lock, self._pool_lock:
             if permanent:
-                self._closing_permanent = True
-                batcher._ledgers.discard(self)
-            self._closing_callers += 1
-            batcher._cond.notify_all()
-            has_other_ledgers = any(
-                other is not self
-                and not other._permanently_closed
-                and not other._closing_permanent
-                for other in list(batcher._ledgers)
-            )
-        readers: list[sqlite3.Connection] = []
-        writer: sqlite3.Connection | None = None
-        try:
-            # Wait for background flushers outside _flush_lock/_write_lock so they
-            # can finish committing and release this Ledger cleanly.
-            if not has_other_ledgers:
-                while True:
-                    with batcher._lock:
-                        to_join = [
-                            t for t in batcher._flush_threads
-                            if t is not threading.current_thread() and t.is_alive()
-                        ]
-                        if not to_join:
-                            batcher._flush_threads = [t for t in batcher._flush_threads if t.is_alive()]
-                            break
-                    for t in to_join:
-                        t.join()
-            else:
-                with batcher._cond:
-                    while batcher._active_ledger is self:
-                        batcher._cond.wait()
-
-            with batcher._flush_lock, self._write_lock:
-                if not self._permanently_closed and not self._fork_fenced:
-                    batcher._flush_pending_locked(
-                        self,
-                        suppress_errors=True,
-                        drop_on_error=not has_other_ledgers,
-                    )
-                with self._pool_lock, batcher._lock:
-                    if permanent:
-                        self._permanently_closed = True
-                    self._close_gen += 1
-                    readers = self._read_pool
-                    self._read_pool = []
-                    writer = self._write_conn
-                    self._write_conn = None
-                    self._write_depth = 0
-        finally:
-            with batcher._cond:
-                self._closing_callers = max(0, self._closing_callers - 1)
-                if (
-                    not self._closing_permanent
-                    and not self._permanently_closed
-                    and self._closing_callers == 0
-                    and batcher._pending_calls
-                    and not batcher._flush_scheduled
-                    and batcher._pick_ledger_locked() is not None
-                ):
-                    try:
-                        batcher._start_flush_locked()
-                    except Exception:
-                        pass
-                batcher._cond.notify_all()
+                self._permanently_closed = True
+            self._close_gen += 1
+            readers = self._read_pool
+            self._read_pool = []
+            writer = self._write_conn
+            self._write_conn = None
+            self._write_depth = 0
         for conn in readers:
             try:
                 conn.close()
@@ -1342,8 +882,6 @@ class Ledger:
                 writer.close()
             except Exception:
                 pass
-        if permanent:
-            _maybe_evict_batcher(self._batcher_key, batcher)
 
     def _ensure_writer(self) -> sqlite3.Connection:
         if self._fork_fenced:
@@ -1619,80 +1157,10 @@ class Ledger:
             raw_rows = db.execute("SELECT sequence,payload" + scope + " ORDER BY sequence", args).fetchall()
         return [{**json.loads(r[1]), "sequence": r[0]} for r in raw_rows]
 
-    @property
-    def dropped_calls(self) -> int:
-        self._check_fork()
-        with self._batcher._lock:
-            return self._sync_dropped_calls + self._bg_dropped_calls
-
-    @property
-    def background_dropped_calls(self) -> int:
-        self._check_fork()
-        with self._batcher._lock:
-            return self._bg_dropped_calls
-
-    @property
-    def _pending_calls(self) -> deque[_PendingCall]:
-        return self._batcher._pending_calls
-
-    def _flush_batch_locked(
-        self,
-        rows: list[tuple[str, str, float, str, str]],
-        *,
-        busy_timeout_ms: int | None = None,
-        on_before_commit=None,
-    ) -> int:
-        """Commit one coalesced batch of call traces. Caller must hold _write_lock."""
-        with self._connect() as db:
-            if busy_timeout_ms is not None:
-                db.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
-            try:
-                db.execute("BEGIN IMMEDIATE")
-                db.executemany(
-                    "INSERT INTO calls(observed_at,tool,duration_ms,outcome,service_code) VALUES(?,?,?,?,?)",
-                    rows,
-                )
-                max_seq = db.execute("SELECT COALESCE(MAX(sequence), 0) FROM calls").fetchone()[0]
-                if busy_timeout_ms is not None:
-                    db.execute("PRAGMA busy_timeout = 2000")
-                if on_before_commit is not None and rows:
-                    on_before_commit(max_seq - len(rows) + 1, max_seq)
-                return max_seq
-            except BaseException:
-                if busy_timeout_ms is not None:
-                    try:
-                        db.execute("PRAGMA busy_timeout = 2000")
-                    except sqlite3.Error:
-                        pass
-                raise
-
-    def _ensure_open_for_calls(self) -> None:
-        self._check_fork()
-        if self._fork_fenced:
-            raise DomainError(
-                "unsupported",
-                "Measurement ledger cannot be reused after forking during an active database operation",
-            )
-        if self._permanently_closed:
-            raise DomainError("closed", "Measurement ledger is closed")
-
     def call(self, tool, duration_ms, outcome, service_code):
-        self._check_fork()
-        if self._fork_fenced:
-            raise DomainError(
-                "unsupported",
-                "Measurement ledger cannot be reused after forking during an active database operation",
-            )
-        if (
-            not isinstance(tool, str)
-            or not isinstance(outcome, str)
-            or not isinstance(service_code, str)
-            or type(duration_ms) not in (int, float)
-            or not math.isfinite(duration_ms)
-        ):
-            raise DomainError("invalid", "Invalid call trace values")
-        row = (datetime.now(timezone.utc).isoformat(), tool, float(duration_ms), outcome, service_code)
-        self._batcher.enqueue(self, row)
+        with self._connect() as db:
+            db.execute("INSERT INTO calls(observed_at,tool,duration_ms,outcome,service_code) VALUES(?,?,?,?,?)",
+                       (datetime.now(timezone.utc).isoformat(), tool, duration_ms, outcome, service_code))
 
     def _refresh_call_stats(self) -> None:
         with self._connect() as db:
@@ -1714,48 +1182,9 @@ class Ledger:
         rows = [dict(r) for r in db.execute("SELECT * FROM calls ORDER BY sequence DESC LIMIT ?", (limit,))]
         return {"count": total, "recent": rows, "scope": "MCP tool calls observed by this server only"}, was_dirty
 
-    def _calls_on_folded(self, db: sqlite3.Connection, limit: int = 20) -> tuple[dict, bool]:
-        result, was_dirty = self._calls_on(db, limit)
-        recent = result["recent"]
-        if recent:
-            db_max_seq = recent[0]["sequence"]
-        elif result["count"] == 0:
-            db_max_seq = 0
-        else:
-            db_max_seq = db.execute("SELECT COALESCE(MAX(sequence), 0) FROM calls").fetchone()[0]
-        extra = self._batcher.uncommitted_after_seq(db_max_seq)
-        if not extra:
-            return result, was_dirty
-        folded = [
-            {
-                "sequence": seq,
-                "observed_at": row[0],
-                "tool": row[1],
-                "duration_ms": row[2],
-                "outcome": row[3],
-                "service_code": row[4],
-            }
-            for seq, row in reversed(extra)
-        ]
-        if limit <= 0:
-            merged_recent: list[dict] = []
-        else:
-            merged_recent = (folded + recent)[:limit]
-        return (
-            {
-                "count": result["count"] + len(extra),
-                "recent": merged_recent,
-                "scope": result["scope"],
-            },
-            was_dirty,
-        )
-
     def calls(self, limit=20):
-        self._ensure_open_for_calls()
-        self._batcher.try_flush_for_read(self)
-        with self._batcher.fold_read_scope():
-            with self._read_connect() as db:
-                result, was_dirty = self._calls_on_folded(db, limit)
+        with self._read_connect() as db:
+            result, was_dirty = self._calls_on(db, limit)
         if was_dirty:
             try:
                 self._refresh_call_stats()
@@ -2104,60 +1533,57 @@ class Ledger:
     def aggregate_report(self, epoch: str, cases: list[dict], service_version,
                          plan_id: str | None = None, after: int = 0, limit: int = 100) -> tuple[dict, list[dict], int | None, dict]:
         """Compute report + paginated observations + calls in one consistent WAL snapshot."""
-        self._ensure_open_for_calls()
-        self._batcher.try_flush_for_read(self)
         for attempt in range(2):
             need_catchup = False
             calls_dirty = False
-            with self._batcher.fold_read_scope():
-                with self._read_connect() as db:
-                    self._check_limit_on(db, epoch, plan_id)
-                    dirty_row = db.execute("SELECT dirty FROM rollup_state WHERE id=1").fetchone()
-                    dirty = bool(dirty_row and dirty_row[0])
-                    if plan_id is not None:
-                        max_seq = db.execute(
-                            "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=? AND plan_id=?",
-                            (epoch, plan_id),
-                        ).fetchone()[0]
-                        wrow = db.execute(
-                            "SELECT last_sequence FROM rollup_plan WHERE epoch=? AND plan_id=?", (epoch, plan_id)
-                        ).fetchone()
-                    else:
-                        max_seq = db.execute(
-                            "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=?", (epoch,)
-                        ).fetchone()[0]
-                        wrow = db.execute("SELECT last_sequence FROM rollup_epoch WHERE epoch=?", (epoch,)).fetchone()
-                    rollup_seq = wrow[0] if wrow is not None else 0
+            with self._read_connect() as db:
+                self._check_limit_on(db, epoch, plan_id)
+                dirty_row = db.execute("SELECT dirty FROM rollup_state WHERE id=1").fetchone()
+                dirty = bool(dirty_row and dirty_row[0])
+                if plan_id is not None:
+                    max_seq = db.execute(
+                        "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=? AND plan_id=?",
+                        (epoch, plan_id),
+                    ).fetchone()[0]
+                    wrow = db.execute(
+                        "SELECT last_sequence FROM rollup_plan WHERE epoch=? AND plan_id=?", (epoch, plan_id)
+                    ).fetchone()
+                else:
+                    max_seq = db.execute(
+                        "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE epoch=?", (epoch,)
+                    ).fetchone()[0]
+                    wrow = db.execute("SELECT last_sequence FROM rollup_epoch WHERE epoch=?", (epoch,)).fetchone()
+                rollup_seq = wrow[0] if wrow is not None else 0
 
-                    if (dirty or max_seq != rollup_seq) and attempt == 0:
-                        need_catchup = True
+                if (dirty or max_seq != rollup_seq) and attempt == 0:
+                    need_catchup = True
+                else:
+                    if not cases:
+                        by_plan: dict[str, _PlanAccumulator] = {}
+                    elif dirty or max_seq < rollup_seq:
+                        # Concurrent mutation/deletion invalidated rollups: rebuild purely from raw rows.
+                        by_plan = self._build_from_raw_snapshot(db, epoch, plan_id)
                     else:
-                        if not cases:
-                            by_plan: dict[str, _PlanAccumulator] = {}
-                        elif dirty or max_seq < rollup_seq:
-                            # Concurrent mutation/deletion invalidated rollups: rebuild purely from raw rows.
-                            by_plan = self._build_from_raw_snapshot(db, epoch, plan_id)
-                        else:
-                            by_plan = self._load_rollups_snapshot(db, epoch, plan_id)
-                            if max_seq > rollup_seq:
-                                self._fold_tail_in_snapshot(db, epoch, plan_id, rollup_seq, max_seq, by_plan)
+                        by_plan = self._load_rollups_snapshot(db, epoch, plan_id)
+                        if max_seq > rollup_seq:
+                            self._fold_tail_in_snapshot(db, epoch, plan_id, rollup_seq, max_seq, by_plan)
 
-                        # Paginate observations directly in SQL inside the exact same WAL snapshot
-                        if after >= _INT64_MAX:
-                            page_raw = []
-                        elif plan_id is not None:
-                            page_raw = db.execute(
-                                "SELECT sequence,payload FROM observations "
-                                "WHERE epoch=? AND plan_id=? AND sequence>? ORDER BY sequence LIMIT ?",
-                                (epoch, plan_id, after, limit + 1),
-                            ).fetchall()
-                        else:
-                            page_raw = db.execute(
-                                "SELECT sequence,payload FROM observations "
-                                "WHERE epoch=? AND sequence>? ORDER BY sequence LIMIT ?",
-                                (epoch, after, limit + 1),
-                            ).fetchall()
-                        mcp_calls, calls_dirty = self._calls_on_folded(db)
+                    # Paginate observations directly in SQL inside the exact same WAL snapshot
+                    if after >= _INT64_MAX:
+                        page_raw = []
+                    elif plan_id is not None:
+                        page_raw = db.execute(
+                            "SELECT sequence,payload FROM observations "
+                            "WHERE epoch=? AND plan_id=? AND sequence>? ORDER BY sequence LIMIT ?",
+                            (epoch, plan_id, after, limit + 1),
+                        ).fetchall()
+                    else:
+                        page_raw = db.execute(
+                            "SELECT sequence,payload FROM observations "
+                            "WHERE epoch=? AND sequence>? ORDER BY sequence LIMIT ?",
+                            (epoch, after, limit + 1),
+                        ).fetchall()
+                    mcp_calls, calls_dirty = self._calls_on(db)
 
             if need_catchup:
                 self._catch_up(epoch, plan_id)

@@ -1,17 +1,14 @@
-"""Tests for per-service AnyIO writer gate and decoupled coalesced Ledger.call() batching."""
+"""Tests for per-(event-loop, service) AnyIO async writer gate across MCP and HTTP plan actions."""
 from __future__ import annotations
 
 import asyncio
 import gc
 import json
-import os
-import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 import uuid
-import warnings
 import weakref
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -22,13 +19,11 @@ import httpx2
 from starlette.applications import Starlette
 from starlette.routing import Route
 
-from adaptive_planning import measurement_service, measurements as measurements_mod, plans, transport
+from adaptive_planning import plans, transport
 from adaptive_planning.admin import initialize_installation, load_service_token
-from adaptive_planning.app import PlanningService, build_app
+from adaptive_planning.app import build_app
 from adaptive_planning.config import Config
 from adaptive_planning.management import action_endpoint
-from adaptive_planning.measurements import Ledger
-from adaptive_planning.types import DomainError
 from tests.service_fixtures import draft, make_service
 from tests.test_service_http import bound_ephemeral_socket
 from tests.test_service_sdk import running_service
@@ -460,13 +455,11 @@ class TestWriterGate(unittest.TestCase):
                         caught2 = s2.cancelled_caught
 
                     t_contended = asyncio.create_task(run_contended())
-                    # Wait until t_contended has acquired writer_gate and queued on the full limiter
                     deadline = time.monotonic() + 2.0
                     while limiter.statistics().tasks_waiting < 1 and time.monotonic() < deadline:
                         await asyncio.sleep(0.005)
                     self.assertGreaterEqual(limiter.statistics().tasks_waiting, 1)
                     assert scope2 is not None
-                    # Hand over one limiter token and cancel the scope in the same turn!
                     limiter.release_on_behalf_of(borrowed.pop())
                     scope2.cancel()
                     await t_contended
@@ -475,7 +468,6 @@ class TestWriterGate(unittest.TestCase):
                 for tok in borrowed:
                     limiter.release_on_behalf_of(tok)
 
-            # Gate must be cleanly released and ZERO plans committed across both variants!
             self.assertFalse(transport.writer_gate(svc).locked())
             self.assertEqual(execute_calls, [])
             self.assertEqual(len(svc.read_plan_index(limit=20)["plans"]), 0)
@@ -715,6 +707,7 @@ class TestWriterGate(unittest.TestCase):
                 await asyncio.gather(t1, t2)
                 self.assertEqual(order, ["first-in", "first-out", "second-in", "second-out"])
 
+            # Distinct service objects do NOT block each other.
             a_entered = asyncio.Event()
             b_entered = asyncio.Event()
             release_both = asyncio.Event()
@@ -748,6 +741,7 @@ class TestWriterGate(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertTrue(payload["results"][0]["ok"])
 
+            # Verify zero pinning after idle: temporary service is garbage-collected immediately.
             class Ephemeral:
                 pass
 
@@ -767,432 +761,16 @@ class TestWriterGate(unittest.TestCase):
         asyncio.run(exercise())
         asyncio.run(exercise())
 
-
-class TestBatchedLedgerCallTracing(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="batched-trace-")
-        self.addCleanup(self.tmp.cleanup)
-        self.db_path = Path(self.tmp.name) / "measurements.sqlite"
-
-    def test_mcp_calls_do_not_stall_under_180ms_measurements_write_lock(self):
-        """Single and 10 concurrent MCP calls complete well under a 180ms measurements.sqlite write lock."""
-        with make_service() as fix:
-            led = measurement_service.ledger(fix.service)
-            server = transport.build_mcp(fix.service)
-            lock_acquired = threading.Event()
-            release_lock = threading.Event()
-
-            def hold_write_lock():
-                conn = sqlite3.connect(led.path, timeout=5)
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    lock_acquired.set()
-                    release_lock.wait(timeout=3.0)
-                    conn.execute("ROLLBACK")
-                finally:
-                    conn.close()
-
-            async def exercise():
-                warm = await server.call_tool("read_service_info", {})
-                self.assertFalse(warm.is_error)
-
-                holder = threading.Thread(target=hold_write_lock)
-                holder.start()
-                self.assertTrue(lock_acquired.wait(timeout=2.0))
-                try:
-                    t0 = time.perf_counter()
-                    single = await server.call_tool("read_service_info", {})
-                    single_ms = (time.perf_counter() - t0) * 1000.0
-                    self.assertFalse(single.is_error)
-
-                    t1 = time.perf_counter()
-                    batch = await asyncio.gather(*(server.call_tool("read_service_info", {}) for _ in range(10)))
-                    batch_ms = (time.perf_counter() - t1) * 1000.0
-                    self.assertTrue(all(not r.is_error for r in batch))
-                    self.assertFalse(release_lock.is_set())
-                    self.assertLess(single_ms, 100.0, f"Single call stalled under lock: {single_ms:.1f} ms")
-                    self.assertLess(batch_ms, 120.0, f"10 concurrent calls stalled under lock: {batch_ms:.1f} ms")
-                finally:
-                    release_lock.set()
-                    holder.join(timeout=5.0)
-
-            asyncio.run(exercise())
-            self.assertEqual(led.calls()["count"], 12)
-            self.assertEqual(fix.service.read_measurements()["mcp_calls"]["count"], 12)
-
-    def test_200_sequential_calls_coalesce_into_few_batched_commits(self):
-        """200 sequential Ledger.call() invocations coalesce into far fewer than 200 SQLite commits."""
-        with Ledger(self.db_path) as led:
-            led.call("warmup", 0.5, "ok", "c")
-            led.calls()
-            batch_sizes: list[int] = []
-            real_flush_batch = led._flush_batch_locked
-
-            def count_batches(rows, **kwargs):
-                batch_sizes.append(len(rows))
-                return real_flush_batch(rows, **kwargs)
-
-            with patch.object(led, "_flush_batch_locked", side_effect=count_batches):
-                for i in range(200):
-                    led.call(f"tool-{i}", float(i) * 0.1, "ok", "sha")
-                res = led.calls(limit=5)
-
-            self.assertEqual(res["count"], 201)
-            self.assertEqual([r["tool"] for r in res["recent"]], [f"tool-{i}" for i in range(199, 194, -1)])
-            self.assertEqual(sum(batch_sizes), 200)
-            self.assertLessEqual(len(batch_sizes), 10, f"Expected coalesced batching, saw {len(batch_sizes)} commits")
-
-    def test_flush_on_calls_aggregate_report_and_close_with_zero_orphan_threads_or_warnings(self):
-        """calls(), aggregate_report(), and close() synchronously flush queued calls with 0 ResourceWarnings."""
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", ResourceWarning)
-
-            led = Ledger(self.db_path)
-            with patch.object(led._batcher, "_start_flush_locked"):
-                for i in range(5):
-                    led.call(f"sync-calls-{i}", 1.0, "ok", "c")
-                self.assertEqual(len(led._pending_calls), 5)
-            self.assertEqual(led.calls()["count"], 5)
-            self.assertEqual(len(led._pending_calls), 0)
-
-            with patch.object(led._batcher, "_start_flush_locked"):
-                for i in range(4):
-                    led.call(f"sync-agg-{i}", 2.0, "ok", "c")
-                self.assertEqual(len(led._pending_calls), 4)
-            _, _, _, mcp_calls = led.aggregate_report("ep", [], {"code": "c"})
-            self.assertEqual(mcp_calls["count"], 9)
-            self.assertEqual(len(led._pending_calls), 0)
-
-            with patch.object(led._batcher, "_start_flush_locked"):
-                for i in range(3):
-                    led.call(f"sync-close-{i}", 3.0, "ok", "c")
-                self.assertEqual(len(led._pending_calls), 3)
-            led.close()
-            self.assertEqual(len(led._pending_calls), 0)
-
-            with Ledger(self.db_path) as reopened:
-                self.assertEqual(reopened.calls()["count"], 12)
-                for i in range(10):
-                    reopened.call(f"bg-{i}", 0.5, "ok", "c")
-                reopened.close(permanent=True)
-                with self.assertRaises(DomainError) as closed_err:
-                    reopened.call("after-close", 1.0, "ok", "c")
-                self.assertEqual(closed_err.exception.code, "closed")
-
-            with Ledger(self.db_path) as verify:
-                self.assertEqual(verify.calls()["count"], 22)
-
-            gc.collect()
-            self.assertEqual(caught, [], [str(w.message) for w in caught])
-
-        alive_flushers = [t for t in threading.enumerate() if t.name == "ledger-call-flush" and t.is_alive()]
-        self.assertEqual(alive_flushers, [])
-
-    def test_background_sqlite_lock_timeout_propagates_drop_and_sync_overflow_counts_once(self):
-        """Real SQLite lock timeout reports in dropped_call_traces_since_process_start; sync overflow is never double-counted."""
-        with make_service() as fix:
-            led = measurement_service.ledger(fix.service)
-
-            # Validation rejects bad types / non-finite numbers synchronously without poisoning queue
-            for bad_args in (
-                (None, 1.0, "ok", "c"),
-                ("t", None, "ok", "c"),
-                ("t", True, "ok", "c"),
-                ("t", float("nan"), "ok", "c"),
-                ("t", float("inf"), "ok", "c"),
-                ("t", 1.0, None, "c"),
-                ("t", 1.0, "ok", None),
-            ):
-                with self.subTest(bad_args=bad_args), self.assertRaises(DomainError) as err:
-                    led.call(*bad_args)
-                self.assertEqual(err.exception.code, "invalid")
-
-            # 1. Synchronous queue overflow must count ONCE in dropped_call_traces_since_process_start (not twice!)
-            drops_before = fix.service.read_measurements()["collection_health"]["dropped_call_traces_since_process_start"]
-            with (
-                patch.object(measurements_mod, "_MAX_PENDING_CALLS", 3),
-                patch.object(led._batcher, "_start_flush_locked"),
-            ):
-                for i in range(3):
-                    led.call(f"ok-{i}", 1.0, "ok", "c")
-                with self.assertRaises(DomainError) as full_err:
-                    led.call("overflow-direct", 1.0, "ok", "c")
-                self.assertEqual(full_err.exception.code, "busy")
-                self.assertEqual(led.dropped_calls, 1)
-                self.assertEqual(led.background_dropped_calls, 0)
-
-                fix.service.trace_measurement_call("read_service_info", 1.0, "ok")
-                self.assertEqual(led.dropped_calls, 2)
-                self.assertEqual(led.background_dropped_calls, 0)
-
-            health_after_sync = fix.service.read_measurements()["collection_health"]
-            self.assertEqual(health_after_sync["dropped_call_traces_since_process_start"], drops_before + 1)
-            self.assertEqual(led.calls()["count"], 3)
-
-            # 2. Real SQLite write-lock timeout on background flush propagates to collection_health!
-            # Use a short 60ms busy_timeout on the background flush so the test triggers a genuine SQLite timeout fast.
-            real_flush = led._flush_batch_locked
-
-            def short_timeout_flush(rows, *, busy_timeout_ms=None, **kwargs):
-                return real_flush(rows, busy_timeout_ms=60 if busy_timeout_ms is None else busy_timeout_ms, **kwargs)
-
-            locker = sqlite3.connect(led.path, timeout=5)
-            try:
-                locker.execute("BEGIN IMMEDIATE")
-                with patch.object(led, "_flush_batch_locked", side_effect=short_timeout_flush):
-                    fix.service.trace_measurement_call("read_service_info", 2.0, "ok")
-                    deadline = time.monotonic() + 2.0
-                    while led.background_dropped_calls < 1 and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                self.assertEqual(led.background_dropped_calls, 1)
-            finally:
-                locker.execute("ROLLBACK")
-                locker.close()
-
-            health_after_bg = fix.service.read_measurements()["collection_health"]
-            self.assertEqual(health_after_bg["dropped_call_traces_since_process_start"], drops_before + 2)
-
-        alive_flushers = [t for t in threading.enumerate() if t.name == "ledger-call-flush" and t.is_alive()]
-        self.assertEqual(alive_flushers, [])
-
-    def test_queued_trace_after_timeout_not_stranded_and_reads_do_not_stall_or_drop_under_lock(self):
-        """Trace queued while batch #1 times out is never stranded; reads return WAL + folded pending fast without busy."""
-        with make_service() as fix:
-            p = fix.create(creation_id="contended-read")
-            pid = p.current_metadata.plan_id
-            led = measurement_service.ledger(fix.service)
-            # Warm up rollups so aggregate_report takes the pure read WAL snapshot path
-            fix.service.read_measurements(pid)
-
-            # Part A: Trace #2 queued while trace #1 hits SQLite lock timeout is NOT stranded and persists once unlocked!
-            batch1_entered = threading.Event()
-            real_flush = led._flush_batch_locked
-            first_seen = False
-
-            def timed_flush(rows, *, busy_timeout_ms=None, **kwargs):
-                nonlocal first_seen
-                if not first_seen and any(r[1] == "trace-1" for r in rows):
-                    first_seen = True
-                    batch1_entered.set()
-                    return real_flush(rows, busy_timeout_ms=80, **kwargs)
-                return real_flush(rows, busy_timeout_ms=busy_timeout_ms, **kwargs)
-
-            locker = sqlite3.connect(led.path, timeout=5)
-            try:
-                locker.execute("BEGIN IMMEDIATE")
-                with patch.object(led, "_flush_batch_locked", side_effect=timed_flush):
-                    led.call("trace-1", 1.0, "ok", "c")
-                    self.assertTrue(batch1_entered.wait(timeout=2.0))
-                    # Queue trace-2 while trace-1 is blocked waiting on SQLite lock
-                    led.call("trace-2", 2.0, "ok", "c")
-
-                    # Wait for trace-1 to hit its 80ms SQLite timeout and drop
-                    deadline = time.monotonic() + 2.0
-                    while led.background_dropped_calls < 1 and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                    self.assertEqual(led.background_dropped_calls, 1)
-
-                    # Release the lock; background flusher must retry and persist trace-2 automatically!
-                    locker.execute("ROLLBACK")
-
-                    # Verify via a separate raw SQLite read connection (WITHOUT calling led.calls()!)
-                    raw_check = sqlite3.connect(led.path, timeout=5)
-                    try:
-                        deadline = time.monotonic() + 2.0
-                        tools: list[str] = []
-                        while time.monotonic() < deadline:
-                            tools = [r[0] for r in raw_check.execute("SELECT tool FROM calls ORDER BY sequence")]
-                            if "trace-2" in tools:
-                                break
-                            time.sleep(0.01)
-                        self.assertEqual(tools, ["trace-2"])
-                    finally:
-                        raw_check.close()
-
-                # Part B: During a 500ms active write lock, Ledger.calls() and read_measurements() return fast (<200ms)
-                # with WAL snapshot + folded pending traces, never returning busy and never dropping queued traces!
-                locker.execute("BEGIN IMMEDIATE")
-                led.call("pending-a", 3.0, "ok", "c")
-                led.call("pending-b", 4.0, "ok", "c")
-                drops_before = led.dropped_calls
-
-                t0 = time.perf_counter()
-                calls_view = led.calls(limit=10)
-                calls_ms = (time.perf_counter() - t0) * 1000.0
-                self.assertLess(calls_ms, 200.0, f"Ledger.calls() stalled under write lock: {calls_ms:.1f} ms")
-                self.assertEqual(calls_view["count"], 3)
-                self.assertEqual([r["tool"] for r in calls_view["recent"]], ["pending-b", "pending-a", "trace-2"])
-
-                t1 = time.perf_counter()
-                rm_view = fix.service.read_measurements(pid)
-                rm_ms = (time.perf_counter() - t1) * 1000.0
-                self.assertLess(rm_ms, 200.0, f"read_measurements() stalled under write lock: {rm_ms:.1f} ms")
-                self.assertEqual(rm_view["mcp_calls"]["count"], 3)
-                self.assertEqual([r["tool"] for r in rm_view["mcp_calls"]["recent"]], ["pending-b", "pending-a", "trace-2"])
-
-                # Release the write lock -> pending-a and pending-b persist cleanly with ZERO drops and ZERO duplicates!
-                locker.execute("ROLLBACK")
-            finally:
-                try:
-                    if locker.in_transaction:
-                        locker.execute("ROLLBACK")
-                finally:
-                    locker.close()
-
-            deadline = time.monotonic() + 2.0
-            raw_check2 = sqlite3.connect(led.path, timeout=5)
-            try:
-                tools2: list[str] = []
-                while time.monotonic() < deadline:
-                    tools2 = [r[0] for r in raw_check2.execute("SELECT tool FROM calls ORDER BY sequence")]
-                    if len(tools2) >= 3:
-                        break
-                    time.sleep(0.01)
-                self.assertEqual(tools2, ["trace-2", "pending-a", "pending-b"])
-            finally:
-                raw_check2.close()
-            self.assertEqual(led.dropped_calls, drops_before)
-            self.assertEqual(led.calls()["count"], 3)
-
-            # Part C (Deferred Low): Thread.start() failure resets _flush_scheduled cleanly so later flushes proceed
-            with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread limit")):
-                with self.assertRaises(RuntimeError):
-                    led.call("after-thread-err", 1.0, "ok", "c")
-            self.assertFalse(led._batcher._flush_scheduled)
-            self.assertEqual(led.calls()["count"], 4)
-
-    def test_sibling_ledgers_and_services_share_immediate_same_process_visibility(self):
-        """Two independent PlanningService / Ledger instances sharing one measurements.sqlite see 100/100 immediate reads."""
-        with make_service() as fix:
-            svc1 = fix.service
-            svc2 = PlanningService(fix.store, base_url=svc1._base_url, clock=fix.clock)
-            led1 = measurement_service.ledger(svc1)
-            led2 = measurement_service.ledger(svc2)
-            self.assertIsNot(led1, led2)
-            self.assertIs(led1._batcher, led2._batcher)
-
-            # 100/100 writes on svc1/led1 are immediately visible on svc2/led2
-            for expected in range(1, 101):
-                led1.call(f"sib-{expected}", 0.5, "ok", "c")
-                self.assertEqual(led2.calls(limit=1)["count"], expected)
-            self.assertEqual(svc2.read_measurements()["mcp_calls"]["count"], 100)
-
-            # Closing led1 while led2 remains open leaves led2 functional and preserves shared traces
-            led1.call("before-led1-close", 1.0, "ok", "c")
-            led1.close(permanent=True)
-            self.assertEqual(led2.calls()["count"], 101)
-            led2.call("after-led1-close", 1.0, "ok", "c")
-            self.assertEqual(led2.calls()["count"], 102)
-
-            key = led2._batcher_key
-            led2.close(permanent=True)
-            self.assertNotIn(key, measurements_mod._CALL_BATCHERS)
-
-        alive_flushers = [t for t in threading.enumerate() if t.name == "ledger-call-flush" and t.is_alive()]
-        self.assertEqual(alive_flushers, [])
-
-    @unittest.skipUnless(hasattr(os, "fork"), "POSIX fork required")
-    def test_fork_flushes_pre_fork_and_resets_child_queue_without_duplicate_commits(self):
-        """Pre-fork flushes queued parent calls cleanly; child clears pending queue and never double-commits."""
-        with Ledger(self.db_path) as led:
-            with patch.object(led._batcher, "_start_flush_locked"):
-                led.call("parent-prefork-1", 1.0, "ok", "c")
-                led.call("parent-prefork-2", 1.0, "ok", "c")
-                self.assertEqual(len(led._pending_calls), 2)
-
-            r_fd, w_fd = os.pipe()
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", DeprecationWarning)
-                pid = os.fork()
-            if pid == 0:
-                os.close(r_fd)
-                code = 0
-                try:
-                    with warnings.catch_warnings(record=True) as caught:
-                        warnings.simplefilter("always", ResourceWarning)
-                        assert len(measurements_mod._FORK_ABANDONED) == 0
-                        assert len(led._pending_calls) == 0
-                        assert led.calls()["count"] == 2
-                        led.call("child-postfork-3", 2.0, "ok", "c")
-                        assert led.calls()["count"] == 3
-                        led.close()
-                        gc.collect()
-                        assert not caught, [str(w.message) for w in caught]
-                    os.write(w_fd, b"prefork-ok")
-                except BaseException as exc:
-                    os.write(w_fd, repr(exc).encode())
-                    code = 1
-                finally:
-                    os.close(w_fd)
-                os._exit(code)
-            os.close(w_fd)
-            payload = os.read(r_fd, 4096)
-            os.close(r_fd)
-            _, status = os.waitpid(pid, 0)
-            self.assertEqual(os.waitstatus_to_exitcode(status), 0, payload.decode(errors="replace"))
-            self.assertEqual(payload, b"prefork-ok")
-            self.assertEqual(led.calls()["count"], 3)
-
-            held = threading.Event()
-            release = threading.Event()
-
-            def hold_writer():
-                with led._connect():
-                    held.set()
-                    release.wait(timeout=10.0)
-
-            t_hold = threading.Thread(target=hold_writer)
-            t_hold.start()
-            self.assertTrue(held.wait(timeout=3.0))
-            led.call("parent-contended-4", 1.5, "ok", "c")
-            led.call("parent-contended-5", 1.5, "ok", "c")
-
-            r2, w2 = os.pipe()
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", DeprecationWarning)
-                    pid2 = os.fork()
-                if pid2 == 0:
-                    os.close(r2)
-                    code = 0
-                    try:
-                        with warnings.catch_warnings(record=True) as caught:
-                            warnings.simplefilter("always", ResourceWarning)
-                            assert len(led._pending_calls) == 0, "child must clear parent's pending calls"
-                            assert led._batcher._flush_scheduled is False
-                            assert led._batcher._flush_threads == []
-                            try:
-                                led.call("child-fenced", 1.0, "ok", "c")
-                                raise AssertionError("Expected DomainError('unsupported') on fenced call()")
-                            except DomainError as exc:
-                                assert exc.code == "unsupported", exc.code
-                            led.close()
-                            gc.collect()
-                            assert not caught, [str(w.message) for w in caught]
-                        os.write(w2, b"contended-ok")
-                    except BaseException as exc:
-                        os.write(w2, repr(exc).encode())
-                        code = 1
-                    finally:
-                        os.close(w2)
-                    os._exit(code)
-            finally:
-                release.set()
-                t_hold.join(timeout=5.0)
-            os.close(w2)
-            payload2 = os.read(r2, 4096)
-            os.close(r2)
-            _, status2 = os.waitpid(pid2, 0)
-            self.assertEqual(os.waitstatus_to_exitcode(status2), 0, payload2.decode(errors="replace"))
-            self.assertEqual(payload2, b"contended-ok")
-
-            res = led.calls(limit=10)
-            self.assertEqual(res["count"], 5)
-            tools = [r["tool"] for r in res["recent"]]
-            self.assertEqual(
-                tools,
-                ["parent-contended-5", "parent-contended-4", "child-postfork-3", "parent-prefork-2", "parent-prefork-1"],
-            )
+    def test_all_non_read_mcp_tools_use_writer_gate_and_all_read_tools_bypass_it(self):
+        """Every mutation + record_measurement tool uses run_gated_write; every read tool bypasses the gate."""
+        server = transport.build_mcp(self.f.service)
+        tools = {t.name: t for t in server._tool_manager.list_tools()}
+        self.assertEqual(set(tools), set(transport._ARGUMENTS))
+        for name, tool in tools.items():
+            if name in transport._READ_NAMES:
+                self.assertFalse(tool.is_async, f"Read tool {name} must not wrap on async writer gate")
+            else:
+                self.assertTrue(tool.is_async, f"Write tool {name} must be wrapped with async writer gate")
 
 
 if __name__ == "__main__":
