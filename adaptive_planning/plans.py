@@ -725,19 +725,31 @@ def _next_step_id(plan: _Plan) -> str | None:
 # Legacy snapshot projection
 # --------------------------------------------------------------------------------------
 def _history_for(connection: sqlite3.Connection, plan_id: PlanId, revision: int) -> list[dict[str, Any]]:
-    rows = connection.execute(
-        "SELECT plan_revision, published_at, kind, payload FROM events "
-        "WHERE plan_id = ? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
-        (plan_id, revision)).fetchall()
-    if not any(rev == revision for rev, *_ in rows):
-        raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
+    # Bound and check the window using only event IDs and revisions. Stream payloads
+    # in chronological order so a missing revision wins over any JSON decode error.
     history = []
-    for rev, published_at, kind, payload in reversed(rows):
-        data = json.loads(payload)
-        entry = {"revision": rev, "timestamp": published_at, "summary": data.get("summary") or kind}
-        if data.get("authorization_note"):
-            entry["authorizationNote"] = data["authorization_note"]
-        history.append(entry)
+    with contextlib.closing(connection.execute(
+        """
+        WITH recent AS (
+            SELECT sequence, plan_revision FROM events
+            WHERE plan_id = ?1 AND plan_revision BETWEEN 1 AND ?2
+            ORDER BY sequence DESC LIMIT 100
+        )
+        SELECT plan_revision, published_at, kind, payload FROM events
+        WHERE sequence IN (SELECT sequence FROM recent)
+          AND EXISTS (SELECT 1 FROM recent WHERE plan_revision = ?2)
+        ORDER BY sequence
+        """, (plan_id, revision),
+    )) as rows:
+        for rev, published_at, kind, payload in rows:
+            data = json.loads(payload)
+            entry = {"revision": rev, "timestamp": published_at, "summary": data.get("summary") or kind}
+            if data.get("authorization_note"):
+                entry["authorizationNote"] = data["authorization_note"]
+            history.append(entry)
+            del payload, data
+    if not history:
+        raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
     return history
 
 
@@ -1268,6 +1280,220 @@ def dashboard_plan(connection: sqlite3.Connection, plan_id: PlanId, *, fence: st
     # Reserve space for the extra field and comma before paging coordination.
     view = _project(connection, plan, agg, extra_bytes=len(canonical_bytes(extra)) - 1, fence=current_fence)
     return {**vars(view), **extra}
+
+
+def dashboard_plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> dict[str, Any]:
+    """Return a compact, single-snapshot publication fence for verifying overflow drains."""
+    row = connection.execute(
+        "SELECT generation, revision, ownership_version, updated_at FROM plans WHERE plan_id = ?",
+        (plan_id,),
+    ).fetchone()
+    if row is None:
+        raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
+    return {
+        "epoch": _installation_epoch(connection),
+        "plan_id": plan_id,
+        "generation": row[0],
+        "revision": row[1],
+        "ownership_version": row[2],
+        "updated_at": row[3],
+        "store_sequence": _store_sequence(connection),
+    }
+
+
+def dashboard_plan_bundle(
+    connection: sqlite3.Connection,
+    plan_id: PlanId,
+    *,
+    fence: str,
+    after: int = 0,
+    epoch: str | None = None,
+    generation: str | None = None,
+    known_fence: str | None = None,
+    coordination_limit: int = COORDINATION_PAGE_MAX,
+    events_limit: int = EVENTS_LIMIT_MAX,
+    stale_seconds: int | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Assemble plan, first coordination page, first events page and recovery warnings in one snapshot.
+
+    Runs inside the caller's single read transaction so every section shares one consistent SQLite
+    snapshot and store_sequence. If the combined payload would exceed MAX_PAGE_BYTES, coordination
+    and events pages (and, if necessary, recovery_warnings) are gracefully trimmed with valid
+    continuation cursors/watermarks so the client can drain overflow pages without failing with 413.
+    """
+    from adaptive_planning import recovery
+    from adaptive_planning.config import DEFAULT_STALE_SECONDS
+    from adaptive_planning.lifecycle import is_archived
+
+    if type(coordination_limit) is not int or not 1 <= coordination_limit <= COORDINATION_PAGE_MAX:
+        raise DomainError("invalid", f"coordination_limit must be an integer between 1 and {COORDINATION_PAGE_MAX}")
+    if type(events_limit) is not int or not 1 <= events_limit <= EVENTS_LIMIT_MAX:
+        raise DomainError("invalid", f"events_limit must be an integer between 1 and {EVENTS_LIMIT_MAX}")
+
+    metadata = _metadata(connection, plan_id)
+    sequence = _store_sequence(connection)
+    same_history = (epoch, generation) == (metadata.epoch, metadata.generation) and after <= sequence
+    if not same_history:
+        after = 0
+    has_any_events = bool(connection.execute(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE plan_id = ? AND sequence > ?)", (plan_id, after)
+    ).fetchone()[0])
+    if same_history and known_fence == fence and not has_any_events:
+        # Only a fully consumed publication can skip projection. The dashboard
+        # refreshes time-based warnings separately for active attempts.
+        return {"unchanged": fence, "store_sequence": sequence}
+
+    plan = _load_plan(connection, plan_id)
+    agg = _aggregates(connection, plan)
+    status = _derive_status(plan, agg)
+    snapshot = _snapshot(connection, plan, status)
+    ready_step_ids = [] if is_archived(connection, plan_id) else list(agg.ready_step_ids)
+
+    # Omit unused legacy_publication (duplicate of legacy_snapshot) and redundant 50-item summary
+    # preview arrays on plan.coordination because bundle["coordination"]["items"] carries the page.
+    plan_view = PlanView(
+        plan_id=plan_id,
+        metadata=metadata,
+        draft=plan.draft(),
+        legacy_snapshot=snapshot,
+        legacy_publication=None,
+        coordination=_coordination_view(connection, plan, agg, [], None, store_sequence=sequence),
+        status=status,
+        published_at=snapshot["updatedAt"],
+    )
+    plan_payload = to_jsonable({**vars(plan_view), "ready_step_ids": ready_step_ids})
+
+    observed_now = _now() if now is None else now
+    threshold = DEFAULT_STALE_SECONDS if stale_seconds is None else stale_seconds
+    warnings_payload: dict[str, Any] | None = recovery.recovery_warnings(connection, plan_id, observed_now, threshold)
+
+    empty_coordination: dict[str, Any] = {
+        "plan_id": plan_id,
+        "revision": plan.revision,
+        "store_sequence": sequence,
+        "items": [],
+        "next_cursor": None,
+        "total_counts": dict(agg.counts),
+    }
+    # Budget the exact minimum continuation envelope ("has_more":true is 4 bytes when events exist,
+    # "has_more":false is 5 bytes only when zero events exist) so an exact MAX_PAGE_BYTES response fits.
+    min_events: dict[str, Any] = {
+        "events": [],
+        "has_more": has_any_events,
+        "next_after": after,
+    }
+
+    def _envelope_bytes(warnings_value: dict[str, Any] | None) -> int:
+        return len(
+            json.dumps(
+                {
+                    "plan": plan_payload,
+                    "coordination": empty_coordination,
+                    "events": min_events,
+                    "recovery_warnings": warnings_value,
+                },
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        )
+
+    base_size = _envelope_bytes(warnings_payload)
+    if base_size > MAX_PAGE_BYTES and warnings_payload is not None:
+        warnings_payload = None
+        base_size = _envelope_bytes(None)
+    if base_size > MAX_PAGE_BYTES:
+        raise DomainError("limit_exceeded", "The plan bundle exceeds the 10MB response limit")
+
+    def first_page(size: int) -> tuple[list[CoordinationItem], str | None, int]:
+        return _coordination_page_with_size(
+            connection, plan, _START_KEY, coordination_limit, size, agg=agg, strict=False,
+            per_kind_arrays=False, epoch=metadata.epoch, sequence=sequence, fence=fence,
+        )
+
+    try:
+        coord_items, next_cursor, used = first_page(base_size)
+    except DomainError as error:
+        if error.code != "limit_exceeded" or warnings_payload is None:
+            raise
+        # Coordination rows exist and even the _START_KEY cursor could not fit alongside
+        # recovery_warnings; defer recovery_warnings to free space before failing with 413.
+        warnings_payload = None
+        base_size = _envelope_bytes(None)
+        coord_items, next_cursor, used = first_page(base_size)
+
+    coordination_payload: dict[str, Any] = {
+        "plan_id": plan_id,
+        "revision": plan.revision,
+        "store_sequence": sequence,
+        "items": [to_jsonable(item) for item in coord_items],
+        "next_cursor": next_cursor,
+        "total_counts": dict(agg.counts),
+    }
+
+    non_events_bytes = used - len(canonical_bytes(min_events))
+
+    has_more_events = False
+    included_events: list[dict[str, Any]] = []
+    included_events_bytes = 0
+    next_after = after
+
+    if has_any_events:
+        # Stream events with a single SQLite cursor and 1-row lookahead so oversized histories
+        # stop immediately at the byte ceiling without materializing 1,001 payloads in RAM.
+        event_cursor = connection.execute(
+            "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+            "FROM events WHERE plan_id = ? AND sequence > ? ORDER BY sequence LIMIT ?",
+            (plan_id, after, events_limit + 1),
+        )
+        try:
+            current_row = event_cursor.fetchone()
+            emitted = 0
+            while current_row is not None and emitted < events_limit:
+                next_row = event_cursor.fetchone()
+                more_after = next_row is not None
+                event_dict = {
+                    "sequence": current_row[0],
+                    "plan_revision": current_row[1],
+                    "plan_id": current_row[2],
+                    "kind": current_row[3],
+                    "actor": current_row[4],
+                    "origin_worker": current_row[5],
+                    "relay": current_row[6],
+                    "published_at": current_row[7],
+                    "payload": json.loads(current_row[8]),
+                }
+                event_size = len(
+                    json.dumps(event_dict, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                ) + (1 if included_events else 0)
+                wrapper_size = len(
+                    f'{{"events":[],"has_more":{"true" if more_after else "false"},"next_after":{current_row[0]}}}'
+                )
+                if non_events_bytes + wrapper_size + included_events_bytes + event_size > MAX_PAGE_BYTES:
+                    has_more_events = True
+                    break
+                included_events.append(event_dict)
+                included_events_bytes += event_size
+                next_after = current_row[0]
+                emitted += 1
+                current_row = next_row
+            else:
+                if current_row is not None:
+                    has_more_events = True
+        finally:
+            event_cursor.close()
+
+    return {
+        "plan": plan_payload,
+        "coordination": coordination_payload,
+        "events": {
+            "events": included_events,
+            "has_more": has_more_events,
+            "next_after": next_after,
+        },
+        "recovery_warnings": warnings_payload,
+    }
 
 
 def list_plans(
@@ -2104,10 +2330,11 @@ def create_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
     from adaptive_planning.reviews import validate_final_gate
     validate_final_gate(draft)
 
-    candidates = _duplicate_candidates(connection, draft)
-    if candidates and not (intent and intent.strip()):
-        raise DomainError("duplicate_candidate", "Possible duplicate of existing plan(s): " + ", ".join(candidates)
-                          + "; supply new_plan_intent to create a separate plan")
+    if not (intent and intent.strip()):
+        candidates = _duplicate_candidates(connection, draft)
+        if candidates:
+            raise DomainError("duplicate_candidate", "Possible duplicate of existing plan(s): " + ", ".join(candidates)
+                              + "; supply new_plan_intent to create a separate plan")
 
     plan_id, generation, ts = str(uuid.uuid4()), str(uuid.uuid4()), _timestamp()
     authorization = Authorization(
@@ -2218,6 +2445,8 @@ def _apply_steps(connection: sqlite3.Connection, plan: _Plan, draft: PlanDraft) 
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (plan.plan_id, step.step_id, definition.title, step.state, definition.definition_version,
                  _step_payload(step)))
+            continue
+        if current.definition == data and current.ordinal == ordinal:
             continue
         if current.state in ("complete", "retired") and current.definition != data:
             raise DomainError("invalid", f"{current.state.capitalize()} step {current.step_id!r} cannot be altered")

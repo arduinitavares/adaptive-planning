@@ -4,8 +4,10 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from adaptive_planning import plans
+from adaptive_planning.core import PlanValidationError, validate_service_graph
 from adaptive_planning.ownership import current_ownership, require_orchestrator
 from adaptive_planning.types import DomainError, MutationReceipt
 
@@ -15,6 +17,33 @@ _SUMMARIES = {
     "resume": "Plan resumed",
     "archive": "Plan archived",
     "restore": "Plan restored",
+}
+
+ITEM_MESSAGES = {
+    "invalid": "The plan action is invalid.",
+    "not_found": "The plan could not be found.",
+    "conflict": "The action conflicts with the current plan state. Refresh the plan and try again.",
+    "forbidden": "A current owner grant is required for this plan.",
+    "fenced": "The owner grant has been superseded.",
+    "stale": "The plan metadata has changed. Refresh the plan and try again.",
+    "stale_epoch": "The installation epoch has changed. Refresh the plan and use a current owner grant.",
+    "held": "Resolve the active hold before trying again.",
+    "resource_conflict": "Resolve the plan's outstanding resource use before trying again.",
+    "busy": "The planning store is busy. Try again.",
+    "unsupported": "The plan action is unavailable.",
+    "internal_error": "The plan action could not be completed.",
+}
+
+REQUIREMENT_MESSAGES = {
+    "required plan step": "Add at least one step to the plan.",
+    "unfinished step": "Complete or retire the remaining steps.",
+    "provisional stage": "Expand or remove the remaining provisional stages before finishing.",
+    "explicit plan block": "Clear the plan's block control.",
+    "live attempt": "Resolve active worker attempts.",
+    "active reservation": "Release active reservations.",
+    "unresolved resource use": "Resolve outstanding resource use.",
+    "active plan hold": "Resolve active plan holds.",
+    "active store hold": "Resolve active store holds.",
 }
 
 
@@ -27,6 +56,20 @@ class _Target:
     ownership_version: int
     key: str
     orchestrator_token: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _AttemptState:
+    step_id: str
+    state: str
+
+
+@dataclass(frozen=True)
+class _ValidationCoordination:
+    attempts: tuple[_AttemptState, ...]
+    holds: tuple[Any, ...]
+    store_hold: bool
+    total_counts: dict[str, int]
 
 
 def is_archived(db: sqlite3.Connection, plan_id: str) -> bool:
@@ -53,17 +96,106 @@ def _target(value: dict) -> _Target:
     return _Target(**value)
 
 
-def _obligations(db, plan_id, agg):
-    live = db.execute(
-        f"SELECT COUNT(*) FROM attempts WHERE plan_id = ? AND state IN ({plans._LIVE_SQL})",
-        (plan_id,)).fetchone()[0]
+def _installation_state(db: sqlite3.Connection) -> tuple[str, bool, str | None]:
+    row = db.execute(
+        "SELECT epoch, store_hold OR EXISTS(SELECT 1 FROM store_hold_reasons WHERE resolved=0), "
+        "restore_cutoff FROM installation WHERE id = 1"
+    ).fetchone()
+    return row[0], bool(row[1]), row[2]
+
+
+def _ready_step_ids(
+    plan: plans._Plan,
+    store_hold: bool,
+    holds: tuple[Any, ...],
+    claims: tuple[tuple[str, str], ...],
+) -> tuple[str, ...]:
+    if plan.draft_json.get("stop_reason") or plan.draft_json.get("block_reason") or store_hold:
+        return ()
+    if any(h.step_id is None for h in holds) or any(state == "stale" for _, state in claims):
+        return ()
+    if not any(s.state == "pending" for s in plan.steps):
+        return ()
+    auth = plan.authorization
+    if auth.mode not in ("first-step", "complete-task"):
+        return ()
+    baseline = set(auth.baseline)
+    claimed = auth.claimed if auth.mode == "first-step" else None
+    live_steps = {sid for sid, _ in claims}
+    held_steps = {h.step_id for h in holds if h.step_id is not None}
+    completed_ok = {
+        s.step_id for s in plan.steps
+        if s.state == "complete"
+        and s.evidence
+        and all(isinstance(e, str) and e.strip() for e in s.evidence)
+    }
+    ready = []
+    for s in plan.steps:
+        if s.state != "pending":
+            continue
+        sid = s.step_id
+        if sid in live_steps or sid in held_steps or sid in baseline:
+            continue
+        if claimed is not None and sid != claimed:
+            continue
+        deps = s.definition["dependencies"]
+        if any(dep not in completed_ok or dep in live_steps or dep in held_steps for dep in deps):
+            continue
+        ready.append(sid)
+    return tuple(ready)
+
+
+def _lifecycle_facts(
+    db: sqlite3.Connection,
+    plan: plans._Plan,
+    store_hold: bool,
+    restore_cutoff: str | None,
+) -> tuple[plans._StatusFacts, tuple[tuple[str, str], ...], int, int]:
+    plan_id = plan.plan_id
+    holds, claims = plans._eligibility_facts(db, plan)
+    attempts_count, started_count = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN started_at IS NOT NULL THEN 1 ELSE 0 END), 0) "
+        "FROM attempts WHERE plan_id = ?",
+        (plan_id,),
+    ).fetchone()
     uses = dict(db.execute(
         "SELECT status, COUNT(*) FROM resource_uses WHERE plan_id = ? AND status != 'released' GROUP BY status",
-        (plan_id,)))
+        (plan_id,),
+    ))
+    active_uses = uses.get("active", 0)
+    unresolved_uses = uses.get("unresolved", 0)
+    owned_nonreleased_uses = sum(uses.values())
+    ready = _ready_step_ids(plan, store_hold, holds, claims)
+    counts = {
+        "attempts": attempts_count,
+        "holds": len(holds),
+        "recorded_nonstale_live_attempts": sum(state != "stale" for _, state in claims),
+        "global_holds": sum(h.step_id is None for h in holds),
+        "owned_nonreleased_uses": owned_nonreleased_uses,
+        "recorded_started_attempts": started_count,
+        "logical_executable_pending_steps": len(ready),
+        "explicit_block_controls": int(bool(plan.draft_json.get("block_reason"))),
+    }
+    facts = plans._StatusFacts(
+        holds=holds,
+        ready_step_ids=ready,
+        has_live_attempts=bool(claims),
+        has_stale_attempt=any(state == "stale" for _, state in claims),
+        has_unresolved_uses=bool(unresolved_uses),
+        has_plan_holds=bool(counts["holds"]),
+        has_global_hold=bool(counts["global_holds"]),
+        store_hold=store_hold,
+        restore_cutoff=restore_cutoff,
+        counts=counts,
+    )
+    return facts, claims, active_uses, unresolved_uses
+
+
+def _obligations(live_count: int, active_uses: int, unresolved_uses: int, agg: plans._StatusFacts):
     return [
-        (live, "live attempt"),
-        (uses.get("active", 0), "active reservation"),
-        (uses.get("unresolved", 0), "unresolved resource use"),
+        (live_count, "live attempt"),
+        (active_uses, "active reservation"),
+        (unresolved_uses, "unresolved resource use"),
         (agg.counts["holds"], "active plan hold"),
         (int(agg.store_hold), "active store hold"),
     ]
@@ -79,7 +211,116 @@ class OutstandingRequirements(DomainError):
         super().__init__(code, f"{message}: {detail}.")
 
 
-def _finish(db, plan, agg, status) -> None:
+def item_error(plan_id: str, code: str, *, message: str | None = None) -> dict[str, Any]:
+    if code not in ITEM_MESSAGES:
+        code = "internal_error"
+    return {"plan_id": plan_id, "ok": False, "code": code, "message": message or ITEM_MESSAGES[code]}
+
+
+def domain_failure(plan_id: str, error: DomainError) -> dict[str, Any]:
+    code = error.code if isinstance(error.code, str) else "internal_error"
+    if isinstance(error, OutstandingRequirements) and all(k in REQUIREMENT_MESSAGES for k in error.labels):
+        message = " ".join(REQUIREMENT_MESSAGES[k] for k in error.labels)
+        return item_error(plan_id, code, message=message)
+    return item_error(plan_id, code)
+
+
+def _lifecycle_proposal(plan: plans._Plan, status: str, summary: str) -> dict[str, Any]:
+    steps = []
+    for s in plan.steps:
+        node: dict[str, Any] = {
+            "id": s.step_id,
+            "title": s.definition["title"],
+            "status": s.state,
+            "dependsOn": s.definition["dependencies"],
+            "check": s.definition["completion_check"],
+            "evidence": s.evidence,
+        }
+        if s.state == "retired":
+            node["retiredReason"] = s.retired_reason
+        steps.append(node)
+    return {
+        "schemaVersion": 2,
+        "taskId": plan.plan_id,
+        "objective": plan.draft_json["objective"],
+        "status": status,
+        "executionMode": plan.draft_json["authorization"]["mode"],
+        "nextStepId": plans._next_step_id(plan),
+        "changeSummary": summary,
+        "steps": steps,
+    }
+
+
+def _validate_lifecycle_state(
+    plan: plans._Plan,
+    status: str,
+    summary: str,
+    facts: plans._StatusFacts,
+    claims: tuple[tuple[str, str], ...],
+) -> None:
+    coordination = _ValidationCoordination(
+        attempts=tuple(_AttemptState(step_id, state) for step_id, state in claims),
+        holds=facts.holds,
+        store_hold=facts.store_hold,
+        total_counts=facts.counts,
+    )
+    try:
+        validate_service_graph(_lifecycle_proposal(plan, status, summary), None, coordination)
+    except PlanValidationError:
+        raise DomainError("invalid", "The action would leave the plan in an invalid state") from None
+
+
+def _projection_size_upper_bound(
+    db: sqlite3.Connection,
+    plan: plans._Plan,
+    revision: int,
+    epoch: str,
+    restore_cutoff: str | None,
+    actor: str,
+    dashboard_url: str,
+) -> int:
+    """Return a provably conservative upper bound on projected PlanView bytes (with cursor headroom)."""
+    history_bytes, rv_bytes = db.execute(
+        "SELECT "
+        "(SELECT COALESCE(SUM("
+        "  6 * (LENGTH(CAST(published_at AS BLOB)) + LENGTH(CAST(kind AS BLOB))) "
+        "  + LENGTH(CAST(payload AS BLOB)) + 128"
+        "), 0) FROM ("
+        "  SELECT published_at, kind, payload FROM events "
+        "  WHERE plan_id = ?1 AND plan_revision BETWEEN 1 AND ?2 "
+        "  ORDER BY sequence DESC LIMIT 100"
+        ")), "
+        "(SELECT COALESCE(SUM("
+        "  6 * (LENGTH(CAST(step_id AS BLOB)) + LENGTH(CAST(result_version AS BLOB))) + 16"
+        "), 0) FROM result_versions WHERE plan_id = ?1)",
+        (plan.plan_id, revision),
+    ).fetchone()
+
+    step_count = len(plan.steps)
+    draft_upper = plan.raw_bytes + 256 * step_count + 2048
+    snapshot_upper = (
+        plan.raw_bytes
+        + 256 * step_count
+        + history_bytes
+        + 512
+    )
+    plan_id_bytes = len(plan.plan_id.encode("utf-8"))
+    epoch_bytes = len(epoch.encode("utf-8"))
+    scalar_raw = (
+        3 * plan_id_bytes
+        + epoch_bytes
+        + 3 * len(plan.generation.encode("utf-8"))
+        + len(dashboard_url.encode("utf-8"))
+        + len(actor.encode("utf-8"))
+        + (len(restore_cutoff.encode("utf-8")) if restore_cutoff else 0)
+    )
+    cursor_upper = 8 * (epoch_bytes + plan_id_bytes) + 256
+    # Always count legacy_publication as a full copy of legacy_snapshot (2x) so transitions
+    # that restore legacy_publication (e.g. resuming a paused plan-only draft) never bypass MAX_PAGE_BYTES.
+    return draft_upper + 2 * snapshot_upper + rv_bytes + 6 * scalar_raw + cursor_upper + 8192
+
+
+def _finish(plan, agg, status, live_count, active_uses, unresolved_uses) -> None:
     if status == "complete":
         return
     unfinished = sum(step.state not in ("complete", "retired") for step in plan.steps)
@@ -93,17 +334,17 @@ def _finish(db, plan, agg, status) -> None:
         (unfinished, "unfinished step"),
         (len(plan.draft_json.get("roadmap") or ()), "provisional stage"),
         (agg.counts["explicit_block_controls"], "explicit plan block"),
-        *_obligations(db, plan.plan_id, agg),
+        *_obligations(live_count, active_uses, unresolved_uses, agg),
     ]
     raise OutstandingRequirements("conflict", "Cannot finish. Outstanding requirements", requirements)
 
 
-def _transition(db, action, plan, agg, status, archived):
+def _transition(action, plan, agg, status, archived, live_count, active_uses, unresolved_uses):
     stop = plan.draft_json.get("stop_reason")
     if archived and action not in ("archive", "restore"):
         raise DomainError("held", "Restore the archived plan first")
     if action == "finish":
-        _finish(db, plan, agg, status)
+        _finish(plan, agg, status, live_count, active_uses, unresolved_uses)
         return None, archived
     if action == "pause":
         if status == "complete":
@@ -114,7 +355,7 @@ def _transition(db, action, plan, agg, status, archived):
     if action == "archive":
         if archived:
             return stop, True
-        outstanding = _obligations(db, plan.plan_id, agg)
+        outstanding = _obligations(live_count, active_uses, unresolved_uses, agg)
         if any(count for count, _ in outstanding):
             raise OutstandingRequirements("held", "Cannot archive. Resolve", outstanding)
         if status != "complete":
@@ -123,11 +364,18 @@ def _transition(db, action, plan, agg, status, archived):
     return stop, False  # Restore changes visibility while retaining the saved controls.
 
 
-def manage_plan(db: sqlite3.Connection, action: str, target: dict) -> dict:
+def _manage_plan(
+    db: sqlite3.Connection,
+    action: str,
+    target: dict,
+    *,
+    installation: tuple[str, bool, str | None] | None = None,
+) -> dict:
     if not isinstance(action, str) or action not in _SUMMARIES:
         raise DomainError("invalid", "Unknown plan management action")
     request = _target(target)
-    if request.epoch != plans._installation_epoch(db):
+    epoch, store_hold, restore_cutoff = _installation_state(db) if installation is None else installation
+    if request.epoch != epoch:
         raise DomainError("stale_epoch", "The installation epoch has changed")
     require_orchestrator(db, request)
     metadata = plans._metadata(db, request.plan_id)
@@ -151,29 +399,80 @@ def manage_plan(db: sqlite3.Connection, action: str, target: dict) -> dict:
 
     if request.revision != metadata.revision:
         raise DomainError("conflict", "The plan revision has changed")
+
     plan = plans._load_plan(db, request.plan_id)
-    agg = plans._status_facts(db, plan)
-    status = plans._derive_status(plan, agg)
+    facts, claims, active_uses, unresolved_uses = _lifecycle_facts(db, plan, store_hold, restore_cutoff)
+    status = plans._derive_status(plan, facts)
     archived = is_archived(db, plan.plan_id)
-    stop, next_archived = _transition(db, action, plan, agg, status, archived)
+    stop, next_archived = _transition(
+        action, plan, facts, status, archived, len(claims), active_uses, unresolved_uses,
+    )
     ts = plans._timestamp(plan.updated_at)
     stop_changed = stop != plan.draft_json.get("stop_reason")
     if stop_changed or archived != next_archived:
-        if stop_changed:
-            db.execute("UPDATE plans SET payload = json_set(payload, '$.draft.stop_reason', ?) WHERE plan_id = ?",
-                       (stop, plan.plan_id))
         revision = metadata.revision + 1
-        db.execute("UPDATE plans SET revision = ?, updated_at = ? WHERE plan_id = ?", (revision, ts, plan.plan_id))
         actor, _ = current_ownership(db, plan.plan_id)
-        plans._insert_event(db, plan.plan_id, revision, kind, actor, ts, {"summary": _SUMMARIES[action]})
-        # Lifecycle actions leave the graph intact. Validate and persist the new projection.
-        try:
-            view = plans._commit_projection(db, plan.plan_id, None)
-        except DomainError as error:
-            if error.code != "invalid":
-                raise
-            raise DomainError("invalid", "The action would leave the plan in an invalid state") from None
-        status, metadata = view.status, view.metadata
+        upper_bound = _projection_size_upper_bound(
+            db, plan, revision, epoch, restore_cutoff, actor, metadata.dashboard_url,
+        )
+        if upper_bound > plans.MAX_PAGE_BYTES:
+            if stop_changed:
+                db.execute(
+                    "UPDATE plans SET payload = json_set(payload, '$.draft.stop_reason', ?), "
+                    "revision = ?, updated_at = ? WHERE plan_id = ?",
+                    (stop, revision, ts, plan.plan_id),
+                )
+            else:
+                db.execute(
+                    "UPDATE plans SET revision = ?, updated_at = ? WHERE plan_id = ?",
+                    (revision, ts, plan.plan_id),
+                )
+            plans._insert_event(db, plan.plan_id, revision, kind, actor, ts, {"summary": _SUMMARIES[action]})
+            try:
+                view = plans._commit_projection(db, plan.plan_id, None)
+            except DomainError as error:
+                if error.code != "invalid":
+                    raise
+                raise DomainError("invalid", "The action would leave the plan in an invalid state") from None
+            status, metadata = view.status, view.metadata
+        else:
+            if stop_changed:
+                next_plan = replace(
+                    plan,
+                    revision=revision,
+                    updated_at=ts,
+                    draft_json={**plan.draft_json, "stop_reason": stop},
+                )
+                next_ready = _ready_step_ids(next_plan, store_hold, facts.holds, claims)
+                next_counts = {**facts.counts, "logical_executable_pending_steps": len(next_ready)}
+                next_facts = replace(facts, ready_step_ids=next_ready, counts=next_counts)
+                try:
+                    next_status = plans._derive_status(next_plan, next_facts)
+                except DomainError as error:
+                    if error.code != "invalid":
+                        raise
+                    raise DomainError("invalid", "The action would leave the plan in an invalid state") from None
+            else:
+                next_plan = replace(plan, revision=revision, updated_at=ts)
+                next_facts = facts
+                next_status = status
+
+            # Lifecycle actions leave the graph intact. Validate graph/status invariants and persist.
+            _validate_lifecycle_state(next_plan, next_status, _SUMMARIES[action], next_facts, claims)
+            if stop_changed:
+                db.execute(
+                    "UPDATE plans SET payload = json_set(payload, '$.draft.stop_reason', ?), "
+                    "revision = ?, updated_at = ?, status = ? WHERE plan_id = ?",
+                    (stop, revision, ts, next_status, plan.plan_id),
+                )
+            else:
+                db.execute(
+                    "UPDATE plans SET revision = ?, updated_at = ?, status = ? WHERE plan_id = ?",
+                    (revision, ts, next_status, plan.plan_id),
+                )
+            plans._insert_event(db, plan.plan_id, revision, kind, actor, ts, {"summary": _SUMMARIES[action]})
+            status = next_status
+            metadata = replace(metadata, revision=revision)
 
     result = {"plan_id": plan.plan_id, "ok": True, "action": action, "status": status,
               "archived": next_archived, "revision": metadata.revision, "replayed": False}
@@ -183,3 +482,54 @@ def manage_plan(db: sqlite3.Connection, action: str, target: dict) -> dict:
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (str(uuid.uuid4()), request.epoch, request.key, digest, plan.plan_id, plans.encode_response(receipt), ts))
     return result
+
+
+def manage_plan(db: sqlite3.Connection, action: str, target: dict) -> dict:
+    return _manage_plan(db, action, target)
+
+
+def target_plan_id(target: object) -> str:
+    plan_id = target.get("plan_id") if isinstance(target, dict) else None
+    return plan_id if isinstance(plan_id, str) else ""
+
+
+def manage_plans(db: sqlite3.Connection, action: str, targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not isinstance(action, str) or action not in _SUMMARIES:
+        raise DomainError("invalid", "Unknown plan management action")
+    if not isinstance(targets, (list, tuple)):
+        raise DomainError("invalid", "Plan management targets must be a list")
+    if not targets:
+        return []
+
+    installation = _installation_state(db)
+    results: list[dict[str, Any]] = []
+    for index, target in enumerate(targets):
+        plan_id = target_plan_id(target)
+        sp = f"sp_{index}"
+        db.execute(f"SAVEPOINT {sp}")
+        try:
+            result = _manage_plan(db, action, target, installation=installation)
+        except DomainError as error:
+            if not db.in_transaction:
+                raise
+            db.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            db.execute(f"RELEASE SAVEPOINT {sp}")
+            results.append(domain_failure(plan_id, error))
+        except sqlite3.OperationalError as error:
+            if not db.in_transaction:
+                raise
+            db.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            db.execute(f"RELEASE SAVEPOINT {sp}")
+            lower = str(error).lower()
+            code = "busy" if ("locked" in lower or "busy" in lower) else "internal_error"
+            results.append(item_error(plan_id, code))
+        except Exception:
+            if not db.in_transaction:
+                raise
+            db.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            db.execute(f"RELEASE SAVEPOINT {sp}")
+            results.append(item_error(plan_id, "internal_error"))
+        else:
+            db.execute(f"RELEASE SAVEPOINT {sp}")
+            results.append(result)
+    return results
