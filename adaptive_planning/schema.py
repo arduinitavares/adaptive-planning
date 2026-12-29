@@ -15,6 +15,7 @@ EVENTS_BAD_JSON_EXPR: str = (
     "CASE WHEN typeof(payload) != 'text' OR NOT json_valid(payload) "
     "OR json_type(payload) != 'object' "
     "OR instr(CAST(payload AS BLOB), X'00') > 0 "
+    "OR payload GLOB '*[^ -~]*' "
     f"OR length(CAST(payload AS BLOB)) >= {EVENTS_BAD_JSON_BYTE_LIMIT} THEN 1 ELSE 0 END"
 )
 EVENTS_REVIEW_REF_EXPR: str = (

@@ -501,6 +501,7 @@ def _accepted_output(connection: sqlite3.Connection, plan, prerequisite: str, re
 
 
 _SQLITE_IN_CHUNK: int = 200
+_SQLITE_INT64_MAX: int = (1 << 63) - 1
 
 
 def _iter_review_provenance_events(connection: sqlite3.Connection, plan_id: PlanId):
@@ -513,35 +514,48 @@ def _iter_review_provenance_events(connection: sqlite3.Connection, plan_id: Plan
         )) as cursor:
             yield from cursor
         return
-    with (
-        contextlib.closing(connection.execute(
-            f"SELECT sequence, payload FROM events WHERE plan_id=? AND {schema.EVENTS_BAD_JSON_EXPR} = 1 ORDER BY sequence",
-            (plan_id,),
-        )) as bad_cur,
-        contextlib.closing(connection.execute(
-            f"SELECT sequence, payload FROM events WHERE plan_id=? AND {schema.EVENTS_REVIEW_REF_EXPR} = 1 ORDER BY sequence",
-            (plan_id,),
-        )) as ref_cur,
-    ):
-        bad_row = bad_cur.fetchone()
-        ref_row = ref_cur.fetchone()
-        while bad_row is not None and ref_row is not None:
-            if bad_row[0] < ref_row[0]:
-                yield bad_row
-                bad_row = bad_cur.fetchone()
-            elif ref_row[0] < bad_row[0]:
-                yield ref_row
-                ref_row = ref_cur.fetchone()
-            else:
-                yield bad_row
-                bad_row = bad_cur.fetchone()
-                ref_row = ref_cur.fetchone()
-        while bad_row is not None:
-            yield bad_row
-            bad_row = bad_cur.fetchone()
-        while ref_row is not None:
-            yield ref_row
-            ref_row = ref_cur.fetchone()
+    # Single ordered MERGE (UNION ALL) lets SQLite merge both indexed arms by sequence in C
+    # without prefetching or UTF-8 decoding later rows past an early caller stop.
+    sql = (
+        f"SELECT sequence, payload FROM events WHERE plan_id=? AND {schema.EVENTS_BAD_JSON_EXPR} = 1 "
+        f"UNION ALL "
+        f"SELECT sequence, payload FROM events WHERE plan_id=? AND {schema.EVENTS_REVIEW_REF_EXPR} = 1 "
+        f"ORDER BY sequence"
+    )
+    last_seq: int | None = None
+    with contextlib.closing(connection.execute(sql, (plan_id, plan_id))) as cursor:
+        for sequence, payload in cursor:
+            if sequence == last_seq:
+                continue
+            last_seq = sequence
+            yield sequence, payload
+
+
+def _validate_binding_sequential(connection, plan, definition, execution, binding: Availability):
+    if (not all(_nonblank(value) for value in (binding.prerequisite, binding.result_version, binding.checked_base))
+            or binding.prerequisite not in definition["dependencies"]
+            or binding.checked_base != execution.checked_base):
+        raise DomainError("invalid", "Availability must name a dependency at this consumer's exact final base")
+    accepted = _accepted_output(connection, plan, binding.prerequisite, binding.result_version)
+    evidence = binding.evidence
+    if not _nonblank(evidence.summary) or not _nonblank(evidence.check) or evidence.blockers:
+        raise DomainError("invalid", "Availability requires meaningful successful evidence without unresolved blockers")
+    if evidence.workspace_id is not None:
+        if (execution.workspace_id is None or resources.resolve_resource_id(connection, evidence.workspace_id)
+                != resources.resolve_resource_id(connection, execution.workspace_id)):
+            raise DomainError("invalid", "Availability evidence refers to an unrelated consumer workspace")
+    supplied = _artifact(evidence.artifact)
+    if binding.method in ("ancestor", "merge", "cherry-pick"):
+        valid = accepted.kind == "code" and supplied == accepted and evidence.result == "passed"
+    elif binding.method == "equivalent":
+        valid = (supplied.kind == accepted.kind and _nonblank(supplied.digest)
+                 and binding.artifact_digest == supplied.digest and evidence.result == "passed")
+    elif binding.method == "observation":
+        valid = accepted.kind != "code" and supplied == accepted and evidence.result in ("passed", "observation")
+    else:
+        valid = False
+    if not valid:
+        raise DomainError("invalid", "Availability method does not attest the exact accepted output at the final base")
 
 
 def _validate_bindings(connection, plan, definition, execution, bindings):
@@ -572,30 +586,35 @@ def _validate_bindings(connection, plan, definition, execution, bindings):
     if prefix_end:
         prereq_ids = list(dict.fromkeys(bindings[i].prerequisite for i in range(prefix_end)))
         rv_ids = list(dict.fromkeys(bindings[i].result_version for i in range(prefix_end)))
-        for offset in range(0, len(prereq_ids), _SQLITE_IN_CHUNK):
-            chunk = prereq_ids[offset:offset + _SQLITE_IN_CHUNK]
-            placeholders = ",".join("?" * len(chunk))
-            for (sid,) in connection.execute(
-                f"SELECT DISTINCT step_id FROM attempts "
-                f"WHERE plan_id=? AND step_id IN ({placeholders}) AND state IN ({plans._LIVE_SQL})",
-                (plan_id, *chunk),
-            ):
-                live_prereqs.add(sid)
-            for row in connection.execute(
-                f"SELECT attempt_id,step_id,assignee,state,version,definition_version,started_at,payload "
-                f"FROM attempts WHERE plan_id=? AND step_id IN ({placeholders}) AND state='accepted'",
-                (plan_id, *chunk),
-            ):
-                accepted_attempts_by_step.setdefault(row[1], []).append(row)
-        for offset in range(0, len(rv_ids), _SQLITE_IN_CHUNK):
-            chunk = rv_ids[offset:offset + _SQLITE_IN_CHUNK]
-            placeholders = ",".join("?" * len(chunk))
-            for step_id, result_version, kind, identity, summary, digest in connection.execute(
-                f"SELECT step_id,result_version,artifact_kind,identity,summary,digest "
-                f"FROM result_versions WHERE plan_id=? AND result_version IN ({placeholders})",
-                (plan_id, *chunk),
-            ):
-                result_versions_map[(step_id, result_version)] = (kind, identity, summary, digest)
+        try:
+            for offset in range(0, len(prereq_ids), _SQLITE_IN_CHUNK):
+                chunk = prereq_ids[offset:offset + _SQLITE_IN_CHUNK]
+                placeholders = ",".join("?" * len(chunk))
+                for (sid,) in connection.execute(
+                    f"SELECT DISTINCT step_id FROM attempts "
+                    f"WHERE plan_id=? AND step_id IN ({placeholders}) AND state IN ({plans._LIVE_SQL})",
+                    (plan_id, *chunk),
+                ):
+                    live_prereqs.add(sid)
+                for row in connection.execute(
+                    f"SELECT attempt_id,step_id,assignee,state,version,definition_version,started_at,payload "
+                    f"FROM attempts WHERE plan_id=? AND step_id IN ({placeholders}) AND state='accepted'",
+                    (plan_id, *chunk),
+                ):
+                    accepted_attempts_by_step.setdefault(row[1], []).append(row)
+            for offset in range(0, len(rv_ids), _SQLITE_IN_CHUNK):
+                chunk = rv_ids[offset:offset + _SQLITE_IN_CHUNK]
+                placeholders = ",".join("?" * len(chunk))
+                for step_id, result_version, kind, identity, summary, digest in connection.execute(
+                    f"SELECT step_id,result_version,artifact_kind,identity,summary,digest "
+                    f"FROM result_versions WHERE plan_id=? AND result_version IN ({placeholders})",
+                    (plan_id, *chunk),
+                ):
+                    result_versions_map[(step_id, result_version)] = (kind, identity, summary, digest)
+        except (sqlite3.OperationalError, OverflowError):
+            for binding in bindings:
+                _validate_binding_sequential(connection, plan, definition, execution, binding)
+            return
 
     # Phase 2: resolve unique accepted producers without raising ahead of earlier bindings.
     producers_by_idx: dict[int, tuple] = {}
@@ -648,76 +667,81 @@ def _validate_bindings(connection, plan, definition, execution, bindings):
         attempt_ids = list(attempt_to_indices)
 
         needed_event_seqs: set[int] = set()
-        for offset in range(0, len(attempt_ids), _SQLITE_IN_CHUNK):
-            chunk = attempt_ids[offset:offset + _SQLITE_IN_CHUNK]
-            placeholders = ",".join("?" * len(chunk))
-            with contextlib.closing(connection.execute(
-                f"SELECT attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
-                f"FROM checkpoints WHERE plan_id=? AND attempt_id IN ({placeholders}) "
-                f"ORDER BY attempt_id, sequence",
-                (plan_id, *chunk),
-            )) as cursor:
-                for attempt_id, sequence, outcome, check, raw_evidence, origin, raw_artifact in cursor:
-                    if outcome != "passed" or not _nonblank(check):
-                        continue
-                    try:
-                        supplied = _artifact(json.loads(raw_artifact))
-                        ev_decoded = json.loads(raw_evidence)
-                    except (ValueError, TypeError, DomainError):
-                        continue
-                    for idx in attempt_to_indices[attempt_id]:
-                        _, producer, _, artifact, _ = producers_by_idx[idx]
-                        if origin == producer[2] and supplied == artifact and _passing_evidence(ev_decoded, artifact):
-                            candidate_cp_seqs[idx].append(sequence)
-                            if type(sequence) is int and sequence >= 1:
-                                needed_event_seqs.add(sequence)
-
-            last_proof_by_idx: dict[int, tuple[str, str]] = {}
-            with contextlib.closing(connection.execute(
-                f"SELECT attempt_id,step_id,review_id,reviewer,verdict,evidence,artifact "
-                f"FROM reviews WHERE plan_id=? AND attempt_id IN ({placeholders})",
-                (plan_id, *chunk),
-            )) as cursor:
-                for attempt_id, step_id, review_id, reviewer, verdict, raw_evidence, raw_artifact in cursor:
-                    if verdict != "passed" or not _nonblank(reviewer):
-                        continue
-                    proof = (raw_artifact, raw_evidence)
-                    decoded_pair = None
-                    for idx in attempt_to_indices[attempt_id]:
-                        _, producer, _, artifact, _ = producers_by_idx[idx]
-                        if step_id != producer[1] or reviewer == producer[2]:
-                            continue
-                        if proof != last_proof_by_idx.get(idx):
-                            if decoded_pair is None:
-                                try:
-                                    decoded_pair = (_artifact(json.loads(raw_artifact)), json.loads(raw_evidence))
-                                except (ValueError, TypeError, DomainError):
-                                    break
-                            if decoded_pair[0] != artifact or not _passing_evidence(decoded_pair[1], artifact):
-                                continue
-                            last_proof_by_idx[idx] = proof
-                        matched_reviews[idx][review_id] = reviewer
-            last_proof_by_idx.clear()
-
-        for _, _, data, _, _ in producers_by_idx.values():
-            for key in ("checkpoint_sequence", "review_sequence", "accepted_sequence"):
-                if key in data:
-                    seq = data[key]
-                    if type(seq) is int and seq >= 1:
-                        needed_event_seqs.add(seq)
-
-        if needed_event_seqs:
-            seq_list = sorted(needed_event_seqs)
-            for seq in seq_list:
-                audit_events[seq] = None
-            for offset in range(0, len(seq_list), _SQLITE_IN_CHUNK):
-                chunk = seq_list[offset:offset + _SQLITE_IN_CHUNK]
+        try:
+            for offset in range(0, len(attempt_ids), _SQLITE_IN_CHUNK):
+                chunk = attempt_ids[offset:offset + _SQLITE_IN_CHUNK]
                 placeholders = ",".join("?" * len(chunk))
-                for seq, raw in connection.execute(
-                    f"SELECT sequence,payload FROM events WHERE plan_id=? AND sequence IN ({placeholders})",
+                with contextlib.closing(connection.execute(
+                    f"SELECT attempt_id,sequence,outcome,check_name,evidence,origin_worker,artifact "
+                    f"FROM checkpoints WHERE plan_id=? AND attempt_id IN ({placeholders}) "
+                    f"ORDER BY attempt_id, sequence",
                     (plan_id, *chunk),
-                ):
-                    audit_events[seq] = raw
+                )) as cursor:
+                    for attempt_id, sequence, outcome, check, raw_evidence, origin, raw_artifact in cursor:
+                        if outcome != "passed" or not _nonblank(check):
+                            continue
+                        try:
+                            supplied = _artifact(json.loads(raw_artifact))
+                            ev_decoded = json.loads(raw_evidence)
+                        except (ValueError, TypeError, DomainError):
+                            continue
+                        for idx in attempt_to_indices[attempt_id]:
+                            _, producer, _, artifact, _ = producers_by_idx[idx]
+                            if origin == producer[2] and supplied == artifact and _passing_evidence(ev_decoded, artifact):
+                                candidate_cp_seqs[idx].append(sequence)
+                                if type(sequence) is int and 1 <= sequence <= _SQLITE_INT64_MAX:
+                                    needed_event_seqs.add(sequence)
+
+                last_proof_by_idx: dict[int, tuple[str, str]] = {}
+                with contextlib.closing(connection.execute(
+                    f"SELECT attempt_id,step_id,review_id,reviewer,verdict,evidence,artifact "
+                    f"FROM reviews WHERE plan_id=? AND attempt_id IN ({placeholders})",
+                    (plan_id, *chunk),
+                )) as cursor:
+                    for attempt_id, step_id, review_id, reviewer, verdict, raw_evidence, raw_artifact in cursor:
+                        if verdict != "passed" or not _nonblank(reviewer):
+                            continue
+                        proof = (raw_artifact, raw_evidence)
+                        decoded_pair = None
+                        for idx in attempt_to_indices[attempt_id]:
+                            _, producer, _, artifact, _ = producers_by_idx[idx]
+                            if step_id != producer[1] or reviewer == producer[2]:
+                                continue
+                            if proof != last_proof_by_idx.get(idx):
+                                if decoded_pair is None:
+                                    try:
+                                        decoded_pair = (_artifact(json.loads(raw_artifact)), json.loads(raw_evidence))
+                                    except (ValueError, TypeError, DomainError):
+                                        break
+                                if decoded_pair[0] != artifact or not _passing_evidence(decoded_pair[1], artifact):
+                                    continue
+                                last_proof_by_idx[idx] = proof
+                            matched_reviews[idx][review_id] = reviewer
+                last_proof_by_idx.clear()
+
+            for _, _, data, _, _ in producers_by_idx.values():
+                for key in ("checkpoint_sequence", "review_sequence", "accepted_sequence"):
+                    if key in data:
+                        seq = data[key]
+                        if type(seq) is int and 1 <= seq <= _SQLITE_INT64_MAX:
+                            needed_event_seqs.add(seq)
+
+            if needed_event_seqs:
+                seq_list = sorted(needed_event_seqs)
+                for seq in seq_list:
+                    audit_events[seq] = None
+                for offset in range(0, len(seq_list), _SQLITE_IN_CHUNK):
+                    chunk = seq_list[offset:offset + _SQLITE_IN_CHUNK]
+                    placeholders = ",".join("?" * len(chunk))
+                    for seq, raw in connection.execute(
+                        f"SELECT sequence,payload FROM events WHERE plan_id=? AND sequence IN ({placeholders})",
+                        (plan_id, *chunk),
+                    ):
+                        audit_events[seq] = raw
+        except (sqlite3.OperationalError, OverflowError):
+            for binding in bindings:
+                _validate_binding_sequential(connection, plan, definition, execution, binding)
+            return
 
     def _audit_event_cached(sequence, **links):
         if type(sequence) is not int or sequence < 1:
@@ -932,7 +956,12 @@ def _validate_bindings(connection, plan, definition, execution, bindings):
             ids = [identity for _, identity in invs]
             if any(not _nonblank(identity) for identity in ids) or len(ids) != len(set(ids)):
                 raise DomainError("held", "The accepted result has ambiguous invalidation history")
-            _ensure_resolutions()
+            try:
+                _ensure_resolutions()
+            except (sqlite3.OperationalError, OverflowError):
+                for remaining in bindings[idx:]:
+                    _validate_binding_sequential(connection, plan, definition, execution, remaining)
+                return
             if max_bad_res_seq > invs[0][0]:
                 raise DomainError("invalid", "The invalidation resolution is malformed")
             if unresolved_by_idx[idx]:
@@ -940,7 +969,12 @@ def _validate_bindings(connection, plan, definition, execution, bindings):
             if step.definition["review_required"]:
                 if not reviews_map:
                     raise DomainError("held", "The original accepted result requires explicit producer revalidation")
-                _ensure_review_provenance()
+                try:
+                    _ensure_review_provenance()
+                except (sqlite3.OperationalError, OverflowError):
+                    for remaining in bindings[idx:]:
+                        _validate_binding_sequential(connection, plan, definition, execution, remaining)
+                    return
                 if not review_after_inv_ok.get(idx, False):
                     raise DomainError("held", "The original accepted result requires explicit producer revalidation")
 

@@ -94,21 +94,42 @@ class TestAdditiveIndexesAndEQP(unittest.TestCase):
                 for name in self.NEW_INDEXES:
                     self.assertIn(name, existing)
 
+                def assert_indexed_search(plan_lines: list[str], expected_index: str) -> None:
+                    self.assertTrue(
+                        any("SEARCH " in line and expected_index in line for line in plan_lines),
+                        f"Expected SEARCH using {expected_index}, got: {plan_lines}",
+                    )
+                    self.assertFalse(any("SCAN " in line for line in plan_lines), f"Unexpected SCAN: {plan_lines}")
+                    self.assertFalse(
+                        any("USE TEMP B-TREE" in line for line in plan_lines),
+                        f"Unexpected TEMP B-TREE: {plan_lines}",
+                    )
+
                 bad_plan = _eqp_lines(
                     db,
                     f"SELECT sequence, payload FROM events WHERE plan_id=? AND {schema.EVENTS_BAD_JSON_EXPR} = 1 ORDER BY sequence",
                     (pid,),
                 )
-                self.assertTrue(any("idx_events_plan_bad_json" in line for line in bad_plan), bad_plan)
-                self.assertFalse(any("TEMP B-TREE" in line for line in bad_plan), bad_plan)
+                assert_indexed_search(bad_plan, "idx_events_plan_bad_json")
 
                 ref_plan = _eqp_lines(
                     db,
                     f"SELECT sequence, payload FROM events WHERE plan_id=? AND {schema.EVENTS_REVIEW_REF_EXPR} = 1 ORDER BY sequence",
                     (pid,),
                 )
-                self.assertTrue(any("idx_events_plan_review_ref" in line for line in ref_plan), ref_plan)
-                self.assertFalse(any("TEMP B-TREE" in line for line in ref_plan), ref_plan)
+                assert_indexed_search(ref_plan, "idx_events_plan_review_ref")
+
+                union_plan = _eqp_lines(
+                    db,
+                    f"SELECT sequence, payload FROM events WHERE plan_id=? AND {schema.EVENTS_BAD_JSON_EXPR} = 1 "
+                    f"UNION ALL "
+                    f"SELECT sequence, payload FROM events WHERE plan_id=? AND {schema.EVENTS_REVIEW_REF_EXPR} = 1 "
+                    f"ORDER BY sequence",
+                    (pid, pid),
+                )
+                self.assertTrue(any("MERGE (UNION ALL)" in line for line in union_plan), union_plan)
+                assert_indexed_search(union_plan, "idx_events_plan_bad_json")
+                assert_indexed_search(union_plan, "idx_events_plan_review_ref")
 
                 cap_plan = _eqp_lines(
                     db,
@@ -117,7 +138,7 @@ class TestAdditiveIndexesAndEQP(unittest.TestCase):
                     "AND json_extract(payload,'$.generation')=?",
                     (epoch, pid, "att-1", gen),
                 )
-                self.assertTrue(any("idx_capabilities_active_attempt" in line for line in cap_plan), cap_plan)
+                assert_indexed_search(cap_plan, "idx_capabilities_active_attempt")
 
             f.store.read(check)
 
@@ -507,6 +528,96 @@ class TestReviewProvenanceFailClosedParity(unittest.TestCase):
             self.assertTrue(checkpoints.invalidation_review_satisfied(db, "p1", "a", "att1", "v1", art, 3))
             self.assertFalse(checkpoints.invalidation_review_satisfied(db, "p1", "a", "att1", "v1", art, 5))
 
+    def test_corrupt_utf8_stored_as_text_before_and_after_review_fails_closed(self):
+        # Regression for Round 1 High finding: CAST(X'7B2278223A22FF227D' AS TEXT) passes
+        # SQLite json_valid=1 and integrity_check=ok, so idx_events_plan_bad_json must still
+        # include it via GLOB '*[^ -~]*' and fail closed identically to base.
+        for position in ("before", "after"):
+            with self.subTest(position=position), make_service() as f:
+                p = f.create(steps=(step("a", review_required=True),))
+                pid = p.current_metadata.plan_id
+                a = f.assign(p, "a")
+                active = f.start(p, a)
+                cp = checkpoint()
+                f.submit(p, active, cp)
+                if position == "before":
+                    f.store.write(lambda db: db.execute(
+                        "INSERT INTO events(plan_id,kind,actor,published_at,payload) "
+                        "VALUES(?,'report_activity','worker-a','2026-01-01T00:00:00Z',CAST(X'7B2278223A22FF227D' AS TEXT))",
+                        (pid,),
+                    ))
+                f.service.execute(f.command("record_review", {"step_id": "a", "review": Review(
+                    "reviewer-1", cp.artifact, "passed", (), cp.evidence, None,
+                )}, receipt=p))
+                if position == "after":
+                    f.store.write(lambda db: db.execute(
+                        "INSERT INTO events(plan_id,kind,actor,published_at,payload) "
+                        "VALUES(?,'report_activity','worker-a','2026-01-01T00:00:00Z',CAST(X'7B2278223A22FF227D' AS TEXT))",
+                        (pid,),
+                    ))
+                self.assertEqual(f.store.read(lambda db: db.execute("PRAGMA integrity_check").fetchall()), [("ok",)])
+                with self.assertRaises(sqlite3.OperationalError):
+                    f.store.read(lambda db: reviews._selected_review(
+                        db, reviews._resolve_review_target(db, plans._load_plan(db, pid), "a")
+                    ))
+                with self.assertRaises(sqlite3.OperationalError):
+                    f.accept(p, active, cp)
+                # Step must remain in-progress (acceptance was never committed).
+                state = f.store.read(lambda db: db.execute(
+                    "SELECT state FROM steps WHERE plan_id=? AND step_id='a'", (pid,)
+                ).fetchone()[0])
+                self.assertEqual(state, "in-progress")
+
+    def test_corrupt_utf8_after_valid_post_invalidation_review_binds_lazily(self):
+        # Regression for Round 1 Medium finding #2: UNION ALL MERGE must NOT prefetch/decode
+        # a later corrupt UTF-8 TEXT event once the earlier valid post-invalidation review
+        # satisfies _ensure_review_provenance.
+        with make_service() as f:
+            p, pid, res, ev, inv, _ = self._seed_invalidated_and_revalidated_base(f)
+            f.service.execute(f.command("record_review", {
+                "step_id": "a",
+                "review": Review("reviewer-2", res.artifact, "passed", (), ev, None),
+            }, receipt=p))
+            f.service.execute(f.command("resolve_invalidation", {
+                "invalidation_id": inv, "affected_step_id": "a", "disposition": "revalidated",
+                "corrective_step_id": None, "corrected_result_version": res.result_version,
+                "evidence": ev, "reason": "revalidated",
+            }, receipt=p))
+            f.store.write(lambda db: db.execute(
+                "UPDATE holds SET active=0 WHERE plan_id=? AND json_extract(reason, '$.step_id')='b'", (pid,)
+            ))
+            consumer_assign = f.assign(p, "b")
+            # Append unrelated corrupt UTF-8 TEXT event AFTER the valid post-invalidation review and resolution.
+            f.store.write(lambda db: db.execute(
+                "INSERT INTO events(plan_id,kind,actor,published_at,payload) "
+                "VALUES(?,'report_activity','worker-x','2026-01-01T00:00:00Z',CAST(X'FF' AS TEXT))",
+                (pid,),
+            ))
+            binding = Availability("a", res.result_version, "observation", "final-base", None, ev[0])
+            # Direct parity check against sequential oracle AND full E2E bind_availability + start_step!
+            def verify_parity(db: sqlite3.Connection):
+                plan = plans._load_plan(db, pid)
+                b_step = next(s for s in plan.steps if s.step_id == "b")
+                exec_ctx = dataclasses.replace(context(None, writes=False), checked_base="final-base")
+                _reference_validate_single(db, plan, b_step.definition, exec_ctx, binding)
+                attempts._validate_bindings(db, plan, b_step.definition, exec_ctx, (binding,))
+
+            f.store.read(verify_parity)
+            bound = f.service.execute(f.command("bind_availability", {
+                "bindings": (binding,), "checked_base": "final-base",
+            }, receipt=p, attempt=consumer_assign))
+            start_cmd = dataclasses.replace(
+                f.command("start_step", {
+                    "origin_worker": "worker-a", "relay": None, "observed_activity": "started lazily",
+                }, receipt=p, attempt=consumer_assign),
+                actor="worker-a",
+                expected_revision=None,
+                ownership_version=None,
+                attempt_version=bound.committed["version"],
+            )
+            started = f.service.execute(start_cmd)
+            self.assertEqual(started.committed["step_id"], "b")
+
 
 class TestBatchedBindingsParityAndQueryBudget(unittest.TestCase):
     def test_batched_50_prereqs_10_revalidated_query_budget_and_e2e_execution(self):
@@ -768,6 +879,152 @@ class TestBatchedBindingsParityAndQueryBudget(unittest.TestCase):
             ))
             assert_exact_parity((mk_binding(r0, method="ancestor", rv="nonexistent-rv"), good_tuple[1]), expect_code="invalid")
             assert_exact_parity((good_tuple[0],), expect_code="invalid")
+
+    def test_batch_prefetch_does_not_mask_earlier_prerequisite_errors(self):
+        # Regression for Round 1 Medium finding #3:
+        # 1) Prereq A fails (nonexistent result_version) while Prereq B has corrupt UTF-8 in attempts.payload.
+        # 2) Prereq A fails (invalid availability method) while Prereq B has accepted_sequence = 2**63 (OverflowError).
+        # 3) Prereq A is unresolved (held) while Prereq B has an earlier invalidation followed by corrupt UTF-8 resolve_invalidation.
+        with make_service() as f:
+            p = f.create(steps=(
+                step("p0", review_required=True),
+                step("p1", review_required=True),
+                step("consumer", dependencies=("p0", "p1")),
+            ))
+            pid = p.current_metadata.plan_id
+            r0 = seed_accepted_result(f, pid, "p0", ArtifactRef("code", "p0.py", "v1", "sha-p0", "p0 out"))
+            r1 = seed_accepted_result(f, pid, "p1", ArtifactRef("observation", "p1.txt", "v1", None, "p1 out"))
+            consumer_assign = f.assign(p, "consumer")
+
+            def mk_binding(res, *, method="observation", rv=None, base="final-base"):
+                return Availability(
+                    res.step_id,
+                    res.result_version if rv is None else rv,
+                    method,
+                    base,
+                    None,
+                    Evidence("ok", res.artifact, None, f"chk-{res.step_id}", "passed", (), ()),
+                )
+
+            good_0 = mk_binding(r0, method="ancestor")
+            good_1 = mk_binding(r1, method="observation")
+            exec_ctx = dataclasses.replace(context(None, writes=False), checked_base="final-base")
+            orig_p1_payload = f.store.read(lambda db: db.execute(
+                "SELECT payload FROM attempts WHERE plan_id=? AND attempt_id=?", (pid, r1.attempt_id)
+            ).fetchone()[0])
+
+            # Case 1: Prereq A nonexistent RV + Prereq B corrupt UTF-8 attempts.payload.
+            bad_rv_0 = mk_binding(r0, method="ancestor", rv="nonexistent-rv")
+            bad_rv_cmd = f.command("bind_availability", {
+                "bindings": (bad_rv_0, good_1), "checked_base": "final-base",
+            }, receipt=p, attempt=consumer_assign)
+            try:
+                f.store.write(lambda db: db.execute(
+                    "UPDATE attempts SET payload=CAST(X'7B2278223A22FF227D' AS TEXT) WHERE plan_id=? AND attempt_id=?",
+                    (pid, r1.attempt_id),
+                ))
+
+                def check_case1(db: sqlite3.Connection):
+                    plan = plans._load_plan(db, pid)
+                    cstep = next(s for s in plan.steps if s.step_id == "consumer")
+                    ref = _capture_outcome(
+                        lambda: [_reference_validate_single(db, plan, cstep.definition, exec_ctx, b) for b in (bad_rv_0, good_1)]
+                    )
+                    batched = _capture_outcome(
+                        lambda: attempts._validate_bindings(db, plan, cstep.definition, exec_ctx, (bad_rv_0, good_1))
+                    )
+                    self.assertEqual(batched, ref)
+                    self.assertEqual(batched, ("error", "invalid", "The exact accepted output has no unique coherent producer"))
+                    # When Prereq A is valid, reaching Prereq B raises the exact OperationalError.
+                    with self.assertRaises(sqlite3.OperationalError):
+                        attempts._validate_bindings(db, plan, cstep.definition, exec_ctx, (good_0, good_1))
+
+                f.store.read(check_case1)
+                with self.assertRaises(DomainError) as ctx:
+                    f.service.execute(bad_rv_cmd)
+                self.assertEqual(ctx.exception.code, "invalid")
+                self.assertEqual(str(ctx.exception), "The exact accepted output has no unique coherent producer")
+            finally:
+                f.store.write(lambda db: db.execute(
+                    "UPDATE attempts SET payload=? WHERE plan_id=? AND attempt_id=?", (orig_p1_payload, pid, r1.attempt_id)
+                ))
+
+            # Case 2: Prereq A invalid availability method + Prereq B accepted_sequence = 2**63 (OverflowError).
+            try:
+                overflow_payload = json.loads(orig_p1_payload)
+                overflow_payload["accepted_sequence"] = 9223372036854775808
+                f.store.write(lambda db: db.execute(
+                    "UPDATE attempts SET payload=? WHERE plan_id=? AND attempt_id=?",
+                    (json.dumps(overflow_payload), pid, r1.attempt_id),
+                ))
+                bad_method_0 = mk_binding(r0, method="observation")  # code artifact cannot use observation
+
+                def check_case2(db: sqlite3.Connection):
+                    plan = plans._load_plan(db, pid)
+                    cstep = next(s for s in plan.steps if s.step_id == "consumer")
+                    ref = _capture_outcome(
+                        lambda: [_reference_validate_single(db, plan, cstep.definition, exec_ctx, b) for b in (bad_method_0, good_1)]
+                    )
+                    batched = _capture_outcome(
+                        lambda: attempts._validate_bindings(db, plan, cstep.definition, exec_ctx, (bad_method_0, good_1))
+                    )
+                    self.assertEqual(batched, ref)
+                    self.assertEqual(
+                        batched,
+                        ("error", "invalid", "Availability method does not attest the exact accepted output at the final base"),
+                    )
+                    # When Prereq A is valid, reaching Prereq B raises the exact OverflowError.
+                    with self.assertRaises(OverflowError):
+                        attempts._validate_bindings(db, plan, cstep.definition, exec_ctx, (good_0, good_1))
+
+                f.store.read(check_case2)
+                with self.assertRaises(DomainError) as ctx:
+                    f.service.execute(f.command("bind_availability", {
+                        "bindings": (bad_method_0, good_1), "checked_base": "final-base",
+                    }, receipt=p, attempt=consumer_assign))
+                self.assertEqual(ctx.exception.code, "invalid")
+                self.assertEqual(
+                    str(ctx.exception),
+                    "Availability method does not attest the exact accepted output at the final base",
+                )
+            finally:
+                f.store.write(lambda db: db.execute(
+                    "UPDATE attempts SET payload=? WHERE plan_id=? AND attempt_id=?", (orig_p1_payload, pid, r1.attempt_id)
+                ))
+
+            # Case 3: Prereq B invalidated at seq A, corrupt UTF-8 resolve_invalidation at seq B,
+            # Prereq A invalidated at seq C (unresolved): validating (A, B) must report A's 'held'!
+            ev1 = (Evidence("inv1", r1.artifact, None, "chk1", "passed", (), ()),)
+            f.service.execute(f.command("invalidate_result", {
+                "step_id": "p1", "result_version": r1.result_version, "reason": "inv p1", "evidence": ev1,
+            }, receipt=p))
+            mid_seq = f.store.write(lambda db: db.execute(
+                "INSERT INTO events(plan_id,kind,actor,published_at,payload) "
+                "VALUES(?,'resolve_invalidation','owner','2026-01-01T00:00:00Z','{}')",
+                (pid,),
+            ).lastrowid)
+            ev0 = (Evidence("inv0", r0.artifact, None, "chk0", "passed", (), ()),)
+            f.service.execute(f.command("invalidate_result", {
+                "step_id": "p0", "result_version": r0.result_version, "reason": "inv p0", "evidence": ev0,
+            }, receipt=p))
+            f.store.write(lambda db: db.execute(
+                "UPDATE events SET payload=CAST(X'FF' AS TEXT) WHERE sequence=?", (mid_seq,)
+            ))
+
+            def check_case3(db: sqlite3.Connection):
+                plan = plans._load_plan(db, pid)
+                cstep = next(s for s in plan.steps if s.step_id == "consumer")
+                ref = _capture_outcome(
+                    lambda: [_reference_validate_single(db, plan, cstep.definition, exec_ctx, b) for b in (good_0, good_1)]
+                )
+                batched = _capture_outcome(
+                    lambda: attempts._validate_bindings(db, plan, cstep.definition, exec_ctx, (good_0, good_1))
+                )
+                self.assertEqual(batched, ref)
+                self.assertEqual(batched[0], "error")
+                self.assertEqual(batched[1], "held")
+
+            f.store.read(check_case3)
 
 
 if __name__ == "__main__":
