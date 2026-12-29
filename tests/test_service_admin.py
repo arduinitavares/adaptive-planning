@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from adaptive_planning import admin
 from adaptive_planning.config import Config
-from adaptive_planning.store import Store
+from adaptive_planning.store import Store, inspect_image
 from adaptive_planning.types import DomainError
 from tests.service_fixtures import FakeClock, checkpoint, context, make_service, step, workspace
 
@@ -35,6 +35,115 @@ def entry_set(directory):
 
 
 class TestService(unittest.TestCase):
+    def test_same_host_backup_rotation_cannot_supply_the_wrong_original(self):
+        for when in ("before-manifest", "legacy-finish", "legacy-rollback"):
+            with self.subTest(when=when), TemporaryDirectory() as name:
+                directory = Path(name).resolve()
+                source, preserved = directory / "old.sqlite", directory / "before.sqlite"
+                pending = directory / admin.MANIFEST_FILENAME
+                with make_service(directory) as f:
+                    f.create(creation_id="old")
+                    admin.backup_database(f.store, source)
+                    latest = f.create(creation_id="new").current_metadata.plan_id
+                config = Config(directory)
+                if when == "before-manifest":
+                    identity = admin._logical_identity
+
+                    def rotate(path):
+                        shutil.copyfile(source, preserved)
+                        return identity(path)
+
+                    with patch.object(admin, "_logical_identity", rotate), self.assertRaises(DomainError):
+                        admin.restore_database(config, source, preserve_current=preserved)
+                    self.assertFalse(pending.exists())
+                else:
+                    with patch.object(admin, "_normalize_target", side_effect=OSError("interruption")):
+                        with self.assertRaisesRegex(OSError, "interruption"):
+                            admin.restore_database(config, source, preserve_current=preserved)
+                    # An old writer could record the digest of a rotated backup.
+                    manifest = json.loads(pending.read_text())
+                    (directory / f".planning-preserved-{manifest['preserved_sha256']}.sqlite").unlink()
+                    shutil.copyfile(source, preserved)
+                    manifest["preserved_sha256"] = admin._digest(preserved)
+                    manifest["preserved_metadata"] = inspect_image(preserved, authority_kind="backup")
+                    admin._manifest_write(directory, manifest)
+                    before = file_set(directory)
+                    with self.assertRaises(DomainError):
+                        admin.recover_maintenance(config, operation_id=manifest["operation_id"],
+                                                  decision=when.removeprefix("legacy-"))
+                    self.assertTrue(pending.exists())
+                    self.assertFalse(list(directory.glob(".planning-preserved-*.sqlite")))
+                    self.assertEqual(file_set(directory), before)
+                with closing(sqlite3.connect(directory / "planning.sqlite")) as db:
+                    self.assertIn((latest,), db.execute("SELECT plan_id FROM plans").fetchall())
+
+    def test_operator_overwrite_cannot_discard_original_during_restore_or_legacy_finish(self):
+        for when in ("cleanup", "legacy-identity", "legacy-replace"):
+            with self.subTest(when=when), TemporaryDirectory() as name:
+                directory = Path(name).resolve()
+                config = Config(directory)
+                authority = directory / "planning.sqlite"
+                source = directory / "source.sqlite"
+                preserved = directory / "operator.sqlite"
+                with make_service(directory) as f:
+                    first = f.create(creation_id="old").current_metadata.plan_id
+                    admin.backup_database(f.store, source)
+                    second = f.create(creation_id="new").current_metadata.plan_id
+
+                def restore():
+                    admin.restore_database(config, source, preserve_current=preserved)
+
+                # Model a backup rotation which overwrites an existing file in place.
+                def overwrite():
+                    shutil.copyfile(source, preserved)
+
+                if when == "cleanup":
+                    complete = admin._complete_manifest
+
+                    def rotate_and_complete(*args):
+                        overwrite()
+                        return complete(*args)
+
+                    with patch.object(admin, "_complete_manifest", rotate_and_complete):
+                        restore()
+                else:
+                    with patch.object(admin, "_normalize_target", side_effect=OSError("interruption")):
+                        with self.assertRaisesRegex(OSError, "interruption"):
+                            restore()
+                    manifest_path = directory / admin.MANIFEST_FILENAME
+                    manifest = json.loads(manifest_path.read_text())
+                    self.assertEqual(manifest["format"], 1)
+                    # A pre-upgrade operation has only its operator-supplied backup.
+                    for path in directory.glob(".planning-preserved-*.sqlite"):
+                        path.unlink()
+                    identity = admin._logical_identity
+                    replace = os.replace
+
+                    def rotating_identity(path, *args, **kwargs):
+                        if path == authority and when == "legacy-identity":
+                            overwrite()
+                        return identity(path, *args, **kwargs)
+
+                    def rotating_replace(src, dst):
+                        if dst == authority and when == "legacy-replace":
+                            overwrite()
+                        return replace(src, dst)
+
+                    with patch.object(admin, "_logical_identity", rotating_identity), \
+                            patch.object(os, "replace", rotating_replace):
+                        admin.recover_maintenance(config, operation_id=manifest["operation_id"], decision="finish")
+
+                self.assertEqual(preserved.read_bytes(), source.read_bytes())
+                with make_service(directory) as f:
+                    self.assertEqual(f.store.read(lambda db: db.execute("SELECT plan_id FROM plans").fetchall()), [(first,)])
+                copies = list(directory.glob(".planning-preserved-*.sqlite"))
+                self.assertEqual(len(copies), 1)
+                self.assertEqual(copies[0].stat().st_mode & 0o777, 0o600)
+                self.assertFalse(copies[0].samefile(preserved))
+                with closing(sqlite3.connect(copies[0])) as db:
+                    self.assertEqual(db.execute("SELECT authority_kind FROM installation").fetchone(), ("backup",))
+                    self.assertEqual(set(db.execute("SELECT plan_id FROM plans")), {(first,), (second,)})
+
     def test_export_preserves_public_checkpoint_review_observation_and_old_history(self):
         from dataclasses import replace
         from adaptive_planning import plans

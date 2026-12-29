@@ -23,11 +23,13 @@ _CAVEMAN_STOP = {
     "on", "at", "is", "are", "be", "been", "this", "that", "its", "their", "current",
     "future", "optional", "authorized", "remaining", "work", "system", "initial",
 }
-_CAVEMAN_PARENS = re.compile(r"\s*\([^)]*\)")
+_CAVEMAN_WITHOUT = re.compile(r"\bwithout\b", re.IGNORECASE)
+_CAVEMAN_WS = re.compile(r"\s+")
+_CAVEMAN_WORD = re.compile(r"\w+")
+_CAVEMAN_ING_END = re.compile(r"ing\Z", re.IGNORECASE)
 _CAVEMAN_SUBS = tuple(
     (re.compile(pat, re.IGNORECASE), rep)
     for pat, rep in (
-        (r"\bwithout\s+(\w+)ing\b", r"no-\1"),
         (r"\bwithout\b", "no"),
         (r"\barchitecture\b", "arch"),
         (r"\bconfiguration\b", "config"),
@@ -44,8 +46,70 @@ _CAVEMAN_SUBS = tuple(
 )
 
 
+def _strip_caveman_parens(text: str) -> str:
+    """Linear O(L) equivalent of re.sub(r'\\s*\\([^)]*\\)', '', text)."""
+    open_idx = text.find("(")
+    if open_idx == -1:
+        return text
+    close_idx = text.find(")", open_idx + 1)
+    if close_idx == -1:
+        return text
+    parts: list[str] = []
+    pos = 0
+    while True:
+        ws_start = open_idx
+        while ws_start > pos and text[ws_start - 1].isspace():
+            ws_start -= 1
+        if ws_start > pos:
+            parts.append(text[pos:ws_start])
+        pos = close_idx + 1
+        open_idx = text.find("(", pos)
+        if open_idx == -1:
+            break
+        close_idx = text.find(")", open_idx + 1)
+        if close_idx == -1:
+            break
+    if pos < len(text):
+        parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _replace_without_ing(text: str) -> str:
+    """Linear O(L) equivalent of re.sub(r'\\bwithout\\s+(\\w+)ing\\b', r'no-\\1', text, flags=re.IGNORECASE)."""
+    emit_pos = 0
+    search_pos = 0
+    parts: list[str] | None = None
+    while True:
+        match = _CAVEMAN_WITHOUT.search(text, search_pos)
+        if match is None:
+            if parts is None:
+                return text
+            parts.append(text[emit_pos:])
+            return "".join(parts)
+        ws_match = _CAVEMAN_WS.match(text, match.end())
+        if ws_match is None:
+            search_pos = match.end()
+            continue
+        word_match = _CAVEMAN_WORD.match(text, ws_match.end())
+        if word_match is not None:
+            word = word_match.group(0)
+            if len(word) > 3 and _CAVEMAN_ING_END.match(word, len(word) - 3) is not None:
+                if parts is None:
+                    parts = []
+                parts.append(text[emit_pos:match.start()])
+                parts.append("no-")
+                parts.append(word[:-3])
+                emit_pos = word_match.end()
+                search_pos = emit_pos
+                continue
+            search_pos = ws_match.end() if len(word) == 7 else word_match.end()
+        else:
+            search_pos = ws_match.end()
+
+
 def _caveman_ultra(text: str, max_words: int = 7) -> str:
-    cleaned = _CAVEMAN_PARENS.sub("", str(text).strip()).rstrip(".")
+    cleaned = _strip_caveman_parens(str(text).strip()).rstrip(".")
+    cleaned = _replace_without_ing(cleaned)
     for pat, rep in _CAVEMAN_SUBS:
         cleaned = pat.sub(rep, cleaned)
     words = [w.strip(",;:") for w in cleaned.split()]

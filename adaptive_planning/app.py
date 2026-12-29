@@ -99,8 +99,9 @@ class PlanningService:
         # The matrix leaves the orchestrator token only on orchestrator and relayed commands. Authentication
         # of the current owner, epoch and generation precedes exact replay, which precedes new-command checks.
         try:
+            authenticated_attempt = None
             if command.kind in WORKER_KINDS:
-                attempts.require_attempt(db, command)
+                authenticated_attempt = attempts.require_attempt(db, command)
             elif command.orchestrator_token is not None:
                 require_orchestrator(db, command)
             replayed = plans.replay_request(db, command)
@@ -109,7 +110,11 @@ class PlanningService:
                 return recovery.replacement_replay(db, command, replayed)
             if command.plan_id is not None and command.kind != "takeover" and lifecycle.is_archived(db, command.plan_id):
                 raise DomainError("held", "Restore the archived plan first")
-            receipt = HANDLERS[command.kind](db, command)
+            if authenticated_attempt is not None:
+                with attempts._authenticated_attempt(db, command, authenticated_attempt):
+                    receipt = HANDLERS[command.kind](db, command)
+            else:
+                receipt = HANDLERS[command.kind](db, command)
         except DomainError as error:
             if error.current_metadata is None and error.code in ("stale", "conflict") and command.plan_id:
                 try:
@@ -136,8 +141,8 @@ class PlanningService:
                                     restore_cutoff=cutoff)
         return self._run_read(run)  # type: ignore[return-value]
 
-    def list_plans(self, include_terminal: bool = False) -> tuple[PlanView, ...]:
-        return self._run_read(lambda db: plans.list_plans(db, include_terminal))  # type: ignore[return-value]
+    def list_plans(self, include_terminal: bool = False, *, max_bytes: int | None = None) -> tuple[PlanView, ...]:
+        return self._run_read(lambda db: plans.list_plans(db, include_terminal, max_bytes=max_bytes))  # type: ignore[return-value]
 
     def read_plan(self, plan_id: PlanId) -> PlanView:
         return self._run_read(lambda db: plans.project_plan(db, plan_id))  # type: ignore[return-value]
