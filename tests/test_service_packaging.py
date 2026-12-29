@@ -346,10 +346,13 @@ class TestService(unittest.TestCase):
             if name == "RUN"
             and "--mount=type=cache,target=/root/.cache/uv" in shlex.split(value)
             and strip_run_flags(shlex.split(value))[:2] == ["uv", "sync"]
-            and {"--frozen", "--no-dev", "--no-editable", "--compile-bytecode"}.issubset(
+            and {"--frozen", "--no-dev", "--no-editable", "--compile-bytecode", "--refresh-package"}.issubset(
                 strip_run_flags(shlex.split(value))
             )
             and "--no-install-project" not in strip_run_flags(shlex.split(value))
+            and strip_run_flags(shlex.split(value))[
+                strip_run_flags(shlex.split(value)).index("--refresh-package") + 1
+            ] == "adaptive-planning"
         )
         self.assertLess(lock_copy_idx, deps_sync_idx)
         self.assertLess(deps_sync_idx, pkg_copy_idx)

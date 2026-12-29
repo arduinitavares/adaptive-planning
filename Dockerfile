@@ -31,7 +31,7 @@ RUN find /app/adaptive_planning /app/assets/dashboard -type d -exec chmod 0755 {
     && find /app/adaptive_planning /app/assets/dashboard -type f -exec chmod 0644 {} +
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-editable --compile-bytecode
+    uv sync --frozen --no-dev --no-editable --compile-bytecode --refresh-package adaptive-planning
 
 FROM python:3.13.16-slim-bookworm@sha256:a1165e272e578941b84abc79e4ab38a0305cd12803a5c4247979ac7655f4d641
 
