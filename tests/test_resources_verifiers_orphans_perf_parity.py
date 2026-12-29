@@ -813,6 +813,105 @@ class TestRestoreAncestryAndStageParity(unittest.TestCase):
                 with self.assertRaises(DomainError):
                     admin.restore_database(Config(directory), src, preserve_current=directory / f"pres-{idx}.sqlite")
 
+    def test_coexisting_native_grants_fail_closed_across_restore_and_confirm_owner(self):
+        # Coexisting valid grant + duplicate-key grant must fail closed identically in BOTH
+        # batch restore_database and standalone confirm-owner / _native_origin.
+        # Coexisting valid grant + clean extra capability for another generation must be refused
+        # by restore_database rather than installing an unreconcilable 2-grant authority.
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            with make_service(directory) as f:
+                p = f.create(steps=(step("a"),))
+                pid = p.current_metadata.plan_id
+                gen = p.current_metadata.generation
+                att = f.assign(p, "a")
+                aid = att.committed["attempt_id"]
+                epoch = f.store.read(lambda db: db.execute("SELECT epoch FROM installation").fetchone()[0])
+                # Sweep the attempt stale so confirm-owner exercises standalone swept_target -> _native_origin.
+                f.clock.advance(901)
+                f.service.execute(f.command("sweep_stale", {}, receipt=p))
+                swept = f.service.read_plan(pid).coordination.attempts[0]
+                base_bkp = directory / "coexist-base.sqlite"
+                admin.backup_database(f.store, base_bkp)
+
+                # 1-3: Valid grant + duplicate-key grant in all three ambiguous forms.
+                ambiguous_extras = (
+                    f'{{"attempt_id":"{aid}","generation":"wrong-gen","generation":"{gen}"}}',
+                    f'{{"attempt_id":"{aid}","generation":"{gen}","generation":"wrong-gen"}}',
+                    f'{{"attempt_id":"other","attempt_id":"{aid}","generation":"{gen}"}}',
+                )
+                for idx, extra_payload in enumerate(ambiguous_extras):
+                    cap_id = f"coexist-dup-{idx}"
+                    f.store.write(lambda db, cid=cap_id, pl=extra_payload: db.execute(
+                        "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,valid_until,revoked,payload) "
+                        "VALUES(?,?,?,?,?,NULL,0,?)",
+                        (cid, epoch, pid, "attempt", f"{idx:064x}", pl),
+                    ))
+                    try:
+                        # Standalone _native_origin rejects.
+                        def check_standalone(db):
+                            pl_obj = recovery.plans._load_plan(db, pid)
+                            row = recovery.attempts._attempt_row(db, pid, aid)
+                            recovery._native_origin(db, pl_obj, row, json.loads(row[7]))
+                        with self.assertRaises(DomainError) as err:
+                            f.store.read(check_standalone)
+                        self.assertEqual(err.exception.code, "unsupported")
+
+                        # Real confirm-owner command (swept_target -> standalone _native_origin) rejects.
+                        confirm_cmd = replace(
+                            f.command(
+                                "resolve_attempt",
+                                {
+                                    "resolution": "confirm-owner", "reason": "confirm", "next_step_state": "pending",
+                                    "stopped_resource_ids": (), "replacement_assignee": None,
+                                    "replacement_context": None, "attached_context": None,
+                                },
+                                receipt=p,
+                            ),
+                            attempt_id=swept.attempt_id,
+                            attempt_version=swept.version,
+                            definition_version=swept.definition_version,
+                        )
+                        with self.assertRaises(DomainError) as err:
+                            f.service.execute(confirm_cmd)
+                        self.assertEqual(err.exception.code, "unsupported")
+                    finally:
+                        f.store.write(lambda db, cid=cap_id: db.execute(
+                            "DELETE FROM capabilities WHERE capability_id=?", (cid,)
+                        ))
+
+                    # Batch restore_database rejects the exact same coexisting-grant image.
+                    src = directory / f"coexist-dup-src-{idx}.sqlite"
+                    shutil.copyfile(base_bkp, src)
+                    with closing(sqlite3.connect(src)) as db, db:
+                        db.execute(
+                            "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,valid_until,revoked,payload) "
+                            "VALUES(?,?,?,?,?,NULL,0,?)",
+                            (cap_id, epoch, pid, "attempt", f"{idx:064x}", extra_payload),
+                        )
+                    with self.assertRaises(DomainError):
+                        admin.restore_database(Config(directory), src, preserve_current=directory / f"coexist-dup-pres-{idx}.sqlite")
+
+            # 4: Valid grant + extra clean capability row for same attempt_id with another generation:
+            # restore_database must refuse to install an unreconcilable 2-grant authority.
+            extra_clean = directory / "coexist-clean-src.sqlite"
+            shutil.copyfile(base_bkp, extra_clean)
+            with closing(sqlite3.connect(extra_clean)) as db, db:
+                db.execute(
+                    "INSERT INTO capabilities(capability_id,epoch,plan_id,role,secret_hash,valid_until,revoked,payload) "
+                    "VALUES(?,?,?,?,?,NULL,0,?)",
+                    ("coexist-other-gen", epoch, pid, "attempt", "b" * 64,
+                     json.dumps({"attempt_id": aid, "generation": "other-generation"}, sort_keys=True)),
+                )
+            with closing(sqlite3.connect(directory / "planning.sqlite")) as db:
+                before_epoch = db.execute("SELECT epoch FROM installation").fetchone()[0]
+            with self.assertRaises(DomainError) as err:
+                admin.restore_database(Config(directory), extra_clean, preserve_current=directory / "coexist-clean-pres.sqlite")
+            self.assertEqual(err.exception.code, "unsupported")
+            with closing(sqlite3.connect(directory / "planning.sqlite")) as db:
+                after_epoch = db.execute("SELECT epoch FROM installation").fetchone()[0]
+            self.assertEqual(after_epoch, before_epoch)
+
     def test_imported_restore_rejects_forbidden_duplicate_key_capability(self):
         with TemporaryDirectory() as td:
             directory = Path(td)

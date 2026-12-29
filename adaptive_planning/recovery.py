@@ -121,7 +121,7 @@ def _capability_attempt_ids(payload: str, sql_attempt_id) -> tuple[str, ...]:
             return dict(pairs)
         try:
             parsed = json.loads(payload, object_pairs_hook=_capture)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             parsed = None
         if isinstance(parsed, dict):
             for key, val in top_pairs:
@@ -130,8 +130,26 @@ def _capability_attempt_ids(payload: str, sql_attempt_id) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _select_native_grant(attempt_caps, epoch: str, attempt_id: str, generation: str) -> tuple:
+    """Validate and return the unique current native attempt capability; any ambiguity fails closed."""
+    grants = []
+    for cap, sql_aid, sql_gen in attempt_caps:
+        if cap[1] == epoch and cap[3] == "attempt" and cap[6] == 0 and cap[5] is None:
+            try:
+                binding = resources._json_object(cap[7], "native capability")
+            except DomainError:
+                raise DomainError("unsupported", "This recovery origin has no unique current native grant") from None
+            if sql_aid != attempt_id or binding.get("attempt_id") != attempt_id or sql_gen != binding.get("generation"):
+                raise DomainError("unsupported", "This recovery origin has no unique current native grant")
+            if binding.get("generation") == generation:
+                grants.append(cap)
+    if len(grants) != 1 or not isinstance(grants[0][4], str) or re.fullmatch(r"[0-9a-f]{64}", grants[0][4]) is None:
+        raise DomainError("unsupported", "This recovery origin has no unique current native grant")
+    return grants[0]
+
+
 def _native_origin(connection, plan, row, data, *, epoch=None, steps_by_id=None, caps_for_attempt=None,
-                   get_assign_constructors=None, get_registry=None, scanner=None, owned=resources._UNSET):
+                   grant_out=None, get_assign_constructors=None, get_registry=None, scanner=None, owned=resources._UNSET):
     """Only a proven current native producer can be restored; future origins stay unsupported."""
     step = steps_by_id.get(row[1]) if steps_by_id is not None else next((node for node in plan.steps if node.step_id == row[1]), None)
     if epoch is None:
@@ -139,27 +157,21 @@ def _native_origin(connection, plan, row, data, *, epoch=None, steps_by_id=None,
     if (step is None or data.get("definition") != step.definition or data.get("epoch") != epoch
             or data.get("generation") != plan.generation or "cancelled_from" in data):
         raise DomainError("unsupported", "This recovery origin has no supported current native ownership")
-    if caps_for_attempt is not None:
-        grants = []
-        for cap, sql_aid, sql_gen in caps_for_attempt:
-            if cap[1] == epoch and cap[3] == "attempt" and cap[6] == 0 and cap[5] is None:
-                if sql_aid != row[0]:
-                    raise DomainError("unsupported", "This recovery origin has no unique current native grant")
-                if sql_gen == plan.generation:
-                    grants.append((cap[4], cap[7]))
-    else:
-        grants = connection.execute(
-            "SELECT secret_hash, payload FROM capabilities WHERE epoch=? AND plan_id=? AND role='attempt' AND revoked=0 "
-            "AND valid_until IS NULL AND json_valid(payload) AND json_extract(payload,'$.attempt_id')=? "
-            "AND json_extract(payload,'$.generation')=?", (epoch, plan.plan_id, row[0], plan.generation)).fetchall()
-    if len(grants) != 1 or not isinstance(grants[0][0], str) or re.fullmatch(r"[0-9a-f]{64}", grants[0][0]) is None:
-        raise DomainError("unsupported", "This recovery origin has no unique current native grant")
-    try:
-        binding = resources._json_object(grants[0][1], "native capability")
-    except DomainError:
-        raise DomainError("unsupported", "This recovery origin has no unique current native grant") from None
-    if binding.get("attempt_id") != row[0] or binding.get("generation") != plan.generation:
-        raise DomainError("unsupported", "This recovery origin has no unique current native grant")
+    if caps_for_attempt is None:
+        caps_for_attempt = [
+            (row_cap[:8], row_cap[8], row_cap[9])
+            for row_cap in connection.execute(
+                "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
+                "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END, "
+                "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.generation') END "
+                "FROM capabilities WHERE plan_id=? AND json_valid(payload)",
+                (plan.plan_id,),
+            )
+            if row[0] in _capability_attempt_ids(row_cap[7], row_cap[8])
+        ]
+    grant = _select_native_grant(caps_for_attempt, epoch, row[0], plan.generation)
+    if grant_out is not None:
+        grant_out.append(grant)
     if get_assign_constructors is not None:
         constructors = get_assign_constructors().get(row[0], [])
     else:
@@ -378,8 +390,8 @@ def _imported_proof(connection, plan_id, attempt_id, *, plan=None, origin=None, 
     if caps_count is None:
         caps_count = sum(
             1 for raw_cap, sql_aid in connection.execute(
-                "SELECT payload, json_extract(payload, '$.attempt_id') FROM capabilities "
-                "WHERE plan_id=? AND json_valid(payload)",
+                "SELECT payload, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.attempt_id') END "
+                "FROM capabilities WHERE plan_id=? AND json_valid(payload)",
                 (plan_id,),
             )
             if attempt_id in _capability_attempt_ids(raw_cap, sql_aid)

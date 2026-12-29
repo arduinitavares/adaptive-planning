@@ -523,9 +523,7 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                     if isinstance(h_sid, str):
                         holds_by_plan_source.setdefault((h_pid, h_sid), []).append((hid, h_reason, h_active))
 
-            caps_by_plan_attempt: dict[tuple[str, str], list[tuple]] = {}
-            cap_grants_by_plan_attempt: dict[tuple[str, str], list[tuple[tuple, object, object]]] = {}
-            imported_cap_counts: dict[tuple[str, str], int] = {}
+            cap_rows_by_plan_attempt: dict[tuple[str, str], list[tuple[tuple, object, object]]] = {}
             cap_by_id: dict[str, tuple] = {}
             for row_cap in db.execute(
                 "SELECT capability_id, epoch, plan_id, role, secret_hash, valid_until, revoked, payload, "
@@ -538,12 +536,8 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                 cap_by_id[cap[0]] = cap
                 if cap[2] is not None and row_cap[8]:
                     sql_aid, sql_gen = row_cap[9], row_cap[10]
-                    if isinstance(sql_aid, str):
-                        caps_by_plan_attempt.setdefault((cap[2], sql_aid), []).append(cap)
                     for bound_aid in recovery._capability_attempt_ids(cap[7], sql_aid):
-                        bkey = (cap[2], bound_aid)
-                        imported_cap_counts[bkey] = imported_cap_counts.get(bkey, 0) + 1
-                        cap_grants_by_plan_attempt.setdefault(bkey, []).append((cap, sql_aid, sql_gen))
+                        cap_rows_by_plan_attempt.setdefault((cap[2], bound_aid), []).append((cap, sql_aid, sql_gen))
 
             uses_by_plan_attempt: dict[tuple[str, str], list[tuple]] = {}
             owned_by_plan_attempt: dict[tuple[str, str], dict[str, tuple]] = {}
@@ -614,11 +608,11 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                     row=complete[1:8]+(complete[9],)
                     plan,steps_by_id=get_plan_and_steps(pid)
                     owned=owned_by_plan_attempt.get((pid,aid),{})
-                    attempt_caps=caps_by_plan_attempt.get((pid,aid),[])
-                    attempt_grants=cap_grants_by_plan_attempt.get((pid,aid),())
-                    attempt_imported_caps=imported_cap_counts.get((pid,aid),0)
+                    attempt_rows=cap_rows_by_plan_attempt.get((pid,aid),())
+                    attempt_imported_caps=len(attempt_rows)
                     scanner=get_scanner(pid)
                     current_saved=current_saved_by_attempt.get((pid,aid))
+                    validated_grant: list[tuple] = []
                     if current_saved:
                         _,_,prior_record,prior_holds,kind=recovery.restored_proof(
                             db, pid, aid,
@@ -649,7 +643,8 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                                 db, plan, row, data,
                                 epoch=source_epoch,
                                 steps_by_id=steps_by_id,
-                                caps_for_attempt=attempt_grants,
+                                caps_for_attempt=attempt_rows,
+                                grant_out=validated_grant,
                                 get_assign_constructors=lambda pid=pid: get_assign_constructors(pid),
                                 get_registry=get_registry,
                                 scanner=scanner,
@@ -681,8 +676,19 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
                                 get_resolve_attachments=lambda pid=pid: get_resolve_attachments(pid),
                             )
                             kind='imported'
+                    if kind=='native':
+                        retained_caps = [cap for cap, sql_aid, _ in attempt_rows if sql_aid == aid]
+                        if current_saved:
+                            expected_grant = list(prior_record['source']['capabilities'][0])
+                            expected_grant[6] = 1
+                            if len(retained_caps) != 1 or list(retained_caps[0]) != expected_grant:
+                                raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
+                        elif len(retained_caps) != 1 or retained_caps[0] != validated_grant[0]:
+                            raise DomainError('unsupported', 'Native restore has no exact retained constructor grant')
+                    else:
+                        retained_caps = []
                     record=dict(format=1,source=dict(attempt_row=list(complete),
-                                capabilities=list(attempt_caps),
+                                capabilities=retained_caps,
                                 uses=list(uses_by_plan_attempt.get((pid,aid),[])),
                                 owned_holds=prior_holds if kind=='native' else []),kind=kind,prior_restore_id=prior_restore_id)
                     if state!='stale':
