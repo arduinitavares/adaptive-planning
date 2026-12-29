@@ -127,9 +127,20 @@ def _reference_table_info(schema_version: int) -> tuple[tuple[str, tuple[tuple[A
         return tuple(tables)
 
 
+def _immutable_target_path(path: Path) -> Path:
+    raw = os.fspath(path)
+    parent, name = os.path.split(raw)
+    if not name or name in (".", ".."):
+        raise DomainError("invalid", "Installation image is not a nonempty regular file")
+    resolved = Path(os.path.realpath(parent or ".")) / name
+    if resolved.is_symlink() or not resolved.is_file():
+        raise DomainError("invalid", "Installation image is not a nonempty regular file")
+    return resolved
+
+
 def _inspect_clone(clone: Path, versions, authority_kind, host_id, *, immutable: bool = False) -> dict:
     if immutable:
-        target: Path | str = Path(os.path.abspath(clone)).as_uri() + "?immutable=1"
+        target: Path | str = _immutable_target_path(clone).as_uri() + "?immutable=1"
         conn = sqlite3.connect(target, uri=True)
     else:
         conn = sqlite3.connect(clone)
@@ -514,17 +525,30 @@ class Store:
             (self.path, False),
             (self.path.with_name(self.path.name + "-wal"), True),
             (self.path.with_name(self.path.name + "-shm"), True),
+            (self.path.with_name(self.path.name + "-journal"), True),
         ):
-            if p.exists():
-                try:
-                    os.chmod(p, 0o600)
-                    if stat.S_IMODE(os.stat(p).st_mode) != 0o600:
-                        raise DomainError("invalid", f"File {p} mode is not 0600")
-                except FileNotFoundError as e:
-                    if not transient:
-                        raise DomainError("invalid", f"Failed to set file mode 0600 on {p}: {e}") from e
-                except OSError as e:
+            try:
+                info = os.lstat(p)
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                raise DomainError("invalid", f"Failed to inspect file {p}: {e}") from e
+            if stat.S_ISLNK(info.st_mode):
+                raise DomainError("invalid", f"Installation file {p} cannot be a symlink")
+            if not stat.S_ISREG(info.st_mode):
+                raise DomainError("invalid", f"Installation file {p} is not a regular file")
+            try:
+                os.chmod(p, 0o600)
+                after = os.lstat(p)
+                if stat.S_ISLNK(after.st_mode):
+                    raise DomainError("invalid", f"Installation file {p} cannot be a symlink")
+                if stat.S_IMODE(after.st_mode) != 0o600:
+                    raise DomainError("invalid", f"File {p} mode is not 0600")
+            except FileNotFoundError as e:
+                if not transient:
                     raise DomainError("invalid", f"Failed to set file mode 0600 on {p}: {e}") from e
+            except OSError as e:
+                raise DomainError("invalid", f"Failed to set file mode 0600 on {p}: {e}") from e
 
     def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = None
@@ -573,8 +597,6 @@ class Store:
                 _UMASK_LOCK.release()
 
     def _open_read_connection(self) -> sqlite3.Connection:
-        if "_connect" not in self.__dict__ and type(self)._connect is Store._connect:
-            return self._connect(read_only=True)
         try:
             return self._connect(read_only=True)
         except TypeError as exc:
@@ -707,6 +729,8 @@ class Store:
         conn: sqlite3.Connection | None = None
         committed = False
         try:
+            # Enforce file permissions before opening or mutating the store
+            self._enforce_file_permissions()
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")

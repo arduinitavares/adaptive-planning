@@ -297,6 +297,31 @@ class TestFastInspectImageImmutable(unittest.TestCase):
                     self.assertIsNone(digest)
                     self.assertIsNone(binding)
 
+    def test_immutable_uri_resolves_symlinked_ancestor_before_dotdot(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Decoy DB at lexical abspath (root/planning.sqlite) vs real kernel target (root/real/planning.sqlite)
+            _make_clean_authority(root, host_id="decoy-host")
+            real_dir = root / "real"
+            real_sub = real_dir / "sub"
+            real_sub.mkdir(parents=True)
+            _make_clean_authority(real_dir, host_id="real-host")
+
+            link = root / "link"
+            link.symlink_to(real_sub)
+            via_symlink_ancestor = link / ".." / "planning.sqlite"
+
+            with patch("adaptive_planning.store.admitted_image", side_effect=AssertionError("should use immutable path")):
+                meta = inspect_image(via_symlink_ancestor)
+            self.assertEqual(meta["host_id"], "real-host")
+
+            # A symlink target reached through a symlinked ancestor + .. must still be refused.
+            sym_db = real_dir / "sym.sqlite"
+            sym_db.symlink_to(real_dir / "planning.sqlite")
+            with self.assertRaises(DomainError) as err:
+                inspect_image(link / ".." / "sym.sqlite")
+            self.assertEqual(err.exception.code, "invalid")
+
 
 class TestSingleAdmissionNoGateBoot(unittest.TestCase):
     def test_no_gate_cold_boot_calls_admit_source_once(self) -> None:
@@ -481,6 +506,160 @@ class TestReadOnlyConnectAndShmConcurrencyFix(unittest.TestCase):
             with patch.object(store, "_connect", zero_arg_patch):
                 self.assertEqual(store.read(lambda db: db.execute("SELECT 42").fetchone()[0]), 42)
             self.assertEqual(patched_calls, 1)
+
+            # Class-level zero-arg _connect(self) patches must also fall back cleanly.
+            orig_cls_connect = Store._connect
+            class_patched_calls = 0
+
+            def class_zero_arg_patch(self_store: Store):
+                nonlocal class_patched_calls
+                class_patched_calls += 1
+                return orig_cls_connect(self_store)
+
+            with patch.object(Store, "_connect", class_zero_arg_patch):
+                self.assertEqual(store.read(lambda db: db.execute("SELECT 99").fetchone()[0]), 99)
+            self.assertEqual(class_patched_calls, 1)
+
+    def test_pre_connect_permission_drift_and_readonly_recovery_and_symlinked_sidecar_refusal(self) -> None:
+        clock = FakeClock(datetime(2026, 10, 6, tzinfo=timezone.utc))
+        now = clock().isoformat()
+
+        # 1. Permission drift (0755 dir, 0644 db) with a large write spilling to WAL:
+        #    dir, db, and WAL must already be private (0700/0600) DURING the callback before COMMIT.
+        with TemporaryDirectory() as tmp:
+            inst = Path(tmp) / "inst_drift"
+            db_path = inst / "planning.sqlite"
+            with Store(db_path, clock) as store:
+                os.chmod(inst, 0o755)
+                os.chmod(db_path, 0o644)
+                observed: dict[str, int] = {}
+
+                def large_write(db: sqlite3.Connection) -> None:
+                    # Insert >256 KB to force WAL creation/spill before commit.
+                    big_payload = '{"pad":"' + ("a" * 8000) + '"}'
+                    db.executemany(
+                        "INSERT INTO events (kind, actor, published_at, payload) VALUES (?, ?, ?, ?)",
+                        [("spill", "tester", now, big_payload) for _ in range(40)],
+                    )
+                    observed["dir"] = stat.S_IMODE(os.stat(inst).st_mode)
+                    observed["db"] = stat.S_IMODE(os.stat(db_path).st_mode)
+                    wal = Path(str(db_path) + "-wal")
+                    shm = Path(str(db_path) + "-shm")
+                    self.assertTrue(wal.exists(), "large write should spill to WAL before commit")
+                    observed["wal"] = stat.S_IMODE(os.stat(wal).st_mode)
+                    if shm.exists():
+                        observed["shm"] = stat.S_IMODE(os.stat(shm).st_mode)
+
+                store.write(large_write)
+                self.assertEqual(observed["dir"], 0o700)
+                self.assertEqual(observed["db"], 0o600)
+                self.assertEqual(observed["wal"], 0o600)
+                if "shm" in observed:
+                    self.assertEqual(observed["shm"], 0o600)
+
+        # 2. Loose permissions (0755 dir, 0644 db) are repaired even when the write callback raises.
+        with TemporaryDirectory() as tmp:
+            inst = Path(tmp) / "inst_fail"
+            db_path = inst / "planning.sqlite"
+            with Store(db_path, clock) as store:
+                os.chmod(inst, 0o755)
+                os.chmod(db_path, 0o644)
+
+                def failing_cb(db: sqlite3.Connection) -> None:
+                    raise RuntimeError("callback boom")
+
+                with self.assertRaisesRegex(RuntimeError, "callback boom"):
+                    store.write(failing_cb)
+
+                self.assertEqual(stat.S_IMODE(os.stat(inst).st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+
+        # 3. Read-only drift (0500 dir, 0400 db) is repaired pre-connect and write commits cleanly.
+        with TemporaryDirectory() as tmp:
+            inst = Path(tmp) / "inst_ro"
+            db_path = inst / "planning.sqlite"
+            try:
+                with Store(db_path, clock) as store:
+                    os.chmod(db_path, 0o400)
+                    os.chmod(inst, 0o500)
+                    store.write(
+                        lambda db: db.execute(
+                            "INSERT INTO events (kind, actor, published_at, payload) VALUES ('ro_fixed', 't', ?, '{}')",
+                            (now,),
+                        )
+                    )
+                    self.assertEqual(store.get_store_sequence(), 1)
+                    self.assertEqual(stat.S_IMODE(os.stat(inst).st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(os.stat(db_path).st_mode), 0o600)
+            finally:
+                if inst.exists():
+                    os.chmod(inst, 0o700)
+                if db_path.exists():
+                    os.chmod(db_path, 0o600)
+
+        # 4. Symlinked sidecars (-wal, -shm, -journal) are refused BEFORE os.chmod,
+        #    leaving unrelated target mode (0644) untouched and failing cleanly.
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(symlink_sidecar=suffix), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                inst = root / "inst_sym"
+                db_path = inst / "planning.sqlite"
+                unrelated = root / "unrelated-target.txt"
+                unrelated.write_bytes(b"keep-mode-0644")
+                os.chmod(unrelated, 0o644)
+
+                with Store(db_path, clock) as store:
+                    sidecar = Path(str(db_path) + suffix)
+                    if sidecar.exists():
+                        sidecar.unlink()
+                    sidecar.symlink_to(unrelated)
+
+                    chmod_targets: list[Path] = []
+                    real_chmod = os.chmod
+
+                    def recording_chmod(target, mode, *args, **kwargs):
+                        chmod_targets.append(Path(target))
+                        return real_chmod(target, mode, *args, **kwargs)
+
+                    with patch("os.chmod", side_effect=recording_chmod):
+                        with self.assertRaises(DomainError) as err:
+                            store.write(
+                                lambda db: db.execute(
+                                    "INSERT INTO events (kind, actor, published_at, payload) VALUES ('blocked', 't', ?, '{}')",
+                                    (now,),
+                                )
+                            )
+                    self.assertEqual(err.exception.code, "invalid")
+                    self.assertEqual(stat.S_IMODE(os.stat(unrelated).st_mode), 0o644)
+                    self.assertEqual(unrelated.read_bytes(), b"keep-mode-0644")
+                    self.assertFalse(
+                        any(t.name == sidecar.name or t.resolve() == unrelated.resolve() for t in chmod_targets),
+                        f"os.chmod must never be called on symlinked sidecar or its target: {chmod_targets}",
+                    )
+                    # Clean up planted symlink and confirm no write landed.
+                    sidecar.unlink()
+                    self.assertEqual(store.get_store_sequence(), 0)
+
+        # 5. Dangling symlink sidecar is also refused before os.chmod without creating target.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inst = root / "inst_dangling"
+            db_path = inst / "planning.sqlite"
+            dangling_target = root / "never-created"
+            with Store(db_path, clock) as store:
+                sidecar = Path(str(db_path) + "-shm")
+                sidecar.symlink_to(dangling_target)
+                with self.assertRaises(DomainError) as err:
+                    store.write(
+                        lambda db: db.execute(
+                            "INSERT INTO events (kind, actor, published_at, payload) VALUES ('blocked', 't', ?, '{}')",
+                            (now,),
+                        )
+                    )
+                self.assertEqual(err.exception.code, "invalid")
+                self.assertFalse(dangling_target.exists())
+                sidecar.unlink()
+                self.assertEqual(store.get_store_sequence(), 0)
 
     def test_enforce_file_permissions_ignores_only_transient_sidecar_enoent(self) -> None:
         with TemporaryDirectory() as tmp, ExitStack() as stack:
