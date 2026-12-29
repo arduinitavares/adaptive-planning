@@ -95,6 +95,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 );""",
     """CREATE INDEX IF NOT EXISTS idx_steps_unfinished ON steps (plan_id)
 WHERE state NOT IN ('complete', 'retired');""",
+    """CREATE INDEX IF NOT EXISTS idx_steps_plan_state ON steps (plan_id, state);""",
     # 4. attempts
     """CREATE TABLE IF NOT EXISTS attempts (
     plan_id TEXT NOT NULL,
