@@ -199,12 +199,15 @@ obligations in the actual execution environment.
 Workers must report observable progress at least once every five minutes
 (`report_activity` or checkpoints).
 
-For each assigned, active or submitted attempt, keep a wake-up scheduled
-for its last recorded activity plus the service’s stale threshold
-(15 minutes by default). Recheck activity at each worker deadline.
-Only newer recorded activity moves the recovery deadline. If overdue,
-have the authorized owner run `sweep_stale` before recovery. Follow the
-recovery rules below before resuming work.
+For each assigned, active or submitted attempt, schedule one recovery
+check at its last recorded activity plus the service’s stale threshold
+(15 minutes by default). Recheck activity when due. Only newer recorded
+activity schedules another check.
+
+Remove expired timers for overdue attempts. If you are the plan’s
+authorized owner, run `sweep_stale`. Otherwise, keep one sweep request
+pending with the owner per plan. Keep overdue attempts blocked until
+the sweep and recovery are complete.
 
 ### Waiting for work
 
