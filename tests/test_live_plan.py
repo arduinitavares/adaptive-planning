@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime, timezone
 import gzip
+import hashlib
 import http.client
 import json
 import os
@@ -1975,6 +1976,299 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
         self.assertEqual(body, b"")
         self.assertIn("text/event-stream", hdrs.get("content-type", ""))
         self.assertEqual(hdrs.get("connection", "").lower(), "close")
+
+    def test_backpressured_slow_sse_handler_unblocks_on_server_close(self):
+        """Shutdown must unblock an SSE handler stalled in wfile.write() on a slow/stopped reader."""
+        slow_dir = os.path.join(self.test_dir, "slow_sse_state")
+        os.makedirs(slow_dir, exist_ok=True)
+        now = datetime(2026, 10, 3, 12, 0, 0, tzinfo=timezone.utc).isoformat()
+        steps = []
+        for i in range(200):
+            sid = f"step-{i + 1:03d}"
+            steps.append({
+                "id": sid,
+                "title": f"Step {i + 1:03d}",
+                "status": "complete" if i < 199 else "pending",
+                "dependsOn": [f"step-{i:03d}"] if i > 0 else [],
+                "check": "Verified",
+                "evidence": [f"ev-{i:03d}-{j:02d}: " + ("Z" * 950) for j in range(10)],
+            })
+        large_plan = {
+            "schemaVersion": 2,
+            "generation": str(uuid.uuid4()),
+            "revision": 1,
+            "updatedAt": now,
+            "taskId": "backpressure-test",
+            "objective": "Verify shutdown unblocks backpressured SSE writes",
+            "status": "running",
+            "executionMode": "complete-task",
+            "scope": {
+                "mode": "complete-task",
+                "sinceRevision": 1,
+                "baseline": [s["id"] for s in steps if s["status"] == "complete"],
+                "claimed": None,
+            },
+            "nextStepId": "step-200",
+            "changeSummary": "Large ~2MB snapshot",
+            "steps": steps,
+            "history": [{
+                "revision": 1,
+                "timestamp": now,
+                "summary": "Large ~2MB snapshot",
+                "authorizationNote": "Backpressure test authorized",
+            }],
+        }
+        with open(os.path.join(slow_dir, "live_plan.json"), "wb") as f:
+            f.write(json.dumps(large_plan).encode("utf-8"))
+
+        slow_server = ThreadedHTTPServer(("127.0.0.1", 0), LivePlanRequestHandler, slow_dir, self.assets_dir)
+        slow_port = slow_server.server_address[1]
+        slow_thread = threading.Thread(target=slow_server.serve_forever, daemon=True)
+        slow_thread.start()
+
+        # Connect and deliberately do NOT read, with minimal receive buffer so server blocks in write().
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            try:
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            except OSError:
+                pass
+            client.settimeout(5.0)
+            client.connect(("127.0.0.1", slow_port))
+            client.sendall(f"GET /events HTTP/1.1\r\nHost: 127.0.0.1:{slow_port}\r\n\r\n".encode("ascii"))
+
+            # Wait until handler registers as an active SSE waiter and enters write backpressure
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if slow_server._sse_waiters > 0:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(slow_server._sse_waiters, 1)
+            time.sleep(0.15)
+
+            t0 = time.monotonic()
+            slow_server.stop_event.set()
+            slow_server.shutdown()
+            slow_server.server_close()
+            close_elapsed = time.monotonic() - t0
+            slow_thread.join(timeout=5.0)
+
+            self.assertLess(close_elapsed, 1.5, f"server_close() stalled on backpressured SSE write: {close_elapsed:.2f}s")
+            self.assertEqual(slow_server._sse_waiters, 0)
+            self.assertEqual(len(slow_server._active_sse_sockets), 0)
+        finally:
+            client.close()
+
+    def test_http11_get_head_with_body_or_bad_framing_prevents_keep_alive_desync(self):
+        """GET/HEAD with request body closes connection; malformed framing returns 400; Content-Length: 0 keeps alive."""
+        res1 = self._publish_initial()
+
+        # 1. http.client GET with body ("sample") followed by normal GET must NOT desync into 501 'sampleGET'
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(
+                "GET",
+                "/api/plan",
+                body=b"sample",
+                headers={"Host": f"127.0.0.1:{self.port}"},
+            )
+            r1 = conn.getresponse()
+            b1 = r1.read()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(json.loads(b1), res1)
+            self.assertEqual((r1.getheader("Connection") or "").lower(), "close")
+            self.assertTrue(r1.will_close)
+
+            # Second request transparently reconnects and succeeds with 200 (never 501)
+            conn.request("GET", "/api/plan", headers={"Host": f"127.0.0.1:{self.port}"})
+            r2 = conn.getresponse()
+            b2 = r2.read()
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(json.loads(b2), res1)
+        finally:
+            conn.close()
+
+        # 2. Raw socket pipelined GET with Content-Length: 6 + "sample" + second GET closes after first response
+        raw_sock = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+        try:
+            payload = (
+                f"GET /api/plan HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Length: 6\r\n\r\n"
+                f"sample"
+                f"GET /api/plan HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n"
+            ).encode("ascii")
+            raw_sock.sendall(payload)
+            raw_sock.settimeout(2.0)
+            received = b""
+            while True:
+                chunk = raw_sock.recv(65536)
+                if not chunk:
+                    break
+                received += chunk
+            self.assertIn(b"HTTP/1.1 200 OK", received)
+            self.assertIn(b"Connection: close", received)
+            self.assertNotIn(b"501", received)
+            self.assertEqual(received.count(b"HTTP/1.1 "), 1)
+        finally:
+            raw_sock.close()
+
+        # 3. HEAD with non-zero Content-Length also sends Connection: close
+        st_h, hdrs_h, body_h = self._request("HEAD", "/api/plan", headers={"Content-Length": "6"})
+        self.assertEqual(st_h, 200)
+        self.assertEqual(body_h, b"")
+        self.assertEqual(hdrs_h.get("connection", "").lower(), "close")
+
+        # 4. Transfer-Encoding and malformed/conflicting Content-Length on GET/HEAD return 400 + Connection: close
+        for bad_headers in (
+            {"Transfer-Encoding": "chunked"},
+            {"Content-Length": "-1"},
+            {"Content-Length": "abc"},
+            {"Content-Length": "0, 6"},
+        ):
+            with self.subTest(bad_headers=bad_headers):
+                st_b, hdrs_b, _ = self._request("GET", "/api/plan", headers=bad_headers)
+                self.assertEqual(st_b, 400)
+                self.assertEqual(hdrs_b.get("connection", "").lower(), "close")
+
+        # 5. Valid Content-Length: 0 preserves HTTP/1.1 keep-alive
+        conn_ka = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn_ka.request("GET", "/api/plan", headers={"Host": f"127.0.0.1:{self.port}", "Content-Length": "0"})
+            rk1 = conn_ka.getresponse()
+            sock_id = id(conn_ka.sock)
+            rk1.read()
+            self.assertEqual(rk1.status, 200)
+            conn_ka.request("GET", "/api/plan", headers={"Host": f"127.0.0.1:{self.port}"})
+            rk2 = conn_ka.getresponse()
+            rk2.read()
+            self.assertEqual(rk2.status, 200)
+            self.assertEqual(id(conn_ka.sock), sock_id)
+        finally:
+            conn_ka.close()
+
+    def test_gzip_bytes_and_strong_etags_deterministic_across_restarts(self):
+        """gzip.compress(..., mtime=0) and ETag derived from compressed bytes stay identical across restarts."""
+        self._publish_initial()
+
+        st1_p, h1_p, b1_p = self._request("GET", "/api/plan", headers={"Accept-Encoding": "gzip"})
+        st1_a, h1_a, b1_a = self._request("GET", "/app.js", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st1_p, 200)
+        self.assertEqual(st1_a, 200)
+        # RFC 1952 gzip header bytes 4..8 hold MTIME; must be zeroed (mtime=0)
+        self.assertEqual(b1_p[4:8], b"\x00\x00\x00\x00")
+        self.assertEqual(b1_a[4:8], b"\x00\x00\x00\x00")
+        # Strong gzip ETag must match the actual compressed wire bytes
+        self.assertEqual(h1_p["etag"], f'"{hashlib.sha256(b1_p).hexdigest()[:32]}"')
+        self.assertEqual(h1_a["etag"], f'"{hashlib.sha256(b1_a).hexdigest()[:32]}"')
+
+        # Spin up an independent server instance with wall clock shifted +3600s
+        server2 = ThreadedHTTPServer(("127.0.0.1", 0), LivePlanRequestHandler, self.state_dir, self.assets_dir)
+        port2 = server2.server_address[1]
+        thread2 = threading.Thread(target=server2.serve_forever, daemon=True)
+        thread2.start()
+        try:
+            future_time = time.time() + 3600.0
+            with patch("time.time", return_value=future_time):
+                conn2 = http.client.HTTPConnection("127.0.0.1", port2, timeout=5)
+                try:
+                    conn2.request("GET", "/api/plan", headers={"Host": f"127.0.0.1:{port2}", "Accept-Encoding": "gzip"})
+                    r2_p = conn2.getresponse()
+                    b2_p = r2_p.read()
+                    h2_p = {k.lower(): v for k, v in r2_p.getheaders()}
+
+                    conn2.request("GET", "/app.js", headers={"Host": f"127.0.0.1:{port2}", "Accept-Encoding": "gzip"})
+                    r2_a = conn2.getresponse()
+                    b2_a = r2_a.read()
+                    h2_a = {k.lower(): v for k, v in r2_a.getheaders()}
+
+                    self.assertEqual(b1_p, b2_p)
+                    self.assertEqual(h1_p["etag"], h2_p["etag"])
+                    self.assertEqual(b1_a, b2_a)
+                    self.assertEqual(h1_a["etag"], h2_a["etag"])
+
+                    # Conditional request with Server 1's strong gzip ETag succeeds with 304 on Server 2
+                    conn2.request(
+                        "GET",
+                        "/app.js",
+                        headers={
+                            "Host": f"127.0.0.1:{port2}",
+                            "Accept-Encoding": "gzip",
+                            "If-None-Match": h1_a["etag"],
+                        },
+                    )
+                    r304 = conn2.getresponse()
+                    self.assertEqual(r304.status, 304)
+                    self.assertEqual(r304.read(), b"")
+                finally:
+                    conn2.close()
+        finally:
+            server2.stop_event.set()
+            server2.shutdown()
+            server2.server_close()
+            thread2.join(timeout=5)
+
+    def test_accept_encoding_rfc9110_negotiation_and_406(self):
+        """Evaluate RFC 9110 §12.5.3 quality values, wildcards, identity;q=0 exclusions, and 406."""
+        self._publish_initial()
+
+        for path in ("/app.js", "/api/plan"):
+            with self.subTest(path=path):
+                # identity;q=0, *;q=1 -> selects gzip
+                st, hdrs, body = self._request("GET", path, headers={"Accept-Encoding": "identity;q=0, *;q=1"})
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("content-encoding"), "gzip")
+                self.assertEqual(hdrs.get("vary"), "Accept-Encoding")
+                self.assertGreater(len(gzip.decompress(body)), 0)
+
+                # gzip;q=0, identity;q=0 -> 406 Not Acceptable with Vary: Accept-Encoding
+                st, hdrs, _ = self._request("GET", path, headers={"Accept-Encoding": "gzip;q=0, identity;q=0"})
+                self.assertEqual(st, 406)
+                self.assertEqual(hdrs.get("vary"), "Accept-Encoding")
+
+                # identity;q=0 alone (gzip not listed) -> 406 Not Acceptable
+                st, hdrs, _ = self._request("GET", path, headers={"Accept-Encoding": "identity;q=0"})
+                self.assertEqual(st, 406)
+                self.assertEqual(hdrs.get("vary"), "Accept-Encoding")
+
+                # *;q=0 -> 406 Not Acceptable
+                st, hdrs, _ = self._request("GET", path, headers={"Accept-Encoding": "*;q=0"})
+                self.assertEqual(st, 406)
+                self.assertEqual(hdrs.get("vary"), "Accept-Encoding")
+
+                # gzip;q=0.5, identity;q=1.0 -> prefers identity
+                st, hdrs, _ = self._request("GET", path, headers={"Accept-Encoding": "gzip;q=0.5, identity;q=1.0"})
+                self.assertEqual(st, 200)
+                self.assertNotIn("content-encoding", hdrs)
+                self.assertEqual(hdrs.get("vary"), "Accept-Encoding")
+
+                # gzip;q=0.5, identity;q=0.2 -> prefers gzip
+                st, hdrs, _ = self._request("GET", path, headers={"Accept-Encoding": "gzip;q=0.5, identity;q=0.2"})
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("content-encoding"), "gzip")
+
+        # Tiny non-gzipped asset (< 256 bytes): identity;q=0 returns 406; normal gzip falls back to identity
+        tiny_assets = os.path.join(self.test_dir, "tiny_assets")
+        os.makedirs(tiny_assets, exist_ok=True)
+        with open(os.path.join(tiny_assets, "app.js"), "wb") as f:
+            f.write(b"console.log('tiny');")
+        self.server.assets_dir = tiny_assets
+
+        st_t1, h_t1, b_t1 = self._request("GET", "/app.js", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(st_t1, 200)
+        self.assertNotIn("content-encoding", h_t1)
+        self.assertEqual(b_t1, b"console.log('tiny');")
+
+        st_t2, h_t2, _ = self._request("GET", "/app.js", headers={"Accept-Encoding": "identity;q=0"})
+        self.assertEqual(st_t2, 406)
+        self.assertEqual(h_t2.get("vary"), "Accept-Encoding")
+
+        st_t3, h_t3, _ = self._request("GET", "/app.js", headers={"Accept-Encoding": "identity;q=0, *;q=1"})
+        self.assertEqual(st_t3, 406)
+        self.assertEqual(h_t3.get("vary"), "Accept-Encoding")
+
+        # SSE /events never compresses; excluding identity returns 406 with Vary: Accept-Encoding
+        st_sse, h_sse, _ = self._request("GET", "/events", headers={"Accept-Encoding": "identity;q=0, *;q=1"})
+        self.assertEqual(st_sse, 406)
+        self.assertEqual(h_sse.get("vary"), "Accept-Encoding")
 
 
 if __name__ == "__main__":

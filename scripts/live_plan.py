@@ -524,23 +524,45 @@ _SSE_POLL_INTERVAL_S = 0.5
 _SSE_HEARTBEAT_INTERVAL_S = 15.0
 _NO_STORE_CACHE_CONTROL = "no-store, no-cache, must-revalidate"
 _STATIC_ASSET_CACHE_CONTROL = "no-cache"
+_MIN_GZIP_BYTES = 256
 
 
 def _stat_key(st: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_mode)
 
 
-def _accepts_gzip(header_value: str | None) -> bool:
-    """Return True when Accept-Encoding explicitly allows gzip/x-gzip with q > 0."""
-    if not header_value:
-        return False
-    for raw_item in header_value.split(","):
+def _strong_etag(payload: bytes) -> str:
+    return f'"{hashlib.sha256(payload).hexdigest()[:32]}"'
+
+
+def _gzip_deterministic(payload: bytes) -> bytes:
+    return gzip.compress(payload, compresslevel=6, mtime=0)
+
+
+def _negotiate_encoding(
+    accept_encoding_headers: list[str] | None,
+    *,
+    gzip_available: bool,
+) -> str | None:
+    """Negotiate Content-Encoding per RFC 9110 §12.5.3.
+
+    Returns 'gzip', 'identity', or None when no available encoding is acceptable (406).
+    """
+    if not accept_encoding_headers:
+        return "identity"
+    combined = ",".join(accept_encoding_headers).strip()
+    if not combined:
+        return "identity"
+
+    explicit_gzip: float | None = None
+    explicit_identity: float | None = None
+    explicit_star: float | None = None
+
+    for raw_item in combined.split(","):
         parts = [part.strip() for part in raw_item.split(";")]
         if not parts or not parts[0]:
             continue
         coding = parts[0].lower()
-        if coding not in ("gzip", "x-gzip"):
-            continue
         qvalue = 1.0
         valid_q = True
         for param in parts[1:]:
@@ -549,13 +571,33 @@ def _accepts_gzip(header_value: str | None) -> bool:
             key, val = param.split("=", 1)
             if key.strip().lower() == "q":
                 try:
-                    qvalue = float(val.strip())
+                    parsed = float(val.strip())
                 except ValueError:
                     valid_q = False
+                else:
+                    if 0.0 <= parsed <= 1.0:
+                        qvalue = parsed
+                    else:
+                        valid_q = False
                 break
-        if valid_q and 0.0 < qvalue <= 1.0:
-            return True
-    return False
+        if not valid_q:
+            continue
+
+        if coding in ("gzip", "x-gzip"):
+            explicit_gzip = qvalue if explicit_gzip is None else max(explicit_gzip, qvalue)
+        elif coding == "identity":
+            explicit_identity = qvalue if explicit_identity is None else max(explicit_identity, qvalue)
+        elif coding == "*":
+            explicit_star = qvalue if explicit_star is None else max(explicit_star, qvalue)
+
+    gzip_q = explicit_gzip if explicit_gzip is not None else (explicit_star if explicit_star is not None else 0.0)
+    identity_q = explicit_identity if explicit_identity is not None else (explicit_star if explicit_star is not None else 1.0)
+
+    if gzip_available and gzip_q > 0.0 and (gzip_q >= identity_q or identity_q == 0.0):
+        return "gzip"
+    if identity_q > 0.0:
+        return "identity"
+    return None
 
 
 def _if_none_match_matches(header_value: str | None, current_etag: str) -> bool:
@@ -602,16 +644,15 @@ class _CachedSnapshot:
     event_id: str
     sse_frame: bytes
     etag_identity: str
-    etag_gzip: str
 
 
 @dataclass(frozen=True, slots=True)
 class _CachedAsset:
     stat_key: tuple[int, int, int, int, int, int]
     content: bytes
-    gz_content: bytes
+    gz_content: bytes | None
     etag_identity: str
-    etag_gzip: str
+    etag_gzip: str | None
 
 
 def _build_cached_snapshot(
@@ -621,7 +662,6 @@ def _build_cached_snapshot(
     content: bytes,
 ) -> _CachedSnapshot:
     content_sha256 = hashlib.sha256(content).digest()
-    etag_hex = content_sha256.hex()[:32]
     revision = int(data["revision"])
     event_id = str(revision)
     payload = b"\n".join(b"data: " + line for line in content.splitlines())
@@ -635,8 +675,7 @@ def _build_cached_snapshot(
         revision=revision,
         event_id=event_id,
         sse_frame=sse_frame,
-        etag_identity=f'"{etag_hex}"',
-        etag_gzip=f'"{etag_hex}-gzip"',
+        etag_identity=f'"{content_sha256.hex()[:32]}"',
     )
 
 
@@ -710,9 +749,10 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.poll_hook: Callable[[], None] | None = None
         self._sse_waiters = 0
         self._sse_waiters_cond = threading.Condition()
+        self._active_sse_sockets: set[socket.socket] = set()
         self._snapshot_lock = threading.Lock()
         self._snapshot_cache: _CachedSnapshot | None = None
-        self._snapshot_gz_cache: tuple[bytes, bytes] | None = None
+        self._snapshot_gz_cache: tuple[bytes, bytes, str] | None = None
         self._max_observed_rev = 0
         self._max_observed_hash: bytes | None = None
         self._sse_served_rev = 0
@@ -735,12 +775,25 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         waiters_cond = getattr(self, "_sse_waiters_cond", None)
         if waiters_cond is not None:
             with waiters_cond:
-                deadline = time.monotonic() + 0.2
+                active_sockets = list(getattr(self, "_active_sse_sockets", ()))
+            for sock in active_sockets:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except (OSError, AttributeError):
+                    pass
+            with waiters_cond:
+                deadline = time.monotonic() + 2.0
                 while getattr(self, "_sse_waiters", 0) > 0:
+                    pending_sockets = list(getattr(self, "_active_sse_sockets", ()))
+                    for sock in pending_sockets:
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except (OSError, AttributeError):
+                            pass
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    waiters_cond.wait(timeout=remaining)
+                    waiters_cond.wait(timeout=min(remaining, 0.05))
                 close_fn = getattr(stop_ev, "close", None)
                 if callable(close_fn):
                     close_fn()
@@ -840,18 +893,19 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self._record_snapshot_valid_locked(snapshot)
             return snapshot
 
-    def get_snapshot_gzip(self, snapshot: _CachedSnapshot) -> bytes:
-        """Lazily compress and cache gzip representation for the given validated snapshot."""
+    def get_snapshot_gzip(self, snapshot: _CachedSnapshot) -> tuple[bytes, str]:
+        """Lazily compress with deterministic mtime=0 and return (gz_bytes, strong_etag)."""
         gz_entry = self._snapshot_gz_cache
         if gz_entry is not None and gz_entry[0] == snapshot.content_sha256:
-            return gz_entry[1]
+            return gz_entry[1], gz_entry[2]
         with self._snapshot_lock:
             gz_entry = self._snapshot_gz_cache
             if gz_entry is not None and gz_entry[0] == snapshot.content_sha256:
-                return gz_entry[1]
-            gz_bytes = gzip.compress(snapshot.content, compresslevel=6)
-            self._snapshot_gz_cache = (snapshot.content_sha256, gz_bytes)
-            return gz_bytes
+                return gz_entry[1], gz_entry[2]
+            gz_bytes = _gzip_deterministic(snapshot.content)
+            etag_gzip = _strong_etag(gz_bytes)
+            self._snapshot_gz_cache = (snapshot.content_sha256, gz_bytes, etag_gzip)
+            return gz_bytes, etag_gzip
 
     def mark_sse_snapshot_sent(self, snapshot: _CachedSnapshot) -> None:
         """Record that this server instance cleanly emitted this revision over SSE."""
@@ -902,13 +956,19 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             with os.fdopen(fd, "rb") as stream:
                 content = stream.read()
 
-            digest_hex = hashlib.sha256(content).hexdigest()[:32]
+            etag_identity = _strong_etag(content)
+            if len(content) >= _MIN_GZIP_BYTES:
+                gz_content: bytes | None = _gzip_deterministic(content)
+                etag_gzip: str | None = _strong_etag(gz_content)
+            else:
+                gz_content = None
+                etag_gzip = None
             asset = _CachedAsset(
                 stat_key=skey,
                 content=content,
-                gz_content=gzip.compress(content, compresslevel=6),
-                etag_identity=f'"{digest_hex}"',
-                etag_gzip=f'"{digest_hex}-gzip"',
+                gz_content=gz_content,
+                etag_identity=etag_identity,
+                etag_gzip=etag_gzip,
             )
             try:
                 st_after = os.lstat(file_path)
@@ -987,13 +1047,40 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
 
+    def _validate_request_framing(self) -> bool:
+        """Prevent HTTP/1.1 keep-alive desync when GET/HEAD carries framing headers (RFC 9112 §6.3/§9.3)."""
+        if self.headers.get_all("Transfer-Encoding"):
+            self.send_error(400, "Bad Request: Transfer-Encoding is not supported on GET/HEAD")
+            return False
+
+        cl_headers = self.headers.get_all("Content-Length")
+        if not cl_headers:
+            return True
+
+        parsed_lengths: set[int] = set()
+        for raw_header in cl_headers:
+            for token in raw_header.split(","):
+                stripped = token.strip()
+                if not stripped or not stripped.isascii() or not stripped.isdigit():
+                    self.send_error(400, "Bad Request: Invalid Content-Length header")
+                    return False
+                parsed_lengths.add(int(stripped))
+
+        if len(parsed_lengths) != 1:
+            self.send_error(400, "Bad Request: Conflicting Content-Length headers")
+            return False
+
+        if next(iter(parsed_lengths)) > 0:
+            self.close_connection = True
+        return True
+
     def do_HEAD(self) -> None:
-        if not self._validate_host() or not self._validate_origin():
+        if not self._validate_host() or not self._validate_origin() or not self._validate_request_framing():
             return
         self._route_request(send_body=False)
 
     def do_GET(self) -> None:
-        if not self._validate_host() or not self._validate_origin():
+        if not self._validate_host() or not self._validate_origin() or not self._validate_request_framing():
             return
         self._route_request(send_body=True)
 
@@ -1026,6 +1113,18 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
         else:
             self.send_error(404, "Not Found")
 
+    def _send_not_acceptable(self, send_body: bool) -> None:
+        body = b"Not Acceptable: No supported Content-Encoding matches Accept-Encoding\n"
+        self.send_response(406, "Not Acceptable")
+        self._send_security_headers("text/plain; charset=utf-8", _NO_STORE_CACHE_CONTROL)
+        self.send_header("Vary", "Accept-Encoding")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
+
     def _send_negotiated_response(
         self,
         *,
@@ -1043,6 +1142,8 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
             if use_gzip:
                 self.send_header("Content-Encoding", "gzip")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             return
 
@@ -1053,6 +1154,8 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Vary", "Accept-Encoding")
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if send_body:
@@ -1104,14 +1207,24 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(500, f"Error reading asset '{filename}'")
             return
 
-        use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding"))
+        selected = _negotiate_encoding(
+            self.headers.get_all("Accept-Encoding"),
+            gzip_available=asset.gz_content is not None,
+        )
+        if selected is None:
+            self._send_not_acceptable(send_body)
+            return
+
+        use_gzip = selected == "gzip" and asset.gz_content is not None and asset.etag_gzip is not None
         etag = asset.etag_gzip if use_gzip else asset.etag_identity
+        body = asset.gz_content if use_gzip else asset.content
+        assert etag is not None and body is not None
         self._send_negotiated_response(
             content_type=content_type,
             cache_control=cache_control,
             etag=etag,
             use_gzip=use_gzip,
-            get_body=lambda: asset.gz_content if use_gzip else asset.content,
+            get_body=lambda: body,
             send_body=send_body,
         )
 
@@ -1128,14 +1241,29 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(500, "Plan state corrupted or unreadable")
             return
 
-        use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding"))
-        etag = snapshot.etag_gzip if use_gzip else snapshot.etag_identity
+        gzip_available = len(snapshot.content) >= _MIN_GZIP_BYTES
+        selected = _negotiate_encoding(
+            self.headers.get_all("Accept-Encoding"),
+            gzip_available=gzip_available,
+        )
+        if selected is None:
+            self._send_not_acceptable(send_body)
+            return
+
+        use_gzip = selected == "gzip"
+        if use_gzip:
+            gz_bytes, etag = self.server.get_snapshot_gzip(snapshot)
+            body = gz_bytes
+        else:
+            etag = snapshot.etag_identity
+            body = snapshot.content
+
         self._send_negotiated_response(
             content_type="application/json; charset=utf-8",
             cache_control=_NO_STORE_CACHE_CONTROL,
             etag=etag,
             use_gzip=use_gzip,
-            get_body=lambda: self.server.get_snapshot_gzip(snapshot) if use_gzip else snapshot.content,
+            get_body=lambda: body,
             send_body=send_body,
         )
 
@@ -1222,45 +1350,54 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
         return False
 
     def _serve_events(self, send_body: bool) -> None:
+        if _negotiate_encoding(self.headers.get_all("Accept-Encoding"), gzip_available=False) is None:
+            self.close_connection = True
+            self._send_not_acceptable(send_body)
+            return
+
         if not send_body:
             self.send_response(200)
             self._send_security_headers("text/event-stream", "no-cache, no-transform")
+            self.send_header("Vary", "Accept-Encoding")
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
             return
 
-        self.send_response(200)
-        self._send_security_headers("text/event-stream", "no-cache, no-transform")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
         self.close_connection = True
-
-        try:
-            self.connection.settimeout(30.0)
-        except OSError:
-            pass
-
-        raw_last_event_id = self.headers.get("Last-Event-ID")
-        pending_last_event_id = raw_last_event_id.strip() if raw_last_event_id else None
-        last_sent_bytes: bytes | None = None
-        state_unavailable = False
-        last_heartbeat = time.monotonic()
-
         selector: selectors.BaseSelector | None = None
         has_wakeup = False
         registered_waiter = False
         try:
-            self.wfile.write(_SSE_RETRY_FRAME)
-            self.wfile.flush()
-
             with self.server._sse_waiters_cond:
                 if self.server.stop_event.is_set():
                     return
                 wakeup_sock = getattr(self.server.stop_event, "wakeup_sock", None)
                 self.server._sse_waiters += 1
+                self.server._active_sse_sockets.add(self.connection)
                 registered_waiter = True
+
+            self.send_response(200)
+            self._send_security_headers("text/event-stream", "no-cache, no-transform")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.close_connection = True
+
+            try:
+                self.connection.settimeout(30.0)
+            except OSError:
+                pass
+
+            raw_last_event_id = self.headers.get("Last-Event-ID")
+            pending_last_event_id = raw_last_event_id.strip() if raw_last_event_id else None
+            last_sent_bytes: bytes | None = None
+            state_unavailable = False
+            last_heartbeat = time.monotonic()
+
+            self.wfile.write(_SSE_RETRY_FRAME)
+            self.wfile.flush()
 
             try:
                 sel = selectors.DefaultSelector()
@@ -1324,6 +1461,7 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                     pass
             if registered_waiter:
                 with self.server._sse_waiters_cond:
+                    self.server._active_sse_sockets.discard(self.connection)
                     self.server._sse_waiters -= 1
                     if self.server._sse_waiters == 0:
                         self.server._sse_waiters_cond.notify_all()
