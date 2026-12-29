@@ -23,6 +23,7 @@ class TestService(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.f = make_service(Path(directory.name))
+        self.addCleanup(self.f.cleanup)
         self.p = self.f.create()
         self.plan_id = self.p.current_metadata.plan_id
 
