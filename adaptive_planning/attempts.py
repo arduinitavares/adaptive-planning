@@ -255,16 +255,24 @@ def _audit_event(connection, plan_id, sequence, **links):
 
 def _matching_reviews(connection, plan_id, producer, artifact):
     matched = {}
+    # Adjacent reviews often repeat the same proof. Keep at most one validated
+    # pair so distinct evidence never accumulates for the duration of the scan.
+    last_proof = None
     for review_id, reviewer, verdict, raw_evidence, raw_artifact in connection.execute(
             "SELECT review_id,reviewer,verdict,evidence,artifact FROM reviews "
             "WHERE plan_id=? AND attempt_id=? AND step_id=?", (plan_id, producer[0], producer[1])):
-        try:
-            evidence, supplied = json.loads(raw_evidence), _artifact(json.loads(raw_artifact))
-        except (ValueError, TypeError, DomainError):
+        if verdict != "passed" or not _nonblank(reviewer) or reviewer == producer[2]:
             continue
-        if (verdict == "passed" and _nonblank(reviewer) and reviewer != producer[2]
-                and supplied == artifact and _passing_evidence(evidence, artifact)):
-            matched[review_id] = reviewer
+        proof = (raw_artifact, raw_evidence)
+        if proof != last_proof:
+            try:
+                if (_artifact(json.loads(raw_artifact)) != artifact
+                        or not _passing_evidence(json.loads(raw_evidence), artifact)):
+                    continue
+            except (ValueError, TypeError, DomainError):
+                continue
+            last_proof = proof
+        matched[review_id] = reviewer
     return matched
 
 
@@ -284,6 +292,8 @@ def _validate_proof_pointers(connection, plan_id, source, checkpoints, reviews, 
 
 def _review_after_invalidation(connection, plan_id, invalidation_sequence, reviews, links) -> bool:
     """Only the first exact-ID link records a review; later references cannot refresh it."""
+    if not reviews:
+        return False
     seen = set()
     for sequence, raw in connection.execute(
             "SELECT sequence,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
@@ -297,6 +307,8 @@ def _review_after_invalidation(connection, plan_id, invalidation_sequence, revie
         seen.add(review_id)
         if sequence > invalidation_sequence and _audit_links(data, **links):
             return True
+        if len(seen) == len(reviews):
+            break
     return False
 
 
@@ -309,26 +321,35 @@ def _require_valid_result(connection, plan_id, prerequisite, result_version, art
         if (data.get("result_version") == result_version
                 and data.get("producer_step_id", data.get("step_id")) == prerequisite):
             invalidations.append((sequence, data.get("invalidation_id")))
+    if not invalidations:
+        return
     ids = [identity for _, identity in invalidations]
     if any(not _nonblank(identity) for identity in ids) or len(ids) != len(set(ids)):
         raise DomainError("held", "The accepted result has ambiguous invalidation history")
+    inv_seq_by_id = {identity: seq for seq, identity in invalidations}
     links = dict(step_id=prerequisite, attempt_id=producer_id, result_version=result_version,
                  artifact=artifact, definition=definition)
-    for sequence, invalidation_id in invalidations:
-        resolution = None
-        for (raw,) in connection.execute(
-                "SELECT payload FROM events WHERE plan_id=? AND kind='resolve_invalidation' AND sequence>? ORDER BY sequence",
-                (plan_id, sequence)):
-            candidate = _object(raw, "invalidation resolution")
-            if candidate.get("invalidation_id") == invalidation_id and candidate.get("affected_step_id") == prerequisite:
-                resolution = candidate
-        if (resolution is None or resolution.get("disposition") != "revalidated"
-                or resolution.get("corrected_result_version") != result_version
-                or not _audit_links(resolution, **links)
-                or not _passing_evidence(resolution.get("evidence"), artifact)
-                or (definition["review_required"]
-                    and not _review_after_invalidation(connection, plan_id, sequence, reviews, links))):
-            raise DomainError("held", "The original accepted result requires explicit producer revalidation")
+    unresolved = set(inv_seq_by_id)
+    for res_seq, raw in connection.execute(
+            "SELECT sequence,payload FROM events WHERE plan_id=? AND kind='resolve_invalidation' AND sequence>? ORDER BY sequence",
+            (plan_id, invalidations[0][0])):
+        candidate = _object(raw, "invalidation resolution")
+        iid = candidate.get("invalidation_id")
+        if (isinstance(iid, str) and iid in inv_seq_by_id and res_seq > inv_seq_by_id[iid]
+                and candidate.get("affected_step_id") == prerequisite):
+            # Only the latest scoped resolution counts. Never retain its evidence.
+            if (candidate.get("disposition") == "revalidated"
+                    and candidate.get("corrected_result_version") == result_version
+                    and _audit_links(candidate, **links)
+                    and _passing_evidence(candidate.get("evidence"), artifact)):
+                unresolved.discard(iid)
+            else:
+                unresolved.add(iid)
+
+    # A review after the last invalidation is fresh for all earlier ones too.
+    if unresolved or (definition["review_required"] and not _review_after_invalidation(
+            connection, plan_id, invalidations[-1][0], reviews, links)):
+        raise DomainError("held", "The original accepted result requires explicit producer revalidation")
 
 
 def _accepted_history(connection: sqlite3.Connection, plan, prerequisite: str, result_version: str):

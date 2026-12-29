@@ -1515,7 +1515,7 @@ def select_orphan_stop(connection,use_id,resource_ids):
     return work,[member[0] for member in work['remaining']]
 
 
-def reservation_projections(connection, plan_id):
+def reservation_projections(connection, plan_id, *, get_registry=None):
     """One coherent verifier anchor or conservative physical fallback, shared by counts and pages."""
     rows = tuple(connection.execute(
         "SELECT u.use_id,u.resource_id,u.plan_id,u.attempt_id,u.absent_work_id,u.scope,u.status,u.created_at,u.rowid,"
@@ -1528,14 +1528,14 @@ def reservation_projections(connection, plan_id):
     # the same transaction can change identities between projections.
     registry_box: list[_Registry] = []
 
-    def get_registry():
+    def projection_registry():
         if registry_box:
             return registry_box[0]
-        reg = _Registry(connection)
+        reg = get_registry() if get_registry is not None else _Registry(connection)
         registry_box.append(reg)
-        get_registry._loaded = True
+        projection_registry._loaded = True
         return reg
-    get_registry._loaded = False
+    projection_registry._loaded = False
 
     owned_by_attempt: dict[str, dict[str, tuple]] = {}
     attempt_ids: list[str] = []
@@ -1566,7 +1566,7 @@ def reservation_projections(connection, plan_id):
         for aid in attempt_ids:
             try:
                 decoded[aid] = _execution_uses(
-                    connection, plan_id, aid, get_registry,
+                    connection, plan_id, aid, projection_registry,
                     scanner=scanner,
                     attempt_row=attempt_rows.get(aid),
                     owned=owned_by_attempt[aid],
@@ -1578,7 +1578,7 @@ def reservation_projections(connection, plan_id):
 
     orphan_ctx = None
     if orphan_work_ids:
-        orphan_ctx = _OrphanContext(connection, get_registry=get_registry)
+        orphan_ctx = _OrphanContext(connection, get_registry=projection_registry)
         orphan_ctx.preload(orphan_work_ids)
 
     authority_box: list[tuple[str, str]] = []

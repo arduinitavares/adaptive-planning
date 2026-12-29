@@ -1053,7 +1053,7 @@ def registered_handlers(service: PlanningService) -> Mapping[str, Callable]:
 
     def list_plans(include_terminal: StrictBool = False) -> dict[str, Any]:
         """List complete public plan views within the public response limit."""
-        return {"plans": read_value(lambda: service.list_plans(include_terminal))}
+        return {"plans": read_value(lambda: service.list_plans(include_terminal, max_bytes=plans.MAX_PAGE_BYTES))}
 
     def read_plan_index(after: str | None = None, before: str | None = None,
                         limit: StrictInt = plans.PLAN_INDEX_DEFAULT) -> dict[str, Any]:
