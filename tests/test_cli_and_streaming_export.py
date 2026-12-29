@@ -56,6 +56,42 @@ class TestStreamingExport(unittest.TestCase):
                 self.assertGreater(target.stat().st_size, count * size)
                 self.assertLess(peak, count * size // 2)
 
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "requires POSIX file size limits")
+    def test_small_public_export_does_not_need_a_full_size_private_snapshot(self):
+        # Only constrain the child. Each new file must fit a small quota, while
+        # the already-created database is larger than the quota.
+        script = """
+import json
+from pathlib import Path
+import resource
+import signal
+from tempfile import TemporaryDirectory
+from adaptive_planning import admin
+from tests.service_fixtures import make_service
+
+with TemporaryDirectory() as td, make_service(Path(td)) as f:
+    f.create()
+    private = json.dumps({"padding": "private-fixture-" * 400000})
+    f.store.write(lambda db: db.execute(
+        "INSERT INTO capabilities(capability_id,epoch,role,payload) "
+        "SELECT 'private-test',epoch,'worker',? FROM installation", (private,)))
+    target = Path(td) / "export.json"
+    limit = 2 * 1024 * 1024
+    assert f.store.path.stat().st_size > limit
+    previous = resource.getrlimit(resource.RLIMIT_FSIZE)
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, previous[1]))
+        admin.export_database(f.store, target)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, previous)
+    raw = target.read_text(encoding="utf-8")
+    assert len(json.loads(raw)["plans"]) == 1
+    assert "private-fixture-" not in raw
+    assert not list(Path(td).glob(".planning-export-*"))
+"""
+        subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=20)
+
     def test_failed_streaming_export_enospc_releases_snapshot_and_allows_maintenance(self) -> None:
         """ENOSPC mid-export with retained exception must not pin WAL snapshot or block maintenance."""
         with TemporaryDirectory() as td:
@@ -74,16 +110,16 @@ class TestStreamingExport(unittest.TestCase):
                 self.assertEqual(s.get_store_sequence(), 600)
 
                 real_path_open = Path.open
-                write_calls = 0
+                real_temp = admin.tempfile.TemporaryFile
 
                 class EnospcWriter:
-                    def __init__(self, inner):
+                    def __init__(self, inner, fail_at):
                         self._inner = inner
+                        self._remaining = fail_at
 
                     def write(self, data: str) -> int:
-                        nonlocal write_calls
-                        write_calls += 1
-                        if write_calls >= 300:
+                        self._remaining -= 1
+                        if not self._remaining:
                             raise OSError(errno.ENOSPC, "No space left on device")
                         return self._inner.write(data)
 
@@ -100,23 +136,28 @@ class TestStreamingExport(unittest.TestCase):
                 def failing_open(self_path: Path, mode: str = "r", *args, **kwargs):
                     handle = real_path_open(self_path, mode, *args, **kwargs)
                     if ".planning-export-" in self_path.name and "w" in mode:
-                        return EnospcWriter(handle)
+                        return EnospcWriter(handle, 2)
                     return handle
 
-                retained_exc: OSError | None = None
-                with patch.object(Path, "open", failing_open):
-                    try:
-                        admin.export_database(s, directory / "export.json")
-                    except OSError as exc:
-                        retained_exc = exc
+                def failing_temp(*args, **kwargs):
+                    self.assertTrue(directory.samefile(kwargs["dir"]))
+                    return EnospcWriter(real_temp(*args, **kwargs), 300)
 
-                self.assertIsNotNone(retained_exc)
-                self.assertEqual(retained_exc.errno, errno.ENOSPC)
+                retained = []
+                for failure in (patch.object(admin.tempfile, "TemporaryFile", failing_temp),
+                                patch.object(Path, "open", failing_open)):
+                    with failure:
+                        try:
+                            admin.export_database(s, directory / "export.json")
+                        except OSError as exc:
+                            self.assertEqual(exc.errno, errno.ENOSPC)
+                            retained.append(exc)
+                        else:
+                            self.fail("The simulated disk-full error was lost")
+                    self.assertFalse((directory / "export.json").exists())
+                    self.assertFalse(list(directory.glob(".planning-export-*")))
 
-                self.assertFalse((directory / "export.json").exists())
-                self.assertFalse(list(directory.glob(".planning-export-*")))
-
-                # Commit another event while the original traceback stays alive.
+                # Keep both tracebacks alive through the next write and checkpoint.
                 s.write(
                     lambda db: db.execute(
                         "INSERT INTO events(kind, actor, published_at, payload) VALUES('create_plan', 'u', ?, '{}')",
@@ -136,7 +177,7 @@ class TestStreamingExport(unittest.TestCase):
             self.assertEqual(log_frames, checkpointed)
             with maintenance_ownership(directory):
                 admin._normalize_target(path)
-            self.assertIsNotNone(retained_exc)
+            self.assertEqual(len(retained), 2)
 
     def test_slow_export_destination_does_not_pin_authority_wal(self) -> None:
         """Stalled destination write allows WAL truncation and exports original snapshot only."""

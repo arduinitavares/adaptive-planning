@@ -1002,34 +1002,35 @@ def export_database(store, destination: Path) -> None:
             for row in cursor:
                 yield dict(zip(("resource_id", "host_id", "kind", "repository_id", "canonical_path"), row))
 
-    # An empty filename gives SQLite a private, disk-backed temporary
-    # database. Closing it cleans up the snapshot even on write errors.
-    with closing(sqlite3.connect("", isolation_level=None)) as snap_db:
-        store.read(lambda source: source.backup(snap_db))
-        snap_db.execute("PRAGMA query_only = ON")
+    def render_snapshot(db, handle):
+        installation = dict(zip(
+            ("epoch", "schema_version", "host_id", "store_hold", "restore_cutoff"),
+            db.execute("SELECT epoch,schema_version,host_id,store_hold,restore_cutoff FROM installation").fetchone(),
+        ))
+        handle.write('{"aliases": ')
+        _write_json_array(handle, iter_aliases(db), encode)
+        handle.write(', "events": ')
+        _write_json_array(handle, iter_events(db), encode)
+        handle.write(', "format_version": 1, "installation": ')
+        handle.write(encode(installation))
+        handle.write(', "plans": ')
+        _write_json_array(handle, iter_plans(db), encode)
+        handle.write(', "redirects": ')
+        _write_json_array(handle, iter_redirects(db), encode)
+        handle.write(', "registry": ')
+        _write_json_array(handle, iter_registry(db), encode)
+        handle.write("}")
 
-        # Finish the live read before touching the potentially slow destination.
+    # Only public JSON needs local staging space. Release the live read before
+    # opening a possibly slow destination, even when the export spans many pages.
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=store.path.parent) as snapshot:
+        with plans.service_context("http://127.0.0.1:8790", store.clock):
+            store.read(lambda db: render_snapshot(db, snapshot))
+        snapshot.seek(0)
         stage = _stage(destination.parent, ".planning-export-")
         try:
-            with plans.service_context("http://127.0.0.1:8790", store.clock):
-                installation = dict(zip(
-                    ("epoch", "schema_version", "host_id", "store_hold", "restore_cutoff"),
-                    snap_db.execute("SELECT epoch,schema_version,host_id,store_hold,restore_cutoff FROM installation").fetchone(),
-                ))
-                with stage.open("w", encoding="utf-8", buffering=1024 * 1024) as handle:
-                    handle.write('{"aliases": ')
-                    _write_json_array(handle, iter_aliases(snap_db), encode)
-                    handle.write(', "events": ')
-                    _write_json_array(handle, iter_events(snap_db), encode)
-                    handle.write(', "format_version": 1, "installation": ')
-                    handle.write(encode(installation))
-                    handle.write(', "plans": ')
-                    _write_json_array(handle, iter_plans(snap_db), encode)
-                    handle.write(', "redirects": ')
-                    _write_json_array(handle, iter_redirects(snap_db), encode)
-                    handle.write(', "registry": ')
-                    _write_json_array(handle, iter_registry(snap_db), encode)
-                    handle.write("}")
+            with stage.open("w", encoding="utf-8") as handle:
+                shutil.copyfileobj(snapshot, handle, length=64 * 1024)
             _publish(stage, destination)
         finally:
             stage.unlink(missing_ok=True)
