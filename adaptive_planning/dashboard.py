@@ -692,16 +692,9 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
 
     def api_events(request):
         def read():
-            plan_id = request.path_params["plan_id"]
             values = _query(request, {"after", "limit"})
-            after = _integer(values, "after", 0)
-            limit = _integer(values, "limit", 100)
-            def run(db):
-                events = projections.read_events(db, plan_id, after, limit)
-                fence = projections.plan_fence(db, plan_id)
-                return {"events": events}, fence
-            data, fence = service._run_read(run)
-            return _bounded_json(data, extra_headers={"X-Plan-Fence": fence})
+            return _bounded_json({"events": service.read_events(request.path_params["plan_id"],
+                                  after=_integer(values, "after", 0), limit=_integer(values, "limit", 100))})
         return _public_read(read)
 
     def api_recovery_warnings(request):

@@ -2110,10 +2110,16 @@ async function testCrossPlanFenceNoLivelock() {
   let globalSeq = 205;
   let lastConfirmedSeq;
   let bumpPlanAFenceOnPage2 = false;
+  let changeDuringEvents = false;
+  let changeAtConfirmation = false;
   const h = serviceHarness(url => {
     // Simulate continuous unrelated Plan B writes advancing global store_sequence on every single HTTP request!
     globalSeq++;
     if (url === planUrl) {
+      if (changeAtConfirmation) {
+        changeAtConfirmation = false;
+        fence = 'fence-plan-a-v4';
+      }
       // Every unrelated write rotates the response ETag. No counter header is needed.
       lastConfirmedSeq = globalSeq;
       const etag = '"sequence-' + globalSeq + '"';
@@ -2125,7 +2131,6 @@ async function testCrossPlanFenceNoLivelock() {
       const after = new URLSearchParams(url.split('?')[1]).get('after');
       if (after === 'p2' && bumpPlanAFenceOnPage2) {
         bumpPlanAFenceOnPage2 = false;
-        const etag = '"plan-a-v2"';
         fence = 'fence-plan-a-v2';
         return response({error: {code: 'conflict', message: 'Plan A changed'}}, 409);
       }
@@ -2139,7 +2144,12 @@ async function testCrossPlanFenceNoLivelock() {
     if (url.startsWith('/api/plans/service-plan/events')) {
       const after = Number(new URLSearchParams(url.split('?')[1]).get('after'));
       const evs = after === 0 ? [event(1), event(2)] : [];
-      return response({events: evs}, 200, {'x-plan-fence': fence});
+      if (changeDuringEvents) {
+        changeDuringEvents = false;
+        changeAtConfirmation = true;
+        return response({events: [event(3)]}, 200);
+      }
+      return response({events: evs}, 200);
     }
     assert.fail('Unexpected endpoint ' + url);
   }, {
@@ -2184,6 +2194,17 @@ async function testCrossPlanFenceNoLivelock() {
   await h.tick();
   assert.equal(h.el('conn-label').textContent, 'Connected');
   assert.equal(h.el('reconnect-banner').hidden, true);
+  // No event-page header is needed. A concurrent plan change must discard
+  // the unconfirmed event and retry from the last published sequence.
+  const start = h.calls.length;
+  fence = 'fence-plan-a-v3';
+  changeDuringEvents = true;
+  await h.tick();
+  const reads = h.calls.slice(start).filter(u => u.includes('/events?'));
+  assert.equal(reads.length, 2);
+  assert.ok(reads.every(u => u.includes('after=2&')));
+  assert.equal(h.el('service-events').children.length, 2);
+  assert.equal(h.el('conn-label').textContent, 'Connected');
   assert.deepEqual(h.errors, []);
   console.log('Cross-plan X-Plan-Fence non-livelock regressions passed');
 }

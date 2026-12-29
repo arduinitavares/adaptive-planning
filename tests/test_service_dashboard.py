@@ -1089,7 +1089,8 @@ class TestService(unittest.TestCase):
         self.assertTrue(cursor_a)
 
         st_ev, h_ev, _ = self.request(events_path)
-        self.assertEqual((st_ev, dict(h_ev)["x-plan-fence"]), (200, fence_a))
+        self.assertEqual(st_ev, 200)
+        self.assertNotIn("x-plan-fence", dict(h_ev))
         st_w, h_w, _ = self.request(warn_path)
         self.assertEqual((st_w, dict(h_w)["x-plan-fence"]), (200, fence_a))
 
@@ -1389,6 +1390,33 @@ class TestService(unittest.TestCase):
         self.assertEqual(self.request(coord_a_path,
                                       query=urlencode({"after": cursor_a_orph, "limit": 1}).encode())[0], 409)
 
+    def test_event_pages_do_not_project_attempt_history(self):
+        self.f.store.write(lambda db: db.executemany(
+            "INSERT INTO attempts(plan_id,attempt_id,step_id,state) VALUES(?,?,'a','accepted')",
+            ((self.plan_id, f"past-{i}") for i in range(5000)),
+        ))
+        self.f.store.write(lambda db: db.executemany(
+            "INSERT INTO events(plan_id,kind,actor,published_at,payload) "
+            "VALUES(?,'report_activity','worker-a','2026-10-06T12:00:00+00:00','{}')",
+            [(self.plan_id,)] * 300,
+        ))
+        path = "/api/plans/" + self.plan_id
+        sequences = []
+        # The dashboard confirms the plan before publishing the assembled pages.
+        # Reading immutable event rows needs no aggregate query on attempts.
+        with mock.patch.object(plans, "plan_fence", wraps=plans.plan_fence) as fence:
+            for _ in range(4):
+                after = sequences[-1] if sequences else 0
+                status, _, body = self.request(path + "/events", query=f"after={after}&limit=100".encode())
+                self.assertEqual(status, 200)
+                sequences.extend(item["sequence"] for item in json.loads(body)["events"])
+            fence.assert_not_called()
+        expected = self.f.store.read(lambda db: [
+            row[0] for row in db.execute("SELECT sequence FROM events WHERE plan_id=? ORDER BY sequence",
+                                         (self.plan_id,))
+        ])
+        self.assertEqual(sequences, expected)
+
     def test_tail_events_and_plan_fence_work_independent_of_older_history(self):
         from starlette.applications import Starlette
         from adaptive_planning.dashboard import dashboard_routes
@@ -1436,7 +1464,7 @@ class TestService(unittest.TestCase):
                 st_ev, h_ev, b_ev, ev_ops = req(
                     f"{plan_path}/events", query=f"after={cutoff}&limit=10".encode())
                 self.assertEqual(st_ev, 200)
-                self.assertTrue(h_ev.get("x-plan-fence"))
+                self.assertNotIn("x-plan-fence", h_ev)
                 events = json.loads(b_ev)["events"]
                 self.assertEqual([ev["sequence"] for ev in events], expected_tail)
                 self.assertEqual(len(events), 10)
