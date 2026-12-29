@@ -258,6 +258,40 @@ class TestWriterGate(unittest.TestCase):
         self.assertTrue(entered_ids[1].startswith("wg-4-"))
         self.assertEqual(len(svc.read_plan_index(limit=20)["plans"]), 2)
 
+    def test_abandoned_worker_does_not_wait_for_stopped_asyncio_loop(self):
+        entered, finish = threading.Event(), threading.Event()
+        workers = []
+
+        def write():
+            workers.append(threading.current_thread())
+            entered.set()
+            finish.wait(5)
+
+        async def cancel():
+            task = asyncio.create_task(transport.run_gated_write(self.f.service, write))
+            with anyio.fail_after(2):
+                while not entered.is_set():
+                    await asyncio.sleep(0.005)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertTrue(transport.writer_gate(self.f.service).locked())
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(cancel())
+            # The loop has stopped dispatching, but still accepts callbacks.
+            finish.set()
+            workers[0].join(timeout=1)
+            self.assertFalse(workers[0].is_alive())
+        finally:
+            finish.set()
+            # Allow a broken implementation to unwind even on assertion failure.
+            loop.run_until_complete(asyncio.sleep(0))
+            loop.close()
+
     def test_double_native_task_cancel_keeps_writer_gate_held_until_worker_exits_across_all_paths(self):
         """Double Task.cancel() on a blocked write never lets a second write overlap across MCP, manage_plans, and manage_plan."""
         # 1. MCP write tool path

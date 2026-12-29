@@ -1288,6 +1288,18 @@ async def run_gated_write(service: object, fn: Callable[..., Any], *args: Any, *
       the worker thread finishes and releases it on the owning AnyIO loop.
     """
     gate = writer_gate(service)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # Trio's structured cancellation waits for an admitted worker by
+        # default. Only native asyncio Task.cancel can abandon it mid-write.
+        def checked_write() -> Any:
+            anyio.from_thread.check_cancelled()
+            return fn(*args, **kwargs)
+
+        async with gate:
+            return await anyio.to_thread.run_sync(checked_write)
+
     state_lock = threading.Lock()
     started = False
     cancelled = False
@@ -1308,9 +1320,11 @@ async def run_gated_write(service: object, fn: Callable[..., Any], *args: Any, *
                 release_from_worker = cancelled
             if release_from_worker:
                 try:
-                    anyio.from_thread.run_sync(gate.release)
-                except anyio.RunFinishedError:
-                    pass  # This gate belongs to a loop that has shut down.
+                    # Never wait for a stopped loop to dispatch the callback.
+                    loop.call_soon_threadsafe(gate.release)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
 
     await gate.acquire()
     try:
