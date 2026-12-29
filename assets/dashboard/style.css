@@ -1937,30 +1937,14 @@ body {
   gap: 10px;
 }
 
-.coordination-list--chunked {
-  grid-template-columns: 1fr;
-}
-
-.coordination-chunk {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
-  gap: 10px;
-}
-
-@media (min-width: 721px) {
-  .coordination-chunk {
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 1080px;
-  }
-}
-
 .coordination-item {
   padding: 10px 12px;
   background: var(--bg-surface-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   overflow-wrap: anywhere;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 56px;
 }
 
 .coordination-item summary, .event-item summary {
@@ -2036,7 +2020,6 @@ body {
 
 @supports not (content-visibility: auto) {
   .event-item,
-  .coordination-chunk,
   .coordination-item,
   .history-item,
   .roadmap-stage,
@@ -2118,7 +2101,6 @@ body {
 
 @media print {
   .event-item,
-  .coordination-chunk,
   .coordination-item,
   .history-item,
   .roadmap-stage,
