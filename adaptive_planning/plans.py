@@ -706,8 +706,12 @@ def read_coordination_page(
 # Projection and reads
 # --------------------------------------------------------------------------------------
 def _project(connection: sqlite3.Connection, plan: _Plan, agg: _Aggregates, *, extra_bytes: int = 0) -> PlanView:
+    return _plan_view(connection, plan, agg, _derive_status(plan, agg), extra_bytes=extra_bytes)
+
+
+def _plan_view(connection: sqlite3.Connection, plan: _Plan, agg: _Aggregates, status: str,
+               *, extra_bytes: int = 0) -> PlanView:
     plan_id = plan.plan_id
-    status = _derive_status(plan, agg)
     snapshot = _snapshot(connection, plan, status)
     view = PlanView(
         plan_id=plan_id, metadata=_metadata(connection, plan_id), draft=plan.draft(), legacy_snapshot=snapshot,
@@ -745,9 +749,14 @@ def list_plans(connection: sqlite3.Connection, include_terminal: bool = False) -
     for (plan_id,) in connection.execute("SELECT plan_id FROM plans ORDER BY created_at, rowid").fetchall():
         if not include_terminal and is_archived(connection, plan_id):
             continue
-        view = project_plan(connection, plan_id)
-        if include_terminal or view.status != "complete":
-            views.append(view)
+        plan = _load_plan(connection, plan_id)
+        agg = _aggregates(connection, plan)
+        status = _derive_status(plan, agg)
+        if not include_terminal and status == "complete":
+            # Preserve the current-revision integrity check even for omitted plans.
+            _history(connection, plan)
+            continue
+        views.append(_plan_view(connection, plan, agg, status))
     return tuple(views)
 
 
