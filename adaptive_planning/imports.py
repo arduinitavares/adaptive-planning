@@ -17,6 +17,7 @@ from adaptive_planning.types import (
     DomainError,
     ExecutionContext,
     ExecutionContextClaims,
+    FrozenDict,
     JSONValue,
     MutationReceipt,
     PlanDraft,
@@ -24,16 +25,21 @@ from adaptive_planning.types import (
     ResourceId,
     StepDefinition,
 )
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
+
+_JSON_SCALARS = frozenset((str, int, bool, type(None), float))
 
 
 def _unfreeze_json(val: Any) -> Any:
-    val_type = type(val)
-    if val_type is str or val_type is int or val is None or val_type is bool or val_type is float:
+    t = type(val)
+    if t in _JSON_SCALARS:
         return val
-    if val_type is dict:
+    if t is dict or t is FrozenDict:
         return {k: _unfreeze_json(v) for k, v in val.items()}
-    if val_type is list or val_type is tuple:
+    if t is list or t is tuple:
+        return [_unfreeze_json(x) for x in val]
+    if isinstance(val, (list, tuple)):
         return [_unfreeze_json(x) for x in val]
     if isinstance(val, Mapping):
         return {k: _unfreeze_json(v) for k, v in val.items()}
@@ -765,5 +771,6 @@ def import_plan(connection: sqlite3.Connection, command: Command) -> MutationRec
     )
 
     view = plans._commit_projection(connection, plan_id, None)
+    view.draft
     committed = {"source_directory_id": canonical_dir_id}
     return MutationReceipt(committed, view.metadata, view.metadata, False, grant)

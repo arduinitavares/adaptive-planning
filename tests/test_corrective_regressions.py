@@ -388,6 +388,54 @@ class RecoveryRegressions(Fixture):
 
 
 class RuntimeBoundaries(Fixture):
+    @unittest.skipUnless(os.name == "posix", "POSIX allows a held lock file to be replaced")
+    def test_fresh_writer_cannot_bypass_replaced_publication_lock(self):
+        current = self.create()
+        self.write(dict(proposal(), changeSummary="First publisher"))
+        self.check_lock_replacement(
+            lambda: self.update(current),
+            ["publish", "--expected-revision", "1", "--expected-generation", current["generation"]],
+        )
+        saved = self.read()[0]
+        self.assertEqual(saved["revision"], 2)
+        self.assertEqual(saved["changeSummary"], "First publisher")
+        with self.assertRaises(lp.PlanValidationError):
+            self.update(current)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX allows a held lock file to be replaced")
+    def test_fresh_recovery_cannot_bypass_replaced_publication_lock(self):
+        self.canonical.write_bytes(b"corrupt")
+        self.write(dict(proposal(), executionMode="plan-only"))
+        self.check_lock_replacement(
+            lambda: lp.recover(str(self.state), str(self.input), "First recovery"),
+            ["recover", "--recovery-note", "Competing recovery"],
+        )
+        self.assertEqual(len(list(self.state.glob("live_plan.corrupt.*"))), 1)
+
+    def check_lock_replacement(self, write, contender_args):
+        replace = lp._atomic_replace_with_retry
+        results = []
+
+        def race(*args, **kwargs):
+            # The first writer has already checked the revision and staged its bytes.
+            lock = self.state / "live_plan.lock"
+            lock.rename(self.state / "rotated.lock")
+            lock.touch()
+            self.write(dict(proposal(), changeSummary="Competing publisher", executionMode="plan-only"))
+            results.append(subprocess.run(
+                [sys.executable, "-B", str(ROOT / "scripts/live_plan.py"), *contender_args,
+                 "--input", str(self.input), "--state-dir", str(self.state),
+                 "--authorization-note", "Requested planning"],
+                capture_output=True, text=True, timeout=5,
+            ))
+            return replace(*args, **kwargs)
+
+        with patch.object(lp, "_atomic_replace_with_retry", side_effect=race):
+            committed = write()
+        contender, = results
+        self.assertEqual(contender.returncode, 75, contender.stdout + contender.stderr)
+        self.assertEqual(self.read()[0]["generation"], committed["generation"])
+
     def test_actual_dashboard_dom_behavior(self):
         import shutil
         node = shutil.which("node")
