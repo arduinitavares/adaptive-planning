@@ -12,6 +12,8 @@ copied single live_plan.py without sibling core is unsupported.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -550,6 +552,30 @@ def _atomic_replace_with_retry(
             raise
 
 
+@contextmanager
+def _publication_lock(state_dir: str) -> Iterator[None]:
+    """Serialize publish and recovery even if a held POSIX lock file is rotated."""
+    with FileLock(os.path.join(state_dir, "live_plan.lock")):
+        if os.name == "nt":
+            # Our Windows handle denies rename and deletion.
+            yield
+            return
+
+        import fcntl
+
+        # Ordinary contenders already wait on FileLock. If a fresh lock file
+        # let us through, the unchanged directory still identifies the writer.
+        directory = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RetryableStorageError("State directory busy, retry publication") from exc
+            yield
+        finally:
+            os.close(directory)
+
+
 def publish(
     state_dir: str,
     input_file: str,
@@ -567,14 +593,13 @@ def publish(
 
     os.makedirs(state_dir, exist_ok=True)
     canonical_path = os.path.join(state_dir, "live_plan.json")
-    lock_path = os.path.join(state_dir, "live_plan.lock")
 
     if not os.path.isfile(input_file):
         raise FileNotFoundError(f"Input file not found: {input_file}")
 
     proposed, _ = _read_bounded_json(input_file)
 
-    with FileLock(lock_path):
+    with _publication_lock(state_dir):
         existing: dict[str, Any] | None = None
         current_revision = 0
         is_migration = False
@@ -642,9 +667,8 @@ def recover(
 
     os.makedirs(state_dir, exist_ok=True)
     canonical_path = os.path.join(state_dir, "live_plan.json")
-    lock_path = os.path.join(state_dir, "live_plan.lock")
 
-    with FileLock(lock_path):
+    with _publication_lock(state_dir):
         # 1. Refuse absent canonical
         if not os.path.lexists(canonical_path):
             raise PlanValidationError(f"Cannot recover: canonical state file does not exist at {canonical_path}")
