@@ -213,37 +213,44 @@ def _store_sequence(connection: sqlite3.Connection) -> int:
 def _scoped_resource_redirects(
     connection: sqlite3.Connection, plan_uses: list[tuple[Any, ...]], orphan_uses: list[tuple[Any, ...]],
 ) -> tuple[Any, ...]:
-    """Read only resource redirects and statuses transitively reachable from this plan's or orphan uses."""
-    referenced = sorted({row[1] for row in plan_uses} | {row[1] for row in orphan_uses})
-    if not referenced:
+    """Read only resource redirects and statuses transitively reachable from this plan's or orphan uses.
+
+    Walks forward along PK-indexed `resources(resource_id)` parent links and
+    `resource_redirects(retired_id)` chains in bounded batches to avoid full-table scans.
+    """
+    frontier = sorted({row[1] for row in plan_uses} | {row[1] for row in orphan_uses})
+    if not frontier:
         return ()
-    return tuple(connection.execute(
-        """
-        WITH RECURSIVE seed(rid) AS (
-            SELECT value FROM json_each(?)
-        ), edges(src, dst) AS (
-            SELECT retired_id, survivor_id FROM resource_redirects
-            UNION ALL
-            SELECT survivor_id, retired_id FROM resource_redirects
-            UNION ALL
-            SELECT resource_id, repository_id FROM resources WHERE repository_id IS NOT NULL
-        ), related(rid) AS (
-            SELECT rid FROM seed
-            UNION
-            SELECT e.dst FROM edges e JOIN related r ON e.src = r.rid
-        )
-        SELECT 'redirect', d.retired_id, d.survivor_id
-          FROM resource_redirects d
-         WHERE d.retired_id IN (SELECT rid FROM related)
-            OR d.survivor_id IN (SELECT rid FROM related)
-        UNION ALL
-        SELECT 'resource', res.resource_id, res.status || ':' || COALESCE(res.repository_id, '')
-          FROM resources res
-         WHERE res.resource_id IN (SELECT rid FROM related)
-        ORDER BY 1, 2, 3
-        """,
-        (json.dumps(referenced),),
-    ).fetchall())
+    visited: set[str] = set()
+    rows: list[tuple[Any, ...]] = []
+    while frontier:
+        batch = list(dict.fromkeys(rid for rid in frontier if rid not in visited))
+        if not batch:
+            break
+        visited.update(batch)
+        next_frontier: list[str] = []
+        for offset in range(0, len(batch), 200):
+            chunk = batch[offset:offset + 200]
+            placeholders = ",".join("?" * len(chunk))
+            for rid, status, repo_id, phys, path in connection.execute(
+                f"SELECT resource_id, status, repository_id, physical_identity, canonical_path "
+                f"FROM resources WHERE resource_id IN ({placeholders})",
+                chunk,
+            ):
+                rows.append(("resource", rid, status, repo_id, phys, path))
+                if repo_id and repo_id not in visited:
+                    next_frontier.append(repo_id)
+            for retired_id, survivor_id in connection.execute(
+                f"SELECT retired_id, survivor_id "
+                f"FROM resource_redirects WHERE retired_id IN ({placeholders})",
+                chunk,
+            ):
+                rows.append(("redirect", retired_id, survivor_id))
+                if survivor_id not in visited:
+                    next_frontier.append(survivor_id)
+        frontier = next_frontier
+    rows.sort(key=lambda item: (item[0], item[1]))
+    return tuple(rows)
 
 
 def plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> str:
@@ -276,9 +283,9 @@ def plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> str:
         install,
         plan_row[:5],
         connection.execute(
-            "SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM events WHERE plan_id = ?", (plan_id,)).fetchone(),
+            "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE plan_id = ?", (plan_id,)).fetchone(),
         connection.execute(
-            "SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM events WHERE plan_id IS NULL").fetchone(),
+            "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE plan_id IS NULL").fetchone(),
         connection.execute(
             "SELECT COUNT(*), COALESCE(SUM(plen), 0), COALESCE(GROUP_CONCAT(entry, '\x1f'), '') FROM ("
             "SELECT length(payload) AS plen, step_id || ':' || state || ':' || definition_version AS entry "
@@ -321,7 +328,7 @@ def plan_index_watermark(connection: sqlite3.Connection) -> str:
             "SELECT epoch, store_hold, restore_cutoff, "
             "EXISTS(SELECT 1 FROM store_hold_reasons WHERE resolved = 0) "
             "FROM installation WHERE id = 1").fetchone(),
-        connection.execute("SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM events").fetchone(),
+        connection.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone(),
         connection.execute(
             "SELECT rowid, generation, revision, ownership_version, status, updated_at, title, length(payload) "
             "FROM plans ORDER BY rowid").fetchall(),

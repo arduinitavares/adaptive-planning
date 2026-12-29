@@ -1498,8 +1498,13 @@
       const options = {cache: 'no-store', credentials: 'same-origin'};
       if (compactIndexEtag) options.headers = {'If-None-Match': compactIndexEtag};
       const response = await fetch(compactIndexUrl, options);
-      const nextEtag = responseHeader(response, 'etag');
-      if (response.status === 304 && compactIndexEtag !== null) {
+      const nextEtag = validResponseEtag(responseHeader(response, 'etag'));
+      if (response.status === 304) {
+        if (compactIndexEtag === null) throw compactIndexUnavailable();
+        if (nextEtag !== null && etagOpaque(nextEtag) !== etagOpaque(compactIndexEtag)) {
+          compactIndexEtag = null;
+          throw compactIndexUnavailable();
+        }
         if (nextEtag) compactIndexEtag = nextEtag;
         return null;
       }
@@ -2336,21 +2341,47 @@
 
     function responseHeader(response, name) {
       if (!response || !response.headers) return null;
-      if (typeof response.headers.get === 'function') return response.headers.get(name);
-      const lower = name.toLowerCase();
-      for (const [k, v] of Object.entries(response.headers)) {
-        if (k.toLowerCase() === lower) return v;
+      let raw = null;
+      if (typeof response.headers.get === 'function') {
+        raw = response.headers.get(name);
+      } else {
+        const lower = name.toLowerCase();
+        for (const [k, v] of Object.entries(response.headers)) {
+          if (k.toLowerCase() === lower) {
+            raw = v;
+            break;
+          }
+        }
       }
-      return null;
+      if (typeof raw !== 'string') return null;
+      const trimmed = raw.trim();
+      return trimmed || null;
+    }
+
+    function validResponseEtag(value) {
+      if (typeof value !== 'string') return null;
+      return /^(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"$/.test(value) ? value : null;
+    }
+
+    function etagOpaque(value) {
+      if (typeof value !== 'string') return null;
+      return value.startsWith('W/') ? value.slice(2) : value;
+    }
+
+    function validPlanFence(value) {
+      if (typeof value !== 'string') return null;
+      return /^[\x21-\x7e]{1,128}$/.test(value) ? value : null;
     }
 
     async function fetchPublicDetailed(url, etag = null) {
       const options = {cache: 'no-store', credentials: 'same-origin'};
       if (etag) options.headers = {'If-None-Match': etag};
       const response = await fetch(url, options);
-      const nextEtag = responseHeader(response, 'etag');
-      const fence = responseHeader(response, 'x-plan-fence');
+      const nextEtag = validResponseEtag(responseHeader(response, 'etag'));
+      const fence = validPlanFence(responseHeader(response, 'x-plan-fence'));
       if (response.status === 304) {
+        if (!etag) throw new Error('Unexpected 304 without conditional ETag');
+        if (nextEtag !== null && etagOpaque(nextEtag) !== etagOpaque(etag)) throw cursorConflict();
         return {notModified: true, etag: nextEtag || etag, fence, value: null};
       }
       const value = await response.json();
@@ -2703,6 +2734,7 @@
             if (conflict) {
               servicePlanEtag = null;
               servicePlanFence = null;
+              serviceIndexEtag = null;
             }
             if (conflict && attempt === 0) continue;
             // A busy store can change during both reads without losing the connection.

@@ -1361,6 +1361,484 @@ class TestService(unittest.TestCase):
         self.assertEqual(self.request(coord_a_path,
                                       query=urlencode({"after": cursor_a_orph, "limit": 1}).encode())[0], 409)
 
+    def test_tail_events_and_plan_fence_work_independent_of_older_history(self):
+        from starlette.applications import Starlette
+        from adaptive_planning.dashboard import dashboard_routes
+
+        def measure_store(older_count: int):
+            with make_service() as fx:
+                p = fx.create(creation_id=f"tail-history-{older_count}")
+                pid = p.current_metadata.plan_id
+                fx.store.write(lambda db: db.executemany(
+                    "INSERT INTO events (plan_id, plan_revision, kind, actor, published_at, payload) "
+                    "VALUES (?, 1, 'report_activity', 'worker-a', '2026-10-06T12:00:00+00:00', ?)",
+                    [(pid, json.dumps({"observed_activity": f"hist-{i}"})) for i in range(older_count + 10)],
+                ))
+                seqs = fx.store.read(lambda db: [
+                    row[0] for row in db.execute(
+                        "SELECT sequence FROM events WHERE plan_id = ? ORDER BY sequence DESC LIMIT 11", (pid,))
+                ])
+                cutoff = seqs[-1]  # strictly before the 10 newest events
+                expected_tail = list(reversed(seqs[:-1]))
+
+                app = Starlette(routes=dashboard_routes(fx.service))
+                ops_box = [0]
+                orig_run_read = fx.service._run_read
+
+                def counted_run_read(op):
+                    def wrapped(db):
+                        def handler():
+                            ops_box[0] += 1
+                            return 0
+                        db.set_progress_handler(handler, 1)
+                        try:
+                            return op(db)
+                        finally:
+                            db.set_progress_handler(None, 0)
+                    return orig_run_read(wrapped)
+
+                fx.service._run_read = counted_run_read  # type: ignore[method-assign]
+
+                def req(path, query=b"", extra=()):
+                    ops_box[0] = 0
+                    status, headers, body = call(app, "GET", path, headers=list(extra), query=query)
+                    return status, dict(headers), body, ops_box[0]
+
+                plan_path = f"/api/plans/{pid}"
+                st_ev, h_ev, b_ev, ev_ops = req(
+                    f"{plan_path}/events", query=f"after={cutoff}&limit=10".encode())
+                self.assertEqual(st_ev, 200)
+                self.assertTrue(h_ev.get("x-plan-fence"))
+                events = json.loads(b_ev)["events"]
+                self.assertEqual([ev["sequence"] for ev in events], expected_tail)
+                self.assertEqual(len(events), 10)
+
+                st_p1, h_p1, _, _ = req(plan_path, query=b"readiness=1")
+                self.assertEqual(st_p1, 200)
+                st_p304, _, b_p304, plan_304_ops = req(
+                    plan_path, query=b"readiness=1", extra=(("if-none-match", h_p1["etag"].encode()),))
+                self.assertEqual((st_p304, b_p304), (304, b""))
+
+                st_i1, h_i1, _, _ = req("/api/plan-index")
+                self.assertEqual(st_i1, 200)
+                st_i304, _, b_i304, idx_304_ops = req(
+                    "/api/plan-index", extra=(("if-none-match", h_i1["etag"].encode()),))
+                self.assertEqual((st_i304, b_i304), (304, b""))
+
+                return ev_ops, plan_304_ops, idx_304_ops
+
+        small_ev, small_plan_304, small_idx_304 = measure_store(50)
+        large_ev, large_plan_304, large_idx_304 = measure_store(5000)
+
+        # 100x older history MUST NOT cause linear growth in SQLite VM ops on tail /events or 304 checks.
+        self.assertLessEqual(large_ev, int(small_ev * 1.5),
+                             f"Tail /events SQLite ops grew with older history: 50->{small_ev}, 5000->{large_ev}")
+        self.assertLessEqual(large_plan_304, int(small_plan_304 * 1.5),
+                             f"Plan 304 SQLite ops grew with older history: 50->{small_plan_304}, 5000->{large_plan_304}")
+        self.assertLessEqual(large_idx_304, int(small_idx_304 * 1.5),
+                             f"Index 304 SQLite ops grew with older history: 50->{small_idx_304}, 5000->{large_idx_304}")
+
+    def test_scoped_resource_redirects_uses_pk_indexes_without_table_scans(self):
+        import sqlite3
+        from adaptive_planning.schema import initialize_schema
+
+        def build_and_measure(num_pairs: int, num_unrelated_redirects: int):
+            db = sqlite3.connect(":memory:")
+            try:
+                initialize_schema(db)
+                db.execute(
+                    "INSERT INTO installation (id, epoch, schema_version, host_id, authority_kind, created_at) "
+                    "VALUES (1, 'e1', 2, 'h1', 'authority', '2026-10-06T12:00:00Z')"
+                )
+                db.executemany(
+                    "INSERT INTO resources (resource_id, host_id, kind, status, created_at) VALUES (?, 'h1', 'repository', 'active', 'ts')",
+                    [(f"repo-{i}",) for i in range(num_pairs)],
+                )
+                db.executemany(
+                    "INSERT INTO resources (resource_id, host_id, kind, repository_id, status, created_at) "
+                    "VALUES (?, 'h1', 'workspace', ?, 'active', 'ts')",
+                    [(f"ws-{i}", f"repo-{i}") for i in range(num_pairs)],
+                )
+                for i in range(num_unrelated_redirects):
+                    ret, surv = f"ws-{10 + i * 2}", f"ws-{10 + i * 2 + 1}"
+                    db.execute("UPDATE resources SET status='retired' WHERE resource_id=?", (ret,))
+                    db.execute("INSERT INTO resource_redirects (retired_id, survivor_id, created_at) VALUES (?, ?, 'ts')", (ret, surv))
+                # Connected component reachable from ws-0: ws-0 -> ws-1, repo-0, repo-1 -> repo-2.
+                db.execute("UPDATE resources SET status='retired' WHERE resource_id IN ('ws-0', 'repo-1')")
+                db.execute("INSERT INTO resource_redirects (retired_id, survivor_id, created_at) VALUES ('ws-0', 'ws-1', 'ts')")
+                db.execute("INSERT INTO resource_redirects (retired_id, survivor_id, created_at) VALUES ('repo-1', 'repo-2', 'ts')")
+
+                # Verify EXPLAIN QUERY PLAN uses PK indexes and never scans full tables.
+                for sql in (
+                    "SELECT resource_id, status, repository_id, physical_identity, canonical_path "
+                    "FROM resources WHERE resource_id IN (?)",
+                    "SELECT retired_id, survivor_id FROM resource_redirects WHERE retired_id IN (?)",
+                ):
+                    plan_text = " ".join(str(r[3]) for r in db.execute("EXPLAIN QUERY PLAN " + sql, ("ws-0",)).fetchall())
+                    self.assertIn("SEARCH", plan_text)
+                    self.assertNotIn("SCAN", plan_text)
+
+                ops = 0
+
+                def handler():
+                    nonlocal ops
+                    ops += 1
+                    return 0
+
+                db.set_progress_handler(handler, 1)
+                result = plans._scoped_resource_redirects(db, [(1, "ws-0", "att-1", "workspace", "active")], [])
+                db.set_progress_handler(None, 0)
+                return result, ops
+            finally:
+                db.close()
+
+        small_res, small_ops = build_and_measure(100, 20)
+        large_res, large_ops = build_and_measure(1000, 200)
+
+        self.assertEqual(small_res, large_res)
+        self.assertEqual(
+            small_res,
+            (
+                ("redirect", "repo-1", "repo-2"),
+                ("redirect", "ws-0", "ws-1"),
+                ("resource", "repo-0", "active", None, None, None),
+                ("resource", "repo-1", "retired", None, None, None),
+                ("resource", "repo-2", "active", None, None, None),
+                ("resource", "ws-0", "retired", "repo-0", None, None),
+                ("resource", "ws-1", "active", "repo-1", None, None),
+            ),
+        )
+        # 10x larger resource registry must not scale linearly for a single referenced resource.
+        self.assertLessEqual(large_ops, int(small_ops * 1.5),
+                             f"_scoped_resource_redirects ops scaled with registry size: 200->{small_ops}, 2000->{large_ops}")
+
+    def test_exhaustive_mutation_matrix_rotates_plan_fence_and_index_watermark(self):
+        from adaptive_planning import admin, lifecycle
+        from adaptive_planning.app import HANDLERS
+        from adaptive_planning.config import Config
+        from adaptive_planning.core import prepare_publication
+        from adaptive_planning.types import Availability, DocumentRef, ResourceClaim, Review
+        from tests.service_fixtures import (
+            checkpoint, context as make_context, legacy_proposal, step, workspace,
+        )
+
+        tested_handlers: set[str] = set()
+        tested_actions: set[str] = set()
+
+        def read_watermarks(fx, pid):
+            return fx.store.read(lambda db: (plans.plan_fence(db, pid), plans.plan_index_watermark(db)))
+
+        def assert_mutates(kind: str, fn, *, fx=None, pid=None, check_fence=True, unrelated_pid=None, is_action=False):
+            target_fx = fx or self.f
+            target_pid = pid or self.plan_id
+            f_before, wm_before = read_watermarks(target_fx, target_pid)
+            unrel_before = target_fx.store.read(lambda db: plans.plan_fence(db, unrelated_pid)) if unrelated_pid else None
+            result = fn()
+            f_after, wm_after = read_watermarks(target_fx, target_pid)
+            self.assertNotEqual(wm_after, wm_before, f"{kind} did not rotate plan_index_watermark")
+            if check_fence:
+                self.assertNotEqual(f_after, f_before, f"{kind} did not rotate plan_fence")
+            if unrelated_pid:
+                unrel_after = target_fx.store.read(lambda db: plans.plan_fence(db, unrelated_pid))
+                self.assertEqual(unrel_after, unrel_before, f"{kind} unexpectedly rotated unrelated plan_fence")
+            if is_action:
+                tested_actions.add(kind)
+            else:
+                tested_handlers.add(kind)
+            return result
+
+        # 1. create_plan (unrelated Plan A fence stays stable!)
+        plan_b = assert_mutates(
+            "create_plan",
+            lambda: self.f.create(steps=(step("a"), step("b"), step("c", ("a",))), creation_id="matrix-plan-b"),
+            check_fence=False,
+            unrelated_pid=self.plan_id,
+        )
+        pid_b = plan_b.current_metadata.plan_id
+
+        # 2. import_plan (unrelated Plan A fence stays stable!)
+        info = self.f.service.read_service_info()
+        source = prepare_publication(
+            legacy_proposal(), None, timestamp="2026-10-06T00:00:00Z",
+            generation="00000000-0000-4000-8000-000000000099", expected_revision=0,
+            expected_generation=None, authorization_note="synthetic matrix import",
+            max_file_bytes=10 * 1024 * 1024, max_history=100,
+        )
+        assert_mutates(
+            "import_plan",
+            lambda: self.f.service.execute(self.f.command("import_plan", {
+                "host_id": info.host_id, "source_directory_id": None,
+                "source_directory_claim": dataclasses.replace(workspace("/synthetic/matrix-import", 9901), host_id=info.host_id),
+                "original_task_id": source["taskId"], "original_snapshot": source,
+                "provenance": DocumentRef("legacy.json", None, None, "v1", None),
+                "writers_stopped": "confirmed synthetic handoff", "known_contexts": {},
+            })),
+            check_fence=False,
+            unrelated_pid=self.plan_id,
+        )
+
+        # 3. revise_plan (mutating Plan B rotates Plan B fence and leaves Plan A fence stable)
+        assert_mutates(
+            "revise_plan",
+            lambda: self.f.service.execute(self.f.command("revise_plan", {
+                "draft": dataclasses.replace(self.f.service.read_plan(pid_b).draft, next_check="Matrix revised check"),
+                "reason": "matrix revision", "authorization_change": None, "retire_steps": (),
+            }, receipt=plan_b)),
+            pid=pid_b,
+            unrelated_pid=self.plan_id,
+        )
+
+        # 4. register_resource
+        c1 = ResourceClaim("synthetic-host", "workspace", None, None, "/synthetic/matrix/ws1", False, None, None)
+        c2 = ResourceClaim("synthetic-host", "workspace", 7, 9910, "/synthetic/matrix/ws2", False, None, None)
+        c_ver = ResourceClaim("synthetic-host", "workspace", 7, 9911, "/synthetic/matrix/ws-ver", False, None, None)
+        r1 = assert_mutates("register_resource", lambda: self.f.register(c1, plan_b), pid=pid_b)
+        r2 = self.f.register(c2, plan_b)
+        r_ver = self.f.register(c_ver, plan_b)
+
+        # 5. reconcile_resources
+        assert_mutates(
+            "reconcile_resources",
+            lambda: self.f.service.execute(self.f.command("reconcile_resources", {
+                "resource_ids": (r1, r2), "canonical_claim": c2,
+                "reason": "matrix reconcile", "device_correction": None,
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+
+        # 6-12. assign_step -> start_step -> report_activity -> record_checkpoint (material) -> resolve_reassessment
+        #       -> reserve_verification -> record_review -> release_resource_use -> accept_step
+        att_a = assert_mutates(
+            "assign_step",
+            lambda: self.f.service.execute(self.f.command("assign_step", {
+                "step_id": "a", "assignee": "worker-a", "context": make_context(r2),
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+        if att_a.private and att_a.committed.get("attempt_id"):
+            self.f._cached_attempt_grants[att_a.committed["attempt_id"]] = att_a.private
+
+        att_a = assert_mutates("start_step", lambda: self.f.start(plan_b, att_a), pid=pid_b)
+
+        assert_mutates(
+            "report_activity",
+            lambda: self.f.service.execute(dataclasses.replace(
+                self.f.command("report_activity", {
+                    "origin_worker": "worker-a", "relay": None, "observed_activity": "matrix heartbeat",
+                }, receipt=plan_b, attempt=att_a),
+                expected_revision=None, ownership_version=None,
+            )),
+            pid=pid_b,
+        )
+
+        cp_val = checkpoint(affected=("b",), artifact_version="v1")
+        cp_rec = assert_mutates("record_checkpoint", lambda: self.f.submit(plan_b, att_a, cp_val), pid=pid_b)
+
+        assert_mutates(
+            "resolve_reassessment",
+            lambda: self.f.service.execute(self.f.command("resolve_reassessment", {
+                "checkpoint_id": cp_rec.committed["checkpoint_id"], "decision": "reject",
+                "draft": None, "reason": "matrix reassessment resolved",
+                "affected_steps": (), "unbounded": False,
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+
+        ver = assert_mutates(
+            "reserve_verification",
+            lambda: self.f.service.execute(self.f.command("reserve_verification", {
+                "step_id": "a", "verifier": "matrix-reviewer", "context": make_context(r_ver),
+                "handoff_from": None, "stopped_reason": None,
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+        ver_use_id = ver.committed["use_id"]
+
+        assert_mutates(
+            "record_review",
+            lambda: self.f.service.execute(self.f.command("record_review", {
+                "step_id": "a",
+                "review": Review("matrix-reviewer", cp_val.artifact, "passed", (), cp_val.evidence, ver_use_id),
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+
+        assert_mutates(
+            "release_resource_use",
+            lambda: self.f.service.execute(self.f.command("release_resource_use", {
+                "use_id": ver_use_id, "resource_ids": (r_ver,),
+                "reason": "matrix verification stopped", "stopped": True,
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+
+        accepted_a = assert_mutates(
+            "accept_step",
+            lambda: self.f.service.execute(self.f.command("accept_step", {
+                "step_id": "a", "artifact": cp_val.artifact,
+                "stopped_resource_ids": (r2,), "stopped_reason": "matrix implementation stopped",
+            }, receipt=plan_b, attempt=att_a)),
+            pid=pid_b,
+        )
+        rv_a = accepted_a.committed["result_version"]
+
+        # 13. bind_availability (on dependent step c)
+        att_c = self.f.assign(plan_b, "c")
+        assert_mutates(
+            "bind_availability",
+            lambda: self.f.service.execute(self.f.command("bind_availability", {
+                "bindings": (Availability("a", rv_a, "ancestor", "matrix-consumer-base",
+                                          cp_val.artifact.digest, cp_val.evidence[0]),),
+                "checked_base": "matrix-consumer-base",
+            }, receipt=plan_b, attempt=att_c)),
+            pid=pid_b,
+        )
+
+        # 14. reopen_attempt (assign, start, submit step b, then reopen it)
+        att_b = self.f.start(plan_b, self.f.assign(plan_b, "b"))
+        self.f.submit(plan_b, att_b, checkpoint(artifact_version="b-v1"))
+        assert_mutates(
+            "reopen_attempt",
+            lambda: self.f.service.execute(self.f.command("reopen_attempt", {
+                "reason": "matrix reopen",
+            }, receipt=plan_b, attempt=att_b)),
+            pid=pid_b,
+        )
+
+        # 15-17. sweep_stale -> resolve_attempt -> append_late_evidence
+        self.f.clock.advance(901)
+        assert_mutates(
+            "sweep_stale",
+            lambda: self.f.service.execute(self.f.command("sweep_stale", {}, receipt=plan_b)),
+            pid=pid_b,
+        )
+        assert_mutates(
+            "resolve_attempt",
+            lambda: self.f.service.execute(self.f.command("resolve_attempt", {
+                "resolution": "release", "reason": "matrix release stale",
+                "next_step_state": "pending", "stopped_resource_ids": (),
+                "replacement_assignee": None, "replacement_context": None, "attached_context": None,
+            }, receipt=plan_b, attempt=att_b)),
+            pid=pid_b,
+        )
+        assert_mutates(
+            "append_late_evidence",
+            lambda: self.f.service.execute(self.f.command("append_late_evidence", {
+                "origin_attempt_id": att_b.committed["attempt_id"],
+                "evidence": cp_val.evidence, "stopped_resource_ids": (), "reason": "matrix late observation",
+            }, receipt=plan_b, attempt=att_b)),
+            pid=pid_b,
+        )
+        # Release stale att_c too so plan_b has no stale blockers for invalidation resolution.
+        self.f.service.execute(self.f.command("resolve_attempt", {
+            "resolution": "release", "reason": "release stale c",
+            "next_step_state": "pending", "stopped_resource_ids": (),
+            "replacement_assignee": None, "replacement_context": None, "attached_context": None,
+        }, receipt=plan_b, attempt=att_c))
+
+        # 18-19. invalidate_result -> resolve_invalidation
+        inv = assert_mutates(
+            "invalidate_result",
+            lambda: self.f.service.execute(self.f.command("invalidate_result", {
+                "step_id": "a", "result_version": rv_a,
+                "reason": "matrix invalidation", "evidence": cp_val.evidence,
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+        assert_mutates(
+            "resolve_invalidation",
+            lambda: self.f.service.execute(self.f.command("resolve_invalidation", {
+                "invalidation_id": inv.committed["invalidation_id"], "affected_step_id": "a",
+                "disposition": "revalidated", "corrective_step_id": None,
+                "corrected_result_version": rv_a, "evidence": cp_val.evidence,
+                "reason": "matrix invalidation revalidated",
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+
+        # 20. takeover
+        plan_b_v2 = assert_mutates(
+            "takeover",
+            lambda: self.f.service.execute(self.f.command("takeover", {
+                "expected_ownership_version": self.f.service.read_plan(pid_b).metadata.ownership_version,
+                "reason": "matrix takeover",
+            }, receipt=plan_b)),
+            pid=pid_b,
+        )
+        if plan_b_v2.private:
+            self.f._cached_grants[pid_b] = plan_b_v2.private
+
+        # 21. resolve_store_hold (on a restored store with an active store hold)
+        with TemporaryDirectory() as restore_dir:
+            rpath = Path(restore_dir)
+            with make_service(rpath) as orig_fx:
+                orig_fx.create(creation_id="hold-orig")
+                backup = rpath / "backup.sqlite"
+                admin.backup_database(orig_fx.store, backup)
+            admin.restore_database(Config(rpath), backup, preserve_current=rpath / "preserved.sqlite")
+            with make_service(rpath) as restored_fx:
+                hold_owner = restored_fx.create(creation_id="hold-owner")
+                hold_pid = hold_owner.current_metadata.plan_id
+                assert_mutates(
+                    "resolve_store_hold",
+                    lambda: restored_fx.service.execute(restored_fx.command("resolve_store_hold", {
+                        "backup_cutoff": restored_fx.service.read_service_info().restore_cutoff,
+                        "inventory_complete": True, "absent_work_inventory": (),
+                        "resource_resolutions": (), "reason": "matrix clear store hold",
+                    }, receipt=hold_owner)),
+                    fx=restored_fx,
+                    pid=hold_pid,
+                )
+
+        # Lifecycle manage_plan actions: pause, resume, archive, restore, finish!
+        def manage_target(receipt, key_suffix):
+            view = self.f.service.read_plan(receipt.current_metadata.plan_id)
+            return {
+                "plan_id": view.plan_id, "epoch": view.metadata.epoch,
+                "generation": view.metadata.generation, "revision": view.metadata.revision,
+                "ownership_version": view.metadata.ownership_version,
+                "orchestrator_token": self.f._cached_grants[view.plan_id].orchestrator_token,
+                "key": f"matrix-manage-{key_suffix}",
+            }
+
+        life_plan = self.f.create(steps=(step("only"),), creation_id="matrix-lifecycle")
+        life_pid = life_plan.current_metadata.plan_id
+        assert_mutates("pause", lambda: self.f.service.manage_plan("pause", manage_target(life_plan, "pause")),
+                       pid=life_pid, is_action=True)
+        assert_mutates("resume", lambda: self.f.service.manage_plan("resume", manage_target(life_plan, "resume")),
+                       pid=life_pid, is_action=True)
+        assert_mutates("archive", lambda: self.f.service.manage_plan("archive", manage_target(life_plan, "archive")),
+                       pid=life_pid, is_action=True)
+        assert_mutates("restore", lambda: self.f.service.manage_plan("restore", manage_target(life_plan, "restore")),
+                       pid=life_pid, is_action=True)
+        # finish transitions a paused plan whose steps are complete -> status='complete'.
+        from tests.service_fixtures import seed_accepted_result
+        with make_service() as fin_fx:
+            fin_plan = fin_fx.create(steps=(step("only"),), creation_id="matrix-finish")
+            fin_pid = fin_plan.current_metadata.plan_id
+
+            def fin_target(key_suffix):
+                view = fin_fx.service.read_plan(fin_pid)
+                return {
+                    "plan_id": view.plan_id, "epoch": view.metadata.epoch,
+                    "generation": view.metadata.generation, "revision": view.metadata.revision,
+                    "ownership_version": view.metadata.ownership_version,
+                    "orchestrator_token": fin_fx._cached_grants[view.plan_id].orchestrator_token,
+                    "key": f"matrix-finish-{key_suffix}",
+                }
+
+            fin_fx.service.manage_plan("pause", fin_target("pause"))
+            seed_accepted_result(fin_fx, fin_pid, "only", checkpoint(artifact_version="fin-v1").artifact)
+            assert_mutates(
+                "finish",
+                lambda: fin_fx.service.manage_plan("finish", fin_target("finish")),
+                fx=fin_fx, pid=fin_pid, is_action=True,
+            )
+
+        # Prove 100% coverage of EVERY mutating handler and lifecycle action!
+        self.assertEqual(tested_handlers, set(HANDLERS))
+        self.assertEqual(tested_actions, set(lifecycle._SUMMARIES))
+
 
 if __name__ == "__main__":
     unittest.main()

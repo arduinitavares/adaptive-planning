@@ -2497,6 +2497,222 @@ async function testIndexRelativeTimesRefreshOn304() {
   console.log('Index relative publication time refresh on 304 regressions passed');
 }
 
+async function testProxyStrippedAndMalformedHeadersFallback() {
+  const planUrl = '/api/plans/service-plan?readiness=1';
+  const planSetup = ({body}) => {
+    body.dataset.planUrl = planUrl;
+    body.dataset.recoveryWarningsUrl = '/api/plans/service-plan/recovery-warnings';
+  };
+
+  // 1. Proxy strips both ETag and X-Plan-Fence completely: falls back cleanly to exact store_sequence fencing.
+  const view1 = serviceView();
+  view1.coordination.store_sequence = 30;
+  let strippedPlanGets = 0;
+  let strippedInmHeaders = 0;
+  const hs = serviceHarness((url, _, options) => {
+    if (options.headers && options.headers['If-None-Match']) strippedInmHeaders++;
+    if (url === planUrl) {
+      strippedPlanGets++;
+      return response(view1, 200, {}); // No ETag, no X-Plan-Fence!
+    }
+    if (url.startsWith('/api/plans/service-plan/coordination')) {
+      return response({
+        plan_id: view1.plan_id, revision: view1.metadata.revision, store_sequence: view1.coordination.store_sequence,
+        items: [], next_cursor: null, total_counts: view1.coordination.total_counts
+      }, 200, {});
+    }
+    if (url.startsWith('/api/plans/service-plan/events')) return response({events: []}, 200, {});
+    if (url === '/api/plans/service-plan/recovery-warnings') {
+      return response({
+        metadata: view1.metadata, store_sequence: view1.coordination.store_sequence,
+        observed_at: view1.published_at, threshold_seconds: 900, overdue: [], unassessable_activity: []
+      }, 200, {});
+    }
+    throw new Error('Unexpected stripped-header URL ' + url);
+  }, {setup: planSetup});
+  await hs.settle();
+  assert.equal(hs.el('conn-label').textContent, 'Connected');
+  assert.equal(strippedPlanGets, 2);
+  assert.equal(strippedInmHeaders, 0);
+
+  // Advance store_sequence and poll again without headers: still succeeds cleanly without sending If-None-Match.
+  view1.coordination.store_sequence = 31;
+  await hs.tick();
+  assert.equal(hs.el('conn-label').textContent, 'Connected');
+  assert.equal(hs.el('published-state').dataset.storeSequence, '31');
+  assert.equal(strippedInmHeaders, 0);
+  assert.deepEqual(hs.errors, []);
+
+  // 2. Proxy strips X-Plan-Fence on /recovery-warnings during a 304 tick after Plan B advances store_sequence:
+  //    client detects conflict, clears cached ETag/fence, retries unconditionally (200), and stays connected!
+  const view2 = serviceView();
+  view2.coordination.store_sequence = 40;
+  let seq2 = 40;
+  let stripWarnFence = false;
+  let plan200AfterStrip = 0;
+  const etag2 = 'W/"proxy-warn-v1"';
+  const fence2 = 'proxy-fence-v1';
+  const hw = serviceHarness((url, _, options) => {
+    const inm = options.headers && options.headers['If-None-Match'];
+    if (url === planUrl) {
+      if (inm === etag2) return response(null, 304, {etag: etag2, 'x-plan-fence': fence2});
+      if (stripWarnFence) plan200AfterStrip++;
+      const snap = JSON.parse(JSON.stringify(view2));
+      snap.coordination.store_sequence = seq2;
+      return response(snap, 200, {etag: etag2, 'x-plan-fence': fence2});
+    }
+    if (url.startsWith('/api/plans/service-plan/coordination')) {
+      return response({
+        plan_id: view2.plan_id, revision: view2.metadata.revision, store_sequence: seq2,
+        items: [{kind: 'attempt', value: {
+          attempt_id: 'att-w', step_id: 'a', assignee: 'worker-a', state: 'active', version: 1,
+          definition_version: 'v1', last_activity: view2.published_at, recovery_required: false
+        }}],
+        next_cursor: null, total_counts: {...view2.coordination.total_counts, recorded_nonstale_live_attempts: 1}
+      }, 200, {'x-plan-fence': fence2});
+    }
+    if (url.startsWith('/api/plans/service-plan/events')) return response({events: []}, 200, {'x-plan-fence': fence2});
+    if (url === '/api/plans/service-plan/recovery-warnings') {
+      return response({
+        metadata: view2.metadata, store_sequence: seq2,
+        observed_at: view2.published_at, threshold_seconds: 900, overdue: [], unassessable_activity: []
+      }, 200, stripWarnFence ? {} : {'x-plan-fence': fence2});
+    }
+    throw new Error('Unexpected warn-strip URL ' + url);
+  }, {setup: planSetup});
+  await hw.settle();
+  assert.equal(hw.el('conn-label').textContent, 'Connected');
+
+  // Plan B advances global store_sequence while proxy strips X-Plan-Fence on /recovery-warnings.
+  seq2 = 41;
+  stripWarnFence = true;
+  await hw.tick();
+  assert.equal(plan200AfterStrip, 1, 'Stripped warning fence mismatch must trigger clean 200 retry');
+  assert.equal(hw.el('conn-label').textContent, 'Connected');
+  assert.equal(hw.el('published-state').dataset.storeSequence, '41');
+  assert.equal(hw.el('recovery-warnings').dataset.status, 'current');
+  assert.deepEqual(hw.errors, []);
+
+  // 3. Malformed ETag & X-Plan-Fence headers are ignored (never echoed into If-None-Match), and
+  //    mismatched-opaque / unsolicited 304 responses are safely rejected without corrupting state.
+  const view3 = serviceView();
+  view3.coordination.store_sequence = 50;
+  let mode3 = 'malformed';
+  let sawBadInm = false;
+  let recovered200 = 0;
+  const hm = serviceHarness((url, _, options) => {
+    const inm = options.headers && options.headers['If-None-Match'];
+    if (inm && !/^(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"$/.test(inm)) sawBadInm = true;
+    if (url === planUrl) {
+      if (mode3 === 'malformed') {
+        return response(view3, 200, {etag: 'unquoted-bad-etag', 'x-plan-fence': 'bad fence with spaces'});
+      }
+      if (mode3 === 'unsolicited-304') {
+        return response(null, 304, {etag: 'W/"should-not-trust"'});
+      }
+      if (mode3 === 'valid-etag') {
+        if (inm === 'W/"good-etag"') return response(null, 304, {etag: 'W/"good-etag"', 'x-plan-fence': 'good-fence'});
+        return response(view3, 200, {etag: 'W/"good-etag"', 'x-plan-fence': 'good-fence'});
+      }
+      if (mode3 === 'mismatched-304') {
+        if (inm) return response(null, 304, {etag: 'W/"different-opaque-tag"', 'x-plan-fence': 'good-fence'});
+        recovered200++;
+        return response(view3, 200, {etag: 'W/"recovered-etag"', 'x-plan-fence': 'good-fence'});
+      }
+    }
+    if (url.startsWith('/api/plans/service-plan/coordination')) {
+      return response({
+        plan_id: view3.plan_id, revision: view3.metadata.revision, store_sequence: view3.coordination.store_sequence,
+        items: [], next_cursor: null, total_counts: view3.coordination.total_counts
+      }, 200, mode3 === 'malformed' ? {'x-plan-fence': 'bad\r\nfence'} : {'x-plan-fence': 'good-fence'});
+    }
+    if (url.startsWith('/api/plans/service-plan/events')) {
+      return response({events: []}, 200, {'x-plan-fence': 'good-fence'});
+    }
+    if (url === '/api/plans/service-plan/recovery-warnings') {
+      return response({
+        metadata: view3.metadata, store_sequence: view3.coordination.store_sequence,
+        observed_at: view3.published_at, threshold_seconds: 900, overdue: [], unassessable_activity: []
+      }, 200, {'x-plan-fence': 'good-fence'});
+    }
+    throw new Error('Unexpected malformed-header URL ' + url);
+  }, {setup: planSetup});
+  await hm.settle();
+  assert.equal(hm.el('conn-label').textContent, 'Connected');
+  assert.equal(sawBadInm, false, 'Malformed ETag must never be echoed in If-None-Match');
+
+  // Unsolicited 304 (when no ETag was cached) must be rejected as offline, never trusted!
+  mode3 = 'unsolicited-304';
+  await hm.tick();
+  assert.equal(hm.el('conn-label').textContent, 'Offline');
+
+  // Establish a valid cached ETag, then inject a mismatched-opaque 304: must conflict, clear ETag, and recover on retry!
+  mode3 = 'valid-etag';
+  await hm.tick();
+  assert.equal(hm.el('conn-label').textContent, 'Connected');
+  mode3 = 'mismatched-304';
+  await hm.tick();
+  assert.equal(recovered200, 1, 'Mismatched-opaque 304 must clear ETag and recover with unconditional 200');
+  assert.equal(hm.el('conn-label').textContent, 'Connected');
+  assert.equal(sawBadInm, false);
+  assert.deepEqual(hm.errors, []);
+
+  // 4. Compact index also rejects malformed ETags, unsolicited 304, and mismatched-opaque 304 safely.
+  const compactUrl = '/api/plan-index?tab=open&limit=2';
+  const compactPage = {
+    plans: [{
+      plan_id: 'idx-proxy-1', objective: 'Proxy compact plan', status: 'running', revision: 1,
+      published_at: '2026-10-06T12:00:00Z', dashboard_url: 'http://127.0.0.1:8790/plans/idx-proxy-1',
+      generation: 'g-proxy', ownership_version: 1, paused: false
+    }],
+    tab: 'open', counts: {open: 1, completed: 0, archived: 0},
+    next_cursor: null, previous_cursor: null, epoch: 'epoch-1',
+    collection_fence: {count: 1, max_rowid: 1}, store_sequence: 10
+  };
+  let idxMode = 'malformed';
+  let idxSawInm = false;
+  let idxRecovered = 0;
+  const hi = serviceHarness((url, _, options) => {
+    assert.equal(url, compactUrl);
+    const inm = options.headers && options.headers['If-None-Match'];
+    if (inm) idxSawInm = true;
+    if (idxMode === 'malformed') return response(compactPage, 200, {etag: '*'});
+    if (idxMode === 'valid') return response(compactPage, 200, {etag: '"idx-good-1"'});
+    if (idxMode === 'mismatched-304') return response(null, 304, {etag: '"idx-other-9"'});
+    if (idxMode === 'recover') {
+      assert.equal(inm, undefined, 'Mismatched 304 must clear compactIndexEtag before next poll');
+      idxRecovered++;
+      return response(compactPage, 200, {etag: '"idx-good-2"'});
+    }
+    throw new Error('Unexpected idxMode ' + idxMode);
+  }, {
+    plansUrl: compactUrl,
+    setup: ({el, body}) => {
+      body.dataset.planTab = 'open';
+      const header = new Element('header');
+      header.appendChild(el('reconnect-banner'));
+      body.appendChild(header);
+      body.appendChild(el('plan-list'));
+    }
+  });
+  await hi.settle();
+  assert.equal(hi.el('conn-label').textContent, 'Connected');
+  await hi.tick();
+  assert.equal(idxSawInm, false, 'Malformed wildcard ETag "*" must never be stored or sent in If-None-Match');
+
+  idxMode = 'valid';
+  await hi.tick();
+  idxMode = 'mismatched-304';
+  await hi.tick();
+  assert.equal(hi.el('conn-label').textContent, 'Offline');
+  idxMode = 'recover';
+  await hi.tick();
+  assert.equal(idxRecovered, 1);
+  assert.equal(hi.el('conn-label').textContent, 'Connected');
+  assert.deepEqual(hi.errors, []);
+  console.log('Proxy-stripped and malformed header fallback regressions passed');
+}
+
 (async () => {
   if (process.argv[2] === '--case' && process.argv[3] === 'roadmap') {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
@@ -2564,4 +2780,5 @@ async function testIndexRelativeTimesRefreshOn304() {
   await testDroppedConnectionBackoffAndVisibility();
   await testIncrementalRenderAndKeyedIndex();
   await testIndexRelativeTimesRefreshOn304();
+  await testProxyStrippedAndMalformedHeadersFallback();
 })().catch(error => {console.error(error); process.exitCode = 1;});
