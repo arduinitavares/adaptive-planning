@@ -606,7 +606,7 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
                                     status_code=413 if plan_id else 200, headers=HEADERS)
             if is_api:
                 return Response(content=encoded, media_type="application/json", headers=HEADERS)
-            return HTMLResponse(render_measurements(data, cohort, values), headers=HEADERS)
+            return HTMLResponse(render_measurements(data, cohort, values, json_bytes=len(encoded)), headers=HEADERS)
         return _public_read(read)
 
     def index(request):

@@ -3,8 +3,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import nullcontext
+import copy
 import json
 import logging
+import os
+from pathlib import Path
 import sqlite3
 import threading
 
@@ -14,6 +17,138 @@ from adaptive_planning.types import DomainError
 
 _LEDGER_INIT_LOCK = threading.Lock()
 _DROPS_LOCK = threading.Lock()
+_CANONICAL_CACHE_LOCK = threading.Lock()
+_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
+_CASE_KEYS = frozenset(("plan_id", "title", "status", "created_at", "steps", "lifecycle"))
+_LIFE_DICT_KEYS = frozenset(("checkpoints", "reassessments"))
+_LIFE_LIST_KEYS = frozenset(("closed_attempt_elapsed_seconds", "acceptance_elapsed_seconds"))
+
+
+def _clone_value(value):
+    t = type(value)
+    if t in _SCALAR_TYPES:
+        return value
+    if t is dict:
+        return {k: (v if type(v) in _SCALAR_TYPES else _clone_value(v)) for k, v in value.items()}
+    if t is list:
+        return [v if type(v) in _SCALAR_TYPES else _clone_value(v) for v in value]
+    return copy.deepcopy(value)
+
+
+def _is_standard_cases(cases: list[dict]) -> bool:
+    for case in cases:
+        if type(case) is not dict or case.keys() != _CASE_KEYS:
+            return False
+        for key in ("plan_id", "title", "status", "created_at"):
+            if type(case[key]) not in _SCALAR_TYPES:
+                return False
+        steps = case["steps"]
+        if type(steps) is not list:
+            return False
+        for step in steps:
+            if type(step) is not dict or any(type(v) not in _SCALAR_TYPES for v in step.values()):
+                return False
+        life = case["lifecycle"]
+        if type(life) is not dict:
+            return False
+        for k, v in life.items():
+            if type(v) in _SCALAR_TYPES:
+                continue
+            if k in _LIFE_DICT_KEYS:
+                if type(v) is not dict or any(type(x) not in _SCALAR_TYPES for x in v.values()):
+                    return False
+            elif k in _LIFE_LIST_KEYS:
+                if type(v) is not list or any(type(x) not in _SCALAR_TYPES for x in v):
+                    return False
+            elif k == "trace":
+                if type(v) is not list or any(
+                    type(ev) is not dict or any(type(x) not in _SCALAR_TYPES for x in ev.values())
+                    for ev in v
+                ):
+                    return False
+            else:
+                return False
+        if not (_LIFE_DICT_KEYS <= life.keys() and _LIFE_LIST_KEYS <= life.keys() and "trace" in life):
+            return False
+    return True
+
+
+def _fast_clone_cases(cases: list[dict]) -> list[dict]:
+    out = []
+    for c in cases:
+        life = c["lifecycle"]
+        out.append({
+            "plan_id": c["plan_id"],
+            "title": c["title"],
+            "status": c["status"],
+            "created_at": c["created_at"],
+            "steps": [dict(s) for s in c["steps"]],
+            "lifecycle": {
+                **life,
+                "checkpoints": dict(life["checkpoints"]),
+                "reassessments": dict(life["reassessments"]),
+                "closed_attempt_elapsed_seconds": list(life["closed_attempt_elapsed_seconds"]),
+                "acceptance_elapsed_seconds": list(life["acceptance_elapsed_seconds"]),
+                "trace": [dict(ev) for ev in life["trace"]],
+            },
+        })
+    return out
+
+
+def _lstat_entry(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _lstat_db_files(db_path: Path | None) -> tuple | None:
+    """Inspect DB/WAL/SHM/journal metadata with lstat() only (never open()/close() live DB FDs)."""
+    if db_path is None:
+        return None
+    try:
+        db_stat = _lstat_entry(db_path)
+        if db_stat is None:
+            return None
+        base = str(db_path)
+        wal_stat = _lstat_entry(Path(base + "-wal"))
+        # A 0-byte -wal (created ephemerally by Store._connect() when idle) contains zero
+        # committed WAL frames; normalize empty WAL/SHM so idle reads hit the cache.
+        if wal_stat is None or wal_stat[2] == 0:
+            wal_token = None
+            shm_token = None
+        else:
+            wal_token = wal_stat
+            shm_token = _lstat_entry(Path(base + "-shm"))
+        journal_stat = _lstat_entry(Path(base + "-journal"))
+        journal_token = None if (journal_stat is None or journal_stat[2] == 0) else journal_stat
+        return (db_stat, wal_token, shm_token, journal_token)
+    except OSError:
+        return None
+
+
+def _canonical_sql_fingerprint(db: sqlite3.Connection, epoch: str, rows: list[tuple]) -> tuple[tuple, int]:
+    """O(1)/small-table SQL fingerprint inside the already-open Store.read() snapshot."""
+    schema_ver = db.execute("PRAGMA schema_version").fetchone()[0]
+    store_seq = db.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone()[0]
+    plan_fp = db.execute(
+        "SELECT COUNT(*), COALESCE(MAX(revision), 0), COALESCE(MAX(updated_at), '') FROM plans"
+    ).fetchone()
+    att_fp = db.execute("SELECT COUNT(*), COALESCE(SUM(version), 0) FROM attempts").fetchone()
+    step_fp = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(state='complete'), 0), COALESCE(SUM(state='pending'), 0), "
+        "COALESCE(SUM(state='retired'), 0), COALESCE(SUM(state='blocked'), 0) FROM steps"
+    ).fetchone()
+    counts = db.execute(
+        "SELECT "
+        "(SELECT COUNT(*) FROM checkpoints), "
+        "(SELECT COUNT(*) FROM reviews), "
+        "(SELECT COUNT(*) FROM holds WHERE active=1), "
+        "(SELECT COUNT(*) FROM result_versions)"
+    ).fetchone()
+    fp = (epoch, schema_ver, store_seq, plan_fp, att_fp, step_fp, counts, tuple(rows))
+    return fp, store_seq
 
 
 def _measurement_op(service):
@@ -129,6 +264,14 @@ def read(service, plan_id=None, after=0, limit=100):
         raise DomainError("invalid", "Invalid measurement page")
 
     def canonical(db):
+        authority_store = getattr(service, "_store", None)
+        db_path = getattr(authority_store, "path", None)
+        write_gen_before = getattr(authority_store, "write_generation", None)
+        # Sample write_generation and lstat BEFORE the first SQL statement acquires the WAL snapshot
+        # so any concurrent commit after this point is guaranteed to mismatch the post-read check.
+        lstat_before = _lstat_db_files(db_path) if write_gen_before is not None else None
+        pid_now = os.getpid()
+
         epoch = db.execute("SELECT epoch FROM installation WHERE id=1").fetchone()[0]
         sql = "SELECT plan_id,title,status,created_at FROM plans"
         rows = db.execute(
@@ -149,6 +292,23 @@ def read(service, plan_id=None, after=0, limit=100):
 
         if not rows:
             return epoch, [], db.execute("SELECT COALESCE(max(sequence),0) FROM events").fetchone()[0]
+
+        cache_key = None
+        store_seq = None
+        if write_gen_before is not None and lstat_before is not None:
+            sql_fp, store_seq = _canonical_sql_fingerprint(db, epoch, rows)
+            write_gen_now = getattr(authority_store, "write_generation", None)
+            lstat_now = _lstat_db_files(db_path)
+            if write_gen_now == write_gen_before and lstat_now == lstat_before:
+                cache_key = (pid_now, plan_id, write_gen_before, lstat_before, sql_fp)
+                with _CANONICAL_CACHE_LOCK:
+                    entry = getattr(service, "_canonical_measurement_cache", None)
+                    if entry is not None and entry[0] == cache_key:
+                        cached_cases, is_std = entry[1], entry[2]
+                    else:
+                        cached_cases, is_std = None, False
+                if cached_cases is not None:
+                    return epoch, (_fast_clone_cases(cached_cases) if is_std else _clone_value(cached_cases)), store_seq
 
         plan_ids = [r[0] for r in rows]
         in_plans = ",".join("?" * len(plan_ids))
@@ -228,7 +388,19 @@ def read(service, plan_id=None, after=0, limit=100):
         for case in cases:
             case["lifecycle"] = lifecycles[case["plan_id"]]
 
-        return epoch, cases, db.execute("SELECT COALESCE(max(sequence),0) FROM events").fetchone()[0]
+        if store_seq is None:
+            store_seq = db.execute("SELECT COALESCE(max(sequence),0) FROM events").fetchone()[0]
+
+        if cache_key is not None:
+            write_gen_after = getattr(authority_store, "write_generation", None)
+            lstat_after = _lstat_db_files(db_path)
+            if write_gen_after == write_gen_before and lstat_after == lstat_before:
+                is_std = _is_standard_cases(cases)
+                detached = _fast_clone_cases(cases) if is_std else _clone_value(cases)
+                with _CANONICAL_CACHE_LOCK:
+                    service._canonical_measurement_cache = (cache_key, detached, is_std)
+
+        return epoch, cases, store_seq
 
     epoch, cases, sequence = service._run_read(canonical)
     try:

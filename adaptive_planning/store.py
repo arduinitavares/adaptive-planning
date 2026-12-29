@@ -251,6 +251,7 @@ class Store:
         self._listeners: list[Callable[[int], None]] = []
         self._measurement_ledgers: list = []
         self._lock = threading.Lock()
+        self._write_gen: int = 0
         self._closed = False
         self._closing = False
         self._active = 0
@@ -582,6 +583,13 @@ class Store:
         self._check_open()
         return self._schema_version
 
+    @property
+    def write_generation(self) -> int:
+        """Return a monotonic counter incremented on each committed Store._write()."""
+        self._check_open()
+        with self._lock:
+            return self._write_gen
+
     def add_listener(self, listener: Callable[[int], None]) -> None:
         """Register a post-commit sequence listener."""
         with self._lock:
@@ -648,6 +656,8 @@ class Store:
 
             conn.execute("COMMIT")
             committed = True
+            with self._lock:
+                self._write_gen += 1
         except Exception as e:
             if conn is not None and not committed:
                 if conn.in_transaction:

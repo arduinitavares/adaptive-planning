@@ -436,6 +436,7 @@ WHERE active = 1;""",
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE SET NULL
 );""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan ON events (plan_id);""",
+    """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_published ON events (plan_id, kind, published_at);""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",

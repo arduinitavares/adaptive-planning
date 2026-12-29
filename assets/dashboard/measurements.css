@@ -809,6 +809,10 @@ progress::-moz-progress-bar { background: var(--teal-bright); border-radius: 999
   vertical-align: top;
   overflow-wrap: anywhere;
 }
+.plan-table tbody tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
 .plan-table tbody tr:last-child th,
 .plan-table tbody tr:last-child td {
   border-bottom: 0;
@@ -1095,6 +1099,10 @@ details > p {
   margin-bottom: 10px;
 }
 details details { margin-left: 12px; }
+.version-plan {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
 .caveman-version-title {
   font-weight: 700;
   color: var(--ink);
@@ -1210,5 +1218,5 @@ footer {
   :root, .workspace, .coverage { background: white; }
   .workspace { padding: 0; }
   .overview, .kpi-group, tr { break-inside: avoid; }
-  .activity li { content-visibility: visible; }
+  .activity li, .plan-table tbody tr, .version-plan { content-visibility: visible; }
 }
