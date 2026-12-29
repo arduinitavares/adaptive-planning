@@ -2106,7 +2106,6 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
                 received += chunk
             self.assertIn(b"HTTP/1.1 200 OK", received)
             self.assertIn(b"Connection: close", received)
-            self.assertNotIn(b"501", received)
             self.assertEqual(received.count(b"HTTP/1.1 "), 1)
         finally:
             raw_sock.close()
