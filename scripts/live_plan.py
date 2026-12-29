@@ -12,14 +12,20 @@ copied single live_plan.py without sibling core is unsupported.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
+import gzip
 import hashlib
 import http.server
 import json
 import os
 import secrets
+import selectors
 import shutil
+import socket
 import socketserver
+import stat
 import sys
 import threading
 import time
@@ -508,35 +514,439 @@ def recover(
         return recovered_state
 
 
+_STATE_ERROR_FRAME = (
+    b'event: state-error\n'
+    b'data: {"message":"Published plan unavailable or invalid; retaining last valid snapshot."}\n\n'
+)
+_SSE_RETRY_FRAME = b"retry: 500\n\n"
+_SSE_HEARTBEAT_FRAME = b": heartbeat\n\n"
+_SSE_POLL_INTERVAL_S = 0.5
+_SSE_HEARTBEAT_INTERVAL_S = 15.0
+_NO_STORE_CACHE_CONTROL = "no-store, no-cache, must-revalidate"
+_STATIC_ASSET_CACHE_CONTROL = "no-cache"
+
+
+def _stat_key(st: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_mode)
+
+
+def _accepts_gzip(header_value: str | None) -> bool:
+    """Return True when Accept-Encoding explicitly allows gzip/x-gzip with q > 0."""
+    if not header_value:
+        return False
+    for raw_item in header_value.split(","):
+        parts = [part.strip() for part in raw_item.split(";")]
+        if not parts or not parts[0]:
+            continue
+        coding = parts[0].lower()
+        if coding not in ("gzip", "x-gzip"):
+            continue
+        qvalue = 1.0
+        valid_q = True
+        for param in parts[1:]:
+            if "=" not in param:
+                continue
+            key, val = param.split("=", 1)
+            if key.strip().lower() == "q":
+                try:
+                    qvalue = float(val.strip())
+                except ValueError:
+                    valid_q = False
+                break
+        if valid_q and 0.0 < qvalue <= 1.0:
+            return True
+    return False
+
+
+def _if_none_match_matches(header_value: str | None, current_etag: str) -> bool:
+    """Evaluate If-None-Match using RFC 9110 §13.1.2 weak comparison."""
+    if not header_value:
+        return False
+    stripped = header_value.strip()
+    if stripped == "*":
+        return True
+    target = current_etag[2:] if current_etag.startswith("W/") else current_etag
+    pos = 0
+    length = len(stripped)
+    while pos < length:
+        while pos < length and stripped[pos] in " \t,":
+            pos += 1
+        if pos >= length:
+            break
+        if stripped.startswith("W/", pos):
+            pos += 2
+        if pos >= length or stripped[pos] != '"':
+            comma = stripped.find(",", pos)
+            if comma == -1:
+                break
+            pos = comma + 1
+            continue
+        end_quote = stripped.find('"', pos + 1)
+        if end_quote == -1:
+            break
+        candidate = stripped[pos : end_quote + 1]
+        if candidate == target:
+            return True
+        pos = end_quote + 1
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedSnapshot:
+    path: str
+    stat_key: tuple[int, int, int, int, int, int]
+    data: dict[str, Any]
+    content: bytes
+    content_sha256: bytes
+    revision: int
+    event_id: str
+    sse_frame: bytes
+    etag_identity: str
+    etag_gzip: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedAsset:
+    stat_key: tuple[int, int, int, int, int, int]
+    content: bytes
+    gz_content: bytes
+    etag_identity: str
+    etag_gzip: str
+
+
+def _build_cached_snapshot(
+    canonical_path: str,
+    stat_key: tuple[int, int, int, int, int, int],
+    data: dict[str, Any],
+    content: bytes,
+) -> _CachedSnapshot:
+    content_sha256 = hashlib.sha256(content).digest()
+    etag_hex = content_sha256.hex()[:32]
+    revision = int(data["revision"])
+    event_id = str(revision)
+    payload = b"\n".join(b"data: " + line for line in content.splitlines())
+    sse_frame = f"event: plan\nid: {event_id}\n".encode("utf-8") + payload + b"\n\n"
+    return _CachedSnapshot(
+        path=canonical_path,
+        stat_key=stat_key,
+        data=data,
+        content=content,
+        content_sha256=content_sha256,
+        revision=revision,
+        event_id=event_id,
+        sse_frame=sse_frame,
+        etag_identity=f'"{etag_hex}"',
+        etag_gzip=f'"{etag_hex}-gzip"',
+    )
+
+
+class _WakeupEvent(threading.Event):
+    """threading.Event backed by a non-blocking socketpair for instant selector wakeup."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sock_lock = threading.Lock()
+        self._r: socket.socket | None = None
+        self._w: socket.socket | None = None
+        try:
+            r_sock, w_sock = socket.socketpair()
+            r_sock.setblocking(False)
+            w_sock.setblocking(False)
+            self._r = r_sock
+            self._w = w_sock
+        except OSError:
+            self._r = None
+            self._w = None
+
+    @property
+    def wakeup_sock(self) -> socket.socket | None:
+        return self._r
+
+    def set(self) -> None:
+        super().set()
+        with self._sock_lock:
+            if self._w is not None:
+                try:
+                    self._w.send(b"\x01")
+                except OSError:
+                    pass
+
+    def clear(self) -> None:
+        with self._sock_lock:
+            if self._r is not None:
+                while True:
+                    try:
+                        if not self._r.recv(1024):
+                            break
+                    except OSError:
+                        break
+        super().clear()
+
+    def close(self) -> None:
+        with self._sock_lock:
+            for sock in (self._w, self._r):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            self._w = None
+            self._r = None
+
+
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    """Multi-threaded localhost HTTP server with daemon threads."""
+    """Multi-threaded localhost HTTP server with daemon threads and stat-keyed caching."""
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, server_address: tuple[str, int], RequestHandlerClass: type[http.server.BaseHTTPRequestHandler], state_dir: str, assets_dir: str) -> None:
         if sys.platform == "win32":
             self.allow_reuse_address = False
         else:
             self.allow_reuse_address = True
-        super().__init__(server_address, RequestHandlerClass)
         self.state_dir = os.path.abspath(state_dir)
         self.assets_dir = os.path.abspath(assets_dir)
-        self.stop_event = threading.Event()
+        self.stop_event: threading.Event = _WakeupEvent()
         self.poll_hook: Callable[[], None] | None = None
+        self._sse_waiters = 0
+        self._sse_waiters_cond = threading.Condition()
+        self._snapshot_lock = threading.Lock()
+        self._snapshot_cache: _CachedSnapshot | None = None
+        self._snapshot_gz_cache: tuple[bytes, bytes] | None = None
+        self._max_observed_rev = 0
+        self._max_observed_hash: bytes | None = None
+        self._sse_served_rev = 0
+        self._sse_served_hash: bytes | None = None
+        self._tainted_through_rev = 0
+        self._asset_lock = threading.Lock()
+        self._asset_cache: dict[tuple[str, str], _CachedAsset] = {}
+        super().__init__(server_address, RequestHandlerClass)
 
     def server_bind(self) -> None:
         if sys.platform == "win32":
-            import socket
             SO_EXCLUSIVEADDRUSE = getattr(socket, "SO_EXCLUSIVEADDRUSE", -5)
             self.socket.setsockopt(socket.SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+    def server_close(self) -> None:
+        stop_ev = getattr(self, "stop_event", None)
+        if stop_ev is not None:
+            stop_ev.set()
+        waiters_cond = getattr(self, "_sse_waiters_cond", None)
+        if waiters_cond is not None:
+            with waiters_cond:
+                deadline = time.monotonic() + 0.2
+                while getattr(self, "_sse_waiters", 0) > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    waiters_cond.wait(timeout=remaining)
+                close_fn = getattr(stop_ev, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        elif stop_ev is not None:
+            close_fn = getattr(stop_ev, "close", None)
+            if callable(close_fn):
+                close_fn()
+        super().server_close()
+
+    def _record_snapshot_error_locked(self) -> None:
+        self._tainted_through_rev = max(
+            self._tainted_through_rev,
+            self._max_observed_rev,
+            self._sse_served_rev,
+        )
+        self._sse_served_hash = None
+
+    def _record_snapshot_valid_locked(self, snapshot: _CachedSnapshot) -> None:
+        rev = snapshot.revision
+        digest = snapshot.content_sha256
+        if rev < self._max_observed_rev:
+            self._tainted_through_rev = max(self._tainted_through_rev, self._max_observed_rev)
+            self._max_observed_rev = rev
+            self._max_observed_hash = digest
+            self._sse_served_hash = None
+        elif rev == self._max_observed_rev:
+            if self._max_observed_hash is not None and digest != self._max_observed_hash:
+                self._tainted_through_rev = max(self._tainted_through_rev, rev)
+                self._max_observed_hash = digest
+                self._sse_served_hash = None
+        else:
+            self._max_observed_rev = rev
+            self._max_observed_hash = digest
+
+    def _lstat_regular_snapshot(self, canonical_path: str) -> tuple[int, int, int, int, int, int]:
+        st = os.lstat(canonical_path)
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError("Symlinked canonical state is forbidden")
+        if not stat.S_ISREG(st.st_mode):
+            raise PlanValidationError("Plan state corrupted or unreadable")
+        return _stat_key(st)
+
+    def get_published_snapshot(self) -> _CachedSnapshot:
+        """Return a shared immutable validated snapshot keyed by os.lstat metadata."""
+        canonical_path = os.path.join(self.state_dir, "live_plan.json")
+        try:
+            key = self._lstat_regular_snapshot(canonical_path)
+        except (PlanValidationError, OSError):
+            with self._snapshot_lock:
+                self._snapshot_cache = None
+                self._snapshot_gz_cache = None
+                self._record_snapshot_error_locked()
+            raise
+
+        cached = self._snapshot_cache
+        if cached is not None and cached.path == canonical_path and cached.stat_key == key:
+            return cached
+
+        with self._snapshot_lock:
+            try:
+                key_now = self._lstat_regular_snapshot(canonical_path)
+            except (PlanValidationError, OSError):
+                self._snapshot_cache = None
+                self._snapshot_gz_cache = None
+                self._record_snapshot_error_locked()
+                raise
+
+            cached = self._snapshot_cache
+            if cached is not None and cached.path == canonical_path and cached.stat_key == key_now:
+                return cached
+
+            try:
+                data, content = read_published_snapshot(canonical_path)
+            except (PlanValidationError, OSError):
+                self._snapshot_cache = None
+                self._snapshot_gz_cache = None
+                self._record_snapshot_error_locked()
+                raise
+
+            snapshot = _build_cached_snapshot(canonical_path, key_now, data, content)
+            try:
+                key_after = self._lstat_regular_snapshot(canonical_path)
+            except PermissionError:
+                self._snapshot_cache = None
+                self._snapshot_gz_cache = None
+                self._record_snapshot_error_locked()
+                raise
+            except (PlanValidationError, OSError):
+                key_after = None
+
+            if key_after == key_now:
+                self._snapshot_cache = snapshot
+            else:
+                self._snapshot_cache = None
+            if self._snapshot_gz_cache is not None and self._snapshot_gz_cache[0] != snapshot.content_sha256:
+                self._snapshot_gz_cache = None
+            self._record_snapshot_valid_locked(snapshot)
+            return snapshot
+
+    def get_snapshot_gzip(self, snapshot: _CachedSnapshot) -> bytes:
+        """Lazily compress and cache gzip representation for the given validated snapshot."""
+        gz_entry = self._snapshot_gz_cache
+        if gz_entry is not None and gz_entry[0] == snapshot.content_sha256:
+            return gz_entry[1]
+        with self._snapshot_lock:
+            gz_entry = self._snapshot_gz_cache
+            if gz_entry is not None and gz_entry[0] == snapshot.content_sha256:
+                return gz_entry[1]
+            gz_bytes = gzip.compress(snapshot.content, compresslevel=6)
+            self._snapshot_gz_cache = (snapshot.content_sha256, gz_bytes)
+            return gz_bytes
+
+    def mark_sse_snapshot_sent(self, snapshot: _CachedSnapshot) -> None:
+        """Record that this server instance cleanly emitted this revision over SSE."""
+        with self._snapshot_lock:
+            if (
+                snapshot.revision > self._tainted_through_rev
+                and snapshot.revision == self._max_observed_rev
+                and snapshot.content_sha256 == self._max_observed_hash
+            ):
+                self._sse_served_rev = snapshot.revision
+                self._sse_served_hash = snapshot.content_sha256
+
+    def can_skip_sse_initial(self, last_event_id: str, snapshot: _CachedSnapshot) -> bool:
+        """Return True iff Last-Event-ID unambiguously matches this server's last served snapshot."""
+        with self._snapshot_lock:
+            return (
+                last_event_id == snapshot.event_id
+                and snapshot.revision > self._tainted_through_rev
+                and snapshot.revision == self._sse_served_rev
+                and snapshot.content_sha256 == self._sse_served_hash
+            )
+
+    def get_cached_asset(
+        self,
+        file_path: str,
+        resolved_path: str,
+        st: os.stat_result,
+    ) -> _CachedAsset:
+        """Return stat-validated static asset bytes, gzip representation, and strong ETags."""
+        cache_key = (file_path, resolved_path)
+        skey = _stat_key(st)
+        cached = self._asset_cache.get(cache_key)
+        if cached is not None and cached.stat_key == skey:
+            return cached
+
+        with self._asset_lock:
+            cached = self._asset_cache.get(cache_key)
+            if cached is not None and cached.stat_key == skey:
+                return cached
+
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(file_path, flags)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP or os.path.islink(file_path):
+                    raise PermissionError("Symlinked asset is forbidden") from exc
+                raise
+            with os.fdopen(fd, "rb") as stream:
+                content = stream.read()
+
+            digest_hex = hashlib.sha256(content).hexdigest()[:32]
+            asset = _CachedAsset(
+                stat_key=skey,
+                content=content,
+                gz_content=gzip.compress(content, compresslevel=6),
+                etag_identity=f'"{digest_hex}"',
+                etag_gzip=f'"{digest_hex}-gzip"',
+            )
+            try:
+                st_after = os.lstat(file_path)
+            except OSError:
+                st_after = None
+            if (
+                st_after is not None
+                and not stat.S_ISLNK(st_after.st_mode)
+                and stat.S_ISREG(st_after.st_mode)
+                and _stat_key(st_after) == skey
+            ):
+                if len(self._asset_cache) >= 16:
+                    self._asset_cache.clear()
+                self._asset_cache[cache_key] = asset
+            return asset
 
 
 class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
     """Strict localhost request handler serving dashboard assets and live SSE plan events."""
     server_version = "LivePlanDashboard/2.0"
+    protocol_version = "HTTP/1.1"
+    timeout = 15.0
+    disable_nagle_algorithm = True
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
+
+    def handle(self) -> None:
+        self.close_connection = True
+        self.handle_one_request()
+        while not self.close_connection and not self.server.stop_event.is_set():
+            self.handle_one_request()
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def _validate_host(self) -> bool:
         host_hdr = self.headers.get("Host", "").strip().lower()
@@ -566,7 +976,7 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         return True
 
-    def _send_security_headers(self, content_type: str, cache_control: str = "no-store, no-cache, must-revalidate") -> None:
+    def _send_security_headers(self, content_type: str, cache_control: str = _NO_STORE_CACHE_CONTROL) -> None:
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", cache_control)
         self.send_header(
@@ -604,11 +1014,11 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
         path = url_parts.path
 
         if path in ("/", "/index.html"):
-            self._serve_asset("index.html", "text/html; charset=utf-8", send_body)
+            self._serve_asset("index.html", "text/html; charset=utf-8", send_body, _NO_STORE_CACHE_CONTROL)
         elif path == "/style.css":
-            self._serve_asset("style.css", "text/css; charset=utf-8", send_body)
+            self._serve_asset("style.css", "text/css; charset=utf-8", send_body, _STATIC_ASSET_CACHE_CONTROL)
         elif path == "/app.js":
-            self._serve_asset("app.js", "application/javascript; charset=utf-8", send_body)
+            self._serve_asset("app.js", "application/javascript; charset=utf-8", send_body, _STATIC_ASSET_CACHE_CONTROL)
         elif path == "/api/plan":
             self._serve_api_plan(send_body)
         elif path == "/events":
@@ -616,7 +1026,45 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
         else:
             self.send_error(404, "Not Found")
 
-    def _serve_asset(self, filename: str, content_type: str, send_body: bool) -> None:
+    def _send_negotiated_response(
+        self,
+        *,
+        content_type: str,
+        cache_control: str,
+        etag: str,
+        use_gzip: bool,
+        get_body: Callable[[], bytes],
+        send_body: bool,
+    ) -> None:
+        if _if_none_match_matches(self.headers.get("If-None-Match"), etag):
+            self.send_response(304)
+            self._send_security_headers(content_type, cache_control)
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Encoding")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+            self.end_headers()
+            return
+
+        body = get_body()
+        self.send_response(200)
+        self._send_security_headers(content_type, cache_control)
+        self.send_header("ETag", etag)
+        self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
+
+    def _serve_asset(
+        self,
+        filename: str,
+        content_type: str,
+        send_body: bool,
+        cache_control: str = _STATIC_ASSET_CACHE_CONTROL,
+    ) -> None:
         file_path = os.path.join(self.server.assets_dir, filename)
         asset_root = os.path.realpath(self.server.assets_dir)
         resolved_path = os.path.realpath(file_path)
@@ -627,28 +1075,49 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
         if os.path.islink(file_path) or not contained:
             self.send_error(403, "Forbidden")
             return
-        if not os.path.isfile(file_path):
-            self.send_error(404, f"Asset '{filename}' not found")
-            return
 
         try:
-            with open(file_path, "rb") as f:
-                content = f.read()
+            st = os.lstat(file_path)
+        except FileNotFoundError:
+            self.send_error(404, f"Asset '{filename}' not found")
+            return
         except OSError:
             self.send_error(500, f"Error reading asset '{filename}'")
             return
 
-        self.send_response(200)
-        self._send_security_headers(content_type)
-        self.send_header("Content-Length", str(len(content)))
-        self.end_headers()
-        if send_body:
-            self.wfile.write(content)
+        if stat.S_ISLNK(st.st_mode):
+            self.send_error(403, "Forbidden")
+            return
+        if not stat.S_ISREG(st.st_mode):
+            self.send_error(404, f"Asset '{filename}' not found")
+            return
+
+        try:
+            asset = self.server.get_cached_asset(file_path, resolved_path, st)
+        except PermissionError:
+            self.send_error(403, "Forbidden")
+            return
+        except FileNotFoundError:
+            self.send_error(404, f"Asset '{filename}' not found")
+            return
+        except OSError:
+            self.send_error(500, f"Error reading asset '{filename}'")
+            return
+
+        use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding"))
+        etag = asset.etag_gzip if use_gzip else asset.etag_identity
+        self._send_negotiated_response(
+            content_type=content_type,
+            cache_control=cache_control,
+            etag=etag,
+            use_gzip=use_gzip,
+            get_body=lambda: asset.gz_content if use_gzip else asset.content,
+            send_body=send_body,
+        )
 
     def _serve_api_plan(self, send_body: bool) -> None:
-        canonical_path = os.path.join(self.server.state_dir, "live_plan.json")
         try:
-            _, content = read_published_snapshot(canonical_path)
+            snapshot = self.server.get_published_snapshot()
         except FileNotFoundError:
             self.send_error(404, "No published plan found")
             return
@@ -659,33 +1128,153 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(500, "Plan state corrupted or unreadable")
             return
 
-        self.send_response(200)
-        self._send_security_headers("application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(content)))
-        self.end_headers()
-        if send_body:
-            self.wfile.write(content)
+        use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding"))
+        etag = snapshot.etag_gzip if use_gzip else snapshot.etag_identity
+        self._send_negotiated_response(
+            content_type="application/json; charset=utf-8",
+            cache_control=_NO_STORE_CACHE_CONTROL,
+            etag=etag,
+            use_gzip=use_gzip,
+            get_body=lambda: self.server.get_snapshot_gzip(snapshot) if use_gzip else snapshot.content,
+            send_body=send_body,
+        )
+
+    def _peek_client_disconnected(self) -> bool:
+        """Return True if the SSE client closed/reset the socket; drain bounded unexpected data."""
+        sock = self.connection
+        dontwait = getattr(socket, "MSG_DONTWAIT", 0)
+        peek_flags = socket.MSG_PEEK | dontwait
+        need_restore = not hasattr(socket, "MSG_DONTWAIT")
+        old_timeout = None
+        try:
+            if need_restore:
+                old_timeout = sock.gettimeout()
+                sock.settimeout(0.0)
+            data = sock.recv(1, peek_flags)
+        except (BlockingIOError, TimeoutError):
+            return False
+        except OSError:
+            return True
+        finally:
+            if need_restore:
+                try:
+                    sock.settimeout(old_timeout)
+                except OSError:
+                    pass
+        if data == b"":
+            return True
+
+        try:
+            if need_restore:
+                old_timeout = sock.gettimeout()
+                sock.settimeout(0.0)
+            drained = sock.recv(4096, dontwait)
+            if drained == b"":
+                return True
+        except (BlockingIOError, TimeoutError):
+            return False
+        except OSError:
+            return True
+        finally:
+            if need_restore:
+                try:
+                    sock.settimeout(old_timeout)
+                except OSError:
+                    pass
+        return False
+
+    def _wait_for_poll_or_disconnect(
+        self,
+        timeout: float,
+        selector: selectors.BaseSelector | None,
+        has_wakeup: bool,
+    ) -> bool:
+        """Wait up to timeout seconds; return False immediately on client EOF/RST or server stop."""
+        if self.server.stop_event.is_set():
+            return False
+        if selector is None:
+            return not self.server.stop_event.wait(timeout)
+
+        deadline = time.monotonic() + timeout
+        drained_unexpected = False
+        while not self.server.stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            wait_s = remaining if has_wakeup else min(remaining, 0.05)
+            try:
+                ready = selector.select(timeout=wait_s)
+            except (OSError, ValueError):
+                return not self.server.stop_event.is_set()
+            if not ready:
+                continue
+            for key, _ in ready:
+                if key.data == "wakeup":
+                    if self.server.stop_event.is_set():
+                        return False
+                    return not self.server.stop_event.wait(max(0.0, deadline - time.monotonic()))
+                if key.data == "client":
+                    if self._peek_client_disconnected():
+                        return False
+                    if drained_unexpected:
+                        return not self.server.stop_event.wait(max(0.0, deadline - time.monotonic()))
+                    drained_unexpected = True
+        return False
 
     def _serve_events(self, send_body: bool) -> None:
         if not send_body:
             self.send_response(200)
             self._send_security_headers("text/event-stream", "no-cache, no-transform")
+            self.send_header("Connection", "close")
             self.end_headers()
+            self.close_connection = True
             return
 
         self.send_response(200)
         self._send_security_headers("text/event-stream", "no-cache, no-transform")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
         self.close_connection = True
 
+        try:
+            self.connection.settimeout(30.0)
+        except OSError:
+            pass
+
+        raw_last_event_id = self.headers.get("Last-Event-ID")
+        pending_last_event_id = raw_last_event_id.strip() if raw_last_event_id else None
         last_sent_bytes: bytes | None = None
         state_unavailable = False
-        last_heartbeat = time.time()
-        canonical_path = os.path.join(self.server.state_dir, "live_plan.json")
+        last_heartbeat = time.monotonic()
 
+        selector: selectors.BaseSelector | None = None
+        has_wakeup = False
+        registered_waiter = False
         try:
+            self.wfile.write(_SSE_RETRY_FRAME)
+            self.wfile.flush()
+
+            with self.server._sse_waiters_cond:
+                if self.server.stop_event.is_set():
+                    return
+                wakeup_sock = getattr(self.server.stop_event, "wakeup_sock", None)
+                self.server._sse_waiters += 1
+                registered_waiter = True
+
+            try:
+                sel = selectors.DefaultSelector()
+                sel.register(self.connection, selectors.EVENT_READ, data="client")
+                if wakeup_sock is not None:
+                    try:
+                        sel.register(wakeup_sock, selectors.EVENT_READ, data="wakeup")
+                        has_wakeup = True
+                    except (OSError, ValueError):
+                        has_wakeup = False
+                selector = sel
+            except (OSError, ValueError):
+                selector = None
+
             while not self.server.stop_event.is_set():
                 if self.server.poll_hook is not None:
                     try:
@@ -694,32 +1283,50 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                         pass
 
                 try:
-                    data, content = read_published_snapshot(canonical_path)
+                    snapshot = self.server.get_published_snapshot()
                 except (PlanValidationError, OSError):
+                    pending_last_event_id = None
                     if not state_unavailable:
-                        self.wfile.write(b'event: state-error\ndata: {"message":"Published plan unavailable or invalid; retaining last valid snapshot."}\n\n')
+                        self.wfile.write(_STATE_ERROR_FRAME)
                         self.wfile.flush()
                         state_unavailable = True
                 else:
-                    # Send when bytes change, OR when recovering from invalid/unavailable even if same content hash
-                    if state_unavailable or content != last_sent_bytes:
-                        # Preserve byte-change detection while framing every JSON line.
-                        payload = b"\n".join(b"data: " + line for line in content.splitlines())
-                        msg = f"event: plan\nid: {data['revision']}\n".encode("utf-8") + payload + b"\n\n"
-                        self.wfile.write(msg)
+                    resume_id = pending_last_event_id
+                    pending_last_event_id = None
+                    if (
+                        resume_id is not None
+                        and not state_unavailable
+                        and self.server.can_skip_sse_initial(resume_id, snapshot)
+                    ):
+                        last_sent_bytes = snapshot.content
+                    elif state_unavailable or snapshot.content != last_sent_bytes:
+                        self.wfile.write(snapshot.sse_frame)
                         self.wfile.flush()
-                        last_sent_bytes = content
+                        self.server.mark_sse_snapshot_sent(snapshot)
+                        last_sent_bytes = snapshot.content
                         state_unavailable = False
 
-                now = time.time()
-                if now - last_heartbeat >= 15.0:
-                    self.wfile.write(b": heartbeat\n\n")
+                now = time.monotonic()
+                if now - last_heartbeat >= _SSE_HEARTBEAT_INTERVAL_S:
+                    self.wfile.write(_SSE_HEARTBEAT_FRAME)
                     self.wfile.flush()
                     last_heartbeat = now
 
-                self.server.stop_event.wait(0.5)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                if not self._wait_for_poll_or_disconnect(_SSE_POLL_INTERVAL_S, selector, has_wakeup):
+                    break
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
             pass
+        finally:
+            if selector is not None:
+                try:
+                    selector.close()
+                except OSError:
+                    pass
+            if registered_waiter:
+                with self.server._sse_waiters_cond:
+                    self.server._sse_waiters -= 1
+                    if self.server._sse_waiters == 0:
+                        self.server._sse_waiters_cond.notify_all()
 
 
 def serve(
