@@ -9,6 +9,8 @@ import io
 import json
 import os
 from pathlib import Path
+import selectors
+import signal
 import socket
 import subprocess
 import sys
@@ -312,6 +314,118 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2.0)
 
+    def test_concurrent_shutdown_and_server_close_during_selector_registration_and_entry(self) -> None:
+        # 1. Deterministic race: pause inside selector.register() while another thread
+        #    calls shutdown() followed immediately by server_close().
+        real_selector_cls = selectors.DefaultSelector
+        entered_register = threading.Event()
+        release_register = threading.Event()
+        register_calls = 0
+
+        class PausingSelector(real_selector_cls):
+            def register(self, fileobj, events, data=None):
+                nonlocal register_calls
+                register_calls += 1
+                if register_calls == 1:
+                    entered_register.set()
+                    release_register.wait(timeout=2.0)
+                return super().register(fileobj, events, data=data)
+
+        errors: list[BaseException] = []
+        server = ThreadedHTTPServer(
+            ("127.0.0.1", 0),
+            LivePlanRequestHandler,
+            self.state_dir,
+            ASSETS_DIR,
+        )
+
+        def run_server() -> None:
+            try:
+                server.serve_forever(poll_interval=2.0)
+            except BaseException as exc:  # pragma: no cover - asserted empty
+                errors.append(exc)
+
+        with patch("scripts.live_plan.selectors.DefaultSelector", PausingSelector):
+            thread = threading.Thread(target=run_server, daemon=True)
+            thread.start()
+            self.assertTrue(entered_register.wait(timeout=2.0))
+
+            closer_elapsed: list[float] = []
+
+            def shutdown_and_close() -> None:
+                t0 = time.perf_counter()
+                server.shutdown()
+                server.server_close()
+                closer_elapsed.append((time.perf_counter() - t0) * 1000.0)
+
+            closer = threading.Thread(target=shutdown_and_close, daemon=True)
+            closer.start()
+            time.sleep(0.02)
+            release_register.set()
+
+            closer.join(timeout=3.0)
+            thread.join(timeout=3.0)
+            self.assertFalse(closer.is_alive())
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(closer_elapsed), 1)
+            self.assertLess(
+                closer_elapsed[0],
+                250.0,
+                f"shutdown()+server_close() stalled at {closer_elapsed[0]:.1f} ms",
+            )
+            self.assertEqual(server.socket.fileno(), -1)
+            self.assertIsNone(server.stop_event.wakeup_sock)
+
+        # 2. Stress loop across shutdown()+server_close(), direct server_close(),
+        #    and concurrent shutdown() || server_close() right as serve_forever() starts.
+        for idx in range(24):
+            srv = ThreadedHTTPServer(
+                ("127.0.0.1", 0),
+                LivePlanRequestHandler,
+                self.state_dir,
+                ASSETS_DIR,
+            )
+            loop_errors: list[BaseException] = []
+
+            def _serve(s: ThreadedHTTPServer = srv, errs: list[BaseException] = loop_errors) -> None:
+                try:
+                    s.serve_forever(poll_interval=2.0)
+                except BaseException as exc:  # pragma: no cover - asserted empty
+                    errs.append(exc)
+
+            t = threading.Thread(target=_serve, daemon=True)
+            t0 = time.perf_counter()
+            t.start()
+            mode = idx % 3
+            if idx % 2 == 1:
+                time.sleep(0.001)
+            if mode == 0:
+                srv.shutdown()
+                srv.server_close()
+            elif mode == 1:
+                srv.server_close()
+            else:
+                t_sh = threading.Thread(target=srv.shutdown, daemon=True)
+                t_cl = threading.Thread(target=srv.server_close, daemon=True)
+                t_sh.start()
+                t_cl.start()
+                t_sh.join(timeout=3.0)
+                t_cl.join(timeout=3.0)
+                self.assertFalse(t_sh.is_alive())
+                self.assertFalse(t_cl.is_alive())
+            t.join(timeout=3.0)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertFalse(t.is_alive())
+            self.assertEqual(loop_errors, [], f"iteration {idx} (mode={mode}) raised {loop_errors!r}")
+            self.assertLess(
+                elapsed_ms,
+                250.0,
+                f"iteration {idx} (mode={mode}) stalled at {elapsed_ms:.1f} ms",
+            )
+            self.assertEqual(srv.socket.fileno(), -1)
+            self.assertIsNone(srv.stop_event.wakeup_sock)
+
 
 class TestParallelCIRunner(unittest.TestCase):
     """Verify scripts/ci_tests.py parallel execution, failure propagation, and CLI options."""
@@ -531,7 +645,7 @@ class SerialFailTest(unittest.TestCase):
     def test_timing_sensitive_modules_run_after_parallel_pool(self) -> None:
         order: list[str] = []
 
-        def fake_run(module: str, cwd: Path) -> ci_tests.ModuleResult:
+        def fake_run(module: str, cwd: Path, **_kwargs: object) -> ci_tests.ModuleResult:
             order.append(module)
             return ci_tests.ModuleResult(
                 module=module,
@@ -571,6 +685,249 @@ class SerialFailTest(unittest.TestCase):
         dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("uv sync --frozen --no-dev --no-editable --compile-bytecode", dockerfile)
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", dockerfile)
+
+    def test_nested_package_with_failing_load_tests_fails_in_parallel_mode(self) -> None:
+        suite = self._make_passing_suite()
+        subpkg = suite / "nested_pkg"
+        self._write_module(
+            subpkg,
+            "__init__.py",
+            """import unittest
+def load_tests(loader, tests, pattern):
+    def boom():
+        raise AssertionError("NESTED_LOAD_TESTS_FAILURE_B26")
+    return unittest.TestSuite([unittest.FunctionTestCase(boom)])
+""",
+        )
+        for jobs in ("1", "2"):
+            with self.subTest(jobs=jobs):
+                proc = self._run_ci_tests("--start-dir", str(suite), "--jobs", jobs)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("NESTED_LOAD_TESTS_FAILURE_B26", proc.stderr)
+
+    def test_broken_nested_package_init_fails_in_parallel_mode(self) -> None:
+        suite = self._make_passing_suite()
+        subpkg = suite / "broken_pkg"
+        self._write_module(
+            subpkg,
+            "__init__.py",
+            'raise RuntimeError("BROKEN_SUBPKG_INIT_B26")\n',
+        )
+        for jobs in ("1", "2"):
+            with self.subTest(jobs=jobs):
+                proc = self._run_ci_tests("--start-dir", str(suite), "--jobs", jobs)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("BROKEN_SUBPKG_INIT_B26", proc.stderr)
+
+    def test_empty_module_import_skiptest_sibling_import_and_expected_failure_parity(self) -> None:
+        suite = self.root / "edge_suite"
+        self._write_module(suite, "__init__.py", "")
+        self._write_module(suite, "sibling_helper.py", "MAGIC = 4242\n")
+        self._write_module(suite, "test_empty.py", "# helper module with zero tests\n")
+        self._write_module(
+            suite,
+            "test_skip_import.py",
+            'import unittest\nraise unittest.SkipTest("IMPORT_SKIP_B26")\n',
+        )
+        self._write_module(
+            suite,
+            "test_sibling.py",
+            """import unittest
+import sibling_helper
+class SiblingTest(unittest.TestCase):
+    def test_value(self):
+        self.assertEqual(sibling_helper.MAGIC, 4242)
+""",
+        )
+        self._write_module(
+            suite,
+            "test_xfail.py",
+            """import unittest
+class ExpectedFailureTest(unittest.TestCase):
+    @unittest.expectedFailure
+    def test_expected(self):
+        self.assertEqual(1, 2)
+""",
+        )
+
+        # Serial (--jobs 1) must preserve base sibling-import behavior (no -t override).
+        proc_serial = self._run_ci_tests("--start-dir", str(suite), "--jobs", "1")
+        self.assertEqual(proc_serial.returncode, 0, proc_serial.stderr)
+        self.assertIn("Ran 3 tests in", proc_serial.stderr)
+        self.assertIn("OK (skipped=1, expected failures=1)", proc_serial.stderr)
+
+        # Parallel (--jobs 4) must match exit code, counts, and NOT count expected failures as failures.
+        proc_par = self._run_ci_tests("--start-dir", str(suite), "--jobs", "4")
+        self.assertEqual(proc_par.returncode, 0, f"stdout:\n{proc_par.stdout}\nstderr:\n{proc_par.stderr}")
+        self.assertIn("Ran 3 tests across 4 modules", proc_par.stdout)
+        self.assertIn("OK (skipped=1, expected failures=1)", proc_par.stdout)
+        self.assertNotIn("failures=1, expected failures=1", proc_par.stdout)
+        self.assertNotIn(", failures=", proc_par.stdout)
+
+    def test_all_empty_modules_matches_unittest_no_tests_exit_code(self) -> None:
+        suite = self.root / "only_empty_suite"
+        self._write_module(suite, "test_empty_only.py", "# no tests\n")
+        proc = self._run_ci_tests("--start-dir", str(suite), "--jobs", "2")
+        self.assertEqual(proc.returncode, 5)
+
+    def test_flat_module_with_load_tests_falls_back_cleanly(self) -> None:
+        suite = self.root / "flat_load_tests_suite"
+        self._write_module(
+            suite,
+            "test_custom_loader.py",
+            """import unittest
+def load_tests(loader, tests, pattern):
+    def check_pattern():
+        assert pattern == "test_*.py", f"Unexpected pattern: {pattern!r}"
+    return unittest.TestSuite([unittest.FunctionTestCase(check_pattern)])
+""",
+        )
+        proc = self._run_ci_tests("--start-dir", str(suite), "--jobs", "2")
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("Ran 1 test in", proc.stderr)
+
+    def _make_sleeping_suite(self, marker_dir: Path) -> Path:
+        suite = self.root / f"sleep_suite_{marker_dir.name}"
+        self._write_module(suite, "__init__.py", "")
+        template = """import os, pathlib, time, unittest
+MARKER = pathlib.Path({marker!r})
+class SleepTest(unittest.TestCase):
+    def test_sleep(self):
+        MARKER.write_text(str(os.getpid()), encoding="utf-8")
+        time.sleep(15.0)
+"""
+        for idx in range(1, 5):
+            self._write_module(
+                suite,
+                f"test_sleep_{idx}.py",
+                template.format(marker=str(marker_dir / f"worker_{idx}.pid")),
+            )
+        return suite
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    @unittest.skipIf(os.name == "nt", "POSIX process-group signal semantics")
+    def test_process_group_sigint_cancels_queued_and_reaps_active_workers(self) -> None:
+        markers = self.root / "sigint_markers"
+        markers.mkdir()
+        suite = self._make_sleeping_suite(markers)
+
+        env = os.environ.copy()
+        env.pop("CI_TEST_JOBS", None)
+        proc = subprocess.Popen(
+            [sys.executable, "-B", CI_TESTS_SCRIPT, "--start-dir", str(suite), "--jobs", "2"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if len(list(markers.glob("*.pid"))) >= 2:
+                    break
+                time.sleep(0.02)
+            started = sorted(markers.glob("*.pid"))
+            self.assertEqual(len(started), 2, "Expected 2 active workers before SIGINT")
+            pids = [int(p.read_text(encoding="utf-8").strip()) for p in started]
+
+            t0 = time.monotonic()
+            os.killpg(proc.pid, signal.SIGINT)
+            rc = proc.wait(timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertNotEqual(rc, 0)
+            self.assertLess(elapsed, 3.0, f"SIGINT cancellation took too long: {elapsed:.2f}s")
+
+            # Brief settle to confirm no queued modules were launched afterward.
+            time.sleep(0.2)
+            all_started = sorted(markers.glob("*.pid"))
+            self.assertEqual(
+                len(all_started),
+                2,
+                f"Queued modules launched after SIGINT: {[p.name for p in all_started]}",
+            )
+            for pid in pids:
+                self.assertFalse(self._pid_alive(pid), f"Worker PID {pid} survived SIGINT")
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait(timeout=5.0)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    @unittest.skipIf(os.name == "nt", "POSIX SIGTERM semantics")
+    def test_sigterm_terminates_and_reaps_active_workers_without_launching_queued(self) -> None:
+        markers = self.root / "sigterm_markers"
+        markers.mkdir()
+        suite = self._make_sleeping_suite(markers)
+
+        env = os.environ.copy()
+        env.pop("CI_TEST_JOBS", None)
+        proc = subprocess.Popen(
+            [sys.executable, "-B", CI_TESTS_SCRIPT, "--start-dir", str(suite), "--jobs", "2"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if len(list(markers.glob("*.pid"))) >= 2:
+                    break
+                time.sleep(0.02)
+            started = sorted(markers.glob("*.pid"))
+            self.assertEqual(len(started), 2, "Expected 2 active workers before SIGTERM")
+            pids = [int(p.read_text(encoding="utf-8").strip()) for p in started]
+
+            # Send SIGTERM ONLY to the runner process (not the process group).
+            t0 = time.monotonic()
+            os.kill(proc.pid, signal.SIGTERM)
+            rc = proc.wait(timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertNotEqual(rc, 0)
+            self.assertLess(elapsed, 3.0, f"SIGTERM cancellation took too long: {elapsed:.2f}s")
+
+            # Active child processes must already be terminated & reaped when runner exits.
+            for pid in pids:
+                self.assertFalse(self._pid_alive(pid), f"Worker PID {pid} survived SIGTERM")
+            time.sleep(0.2)
+            all_started = sorted(markers.glob("*.pid"))
+            self.assertEqual(
+                len(all_started),
+                2,
+                f"Queued modules launched after SIGTERM: {[p.name for p in all_started]}",
+            )
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait(timeout=5.0)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
 
 if __name__ == "__main__":
