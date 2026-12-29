@@ -1,0 +1,282 @@
+"""CLI startup and public export regressions."""
+from __future__ import annotations
+
+import errno
+import json
+import sqlite3
+import subprocess
+import sys
+import threading
+import tracemalloc
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from adaptive_planning import admin
+from adaptive_planning.store import Store, maintenance_ownership
+from adaptive_planning.types import Review
+from tests.service_fixtures import FakeClock, checkpoint, make_service, step
+
+
+class TestStreamingExport(unittest.TestCase):
+    def test_large_event_payloads_are_streamed_individually(self):
+        count, size = 256, 64 * 1024
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            target = directory / "public.json"
+            with Store(directory / "planning.sqlite", FakeClock()) as store:
+                activity = json.dumps({"observed_activity": "x" * size})
+                store.write(lambda db: db.executemany(
+                    "INSERT INTO events(kind,actor,published_at,payload) VALUES('report_activity','worker',?,?)",
+                    [(store.clock().isoformat(), activity)] * count))
+                tracemalloc.start()
+                try:
+                    admin.export_database(store, target)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertGreater(target.stat().st_size, count * size)
+                self.assertLess(peak, count * size // 2)
+
+    def test_failed_streaming_export_enospc_releases_snapshot_and_allows_maintenance(self) -> None:
+        """ENOSPC mid-export with retained exception must not pin WAL snapshot or block maintenance."""
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            path = directory / "planning.sqlite"
+            clock = FakeClock()
+            now = clock().isoformat()
+            s = Store(path, clock)
+            try:
+                s.write(
+                    lambda db: db.executemany(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('create_plan', 'u', ?, '{}')",
+                        [(now,) for _ in range(600)],
+                    )
+                )
+                self.assertEqual(s.get_store_sequence(), 600)
+
+                real_path_open = Path.open
+                write_calls = 0
+
+                class EnospcWriter:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def write(self, data: str) -> int:
+                        nonlocal write_calls
+                        write_calls += 1
+                        if write_calls >= 300:
+                            raise OSError(errno.ENOSPC, "No space left on device")
+                        return self._inner.write(data)
+
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, *args):
+                        return self._inner.__exit__(*args)
+
+                    def __getattr__(self, name: str):
+                        return getattr(self._inner, name)
+
+                def failing_open(self_path: Path, mode: str = "r", *args, **kwargs):
+                    handle = real_path_open(self_path, mode, *args, **kwargs)
+                    if ".planning-export-" in self_path.name and "w" in mode:
+                        return EnospcWriter(handle)
+                    return handle
+
+                retained_exc: OSError | None = None
+                with patch.object(Path, "open", failing_open):
+                    try:
+                        admin.export_database(s, directory / "export.json")
+                    except OSError as exc:
+                        retained_exc = exc
+
+                self.assertIsNotNone(retained_exc)
+                self.assertEqual(retained_exc.errno, errno.ENOSPC)
+
+                # Commit event 601 while retained_exc (with its traceback) stays alive!
+                s.write(
+                    lambda db: db.execute(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('create_plan', 'u', ?, '{}')",
+                        (now,),
+                    )
+                )
+                self.assertEqual(
+                    s.read(lambda db: db.execute("SELECT MAX(sequence) FROM events").fetchone()[0]),
+                    601,
+                )
+            finally:
+                s.close()
+
+            with closing(sqlite3.connect(path, isolation_level=None)) as ckpt:
+                busy, log_frames, checkpointed = ckpt.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            self.assertEqual(busy, 0)
+            self.assertEqual(log_frames, checkpointed)
+            with maintenance_ownership(directory):
+                admin._normalize_target(path)
+            self.assertIsNotNone(retained_exc)
+
+    def test_slow_export_destination_does_not_pin_authority_wal(self) -> None:
+        """Stalled destination write allows WAL truncation and exports original snapshot only."""
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            path = directory / "planning.sqlite"
+            export_path = directory / "slow-export.json"
+            clock = FakeClock()
+            now = clock().isoformat()
+            with Store(path, clock) as s:
+                s.write(
+                    lambda db: db.executemany(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('create_plan', 'u', ?, '{}')",
+                        [(now,) for _ in range(20)],
+                    )
+                )
+
+                write_paused = threading.Event()
+                release_write = threading.Event()
+                real_path_open = Path.open
+
+                class SlowWriter:
+                    def __init__(self, inner):
+                        self._inner = inner
+                        self._paused_once = False
+
+                    def write(self, data: str) -> int:
+                        if not self._paused_once:
+                            self._paused_once = True
+                            write_paused.set()
+                            if not release_write.wait(timeout=5.0):
+                                raise RuntimeError("Timed out waiting to release slow export")
+                        return self._inner.write(data)
+
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, *args):
+                        return self._inner.__exit__(*args)
+
+                    def __getattr__(self, name: str):
+                        return getattr(self._inner, name)
+
+                def slow_open(self_path: Path, mode: str = "r", *args, **kwargs):
+                    handle = real_path_open(self_path, mode, *args, **kwargs)
+                    if ".planning-export-" in self_path.name and "w" in mode:
+                        return SlowWriter(handle)
+                    return handle
+
+                export_errors: list[BaseException] = []
+
+                def run_export() -> None:
+                    try:
+                        admin.export_database(s, export_path)
+                    except BaseException as exc:
+                        export_errors.append(exc)
+
+                with patch.object(Path, "open", slow_open):
+                    t_exp = threading.Thread(target=run_export)
+                    t_exp.start()
+                    self.assertTrue(write_paused.wait(timeout=5.0))
+
+                    # While export is paused writing to destination, publish update #21 and truncate WAL!
+                    s.write(
+                        lambda db: db.execute(
+                            "INSERT INTO events(kind, actor, published_at, payload) VALUES('pause_plan', 'u', ?, '{}')",
+                            (now,),
+                        )
+                    )
+                    with closing(sqlite3.connect(path, isolation_level=None)) as ckpt:
+                        busy, log_frames, checkpointed = ckpt.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    self.assertEqual(busy, 0, "Slow export destination must not pin authority WAL")
+                    self.assertEqual(log_frames, checkpointed)
+
+                    release_write.set()
+                    t_exp.join(timeout=5.0)
+
+                self.assertEqual(export_errors, [])
+                exported = json.loads(export_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(exported["events"]), 20)
+                self.assertFalse(any(e["kind"] == "pause_plan" for e in exported["events"]))
+                self.assertEqual(s.get_store_sequence(), 21)
+
+    def test_streaming_export_database_matches_reference_json_byte_for_byte(self) -> None:
+        with TemporaryDirectory() as td:
+            d = Path(td)
+            with make_service(d) as f:
+                p1 = f.create(steps=(step("a", review_required=True),))
+                att = f.start(p1, f.assign(p1))
+                cp = checkpoint()
+                f.submit(p1, att, cp)
+                review = Review("rev-1", cp.artifact, "passed", ("finding-1",), cp.evidence, None)
+                f.service.execute(f.command("record_review", dict(step_id="a", review=review), receipt=p1))
+                f.accept(p1, att, cp)
+                p2 = f.create(steps=(step("b"),), creation_id="second-plan")
+                now = f.clock().isoformat()
+
+                def seed_extra(db: sqlite3.Connection) -> None:
+                    db.execute(
+                        "INSERT INTO resources(resource_id, host_id, kind, canonical_path, status, created_at) "
+                        "VALUES('r-surv', ?, 'workspace', '/tmp/s', 'active', ?)",
+                        (f.store.host_id, now),
+                    )
+                    db.execute(
+                        "INSERT INTO resources(resource_id, host_id, kind, canonical_path, status, created_at) "
+                        "VALUES('r-ret', ?, 'workspace', '/tmp/r', 'retired', ?)",
+                        (f.store.host_id, now),
+                    )
+                    db.execute(
+                        "INSERT INTO aliases(alias_id, host_id, canonical_path, resource_id, created_at) "
+                        "VALUES('al-1', ?, '/tmp/s', 'r-surv', ?)",
+                        (f.store.host_id, now),
+                    )
+                    db.execute(
+                        "INSERT INTO resource_redirects(retired_id, survivor_id, created_at) VALUES('r-ret', 'r-surv', ?)",
+                        (now,),
+                    )
+                f.store.write(seed_extra)
+
+                out = d / "streamed-export.json"
+                admin.export_database(f.store, out)
+                raw = out.read_text(encoding="utf-8")
+                parsed = json.loads(raw)
+                self.assertEqual(raw, json.dumps(parsed, sort_keys=True))
+                self.assertEqual(parsed["format_version"], 1)
+                self.assertEqual(len(parsed["plans"]), 2)
+                self.assertEqual([a["alias_id"] for a in parsed["aliases"]], ["al-1"])
+                self.assertEqual([r["retired_id"] for r in parsed["redirects"]], ["r-ret"])
+                self.assertEqual(len(parsed["registry"]), 2)
+                self.assertNotIn(p1.private.orchestrator_token, raw)
+                self.assertNotIn(p2.private.orchestrator_token, raw)
+
+
+class TestCliLazyImports(unittest.TestCase):
+    def test_help_and_init_avoid_heavy_server_imports(self) -> None:
+        script = """
+import json, os, sys, tempfile
+from adaptive_planning.__main__ import main
+
+mode = sys.argv[1]
+if mode == 'help':
+    try:
+        main(['--help'])
+    except SystemExit as e:
+        assert e.code == 0
+elif mode == 'init':
+    with tempfile.TemporaryDirectory() as td:
+        os.environ['ADAPTIVE_PLANNING_DATA_DIR'] = td
+        assert main(['init']) == 0
+
+heavy = [m for m in ('uvicorn', 'starlette', 'mcp', 'adaptive_planning.app', 'adaptive_planning.store') if m in sys.modules]
+print(json.dumps(heavy))
+"""
+        for mode in ("help", "init"):
+            out = subprocess.check_output([sys.executable, "-B", "-c", script, mode], text=True, timeout=15)
+            loaded = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual(loaded, [], f"CLI mode={mode} eagerly imported heavy modules: {loaded}")
+
+
+if __name__ == "__main__":
+    unittest.main()
