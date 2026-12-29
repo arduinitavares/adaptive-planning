@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import sqlite3
+import sys
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -91,35 +92,160 @@ class TestPlanIndexCoveringIndexAndShortCircuit(unittest.TestCase):
                     store.write(seed)
 
                     def verify_eqp(db: sqlite3.Connection) -> None:
-                        group_plan = "\n".join(_eqp_lines(
-                            db,
-                            "SELECT plan_id, state, COUNT(*) FROM steps WHERE plan_id IN (?, ?) GROUP BY plan_id, state",
-                            ("p1", "p2"),
-                        ))
-                        self.assertIn("SEARCH steps USING COVERING INDEX idx_steps_plan_state (plan_id=?)", group_plan)
+                        for phase in ("before_analyze", "after_analyze"):
+                            if phase == "after_analyze":
+                                db.execute("ANALYZE")
+                            with self.subTest(phase=phase):
+                                unfinished_plan = "\n".join(_eqp_lines(
+                                    db,
+                                    "SELECT 1 FROM steps WHERE plan_id = ? AND state NOT IN ('complete', 'retired')",
+                                    ("p1",),
+                                ))
+                                self.assertIn(
+                                    "SEARCH steps USING COVERING INDEX idx_steps_unfinished_state (plan_id=?)",
+                                    unfinished_plan,
+                                )
+                                self.assertNotIn("SCAN steps", unfinished_plan)
+                                self.assertNotIn("USE TEMP B-TREE", unfinished_plan)
 
-                        sql_log: list[str] = []
-                        db.set_trace_callback(sql_log.append)
-                        try:
-                            plans._plan_summaries(db, ["p1"])
-                        finally:
-                            db.set_trace_callback(None)
-                        cand_sql = next(q for q in sql_log if "candidates(" in q)
-                        cand_plan = "\n".join(_eqp_lines(db, cand_sql))
-                        self.assertIn("MATERIALIZE candidates", cand_plan)
-                        self.assertIn("SEARCH s USING INDEX idx_steps_plan_state (plan_id=? AND state=?)", cand_plan)
-                        self.assertEqual(cand_plan.count("SEARCH s USING INDEX idx_steps_plan_state"), 1)
+                                group_plan = "\n".join(_eqp_lines(
+                                    db,
+                                    "SELECT plan_id, state, COUNT(*) FROM steps WHERE plan_id IN (?, ?) GROUP BY plan_id, state",
+                                    ("p1", "p2"),
+                                ))
+                                self.assertIn("SEARCH steps USING COVERING INDEX idx_steps_plan_state (plan_id=?)", group_plan)
+                                self.assertNotIn("SCAN steps", group_plan)
+                                self.assertNotIn("USE TEMP B-TREE", group_plan)
 
-                    store.read(verify_eqp)
+                                ordered_pending_plan = "\n".join(_eqp_lines(
+                                    db,
+                                    "SELECT s.step_id FROM steps s WHERE s.plan_id = ? AND s.state = 'pending' "
+                                    "ORDER BY s.step_id LIMIT 1",
+                                    ("p1",),
+                                ))
+                                self.assertIn(
+                                    "SEARCH s USING COVERING INDEX idx_steps_plan_state (plan_id=? AND state=?)",
+                                    ordered_pending_plan,
+                                )
+                                self.assertNotIn("SCAN s", ordered_pending_plan)
+                                self.assertNotIn("USE TEMP B-TREE", ordered_pending_plan)
 
-            # Drop idx_steps_plan_state to simulate a pre-Build-27 v2 store and verify idempotent backfill.
+                                bad_payload_plan = "\n".join(_eqp_lines(
+                                    db,
+                                    f"SELECT DISTINCT plan_id FROM steps WHERE plan_id IN (?, ?) "
+                                    f"AND {schema.STEPS_BAD_PAYLOAD_EXPR} = 1",
+                                    ("p1", "p2"),
+                                ))
+                                self.assertIn("SEARCH steps USING COVERING INDEX idx_steps_plan_bad_payload", bad_payload_plan)
+                                self.assertNotIn("SCAN steps", bad_payload_plan)
+                                self.assertNotIn("USE TEMP B-TREE", bad_payload_plan)
+
+                                fallback_plan = "\n".join(_eqp_lines(
+                                    db,
+                                    "SELECT plan_id, step_id, state, payload FROM steps "
+                                    "WHERE plan_id IN (?, ?) ORDER BY plan_id, step_id",
+                                    ("p1", "p2"),
+                                ))
+                                self.assertIn("SEARCH steps USING INDEX sqlite_autoindex_steps_1 (plan_id=?)", fallback_plan)
+                                self.assertNotIn("SCAN steps", fallback_plan)
+                                self.assertNotIn("USE TEMP B-TREE", fallback_plan)
+
+                                sql_log: list[str] = []
+                                db.set_trace_callback(sql_log.append)
+                                try:
+                                    plans._plan_summaries(db, ["p1"])
+                                finally:
+                                    db.set_trace_callback(None)
+                                cand_sql = next(q for q in sql_log if "candidates(" in q)
+                                cand_plan = "\n".join(_eqp_lines(db, cand_sql))
+                                self.assertIn("MATERIALIZE checked", cand_plan)
+                                self.assertIn("MATERIALIZE candidates", cand_plan)
+                                self.assertIn("SEARCH s USING COVERING INDEX idx_steps_plan_bad_payload", cand_plan)
+                                self.assertIn("SEARCH s USING INDEX idx_steps_plan_state (plan_id=? AND state=?)", cand_plan)
+                                self.assertEqual(cand_plan.count("SEARCH s USING INDEX idx_steps_plan_state"), 1)
+                                self.assertNotIn("SCAN steps", cand_plan)
+                                self.assertNotIn("USE TEMP B-TREE", cand_plan)
+
+                    store.write(verify_eqp)
+
+            # Drop the three Build-27 indexes, insert corrupt/invalid-UTF-8/NUL rows to simulate a
+            # pre-Build-27 v2 store, and verify ensure_indexes() backfills all three cleanly & idempotently.
+            new_indexes = ("idx_steps_unfinished_state", "idx_steps_plan_state", "idx_steps_plan_bad_payload")
             with closing(sqlite3.connect(db_path, isolation_level=None)) as raw:
-                raw.execute("DROP INDEX IF EXISTS idx_steps_plan_state")
+                for idx_name in new_indexes:
+                    raw.execute(f"DROP INDEX IF EXISTS {idx_name}")
+                raw.execute(
+                    "INSERT INTO steps(plan_id,step_id,title,state,definition_version,payload) "
+                    "VALUES('p1','corrupt-json','c','retired','v1','{broken-json')"
+                )
+                raw.execute(
+                    "INSERT INTO steps(plan_id,step_id,title,state,definition_version,payload) "
+                    "VALUES('p1','corrupt-utf8','u','retired','v1',CAST(X'7B2261223A22FF227D' AS TEXT))"
+                )
+                raw.execute(
+                    "INSERT INTO steps(plan_id,step_id,title,state,definition_version,payload) "
+                    "VALUES('p1','corrupt-nul','n','retired','v1',?)",
+                    (_step_json("corrupt-nul", (), ()) + "\x00junk",),
+                )
                 existing_before = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-                self.assertNotIn("idx_steps_plan_state", existing_before)
+                for idx_name in new_indexes:
+                    self.assertNotIn(idx_name, existing_before)
                 created = schema.ensure_indexes(raw)
-                self.assertEqual(created, ("idx_steps_plan_state",))
+                self.assertEqual(created, new_indexes)
                 self.assertEqual(schema.ensure_indexes(raw), ())
+                self.assertEqual(raw.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+
+    def test_unfinished_step_covering_index_avoids_scanning_completed_steps(self):
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "planning.sqlite"
+            clock = FakeClock()
+            with Store(db_path, clock, host_id="h1") as store:
+                now = clock().isoformat()
+
+                def seed(db: sqlite3.Connection) -> None:
+                    auth = {
+                        "mode": "complete-task", "interval": "i1", "since_revision": 1,
+                        "note": "ok", "baseline": [], "claimed": None,
+                    }
+                    draft_obj = {
+                        "objective": "Unfinished index check", "assumptions": [], "facts": [], "workspace_refs": [],
+                        "authorization": auth, "stop_reason": None, "block_reason": None,
+                    }
+                    plan_payload = json.dumps({"draft": draft_obj})
+                    step_payload = _step_json("s", (), ["ok"])
+                    db.executemany(
+                        "INSERT INTO plans(plan_id,generation,revision,status,title,ownership_version,created_at,updated_at,payload) "
+                        "VALUES(?,?,1,'complete','P',1,?,?,?)",
+                        [(f"p{i:03d}", f"g{i:03d}", now, now, plan_payload) for i in range(50)],
+                    )
+                    db.executemany(
+                        "INSERT INTO steps(plan_id,step_id,title,state,definition_version,payload) VALUES(?,?,?,?,?,?)",
+                        [
+                            (f"p{i:03d}", f"s{j:03d}", "s", "pending" if (i < 2 and j == 0) else "complete", "v1", step_payload)
+                            for i in range(50)
+                            for j in range(100)
+                        ],
+                    )
+
+                store.write(seed)
+
+                def check_members_eqp(db: sqlite3.Connection) -> None:
+                    for phase in ("before_analyze", "after_analyze"):
+                        if phase == "after_analyze":
+                            db.execute("ANALYZE")
+                        with self.subTest(phase=phase):
+                            eqp = "\n".join(_eqp_lines(
+                                db,
+                                "SELECT 1 FROM steps s WHERE s.plan_id = ? AND s.state NOT IN ('complete', 'retired')",
+                                ("p049",),
+                            ))
+                            self.assertIn("SEARCH s USING COVERING INDEX idx_steps_unfinished_state (plan_id=?)", eqp)
+                            # Verify plan_tabs._members classifies 2 open and 48 completed accurately.
+                            tabs = [row[-1] for row in plan_tabs._members(db)]
+                            self.assertEqual(tabs.count("open"), 2)
+                            self.assertEqual(tabs.count("completed"), 48)
+
+                store.write(check_members_eqp)
 
     def test_short_circuit_avoids_deserializing_all_steps_on_large_ready_plan(self):
         with make_service() as f:
@@ -533,6 +659,174 @@ class TestPlanIndexShortCircuitParity(unittest.TestCase):
                     f.service._run_read(lambda db, p=pid: plans._plan_summary(db, p))
                 with self.assertRaises(exc_type):
                     f.service._run_read(lambda db, p=pid: plans._plan_summaries(db, [p]))
+
+    def test_corrupt_sibling_step_fails_closed_across_all_states_even_with_ready_step(self):
+        big_int_4301 = '{"definition":{"dependencies":[]},"evidence":[],"n":' + ("9" * 4301) + "}"
+        corrupt_payloads = (
+            ("malformed-brace", "{", json.JSONDecodeError),
+            ("missing-definition", "{}", KeyError),
+            ("null-dependencies", '{"definition":{"dependencies":null},"evidence":[]}', TypeError),
+            ("null-evidence", '{"definition":{"dependencies":[]},"evidence":null}', TypeError),
+            ("int-4301-digits", big_int_4301, ValueError),
+            ("trailing-nul", _step_json("c", (), ()) + "\x00junk", json.JSONDecodeError),
+        )
+        for sibling_state in ("pending", "complete", "retired", "blocked", "in-progress"):
+            for label, bad_payload, exc_type in corrupt_payloads:
+                with self.subTest(sibling_state=sibling_state, case=label), make_service() as f:
+                    pid = f.create(
+                        creation_id=f"sib-{sibling_state}-{label}",
+                        steps=(step("a"), step("b", ("a",)), step("c", ("a",))),
+                    ).current_metadata.plan_id
+                    set_step_state(f.store, pid, "a", "complete", ("ok",))
+                    # b is genuinely ready and precedes c alphabetically; corrupt sibling c must still raise!
+                    _set_raw_step_payload(f.store, pid, "c", bad_payload, state=sibling_state)
+                    with self.assertRaises(exc_type):
+                        f.service._run_read(lambda db, p=pid: plans._plan_summary(db, p))
+                    with self.assertRaises(exc_type):
+                        f.service._run_read(lambda db, p=pid: plans._plan_summaries(db, [p]))
+
+        # Lowering sys.set_int_max_str_digits below 4300 at runtime must disable the fast path and still fail closed.
+        with make_service() as f:
+            pid = f.create(
+                creation_id="sib-low-int-limit",
+                steps=(step("a"), step("b", ("a",)), step("c", ("a",))),
+            ).current_metadata.plan_id
+            set_step_state(f.store, pid, "a", "complete", ("ok",))
+            big_700 = '{"definition":{"dependencies":[]},"evidence":[],"n":' + ("9" * 700) + "}"
+            _set_raw_step_payload(f.store, pid, "c", big_700, state="retired")
+            old_limit = sys.get_int_max_str_digits()
+            sys.set_int_max_str_digits(640)
+            try:
+                with self.assertRaises(ValueError):
+                    f.service._run_read(lambda db, p=pid: plans._plan_summary(db, p))
+            finally:
+                sys.set_int_max_str_digits(old_limit)
+
+    def test_invalid_utf8_stored_as_text_fails_closed_in_all_step_positions(self):
+        # Raw invalid UTF-8 sequences stored as TEXT via SQLite CAST(... AS TEXT)
+        invalid_utf8_hexes = (
+            ("raw-0xff", b'{"definition":{"dependencies":["missing"]},"evidence":["\xff"]}'.hex()),
+            ("overlong-c0af", b'{"definition":{"dependencies":["missing"]},"evidence":["\xc0\xaf"]}'.hex()),
+            ("utf8-surrogate-eda080", b'{"definition":{"dependencies":["missing"]},"evidence":["\xed\xa0\x80"]}'.hex()),
+            ("above-max-f4908080", b'{"definition":{"dependencies":["missing"]},"evidence":["\xf4\x90\x80\x80"]}'.hex()),
+        )
+        for label, hex_val in invalid_utf8_hexes:
+            for position in ("blocked-pending", "completed-prereq", "retired-sibling-with-ready-step"):
+                with self.subTest(label=label, position=position), make_service() as f:
+                    pid = f.create(
+                        creation_id=f"utf8-{label}-{position}",
+                        steps=(step("a"), step("b", ("a",)), step("c", ("a",))),
+                    ).current_metadata.plan_id
+                    set_step_state(f.store, pid, "a", "complete", ("ok",))
+                    if position == "blocked-pending":
+                        # Make c blocked too so only invalid-UTF-8 b could prevent blocked classification.
+                        _set_raw_step_payload(f.store, pid, "c", _step_json("c", ("missing",), ()))
+                        target_step, target_state = "b", "pending"
+                    elif position == "completed-prereq":
+                        _set_raw_step_payload(f.store, pid, "c", _step_json("c", ("missing",), ()))
+                        target_step, target_state = "a", "complete"
+                    else:
+                        target_step, target_state = "c", "retired"
+
+                    f.store.write(
+                        lambda db, p=pid, s=target_step, st=target_state, hx=hex_val: db.execute(
+                            f"UPDATE steps SET state = ?, payload = CAST(X'{hx}' AS TEXT) "
+                            f"WHERE plan_id = ? AND step_id = ?",
+                            (st, p, s),
+                        )
+                    )
+                    with self.assertRaises(sqlite3.OperationalError):
+                        f.service._run_read(lambda db, p=pid: plans._plan_summary(db, p))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        f.service._run_read(lambda db, p=pid: plans._plan_summaries(db, [p]))
+
+    def test_step_id_evaluation_order_and_lone_surrogate_dependency_parity(self):
+        with make_service() as f:
+            def new_plan(cid: str, steps_tuple) -> str:
+                d = dataclasses.replace(draft(steps=steps_tuple), objective=f"Order {cid}")
+                rec = f.service.execute(f.command("create_plan", {
+                    "creation_id": cid, "draft": d, "new_plan_intent": f"order {cid}",
+                }))
+                return rec.current_metadata.plan_id
+
+            # 1. Step order (a complete, b ready, c unhashable deps) -> stops at b -> running
+            #    (matching base _plan_summaries' (plan_id, step_id) PK scan order)!
+            p_ready_first = new_plan("ord-ready-first", (step("a"), step("b", ("a",)), step("c", ("a",))))
+            set_step_state(f.store, p_ready_first, "a", "complete", ("ok",))
+            _set_raw_step_payload(
+                f.store, p_ready_first, "c",
+                '{"definition":{"dependencies":[[]]},"evidence":[]}',
+            )
+            self.assertEqual(f.service._run_read(lambda db: plans._plan_summary(db, p_ready_first))["status"], "running")
+            self.assertEqual(
+                f.service._run_read(lambda db: plans._plan_summaries(db, [p_ready_first]))[0]["status"],
+                "running",
+            )
+
+            # 2. Step order (a complete, b unhashable deps, c ready) -> hits b first -> raises TypeError!
+            #    Also test with steps inserted in reverse rowid order (c before b) to prove PK step_id order!
+            p_bad_first = new_plan("ord-bad-first", (step("a"), step("c", ("a",)), step("b", ("a",))))
+            set_step_state(f.store, p_bad_first, "a", "complete", ("ok",))
+            _set_raw_step_payload(
+                f.store, p_bad_first, "b",
+                '{"definition":{"dependencies":[[]]},"evidence":[]}',
+            )
+            with self.assertRaises(TypeError):
+                _canonical_status(f, p_bad_first)
+            with self.assertRaises(TypeError):
+                f.service._run_read(lambda db: plans._plan_summary(db, p_bad_first))
+            with self.assertRaises(TypeError):
+                f.service._run_read(lambda db: plans._plan_summaries(db, [p_bad_first]))
+
+            # 3. Same ordering under fallback path (first-step authorization)!
+            p_fb_bad_first = new_plan("ord-fb-bad-first", (step("a"), step("c", ("a",)), step("b", ("a",))))
+            set_step_state(f.store, p_fb_bad_first, "a", "complete", ("ok",))
+            _set_authorization(f.store, p_fb_bad_first, Authorization("first-step", "i1", 1, "note", ("a",), None))
+            _set_raw_step_payload(
+                f.store, p_fb_bad_first, "b",
+                '{"definition":{"dependencies":[[]]},"evidence":[]}',
+            )
+            with self.assertRaises(TypeError):
+                f.service._run_read(lambda db: plans._plan_summary(db, p_fb_bad_first))
+
+            p_fb_ready_first = new_plan("ord-fb-ready-first", (step("a"), step("b", ("a",)), step("c", ("a",))))
+            set_step_state(f.store, p_fb_ready_first, "a", "complete", ("ok",))
+            _set_authorization(f.store, p_fb_ready_first, Authorization("first-step", "i1", 1, "note", ("a",), None))
+            _set_raw_step_payload(
+                f.store, p_fb_ready_first, "c",
+                '{"definition":{"dependencies":[[]]},"evidence":[]}',
+            )
+            self.assertEqual(f.service._run_read(lambda db: plans._plan_summary(db, p_fb_ready_first))["status"], "running")
+
+            # 4. Complete step a with unhashable deps + ready pending step b -> running!
+            p_complete_unhashable = new_plan("ord-complete-unhashable", (step("a"), step("b", ("a",))))
+            _set_raw_step_payload(
+                f.store, p_complete_unhashable, "a",
+                '{"definition":{"dependencies":[[]]},"evidence":["ok"]}',
+                state="complete",
+            )
+            self.assertEqual(f.service._run_read(lambda db: plans._plan_summary(db, p_complete_unhashable))["status"], "running")
+            self.assertEqual(_canonical_status(f, p_complete_unhashable), "running")
+
+            # 5. Escaped lone surrogate "\ud800" in dependency -> blocked without UnicodeEncodeError!
+            p_lone_dep = new_plan("lone-surrogate-dep", (step("a"), step("b", ("a",))))
+            set_step_state(f.store, p_lone_dep, "a", "complete", ("ok",))
+            _set_raw_step_payload(
+                f.store, p_lone_dep, "b",
+                '{"definition":{"dependencies":["a\\ud800"]},"evidence":[]}',
+            )
+            self.assertEqual(f.service._run_read(lambda db: plans._plan_summary(db, p_lone_dep))["status"], "blocked")
+            self.assertEqual(_canonical_status(f, p_lone_dep), "blocked")
+
+            # 6. Escaped lone surrogate "\ud800" in completed evidence -> running without UnicodeEncodeError!
+            p_lone_ev = new_plan("lone-surrogate-ev", (step("a"), step("b", ("a",))))
+            _set_raw_step_payload(
+                f.store, p_lone_ev, "a",
+                '{"definition":{"dependencies":[]},"evidence":["\\ud800"]}',
+                state="complete",
+            )
+            self.assertEqual(f.service._run_read(lambda db: plans._plan_summary(db, p_lone_ev))["status"], "running")
+            self.assertEqual(_canonical_status(f, p_lone_ev), "running")
 
 
 if __name__ == "__main__":

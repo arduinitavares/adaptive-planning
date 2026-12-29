@@ -1400,6 +1400,8 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
     """Batch-hydrate compact summaries through _status_kernel with O(1) draft retention."""
     if not plan_ids:
         return []
+    import sys
+    from adaptive_planning.schema import STEPS_BAD_PAYLOAD_EXPR
     from adaptive_planning.store import store_is_held
 
     store_hold = store_is_held(connection)
@@ -1532,66 +1534,43 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
     if needs_ready_check:
         ready_ids = list(dict.fromkeys(needs_ready_check))
         ready_auth = {pid: _authorization(plan_meta[pid][6]) for pid in ready_ids}
+        int_limit = sys.get_int_max_str_digits()
+        fast_path_allowed = int_limit == 0 or int_limit >= 4300
         fast_ids: list[str] = []
         fallback_ids: list[str] = []
         for pid in ready_ids:
             auth = ready_auth[pid]
-            if ("\x00" not in pid and hold_counts.get(pid, 0) == 0
+            if (fast_path_allowed and "\x00" not in pid and hold_counts.get(pid, 0) == 0
                     and auth.mode == "complete-task" and not auth.baseline):
                 fast_ids.append(pid)
             else:
                 fallback_ids.append(pid)
 
         if fast_ids:
-            digits_32 = "[0-9]" * 32
-
-            def _clean_step_json_sql(col: str) -> str:
-                return (
-                    f"typeof({col}) = 'text' "
-                    f"AND instr(CAST({col} AS BLOB), X'00') = 0 "
-                    f"AND {col} NOT GLOB '*\\u*' "
-                    f"AND {col} NOT GLOB '*\"definition\"*\"definition\"*' "
-                    f"AND {col} NOT GLOB '*\"dependencies\"*\"dependencies\"*' "
-                    f"AND {col} NOT GLOB '*\"evidence\"*\"evidence\"*' "
-                    f"AND (octet_length({col}) <= 640 OR {col} NOT GLOB '*{digits_32}*') "
-                    f"AND json_valid({col})"
-                )
-
-            # A pending step is definitely blocked in SQL only when its payload and every
-            # inspected completed prerequisite pass strict NUL-free, non-escaped, non-duplicate
-            # JSON guards and at least one text dependency is guaranteed unsatisfied in Python.
-            # Any ready, ambiguous, Unicode-whitespace, escaped, duplicate-key, huge-integer, or
-            # malformed step yields 0 here and is returned as the candidate for exact Python
-            # verification (falling back to the full Python evaluator if that candidate is not ready).
+            # Every plan that passes the O(1) idx_steps_plan_bad_payload covering pre-check is
+            # guaranteed to contain only clean printable-ASCII, NUL-free, \u-free, non-duplicate,
+            # RFC-8259 JSON objects with normative definition.dependencies arrays and optional
+            # evidence arrays across ALL step states. For clean plans, a pending step is definitely
+            # blocked iff every dependency is text and at least one is missing, non-complete, or
+            # has missing/empty/non-text/ASCII-whitespace-only evidence. Any ready step or non-text
+            # dependency yields 0 in ascending step_id order (idx_steps_plan_state) and is verified
+            # in Python (routing non-ready or non-text-dep plans to the exact Python fallback).
             definitely_blocked_sql = (
-                f"CASE WHEN {_clean_step_json_sql('s.payload')} THEN ("
-                f"  CASE WHEN json_type(s.payload, '$.definition.dependencies') = 'array' "
-                f"        AND (json_type(s.payload, '$.evidence') IS NULL "
-                f"             OR json_type(s.payload, '$.evidence') = 'array') THEN ("
-                f"    COALESCE(("
-                f"      SELECT MAX(CASE "
-                f"        WHEN dep.type IS NOT 'text' THEN 2 "
-                f"        WHEN p.step_id IS NULL OR p.state != 'complete' THEN 1 "
-                f"        WHEN {_clean_step_json_sql('p.payload')} THEN ("
-                f"          CASE "
-                f"            WHEN json_type(p.payload, '$.definition.dependencies') IS NOT 'array' THEN 2 "
-                f"            WHEN json_type(p.payload, '$.evidence') IS NULL THEN 1 "
-                f"            WHEN json_type(p.payload, '$.evidence') IS NOT 'array' THEN 2 "
-                f"            WHEN json_array_length(p.payload, '$.evidence') = 0 "
-                f"              OR EXISTS ("
-                f"                SELECT 1 FROM json_each(p.payload, '$.evidence') ev "
-                f"                WHERE ev.type IS NOT 'text' OR trim(ev.value, {_ASCII_WS_SQL}) = ''"
-                f"              ) THEN 1 "
-                f"            ELSE 0 "
-                f"          END"
-                f"        ) "
-                f"        ELSE 2 "
-                f"      END) "
-                f"      FROM json_each(s.payload, '$.definition.dependencies') dep "
-                f"      LEFT JOIN steps p ON p.plan_id = s.plan_id AND p.step_id = dep.value"
-                f"    ), 0) = 1"
-                f"  ) ELSE 0 END"
-                f") ELSE 0 END"
+                f"COALESCE(("
+                f"  SELECT MAX(CASE "
+                f"    WHEN dep.type IS NOT 'text' THEN 2 "
+                f"    WHEN p.step_id IS NULL OR p.state != 'complete' THEN 1 "
+                f"    WHEN json_type(p.payload, '$.evidence') IS NULL "
+                f"      OR json_array_length(p.payload, '$.evidence') = 0 "
+                f"      OR EXISTS ("
+                f"        SELECT 1 FROM json_each(p.payload, '$.evidence') ev "
+                f"        WHERE ev.type IS NOT 'text' OR trim(ev.value, {_ASCII_WS_SQL}) = ''"
+                f"      ) THEN 1 "
+                f"    ELSE 0 "
+                f"  END) "
+                f"  FROM json_each(s.payload, '$.definition.dependencies') dep "
+                f"  LEFT JOIN steps p ON p.plan_id = s.plan_id AND p.step_id = dep.value"
+                f"), 0) = 1"
             )
 
             candidate_steps: list[tuple[str, str, tuple[Any, ...]]] = []
@@ -1599,21 +1578,36 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
             for offset in range(0, len(fast_ids), 450):
                 chunk = fast_ids[offset:offset + 450]
                 values_sql = ",".join("(?)" for _ in chunk)
-                for pid, sid, raw_step_payload in connection.execute(
+                for pid, sid, raw_step_payload, is_bad in connection.execute(
                     f"WITH targets(plan_id) AS (VALUES {values_sql}), "
-                    f"candidates(plan_id, step_id) AS MATERIALIZED ("
-                    f"  SELECT t.plan_id, ("
-                    f"    SELECT s.step_id FROM steps s "
-                    f"    WHERE s.plan_id = t.plan_id AND s.state = 'pending' "
-                    f"      AND ({definitely_blocked_sql}) = 0 "
-                    f"    LIMIT 1"
-                    f"  ) FROM targets t"
+                    f"checked(plan_id, is_bad) AS MATERIALIZED ("
+                    f"  SELECT t.plan_id, "
+                    f"    EXISTS ("
+                    f"      SELECT 1 FROM steps s "
+                    f"      WHERE s.plan_id = t.plan_id AND {STEPS_BAD_PAYLOAD_EXPR} = 1"
+                    f"    ) "
+                    f"  FROM targets t"
+                    f"), "
+                    f"candidates(plan_id, step_id, is_bad) AS MATERIALIZED ("
+                    f"  SELECT c.plan_id, "
+                    f"    CASE WHEN c.is_bad THEN NULL ELSE ("
+                    f"      SELECT s.step_id FROM steps s "
+                    f"      WHERE s.plan_id = c.plan_id AND s.state = 'pending' "
+                    f"        AND ({definitely_blocked_sql}) = 0 "
+                    f"      ORDER BY s.step_id "
+                    f"      LIMIT 1"
+                    f"    ) END, "
+                    f"    c.is_bad "
+                    f"  FROM checked c"
                     f") "
-                    f"SELECT c.plan_id, c.step_id, s.payload "
+                    f"SELECT c.plan_id, c.step_id, s.payload, c.is_bad "
                     f"FROM candidates c "
                     f"LEFT JOIN steps s ON s.plan_id = c.plan_id AND s.step_id = c.step_id",
                     chunk,
                 ):
+                    if is_bad:
+                        fallback_ids.append(pid)
+                        continue
                     if sid is None:
                         continue
                     if "\x00" in sid:
@@ -1686,7 +1680,7 @@ def _plan_summaries(connection: sqlite3.Connection, plan_ids: list[PlanId]) -> l
             current_steps: list[tuple[str, str, tuple[str, ...], bool]] = []
             for pid, sid, state, raw_step_payload in connection.execute(
                 f"SELECT plan_id, step_id, state, payload FROM steps "
-                f"WHERE plan_id IN ({fb_placeholders}) ORDER BY plan_id",
+                f"WHERE plan_id IN ({fb_placeholders}) ORDER BY plan_id, step_id",
                 fallback_ids,
             ):
                 if current_pid is not None and pid != current_pid:

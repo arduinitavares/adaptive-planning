@@ -39,6 +39,32 @@ _RESOURCE_V1 = f"""
                     '$.case_insensitive', '$.external_identity') = '{{}}'
 """
 
+_DIGITS_16 = "[0-9]" * 16
+
+# Flag any step payload that cannot safely use the SQLite short-circuit fast path:
+# non-text storage, raw NUL or non-printable/non-ASCII bytes (including invalid UTF-8),
+# \u escapes (escaped keys, \u0000, lone surrogates, escaped Unicode whitespace),
+# duplicate top-level/nested keys, >=4300-byte payloads containing long digit runs,
+# invalid JSON (malformed, NaN/Infinity, >1000 nesting), or non-normative object/array shapes.
+# CASE guarantees json_type() never runs on malformed JSON during INSERT/UPDATE/CREATE INDEX.
+STEPS_BAD_PAYLOAD_EXPR: str = f"""(CASE
+    WHEN typeof(payload) != 'text' THEN 1
+    WHEN instr(CAST(payload AS BLOB), X'00') > 0 THEN 1
+    WHEN payload GLOB '*[^ -~]*' THEN 1
+    WHEN instr(payload, char(92) || 'u') > 0 THEN 1
+    WHEN payload GLOB '*"definition"*"definition"*' THEN 1
+    WHEN payload GLOB '*"dependencies"*"dependencies"*' THEN 1
+    WHEN payload GLOB '*"evidence"*"evidence"*' THEN 1
+    WHEN length(CAST(payload AS BLOB)) >= 4300 AND payload GLOB '*{_DIGITS_16}*' THEN 1
+    WHEN NOT json_valid(payload) THEN 1
+    WHEN json_type(payload) IS NOT 'object' THEN 1
+    WHEN json_type(payload, '$.definition') IS NOT 'object' THEN 1
+    WHEN json_type(payload, '$.definition.dependencies') IS NOT 'array' THEN 1
+    WHEN json_type(payload, '$.evidence') IS NOT NULL
+         AND json_type(payload, '$.evidence') IS NOT 'array' THEN 1
+    ELSE 0
+END)"""
+
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS restore_origins (
     restore_id TEXT PRIMARY KEY,
@@ -95,7 +121,12 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 );""",
     """CREATE INDEX IF NOT EXISTS idx_steps_unfinished ON steps (plan_id)
 WHERE state NOT IN ('complete', 'retired');""",
-    """CREATE INDEX IF NOT EXISTS idx_steps_plan_state ON steps (plan_id, state);""",
+    """CREATE INDEX IF NOT EXISTS idx_steps_unfinished_state ON steps (plan_id, state)
+WHERE state NOT IN ('complete', 'retired');""",
+    """CREATE INDEX IF NOT EXISTS idx_steps_plan_state ON steps (plan_id, state, step_id);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_steps_plan_bad_payload
+ON steps (plan_id, {STEPS_BAD_PAYLOAD_EXPR}, step_id)
+WHERE {STEPS_BAD_PAYLOAD_EXPR} = 1;""",
     # 4. attempts
     """CREATE TABLE IF NOT EXISTS attempts (
     plan_id TEXT NOT NULL,
