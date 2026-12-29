@@ -987,7 +987,6 @@ class _ToolSpec(NamedTuple):
     arg_model: Any
     output_model: Any
     wrap_output: bool
-    adapter: Any
     parameters_json: str
     output_schema_json: str | None
     is_async: bool
@@ -1014,7 +1013,6 @@ def _tool_spec(name: str, handler: Callable, annotations: ToolAnnotations) -> _T
             arg_model=meta.arg_model,
             output_model=meta.output_model,
             wrap_output=meta.wrap_output,
-            adapter=getattr(meta, "_adapter", None),
             parameters_json=json.dumps(template.parameters),
             output_schema_json=json.dumps(meta.output_schema) if meta.output_schema is not None else None,
             is_async=template.is_async,
@@ -1035,8 +1033,6 @@ def build_mcp(service: PlanningService) -> MCPServer:
         output_schema = json.loads(spec.output_schema_json) if spec.output_schema_json is not None else None
         metadata = FuncMetadata(arg_model=spec.arg_model, output_model=spec.output_model,
                                 output_schema=output_schema, wrap_output=spec.wrap_output)
-        if spec.adapter is not None:
-            metadata._adapter = spec.adapter
         tools.append(Tool(fn=handler, name=name, description=handler.__doc__ or "",
                           annotations=annotations, parameters=json.loads(spec.parameters_json),
                           fn_metadata=metadata, is_async=spec.is_async, context_kwarg=spec.context_kwarg))

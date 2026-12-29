@@ -226,6 +226,70 @@ class TestService(unittest.TestCase):
         self.assertTrue(fresh["create_plan"].output_schema)
         self.assertTrue(fresh["create_plan"].annotations.idempotent_hint)
 
+    def test_tool_spec_cache_recovers_cleanly_after_construction_failure(self):
+        original = transport.Tool.from_function
+
+        def fail_once(fn, *args, **kwargs):
+            if kwargs.get("name") == "create_plan":
+                raise RuntimeError("synthetic tool construction failure")
+            return original(fn, *args, **kwargs)
+
+        with patch.dict(transport._TOOL_SPECS, {}, clear=True):
+            with patch.object(transport.Tool, "from_function", side_effect=fail_once):
+                with self.assertRaisesRegex(RuntimeError, "synthetic tool construction failure"):
+                    transport.build_mcp(self.f.service)
+            self.assertNotIn("create_plan", transport._TOOL_SPECS)
+            recovered = transport.build_mcp(self.f.service)
+            tools = {t.name: t for t in asyncio.run(recovered.list_tools())}
+            self.assertEqual(tools["create_plan"].input_schema["properties"],
+                             {"command": {"$ref": "#/$defs/CreatePlanInput"}})
+
+    def test_narrow_mutation_schemas_match_command_input_union_branches(self):
+        def reachable_defs(root_ref, all_defs):
+            prefix = "#/$defs/"
+            needed = {}
+            queue = [root_ref.removeprefix(prefix)]
+            while queue:
+                name = queue.pop()
+                if name in needed:
+                    continue
+                defn = all_defs[name]
+                needed[name] = defn
+                stack = [defn]
+                while stack:
+                    item = stack.pop()
+                    if isinstance(item, dict):
+                        ref = item.get("$ref")
+                        if isinstance(ref, str) and ref.startswith(prefix):
+                            queue.append(ref.removeprefix(prefix))
+                        stack.extend(item.values())
+                    elif isinstance(item, list):
+                        stack.extend(item)
+            return needed
+
+        attempt = self.f.assign(self.created)
+        commands = self.mutation_commands(attempt)
+        union_adapter = TypeAdapter(transport.CommandInput)
+        union_schema = union_adapter.json_schema(by_alias=True)
+        mapping = union_schema["discriminator"]["mapping"]
+        self.assertEqual(set(mapping), set(MUTATIONS))
+
+        server = transport.build_mcp(self.f.service)
+        tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+        for kind in MUTATIONS:
+            with self.subTest(mutation=kind):
+                branch_ref = mapping[kind]
+                schema = tools[kind].input_schema
+                self.assertEqual(schema["required"], ["command"])
+                self.assertEqual(schema["properties"], {"command": {"$ref": branch_ref}})
+                self.assertEqual(schema["$defs"], reachable_defs(branch_ref, union_schema["$defs"]))
+
+                wire = commands[kind][0]
+                union_parsed = union_adapter.validate_python(wire).model_dump(mode="python")
+                tool_arg_model = server._tool_manager.get_tool(kind).fn_metadata.arg_model
+                narrow_parsed = tool_arg_model.model_validate({"command": wire}).command.model_dump(mode="python")
+                self.assertEqual(narrow_parsed, union_parsed)
+
     def mutation_commands(self, attempt):
         cp = checkpoint()
         claim = ResourceClaim("synthetic-host", "external", None, None, None, False, None, "matrix-external")
@@ -305,29 +369,51 @@ class TestService(unittest.TestCase):
         commands = self.mutation_commands(attempt)
         server = transport.build_mcp(self.f.service)
         handlers = transport.registered_handlers(self.f.service)
-        tokens = (self.created.private.orchestrator_token, attempt.private.attempt_token)
+        owner_token = self.created.private.orchestrator_token
+        worker_token = attempt.private.attempt_token
+        self.assertTrue(owner_token and worker_token)
+        tokens = (owner_token, worker_token)
+        # Ensure our wrong-kind probes actually carry issued credentials (unlike bootstrap kinds).
+        self.assertEqual(commands["revise_plan"][0]["orchestrator_token"], owner_token)
+        self.assertEqual(commands["assign_step"][0]["orchestrator_token"], owner_token)
+        self.assertEqual(commands["start_step"][0]["attempt_token"], worker_token)
+        self.assertEqual(commands["report_activity"][0]["attempt_token"], worker_token)
+        captured = self.capture_logs()
         before = self.snapshot()
         with patch.object(self.f.service, "execute") as execute:
             async def exercise():
                 for kind in MUTATIONS:
-                    wrong = "takeover" if kind == "create_plan" else "create_plan"
-                    with self.subTest(kind=kind):
-                        result = await server.call_tool(kind, {"command": commands[wrong][0]})
-                        self.assertTrue(result.is_error)
-                        error = result.structured_content["error"]
-                        self.assertEqual(error["code"], "invalid")
-                        self.assertGreaterEqual(error["validation_error_count"], 1)
-                        self.assertIn({"loc": ["command", "kind"], "message": "Invalid value."}, error["details"])
-                        encoded = json.dumps(result.model_dump(mode="json", by_alias=True))
-                        for token in tokens:
-                            self.assertNotIn(token, encoded)
-                        wrong_model = transport._MUTATION_INPUT_MODELS[wrong].model_validate(commands[wrong][0])
-                        with self.assertRaises(transport._ServiceToolError) as raised:
-                            handlers[kind](wrong_model)
-                        self.assertEqual(raised.exception.payload["error"]["code"], "invalid")
-                        execute.assert_not_called()
-                        self.assertEqual(self.snapshot(), before)
+                    wrong_owner = "assign_step" if kind == "revise_plan" else "revise_plan"
+                    wrong_worker = "report_activity" if kind == "start_step" else "start_step"
+                    for wrong, token_field, expected_token in (
+                        (wrong_owner, "orchestrator_token", owner_token),
+                        (wrong_worker, "attempt_token", worker_token),
+                    ):
+                        with self.subTest(kind=kind, wrong=wrong):
+                            wire = commands[wrong][0]
+                            self.assertEqual(wire[token_field], expected_token)
+                            result = await server.call_tool(kind, {"command": wire})
+                            self.assertTrue(result.is_error)
+                            error = result.structured_content["error"]
+                            self.assertEqual(error["code"], "invalid")
+                            self.assertGreaterEqual(error["validation_error_count"], 1)
+                            self.assertIn({"loc": ["command", "kind"], "message": "Invalid value."}, error["details"])
+                            encoded = json.dumps(result.model_dump(mode="json", by_alias=True))
+                            for token in tokens:
+                                self.assertNotIn(token, encoded)
+                            wrong_model = transport._MUTATION_INPUT_MODELS[wrong].model_validate(wire)
+                            with self.assertRaises(transport._ServiceToolError) as raised:
+                                handlers[kind](wrong_model)
+                            self.assertEqual(raised.exception.payload["error"]["code"], "invalid")
+                            direct_text = json.dumps(raised.exception.payload) + str(raised.exception)
+                            for token in tokens:
+                                self.assertNotIn(token, direct_text)
+                            execute.assert_not_called()
+                            self.assertEqual(self.snapshot(), before)
             asyncio.run(exercise())
+        log_output = "\n".join(captured.lines)
+        for token in tokens:
+            self.assertNotIn(token, log_output)
 
     def test_planning_reads_keep_issued_grants_private_and_do_not_mutate(self):
         attempt = self.f.assign(self.created)
