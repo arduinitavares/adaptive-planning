@@ -136,9 +136,14 @@ def _validate_and_freeze_json_tree(val: Any, seen: set[int] | None = None) -> An
         if not math.isfinite(val):
             raise DomainError("invalid", "Non-finite float values are not permitted in JSON tree")
         return val
-    if seen is None:
-        seen = set()
-    if t is dict or t is FrozenDict:
+    is_mapping = t is dict or t is FrozenDict
+    is_seq = not is_mapping and (t is list or t is tuple)
+    if not is_mapping and not is_seq:
+        is_seq = isinstance(val, (list, tuple))
+        is_mapping = not is_seq and isinstance(val, Mapping)
+    if is_mapping:
+        if seen is None:
+            seen = set()
         ptr = id(val)
         if ptr in seen:
             raise DomainError("invalid", "Cyclic reference detected in JSON tree")
@@ -154,37 +159,9 @@ def _validate_and_freeze_json_tree(val: Any, seen: set[int] | None = None) -> An
             raise DomainError("invalid", f"Maximum nesting depth exceeded or cycle detected: {e}") from e
         finally:
             seen.remove(ptr)
-    if t is list or t is tuple:
-        ptr = id(val)
-        if ptr in seen:
-            raise DomainError("invalid", "Cyclic reference detected in JSON tree")
-        seen.add(ptr)
-        try:
-            return tuple(
-                item if type(item) in _SAFE_SCALARS else _validate_and_freeze_json_tree(item, seen)
-                for item in val
-            )
-        except RecursionError as e:
-            raise DomainError("invalid", f"Maximum nesting depth exceeded or cycle detected: {e}") from e
-        finally:
-            seen.remove(ptr)
-    if isinstance(val, _MAPPING_TYPES):
-        ptr = id(val)
-        if ptr in seen:
-            raise DomainError("invalid", "Cyclic reference detected in JSON tree")
-        seen.add(ptr)
-        try:
-            res = {}
-            for k, v in val.items():
-                if type(k) is not str and not isinstance(k, str):
-                    raise DomainError("invalid", f"Mapping keys in JSON tree must be strings, got {type(k).__name__}")
-                res[k] = v if type(v) in _SAFE_SCALARS else _validate_and_freeze_json_tree(v, seen)
-            return FrozenDict._from_frozen(res)
-        except RecursionError as e:
-            raise DomainError("invalid", f"Maximum nesting depth exceeded or cycle detected: {e}") from e
-        finally:
-            seen.remove(ptr)
-    if isinstance(val, (list, tuple)):
+    if is_seq:
+        if seen is None:
+            seen = set()
         ptr = id(val)
         if ptr in seen:
             raise DomainError("invalid", "Cyclic reference detected in JSON tree")
@@ -342,7 +319,7 @@ class Authorization:
     claimed: StepId | None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class RetirementRequest:
     step_id: StepId
     reason: str
@@ -361,13 +338,13 @@ class ReservationView:
     repository_exclusive: bool
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class AuthorizationChange:
     mode: Literal["plan-only", "first-step", "complete-task"]
     note: str
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ResourceClaim:
     host_id: str
     kind: Literal["repository", "workspace", "external"]
@@ -390,7 +367,7 @@ class ExecutionContext:
     checked_base: str | None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ExecutionContextClaims:
     kind: Literal["repository", "non-repository", "external-only", "read-only"]
     repository_claim: ResourceClaim | None
@@ -412,13 +389,13 @@ class Evidence:
     blockers: tuple[str, ...]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class DeviceCorrection:
     expected_identity_digest: str
     evidence: Evidence
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class HostWork:
     work_id: str
     actor: str
@@ -428,7 +405,7 @@ class HostWork:
     evidence: tuple[Evidence, ...]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ResourceResolution:
     use_id: str | None
     absent_work_id: str | None
@@ -626,7 +603,7 @@ class ReadyStep:
     reasons: tuple[str, ...]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class PrivateGrant:
     orchestrator_token: str | None
     attempt_token: str | None
@@ -637,7 +614,7 @@ class PrivateGrant:
         return f"PrivateGrant(orchestrator_token={orch_rep}, attempt_token={att_rep})"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class MutationReceipt:
     committed: Mapping[str, JSONValue]
     committed_metadata: Metadata
@@ -835,7 +812,7 @@ CommandPayload = Union[
 ]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class CommandEnvelope:
     kind: CommandKind
     epoch: Epoch
@@ -1059,9 +1036,14 @@ def _check_finite_floats(val: Any, seen: set[int] | None = None) -> None:
         if not math.isfinite(val):
             raise DomainError("invalid", "Non-finite float values are not permitted")
         return
-    if seen is None:
-        seen = set()
-    if t is dict or t is FrozenDict:
+    is_mapping = t is dict or t is FrozenDict
+    is_seq = not is_mapping and (t is list or t is tuple)
+    if not is_mapping and not is_seq:
+        is_seq = isinstance(val, (list, tuple))
+        is_mapping = not is_seq and isinstance(val, Mapping)
+    if is_mapping:
+        if seen is None:
+            seen = set()
         ptr = id(val)
         if ptr in seen:
             raise DomainError("invalid", "Cyclic reference detected")
@@ -1074,31 +1056,9 @@ def _check_finite_floats(val: Any, seen: set[int] | None = None) -> None:
                     _check_finite_floats(v, seen)
         finally:
             seen.remove(ptr)
-    elif t is list or t is tuple:
-        ptr = id(val)
-        if ptr in seen:
-            raise DomainError("invalid", "Cyclic reference detected")
-        seen.add(ptr)
-        try:
-            for item in val:
-                if type(item) not in _SAFE_SCALARS:
-                    _check_finite_floats(item, seen)
-        finally:
-            seen.remove(ptr)
-    elif isinstance(val, _MAPPING_TYPES):
-        ptr = id(val)
-        if ptr in seen:
-            raise DomainError("invalid", "Cyclic reference detected")
-        seen.add(ptr)
-        try:
-            for k, v in val.items():
-                if type(k) is not str and not isinstance(k, str):
-                    raise DomainError("invalid", "Mapping keys must be strings")
-                if type(v) not in _SAFE_SCALARS:
-                    _check_finite_floats(v, seen)
-        finally:
-            seen.remove(ptr)
-    elif isinstance(val, (list, tuple)):
+    elif is_seq:
+        if seen is None:
+            seen = set()
         ptr = id(val)
         if ptr in seen:
             raise DomainError("invalid", "Cyclic reference detected")
@@ -1113,6 +1073,8 @@ def _check_finite_floats(val: Any, seen: set[int] | None = None) -> None:
         if not math.isfinite(val):
             raise DomainError("invalid", "Non-finite float values are not permitted")
     elif dataclasses.is_dataclass(val) and not isinstance(val, type):
+        if seen is None:
+            seen = set()
         ptr = id(val)
         if ptr in seen:
             raise DomainError("invalid", "Cyclic reference detected")
@@ -1181,8 +1143,17 @@ def _to_artifact_ref(val: Any) -> ArtifactRef:
 
 
 def _to_document_ref(val: Any) -> DocumentRef:
-    t = type(val)
-    if t is dict or t is FrozenDict or (t is not DocumentRef and isinstance(val, _MAPPING_TYPES)):
+    if isinstance(val, DocumentRef):
+        if not isinstance(val.path, str) or not isinstance(val.version, str):
+            raise DomainError("invalid", "DocumentRef path and version must be strings")
+        if val.branch is not None and not isinstance(val.branch, str):
+            raise DomainError("invalid", "DocumentRef branch must be a string or null")
+        if val.commit is not None and not isinstance(val.commit, str):
+            raise DomainError("invalid", "DocumentRef commit must be a string or null")
+        if val.task_id is not None and not isinstance(val.task_id, str):
+            raise DomainError("invalid", "DocumentRef task_id must be a string or null")
+        return val
+    if isinstance(val, _MAPPING_TYPES):
         _check_exact_fields(val, _DOCUMENT_REF_FIELDS, "DocumentRef")
         path = val["path"]
         version = val["version"]
@@ -1198,22 +1169,29 @@ def _to_document_ref(val: Any) -> DocumentRef:
         if task_id is not None and not isinstance(task_id, str):
             raise DomainError("invalid", "DocumentRef task_id must be a string or null")
         return DocumentRef(path=path, branch=branch, commit=commit, version=version, task_id=task_id)
-    if t is DocumentRef or isinstance(val, DocumentRef):
-        if not isinstance(val.path, str) or not isinstance(val.version, str):
-            raise DomainError("invalid", "DocumentRef path and version must be strings")
-        if val.branch is not None and not isinstance(val.branch, str):
-            raise DomainError("invalid", "DocumentRef branch must be a string or null")
-        if val.commit is not None and not isinstance(val.commit, str):
-            raise DomainError("invalid", "DocumentRef commit must be a string or null")
-        if val.task_id is not None and not isinstance(val.task_id, str):
-            raise DomainError("invalid", "DocumentRef task_id must be a string or null")
-        return val
-    raise DomainError("invalid", f"Expected DocumentRef or mapping, got {t.__name__}")
+    raise DomainError("invalid", f"Expected DocumentRef or mapping, got {type(val).__name__}")
 
 
 def _to_step_definition(val: Any) -> StepDefinition:
-    t = type(val)
-    if t is dict or t is FrozenDict or (t is not StepDefinition and isinstance(val, _MAPPING_TYPES)):
+    if isinstance(val, StepDefinition):
+        if not isinstance(val.step_id, str) or not isinstance(val.title, str) or not isinstance(val.completion_check, str) or not isinstance(val.definition_version, str):
+            raise DomainError("invalid", "StepDefinition step_id, title, completion_check, and definition_version must be strings")
+        if type(val.review_required) is not bool or type(val.final_gate) is not bool:
+            raise DomainError("invalid", "StepDefinition review_required and final_gate must be booleans")
+        if not isinstance(val.dependencies, (tuple, list)) or not all(isinstance(d, str) for d in val.dependencies):
+            raise DomainError("invalid", "StepDefinition dependencies must be a sequence of strings")
+        doc = _to_document_ref(val.document) if val.document is not None else None
+        return StepDefinition(
+            step_id=val.step_id,
+            title=val.title,
+            dependencies=tuple(val.dependencies),
+            completion_check=val.completion_check,
+            document=doc,
+            definition_version=val.definition_version,
+            review_required=val.review_required,
+            final_gate=val.final_gate,
+        )
+    if isinstance(val, _MAPPING_TYPES):
         _check_exact_fields(val, _STEP_DEF_FIELDS, "StepDefinition")
         step_id = val["step_id"]
         title = val["title"]
@@ -1240,25 +1218,7 @@ def _to_step_definition(val: Any) -> StepDefinition:
             review_required=review_required,
             final_gate=final_gate,
         )
-    if t is StepDefinition or isinstance(val, StepDefinition):
-        if not isinstance(val.step_id, str) or not isinstance(val.title, str) or not isinstance(val.completion_check, str) or not isinstance(val.definition_version, str):
-            raise DomainError("invalid", "StepDefinition step_id, title, completion_check, and definition_version must be strings")
-        if type(val.review_required) is not bool or type(val.final_gate) is not bool:
-            raise DomainError("invalid", "StepDefinition review_required and final_gate must be booleans")
-        if not isinstance(val.dependencies, (tuple, list)) or not all(isinstance(d, str) for d in val.dependencies):
-            raise DomainError("invalid", "StepDefinition dependencies must be a sequence of strings")
-        doc = _to_document_ref(val.document) if val.document is not None else None
-        return StepDefinition(
-            step_id=val.step_id,
-            title=val.title,
-            dependencies=tuple(val.dependencies),
-            completion_check=val.completion_check,
-            document=doc,
-            definition_version=val.definition_version,
-            review_required=val.review_required,
-            final_gate=val.final_gate,
-        )
-    raise DomainError("invalid", f"Expected StepDefinition or mapping, got {t.__name__}")
+    raise DomainError("invalid", f"Expected StepDefinition or mapping, got {type(val).__name__}")
 
 
 def _to_authorization(val: Any) -> Authorization:

@@ -125,13 +125,6 @@ def _dataclass_field_names(cls: type) -> tuple[str, ...]:
     return tuple(f.name for f in dataclasses.fields(cls))
 
 
-@functools.cache
-def _dataclass_field_set(cls: type) -> frozenset[str] | None:
-    if not dataclasses.is_dataclass(cls):
-        return None
-    return frozenset(f.name for f in dataclasses.fields(cls))
-
-
 def _utf8_len(text: str) -> int:
     return len(text) if text.isascii() else len(text.encode("utf-8"))
 
@@ -141,56 +134,39 @@ def to_jsonable(value: Any) -> Any:
     if t in _JSON_PRIMITIVES:
         return value
     if t is dict or t is FrozenDict:
-        return {k if type(k) is str else str(k): to_jsonable(v) for k, v in value.items()}
+        return {
+            k if type(k) is str else str(k): v if type(v) in _JSON_PRIMITIVES else to_jsonable(v)
+            for k, v in value.items()
+        }
     if t is list or t is tuple:
-        return [to_jsonable(v) for v in value]
-    field_set = _dataclass_field_set(t)
-    if field_set is not None and not isinstance(value, type):
-        result = {name: to_jsonable(getattr(value, name)) for name in _dataclass_field_names(t)}
+        return [v if type(v) in _JSON_PRIMITIVES else to_jsonable(v) for v in value]
+    if dataclasses.is_dataclass(t) and not isinstance(value, type):
+        result = {}
+        for name in _dataclass_field_names(t):
+            v = getattr(value, name)
+            result[name] = v if type(v) in _JSON_PRIMITIVES else to_jsonable(v)
         # Preserve the exact canonical bytes of old drafts, including drafts
         # nested in checkpoints, for creation IDs and idempotent command replay.
-        if isinstance(value, PlanDraft) and value.roadmap is None:
+        if (t is PlanDraft or isinstance(value, PlanDraft)) and value.roadmap is None:
             del result["roadmap"]
         return result
     if isinstance(value, Mapping):
-        return {k if type(k) is str else str(k): to_jsonable(v) for k, v in value.items()}
+        return {
+            k if type(k) is str else str(k): v if type(v) in _JSON_PRIMITIVES else to_jsonable(v)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)):
-        return [to_jsonable(v) for v in value]
+        return [v if type(v) in _JSON_PRIMITIVES else to_jsonable(v) for v in value]
     return value
 
 
-def _canonical_default(value: Any) -> Any:
-    t = type(value)
-    field_set = _dataclass_field_set(t)
-    if field_set is not None and not isinstance(value, type):
-        d = getattr(value, "__dict__", None)
-        if d is not None and d.keys() == field_set:
-            if t is PlanDraft or isinstance(value, PlanDraft):
-                if value.roadmap is None:
-                    return {k: v for k, v in d.items() if k != "roadmap"}
-            return d
-        result = {name: getattr(value, name) for name in _dataclass_field_names(t)}
-        if isinstance(value, PlanDraft) and value.roadmap is None:
-            del result["roadmap"]
-        return result
-    if isinstance(value, Mapping):
-        return {k if type(k) is str else str(k): v for k, v in value.items()}
-    raise TypeError(f"Object of type {t.__name__} is not JSON serializable")
-
-
 _CANONICAL_ENCODER = json.JSONEncoder(
-    default=_canonical_default, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
-)
-_FALLBACK_CANONICAL_ENCODER = json.JSONEncoder(
     sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
 )
 
 
 def canonical_bytes(value: Any) -> bytes:
-    try:
-        return _CANONICAL_ENCODER.encode(value).encode("utf-8")
-    except TypeError:
-        return _FALLBACK_CANONICAL_ENCODER.encode(to_jsonable(value)).encode("utf-8")
+    return _CANONICAL_ENCODER.encode(to_jsonable(value)).encode("utf-8")
 
 
 def sha256_hex(data: bytes) -> str:
@@ -1216,14 +1192,29 @@ def _commit_projection(
     if len(snap_bytes) > MAX_FILE_BYTES:
         raise DomainError("limit_exceeded", "Plan projection exceeds the 10MB limit")
     actor, own_version = current_ownership(connection, plan_id)
+    epoch = _installation_epoch(connection)
     rv_bytes = connection.execute(
         "SELECT COALESCE(SUM(LENGTH(CAST(step_id AS BLOB)) + LENGTH(CAST(result_version AS BLOB)) + 6), 0) "
         "FROM result_versions WHERE plan_id = ?", (plan_id,)).fetchone()[0]
-    url_bytes = _utf8_len(_context().base_url) + _utf8_len(plan_id)
+    meta_bytes = (
+        _utf8_len(plan.generation) + _utf8_len(plan.updated_at)
+        + (_utf8_len(facts.restore_cutoff) if facts.restore_cutoff else 0)
+    )
     # Conservative strict upper bound on PlanView envelope + empty coordination cursor.
+    # Worst-case JSON escaping is 6x UTF-8 bytes; ensure_ascii+base64 cursor adds 8x on epoch/plan_id.
     # Only plans near MAX_PAGE_BYTES (or tests patching MAX_PAGE_BYTES down) pay the full PlanView check.
-    upper_bound = len(snap_bytes) * 2 + plan.raw_bytes + 6 * rv_bytes + 6 * _utf8_len(actor) + 12 * url_bytes + 16384
-    if upper_bound > MAX_PAGE_BYTES:
+    upper_bound = (
+        len(snap_bytes) * 2
+        + plan.raw_bytes
+        + 6 * rv_bytes
+        + 6 * _utf8_len(actor)
+        + 14 * _utf8_len(epoch)
+        + 26 * _utf8_len(plan_id)
+        + 6 * _utf8_len(_context().base_url)
+        + 6 * meta_bytes
+        + 16384
+    )
+    if upper_bound >= MAX_PAGE_BYTES:
         _plan_view(connection, plan, _aggregates(connection, plan), status)
     proposal = _proposal_shallow(snapshot)
     try:

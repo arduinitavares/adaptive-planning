@@ -129,6 +129,245 @@ class TestCanonicalSerializationAndParsing(unittest.TestCase):
             pub = transport._public_json(view)
             self.assertEqual(pub, plans.to_jsonable(view))
 
+    def test_canonical_bytes_non_string_dict_key_order_and_nested_parity(self):
+        # Integer keys sort lexicographically after str() conversion ("10" < "2"), matching string-keyed JSON.
+        nested_int = {"revisions": {2: "rev-two", 10: "rev-ten"}, "items": [{2: "b", 10: "a"}]}
+        nested_str = {"revisions": {"2": "rev-two", "10": "rev-ten"}, "items": [{"2": "b", "10": "a"}]}
+        actual_bytes = plans.canonical_bytes(nested_int)
+        expected_bytes = plans.canonical_bytes(nested_str)
+        self.assertEqual(actual_bytes, expected_bytes)
+        self.assertEqual(actual_bytes, _reference_canonical_bytes(nested_int))
+        self.assertLess(actual_bytes.index(b'"10"'), actual_bytes.index(b'"2"'))
+
+        # Verify bool, None, float, tuple, mixed, and FrozenDict/MappingProxyType non-string keys.
+        samples = (
+            {2: "two", 10: "ten"},
+            {True: "t", False: "f", None: "n"},
+            {"nested": {True: "t", False: "f", None: "n", 2: "two", 10: "ten"}},
+            {"mixed": {2: "int-two", "10": "str-ten", 1: "int-one", "a": "alpha"}},
+            {"tuple_and_int": {(1, 2): "pair", 10: "ten", 2: "two"}},
+            {"floats": {1.5: "one-half", 10.0: "ten"}},
+            {"frozen": FrozenDict({2: "two", 10: "ten"})},
+            {"proxy": py_types.MappingProxyType({2: "two", 10: "ten", None: "nil"})},
+        )
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertEqual(plans.to_jsonable(sample), _reference_to_jsonable(sample))
+                self.assertEqual(plans.canonical_bytes(sample), _reference_canonical_bytes(sample))
+
+    def test_differential_parity_across_all_23_command_kinds_and_unicode(self):
+        # Verify parse_command, vars(), to_jsonable, and canonical_bytes across every CommandKind.
+        u = "🧪日本語é\"\\\n\t\x01"
+        doc_raw = {"path": f"docs/{u}.md", "branch": "main", "commit": "a" * 40, "version": "v1", "task_id": "s1"}
+        art_raw = {"kind": "code", "identity": f"art-{u}", "version": "v1", "digest": "sha256:abc", "summary": f"sum {u}"}
+        ev_raw = {
+            "summary": f"ev {u}",
+            "artifact": art_raw,
+            "workspace_id": "ws-1",
+            "check": f"check {u}",
+            "result": "passed",
+            "limitations": [f"lim {u}"],
+            "blockers": [],
+        }
+        claim_raw = {
+            "host_id": "host-1",
+            "kind": "workspace",
+            "device": 7,
+            "inode": 42,
+            "canonical_path": f"/tmp/{u}",
+            "case_insensitive": False,
+            "repository_id": None,
+            "external_identity": None,
+        }
+        ctx_raw = {
+            "kind": "non-repository",
+            "repository_id": None,
+            "workspace_id": "ws-1",
+            "repository_exclusive": False,
+            "external_ids": ["ext-1"],
+            "writes": True,
+            "checked_base": "abc123",
+        }
+        ctx_claims_raw = {
+            "kind": "non-repository",
+            "repository_claim": None,
+            "workspace_claim": claim_raw,
+            "repository_exclusive": False,
+            "external_claims": [],
+            "writes": True,
+            "checked_base": "abc123",
+        }
+        draft_raw = {
+            "objective": f"Obj {u}",
+            "acceptance_criteria": [f"ac {u}"],
+            "constraints": [f"con {u}"],
+            "facts": [f"fact {u}"],
+            "assumptions": [f"assump {u}"],
+            "next_check": f"chk {u}",
+            "authorization": {
+                "mode": "complete-task",
+                "interval": "",
+                "since_revision": 0,
+                "note": f"note {u}",
+                "baseline": [],
+                "claimed": None,
+            },
+            "steps": [{
+                "step_id": "s1",
+                "title": f"Step {u}",
+                "dependencies": [],
+                "completion_check": f"Check {u}",
+                "document": doc_raw,
+                "definition_version": "dv1",
+                "review_required": False,
+                "final_gate": False,
+            }],
+            "documents": [doc_raw],
+            "workspace_refs": ["ws-1"],
+            "workflow": {"k": u},
+            "horizon": 10,
+            "stop_reason": None,
+            "block_reason": None,
+        }
+        reassess_raw = {
+            "summary": f"reassess {u}",
+            "facts": [f"f {u}"],
+            "assumptions": [f"a {u}"],
+            "disposition": "unchanged",
+            "reason": f"reason {u}",
+            "affected_steps": [],
+            "unbounded": False,
+            "proposed_draft": None,
+        }
+        cp_raw = {
+            "outcome": "passed",
+            "check": f"check {u}",
+            "evidence": [ev_raw],
+            "reassessment": reassess_raw,
+            "origin_worker": "worker-1",
+            "relay": None,
+            "artifact": art_raw,
+        }
+        base_bootstrap = {
+            "epoch": "ep-1", "key": "k-1", "actor": "orch", "plan_id": None, "generation": None,
+            "expected_revision": None, "ownership_version": None, "orchestrator_token": None,
+            "attempt_id": None, "attempt_token": None, "attempt_version": None, "definition_version": None,
+        }
+        base_orch = {
+            "epoch": "ep-1", "key": "k-1", "actor": "orch", "plan_id": "p-1", "generation": "g-1",
+            "expected_revision": 1, "ownership_version": 1, "orchestrator_token": "tok-orch",
+            "attempt_id": None, "attempt_token": None, "attempt_version": None, "definition_version": None,
+        }
+        base_worker = {
+            "epoch": "ep-1", "key": "k-1", "actor": "worker-1", "plan_id": "p-1", "generation": "g-1",
+            "expected_revision": None, "ownership_version": None, "orchestrator_token": None,
+            "attempt_id": "a-1", "attempt_token": "tok-att", "attempt_version": 1, "definition_version": "dv1",
+        }
+        commands_raw = {
+            "create_plan": {**base_bootstrap, "kind": "create_plan", "payload": {
+                "creation_id": "cid-1", "draft": draft_raw, "new_plan_intent": f"intent {u}",
+            }},
+            "import_plan": {**base_bootstrap, "kind": "import_plan", "payload": {
+                "host_id": "host-1", "source_directory_id": "ws-1", "source_directory_claim": None,
+                "original_task_id": "t-1", "original_snapshot": {"schemaVersion": 2, "note": u, "n": [1, 2.5, True, None]},
+                "provenance": doc_raw, "writers_stopped": "stopped", "known_contexts": {"s1": ctx_claims_raw},
+            }},
+            "takeover": {**base_bootstrap, "kind": "takeover", "plan_id": "p-1", "generation": "g-1", "payload": {
+                "expected_ownership_version": 1, "reason": f"takeover {u}",
+            }},
+            "revise_plan": {**base_orch, "kind": "revise_plan", "payload": {
+                "draft": {**draft_raw, "roadmap": [{"stage_id": "st1", "title": f"St {u}", "dependencies": ["s1"], "condition": f"cond {u}"}]},
+                "reason": f"rev {u}",
+                "authorization_change": {"mode": "complete-task", "note": f"renew {u}"},
+                "retire_steps": [{"step_id": "s1", "reason": f"ret {u}"}],
+            }},
+            "register_resource": {**base_orch, "kind": "register_resource", "payload": {"claim": claim_raw}},
+            "reconcile_resources": {**base_orch, "kind": "reconcile_resources", "payload": {
+                "resource_ids": ["ws-1"], "canonical_claim": claim_raw, "reason": f"rec {u}",
+                "device_correction": {"expected_identity_digest": "a" * 64, "evidence": ev_raw},
+            }},
+            "invalidate_result": {**base_orch, "kind": "invalidate_result", "payload": {
+                "step_id": "s1", "result_version": "rv-1", "reason": f"inv {u}", "evidence": [ev_raw],
+            }},
+            "resolve_invalidation": {**base_orch, "kind": "resolve_invalidation", "payload": {
+                "invalidation_id": "inv-1", "affected_step_id": "s1", "disposition": "revalidated",
+                "corrective_step_id": None, "corrected_result_version": "rv-1",
+                "evidence": [ev_raw], "reason": f"res {u}",
+            }},
+            "assign_step": {**base_orch, "kind": "assign_step", "payload": {
+                "step_id": "s1", "assignee": "worker-1", "context": ctx_raw,
+            }},
+            "bind_availability": {**base_orch, "kind": "bind_availability", "attempt_id": "a-1", "attempt_version": 1, "definition_version": "dv1", "payload": {
+                "bindings": [{
+                    "prerequisite": "s0", "result_version": "rv-0", "method": "ancestor",
+                    "checked_base": "abc123", "artifact_digest": None, "evidence": ev_raw,
+                }],
+                "checked_base": "abc123",
+            }},
+            "start_step": {**base_worker, "kind": "start_step", "payload": {
+                "origin_worker": "worker-1", "relay": None, "observed_activity": f"start {u}",
+            }},
+            "report_activity": {**base_worker, "kind": "report_activity", "payload": {
+                "origin_worker": "worker-1", "relay": None, "observed_activity": f"hb {u}",
+            }},
+            "record_checkpoint": {**base_worker, "kind": "record_checkpoint", "payload": {"checkpoint": cp_raw}},
+            "resolve_reassessment": {**base_orch, "kind": "resolve_reassessment", "payload": {
+                "checkpoint_id": "1", "decision": "apply", "reason": f"apply {u}",
+                "draft": draft_raw, "affected_steps": ["s1"], "unbounded": False,
+            }},
+            "reopen_attempt": {**base_orch, "kind": "reopen_attempt", "attempt_id": "a-1", "attempt_version": 1, "definition_version": "dv1", "payload": {
+                "reason": f"reopen {u}",
+            }},
+            "sweep_stale": {**base_orch, "kind": "sweep_stale", "payload": {}},
+            "record_review": {**base_orch, "kind": "record_review", "payload": {
+                "step_id": "s1", "review": {
+                    "reviewer": "rev-1", "artifact": art_raw, "verdict": "passed",
+                    "findings": [f"find {u}"], "evidence": [ev_raw], "verification_use_id": None,
+                },
+            }},
+            "accept_step": {**base_orch, "kind": "accept_step", "attempt_id": "a-1", "attempt_version": 1, "definition_version": "dv1", "payload": {
+                "step_id": "s1", "artifact": art_raw, "stopped_resource_ids": ["ws-1"], "stopped_reason": f"stop {u}",
+            }},
+            "resolve_attempt": {**base_orch, "kind": "resolve_attempt", "attempt_id": "a-1", "attempt_version": 1, "definition_version": "dv1", "payload": {
+                "resolution": "replace", "reason": f"repl {u}", "next_step_state": "pending",
+                "stopped_resource_ids": ["ws-1"], "replacement_assignee": "worker-2",
+                "replacement_context": ctx_raw, "attached_context": None,
+            }},
+            "reserve_verification": {**base_orch, "kind": "reserve_verification", "payload": {
+                "step_id": "s1", "verifier": "ver-1", "context": ctx_raw,
+                "handoff_from": None, "stopped_reason": None,
+            }},
+            "release_resource_use": {**base_orch, "kind": "release_resource_use", "payload": {
+                "use_id": "u-1", "resource_ids": ["ws-1"], "reason": f"rel {u}", "stopped": True,
+            }},
+            "append_late_evidence": {**base_orch, "kind": "append_late_evidence", "attempt_id": "a-1", "attempt_version": 1, "definition_version": "dv1", "payload": {
+                "origin_attempt_id": "a-1", "evidence": [ev_raw], "stopped_resource_ids": ["ws-1"], "reason": f"late {u}",
+            }},
+            "resolve_store_hold": {**base_orch, "kind": "resolve_store_hold", "payload": {
+                "backup_cutoff": "2026-10-06T12:00:00+00:00",
+                "inventory_complete": True,
+                "absent_work_inventory": [{
+                    "work_id": "w-1", "actor": "a", "state": "stopped",
+                    "resource_ids": ["ws-1"], "resource_claims": [claim_raw], "evidence": [ev_raw],
+                }],
+                "resource_resolutions": [{
+                    "use_id": None, "absent_work_id": "w-1", "resource_ids": ["ws-1"],
+                    "resolution": "stopped", "reason": f"res {u}",
+                }],
+                "reason": f"hold {u}",
+            }},
+        }
+        self.assertEqual(set(commands_raw.keys()), types._ALL_KINDS)
+        self.assertEqual(len(commands_raw), 23)
+        for kind, raw in commands_raw.items():
+            with self.subTest(kind=kind):
+                parsed = types.parse_command(raw)
+                self.assertEqual(parsed.kind, kind)
+                self.assertIsInstance(parsed.payload, FrozenDict)
+                self.assertIn("kind", vars(parsed))
+                self.assertEqual(plans.to_jsonable(parsed), _reference_to_jsonable(parsed))
+                self.assertEqual(plans.canonical_bytes(parsed), _reference_canonical_bytes(parsed))
+
     def test_parse_command_rejects_non_finite_floats_and_preserves_immutability(self):
         base = {
             "kind": "import_plan",
@@ -521,6 +760,100 @@ class TestLeanWriteProjectionsAndInvariants(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.code, "limit_exceeded")
             self.assertEqual(f.service.read_plan(pid).metadata.revision, 1)
+
+    def test_write_exact_max_page_bytes_boundary_and_multibyte_unicode_envelope(self):
+        # Verify exact MAX_PAGE_BYTES boundary (size vs size-1) and multi-byte/escaped Unicode
+        # where legacy_snapshot <= MAX_FILE_BYTES while PlanView exceeds MAX_PAGE_BYTES.
+        with make_service() as f:
+            weird = "🧪日本語é\"\\\n\t\x01" * 20
+            steps_unicode = tuple(
+                dataclasses.replace(
+                    step(f"s{i}"), title=f"Step {i} {weird}", completion_check=f"Check {i} {weird}",
+                )
+                for i in range(6)
+            )
+            p = f.create(steps=steps_unicode)
+            pid = p.current_metadata.plan_id
+
+            # Probe the exact canonical PlanView size produced by a revise_plan with multi-byte + escaped chars.
+            base_view = f.service.read_plan(pid)
+            next_draft = dataclasses.replace(
+                base_view.draft,
+                next_check=f"Updated {weird}",
+                facts=(f"fact {weird}",),
+            )
+            # First run in a separate service to measure the exact committed PlanView size deterministically.
+            with make_service() as probe:
+                pp = probe.create(steps=steps_unicode)
+                ppid = pp.current_metadata.plan_id
+                pv0 = probe.service.read_plan(ppid)
+                probe.service.execute(
+                    probe.command(
+                        "revise_plan",
+                        {
+                            "draft": dataclasses.replace(
+                                pv0.draft, next_check=f"Updated {weird}", facts=(f"fact {weird}",),
+                            ),
+                            "reason": f"probe {weird}",
+                            "authorization_change": None,
+                            "retire_steps": (),
+                        },
+                        receipt=pp,
+                    )
+                )
+                probe_view = probe.service.read_plan(ppid)
+                exact_view_size = len(plans.canonical_bytes(probe_view))
+                exact_snap_size = len(plans.canonical_bytes(probe_view.legacy_snapshot))
+                self.assertGreater(exact_view_size, exact_snap_size * 2)
+
+            # At MAX_PAGE_BYTES == exact_view_size - 1, write MUST reject atomically with limit_exceeded.
+            with mock.patch.object(plans, "MAX_PAGE_BYTES", exact_view_size - 1):
+                with self.assertRaises(DomainError) as ctx:
+                    f.service.execute(
+                        f.command(
+                            "revise_plan",
+                            {
+                                "draft": next_draft,
+                                "reason": f"probe {weird}",
+                                "authorization_change": None,
+                                "retire_steps": (),
+                            },
+                            receipt=p,
+                        )
+                    )
+                self.assertEqual(ctx.exception.code, "limit_exceeded")
+            self.assertEqual(f.service.read_plan(pid).metadata.revision, 1)
+
+            # At MAX_PAGE_BYTES == exact_view_size, write MUST succeed and remain readable.
+            with mock.patch.object(plans, "MAX_PAGE_BYTES", exact_view_size):
+                rec = f.service.execute(
+                    f.command(
+                        "revise_plan",
+                        {
+                            "draft": next_draft,
+                            "reason": f"probe {weird}",
+                            "authorization_change": None,
+                            "retire_steps": (),
+                        },
+                        receipt=p,
+                    )
+                )
+            self.assertEqual(rec.current_metadata.revision, 2)
+            final_view = f.service.read_plan(pid)
+            self.assertEqual(len(plans.canonical_bytes(final_view)), exact_view_size)
+
+        # Realistic 10 MB boundary with multi-byte Unicode: ~4 MB snapshot stays well under MAX_FILE_BYTES (10 MB),
+        # while PlanView (draft + legacy_snapshot + legacy_publication ≈ 12 MB) exceeds real MAX_PAGE_BYTES (10 MB).
+        with make_service() as f:
+            emoji_chunk = "🧪" * 8000  # 32,000 UTF-8 bytes per step
+            big_steps = tuple(
+                dataclasses.replace(step(f"u{i}"), title=f"t{i}", completion_check=emoji_chunk)
+                for i in range(125)
+            )  # ~4.0 MB draft/snapshot -> ~12 MB PlanView
+            with self.assertRaises(DomainError) as ctx:
+                f.create(steps=big_steps, creation_id="unicode-10mb-boundary")
+            self.assertEqual(ctx.exception.code, "limit_exceeded")
+            self.assertEqual(f.service.list_plans(include_terminal=True), ())
 
     def test_commit_projection_and_resolve_logical_preserve_transition_validation(self):
         with make_service() as f:
