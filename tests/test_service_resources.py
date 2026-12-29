@@ -620,6 +620,24 @@ class TestService(unittest.TestCase):
             self.assertEqual(replay.committed["resource_id"], first)
             self.assertEqual(immutable_rows()["resource_uses"], before["resource_uses"])
 
+    def test_reservations_share_registry_only_within_one_projection(self):
+        p = self.f.create(creation_id="two-writers", steps=tuple(service_fixtures.step(s) for s in ("a", "b")))
+        ids = []
+        for i, step_id in enumerate(("a", "b")):
+            rid = self.register(workspace(f"/synthetic/project-{i}", 910 + i), p)
+            ids.append(rid)
+            self.f.service.execute(self.f.command("assign_step", {
+                "step_id": step_id, "assignee": f"writer-{i}", "context": context(rid),
+            }, receipt=p))
+        resources = self.resources()
+        with mock.patch.object(resources, "_Registry", wraps=resources._Registry) as load:
+            for read in (1, 2):
+                page = self.f.service.read_coordination(p.current_metadata.plan_id)
+                actual = {item.value.actor: item.value.resource_ids for item in page.items
+                          if item.kind == "reservation"}
+                self.assertEqual(actual, {f"writer-{i}": (rid,) for i, rid in enumerate(ids)})
+                self.assertEqual(load.call_count, read)
+
     def test_current_unknown_legacy_reservations_remain_visible_without_write_validation(self):
         with ExitStack() as _owned_store_lifetimes:
             for index, raw in enumerate((None, "opaque-legacy", "{unsupported")):
