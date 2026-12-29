@@ -9,8 +9,10 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from adaptive_planning import attempts, checkpoints, plans, resources, reviews, schema
+from adaptive_planning import store as store_mod
 from adaptive_planning.store import Store
 from adaptive_planning.types import (
     ArtifactRef,
@@ -1025,6 +1027,126 @@ class TestBatchedBindingsParityAndQueryBudget(unittest.TestCase):
                 self.assertEqual(batched[1], "held")
 
             f.store.read(check_case3)
+
+    def test_batch_prefetch_never_swallows_sqlite_engine_or_transaction_ending_errors(self):
+        # Regression for Round 2 High finding: real SQLite engine errors (e.g. SQLITE_IOERR_READ
+        # causing automatic transaction rollback into autocommit mode, or non-UTF-8 OperationalError
+        # with sqlite_errorcode set) must propagate immediately without sequential fallback or partial writes.
+        with make_service() as f:
+            p = f.create(steps=(
+                step("p0", review_required=True),
+                step("p1", review_required=True),
+                step("consumer", dependencies=("p0", "p1")),
+            ))
+            pid = p.current_metadata.plan_id
+            r0 = seed_accepted_result(f, pid, "p0", ArtifactRef("observation", "p0.txt", "v1", None, "p0 out"))
+            r1 = seed_accepted_result(f, pid, "p1", ArtifactRef("observation", "p1.txt", "v1", None, "p1 out"))
+
+            # Invalidate + post-review + revalidate p0 so all 4 batch-prefetch catch sites execute
+            # (Phase 1 attempts, Phase 3 checkpoints, Phase 4 _ensure_resolutions, Phase 4 _ensure_review_provenance).
+            ev0 = (Evidence("recheck", r0.artifact, None, "chk-p0", "passed", (), ()),)
+            inv0 = f.service.execute(f.command("invalidate_result", {
+                "step_id": "p0", "result_version": r0.result_version, "reason": "recheck", "evidence": ev0,
+            }, receipt=p)).committed["invalidation_id"]
+            f.service.execute(f.command("record_review", {
+                "step_id": "p0", "review": Review("rev-p0-2", r0.artifact, "passed", (), ev0, None),
+            }, receipt=p))
+            f.service.execute(f.command("resolve_invalidation", {
+                "invalidation_id": inv0, "affected_step_id": "p0", "disposition": "revalidated",
+                "corrective_step_id": None, "corrected_result_version": r0.result_version,
+                "evidence": ev0, "reason": "revalidated",
+            }, receipt=p))
+            f.store.write(lambda db: db.execute(
+                "UPDATE holds SET active=0 WHERE plan_id=? AND json_extract(reason, '$.step_id')='consumer'", (pid,)
+            ))
+            consumer_assign = f.assign(p, "consumer")
+            att_id = consumer_assign.committed["attempt_id"]
+
+            bindings = (
+                Availability("p0", r0.result_version, "observation", "final-base", None, ev0[0]),
+                Availability("p1", r1.result_version, "observation", "final-base", None,
+                             Evidence("ok", r1.artifact, None, "chk-p1", "passed", (), ())),
+            )
+
+            def durable_snapshot():
+                return f.store.read(lambda db: (
+                    db.execute("SELECT revision, updated_at FROM plans WHERE plan_id=?", (pid,)).fetchone(),
+                    db.execute("SELECT state, version, payload FROM attempts WHERE plan_id=? AND attempt_id=?", (pid, att_id)).fetchone(),
+                    db.execute("SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM events WHERE plan_id=?", (pid,)).fetchone(),
+                ))
+
+            # Cover all 4 prefetch catch sites across both fault modes (auto-rollback IOERR and in-tx engine error)
+            # plus an auto-rollback error even if its text mentions UTF-8 decode.
+            fault_sites = (
+                ("phase1_attempts", "FROM attempts WHERE plan_id=? AND step_id IN"),
+                ("phase3_checkpoints", "FROM checkpoints WHERE plan_id=? AND attempt_id IN"),
+                ("phase4_resolutions", "kind='resolve_invalidation'"),
+                ("phase4_review_provenance", "UNION ALL"),
+            )
+            fault_modes = (
+                ("ioerr_auto_rollback", "disk I/O error", sqlite3.SQLITE_IOERR_READ, True),
+                ("corrupt_in_tx", "database disk image is malformed", sqlite3.SQLITE_CORRUPT, False),
+                ("utf8_msg_with_tx_rollback", "Could not decode to UTF-8 column 'payload'", None, True),
+            )
+
+            def assert_fault_propagates(operation_name: str, make_cmd):
+                before = durable_snapshot()
+                for site_label, sql_needle in fault_sites:
+                    for mode_label, err_msg, err_code, do_rollback in fault_modes:
+                        with self.subTest(op=operation_name, site=site_label, mode=mode_label):
+                            cmd = make_cmd()
+                            fired = {"done": False}
+
+                            class _FaultingConnection(store_mod._OperationConnection):
+                                def execute(self, sql, *args, **kwargs):
+                                    if not fired["done"] and sql_needle in sql:
+                                        fired["done"] = True
+                                        if do_rollback and self.in_transaction:
+                                            super().execute("ROLLBACK")
+                                        err = sqlite3.OperationalError(err_msg)
+                                        if err_code is not None:
+                                            err.sqlite_errorcode = err_code
+                                        raise err
+                                    return super().execute(sql, *args, **kwargs)
+
+                            with (
+                                mock.patch.object(store_mod, "_OperationConnection", _FaultingConnection),
+                                mock.patch.object(
+                                    attempts, "_validate_binding_sequential", wraps=attempts._validate_binding_sequential
+                                ) as seq_spy,
+                            ):
+                                with self.assertRaises(sqlite3.OperationalError) as caught:
+                                    f.service.execute(cmd)
+                            self.assertTrue(fired["done"], f"Fault did not trigger at {site_label}")
+                            self.assertEqual(str(caught.exception), err_msg)
+                            self.assertEqual(getattr(caught.exception, "sqlite_errorcode", None), err_code)
+                            self.assertEqual(seq_spy.call_count, 0, "Engine/rollback error must never trigger sequential fallback")
+                            self.assertEqual(durable_snapshot(), before, "Database state changed after aborted prefetch error")
+
+            # 1) Test bind_availability E2E
+            assert_fault_propagates(
+                "bind_availability",
+                lambda: f.command("bind_availability", {
+                    "bindings": bindings, "checked_base": "final-base",
+                }, receipt=p, attempt=consumer_assign),
+            )
+
+            # Commit bind_availability cleanly, then test start_step E2E across all 4 catch sites & 3 fault modes.
+            bound = f.service.execute(f.command("bind_availability", {
+                "bindings": bindings, "checked_base": "final-base",
+            }, receipt=p, attempt=consumer_assign))
+            assert_fault_propagates(
+                "start_step",
+                lambda: dataclasses.replace(
+                    f.command("start_step", {
+                        "origin_worker": "worker-a", "relay": None, "observed_activity": "starting",
+                    }, receipt=p, attempt=consumer_assign),
+                    actor="worker-a",
+                    expected_revision=None,
+                    ownership_version=None,
+                    attempt_version=bound.committed["version"],
+                ),
+            )
 
 
 if __name__ == "__main__":

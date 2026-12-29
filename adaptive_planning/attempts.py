@@ -558,6 +558,22 @@ def _validate_binding_sequential(connection, plan, definition, execution, bindin
         raise DomainError("invalid", "Availability method does not attest the exact accepted output at the final base")
 
 
+def _is_batch_prefetch_fallback_error(
+    exc: BaseException, connection: sqlite3.Connection, was_in_transaction: bool,
+) -> bool:
+    """Allow sequential fallback only for non-transaction-ending UTF-8 decode or int64-overflow prefetch errors."""
+    if was_in_transaction and not getattr(connection, "in_transaction", False):
+        return False
+    if isinstance(exc, OverflowError):
+        return True
+    if isinstance(exc, sqlite3.OperationalError):
+        return (
+            getattr(exc, "sqlite_errorcode", None) is None
+            and "Could not decode to UTF-8 column" in str(exc)
+        )
+    return False
+
+
 def _validate_bindings(connection, plan, definition, execution, bindings):
     """Validate prerequisite bindings in batched queries with exact sequential order and error parity."""
     if not bindings:
@@ -586,6 +602,7 @@ def _validate_bindings(connection, plan, definition, execution, bindings):
     if prefix_end:
         prereq_ids = list(dict.fromkeys(bindings[i].prerequisite for i in range(prefix_end)))
         rv_ids = list(dict.fromkeys(bindings[i].result_version for i in range(prefix_end)))
+        was_in_transaction = bool(getattr(connection, "in_transaction", False))
         try:
             for offset in range(0, len(prereq_ids), _SQLITE_IN_CHUNK):
                 chunk = prereq_ids[offset:offset + _SQLITE_IN_CHUNK]
@@ -611,7 +628,9 @@ def _validate_bindings(connection, plan, definition, execution, bindings):
                     (plan_id, *chunk),
                 ):
                     result_versions_map[(step_id, result_version)] = (kind, identity, summary, digest)
-        except (sqlite3.OperationalError, OverflowError):
+        except (sqlite3.OperationalError, OverflowError) as exc:
+            if not _is_batch_prefetch_fallback_error(exc, connection, was_in_transaction):
+                raise
             for binding in bindings:
                 _validate_binding_sequential(connection, plan, definition, execution, binding)
             return
@@ -667,6 +686,7 @@ def _validate_bindings(connection, plan, definition, execution, bindings):
         attempt_ids = list(attempt_to_indices)
 
         needed_event_seqs: set[int] = set()
+        was_in_transaction = bool(getattr(connection, "in_transaction", False))
         try:
             for offset in range(0, len(attempt_ids), _SQLITE_IN_CHUNK):
                 chunk = attempt_ids[offset:offset + _SQLITE_IN_CHUNK]
@@ -738,7 +758,9 @@ def _validate_bindings(connection, plan, definition, execution, bindings):
                         (plan_id, *chunk),
                     ):
                         audit_events[seq] = raw
-        except (sqlite3.OperationalError, OverflowError):
+        except (sqlite3.OperationalError, OverflowError) as exc:
+            if not _is_batch_prefetch_fallback_error(exc, connection, was_in_transaction):
+                raise
             for binding in bindings:
                 _validate_binding_sequential(connection, plan, definition, execution, binding)
             return
@@ -956,9 +978,12 @@ def _validate_bindings(connection, plan, definition, execution, bindings):
             ids = [identity for _, identity in invs]
             if any(not _nonblank(identity) for identity in ids) or len(ids) != len(set(ids)):
                 raise DomainError("held", "The accepted result has ambiguous invalidation history")
+            was_in_transaction = bool(getattr(connection, "in_transaction", False))
             try:
                 _ensure_resolutions()
-            except (sqlite3.OperationalError, OverflowError):
+            except (sqlite3.OperationalError, OverflowError) as exc:
+                if not _is_batch_prefetch_fallback_error(exc, connection, was_in_transaction):
+                    raise
                 for remaining in bindings[idx:]:
                     _validate_binding_sequential(connection, plan, definition, execution, remaining)
                 return
@@ -969,9 +994,12 @@ def _validate_bindings(connection, plan, definition, execution, bindings):
             if step.definition["review_required"]:
                 if not reviews_map:
                     raise DomainError("held", "The original accepted result requires explicit producer revalidation")
+                was_in_transaction = bool(getattr(connection, "in_transaction", False))
                 try:
                     _ensure_review_provenance()
-                except (sqlite3.OperationalError, OverflowError):
+                except (sqlite3.OperationalError, OverflowError) as exc:
+                    if not _is_batch_prefetch_fallback_error(exc, connection, was_in_transaction):
+                        raise
                     for remaining in bindings[idx:]:
                         _validate_binding_sequential(connection, plan, definition, execution, remaining)
                     return
