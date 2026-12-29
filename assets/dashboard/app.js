@@ -452,11 +452,21 @@
     let transportStatus = 'connecting'; // 'connected' | 'connecting' | 'offline'
     let availabilityWarning = false;
     let consistencyWarning = false;
+    const SERVICE_EVENTS_WINDOW_THRESHOLD = 250;
+    const SERVICE_EVENTS_WINDOW_SIZE = 100;
     let renderedPublicationIdentity = null;
     let renderedRoadmapVisible = false;
     let renderedRoadmapIdentity = null;
     let renderedRoadmapStages = null;
     const roadmapStageMap = new Map(); // stageId -> keyed DOM record
+    let roadmapChangeIdentity = null;
+    let roadmapChangeScannedLen = 0;
+    let roadmapChangeLastEvent = null;
+    let roadmapChangeRevision = null;
+    let oldestRevealedSequence = Infinity;
+    const serviceEventRowMap = new Map(); // event.sequence -> { li, details, summary, pre, event }
+    let serviceEventsLoadMoreRow = null; // { li, btn }
+    let serviceEventsLastRender = null;
     let detailsDom = null;
     let renderedDetailsEmptyState = null;
     let renderedHistoryEntries = []; // chronological [{ key, li, timeEl, ts }]
@@ -1976,30 +1986,65 @@
       return stages;
     }
 
-    function syncChildrenOrder(container, desired) {
+    function moveOrInsertChild(container, node, ref) {
+      if (typeof container.moveBefore === 'function' && container.isConnected && node.isConnected) {
+        container.moveBefore(node, ref || null);
+        return;
+      }
+      if (ref) container.insertBefore(node, ref);
+      else container.appendChild(node);
+    }
+
+    function syncChildrenOrder(container, desired, options) {
+      const removeUnmatched = !options || options.removeUnmatched !== false;
       const keep = new Set(desired);
-      const existing = container.children;
-      for (let i = existing.length - 1; i >= 0; i--) {
-        const child = existing[i];
-        if (!keep.has(child)) container.removeChild(child);
+      if (removeUnmatched) {
+        const existing = container.children;
+        for (let i = existing.length - 1; i >= 0; i--) {
+          const child = existing[i];
+          if (!keep.has(child)) container.removeChild(child);
+        }
       }
       const current = container.children;
-      let fastMatch = current.length === desired.length;
-      if (fastMatch) {
+      if (current.length === 0) {
+        if (desired.length === 0) return;
+        if (typeof document.createDocumentFragment === 'function') {
+          let allDetached = true;
+          for (let i = 0; i < desired.length; i++) {
+            if (desired[i].isConnected) {
+              allDetached = false;
+              break;
+            }
+          }
+          if (allDetached) {
+            const frag = document.createDocumentFragment();
+            for (let i = 0; i < desired.length; i++) frag.appendChild(desired[i]);
+            container.appendChild(frag);
+            return;
+          }
+        }
+        for (let i = 0; i < desired.length; i++) {
+          moveOrInsertChild(container, desired[i], null);
+        }
+        return;
+      }
+      if (current.length === desired.length) {
+        let fastMatch = true;
         for (let i = 0; i < desired.length; i++) {
           if (current[i] !== desired[i]) {
             fastMatch = false;
             break;
           }
         }
+        if (fastMatch) return;
       }
-      if (fastMatch) return;
-      for (let i = 0; i < desired.length; i++) {
-        const node = desired[i];
-        const ref = container.children[i] || null;
-        if (node === ref) continue;
-        if (ref) container.insertBefore(node, ref);
-        else container.appendChild(node);
+      let cursor = container.firstElementChild;
+      for (const node of desired) {
+        // Leave departing completed rows attached for the active list to move.
+        // Moving a focused sibling with insertBefore would briefly drop focus.
+        while (cursor && !keep.has(cursor)) cursor = cursor.nextElementSibling;
+        if (node === cursor) cursor = cursor.nextElementSibling;
+        else moveOrInsertChild(container, node, cursor);
       }
     }
 
@@ -2075,13 +2120,34 @@
       return button;
     }
 
+    function findLatestRoadmapRevision(identity, events) {
+      const len = events.length;
+      const canScanSuffix = roadmapChangeIdentity === identity &&
+        len >= roadmapChangeScannedLen &&
+        (roadmapChangeScannedLen === 0 || events[roadmapChangeScannedLen - 1] === roadmapChangeLastEvent);
+      const stopIndex = canScanSuffix ? roadmapChangeScannedLen : 0;
+      let found = canScanSuffix ? roadmapChangeRevision : null;
+      for (let i = len - 1; i >= stopIndex; i--) {
+        const ev = events[i];
+        if (ev.kind === 'revise_plan' ||
+            (ev.kind === 'resolve_reassessment' && ev.payload?.decision === 'apply')) {
+          found = ev;
+          break;
+        }
+      }
+      roadmapChangeIdentity = identity;
+      roadmapChangeScannedLen = len;
+      roadmapChangeLastEvent = len > 0 ? events[len - 1] : null;
+      roadmapChangeRevision = found;
+      return found;
+    }
+
     function renderRoadmap(plan, outline, readySteps, identity, events) {
       if (!roadmapPanel || !roadmapList || !roadmapCompleted || !roadmapCompletedList) return;
       // Later worker activity must not displace the reason for the last replan.
       const change = document.getElementById('roadmap-change');
       if (change) {
-        const revision = events.findLast(event => event.kind === 'revise_plan' ||
-          (event.kind === 'resolve_reassessment' && event.payload?.decision === 'apply'));
+        const revision = findLatestRoadmapRevision(identity, events);
         const reason = revision?.payload?.summary || revision?.payload?.reason;
         change.hidden = typeof reason !== 'string' || !reason.trim();
         setText(document.getElementById('roadmap-change-revision'),
@@ -2212,16 +2278,25 @@
         (stage.status === 'complete' ? completedNodes : activeNodes).push(rec.row);
       }
 
-      for (const id of roadmapStageMap.keys()) {
-        if (!seenIds.has(id)) roadmapStageMap.delete(id);
+      for (const [id, rec] of roadmapStageMap.entries()) {
+        if (!seenIds.has(id)) {
+          rec.row.remove();
+          roadmapStageMap.delete(id);
+        }
       }
 
-      syncChildrenOrder(roadmapList, activeNodes);
-      syncChildrenOrder(roadmapCompletedList, completedNodes);
-
       const completed = completedNodes.length;
-      roadmapCompleted.hidden = completed === 0;
-      roadmapList.hidden = stages.length === completed;
+      if (completed > 0) roadmapCompleted.hidden = false;
+      if (activeNodes.length > 0) roadmapList.hidden = false;
+
+      syncChildrenOrder(roadmapCompletedList, completedNodes, { removeUnmatched: false });
+      syncChildrenOrder(roadmapList, activeNodes, { removeUnmatched: true });
+      if (roadmapCompletedList.children.length !== completed) {
+        syncChildrenOrder(roadmapCompletedList, completedNodes, { removeUnmatched: true });
+      }
+
+      if (completed === 0) roadmapCompleted.hidden = true;
+      if (activeNodes.length === 0) roadmapList.hidden = true;
       setText(roadmapCount, `${stages.length} ${stages.length === 1 ? 'stage' : 'stages'}` +
         (outline.length ? ` · ${outline.length} provisional` : ''));
 
@@ -3145,16 +3220,147 @@
       }
     }
 
+    function ensureServiceEventRow(event, identityPrefix) {
+      let rec = serviceEventRowMap.get(event.sequence);
+      if (!rec) {
+        const recordKey = eventRecordKey(identityPrefix, event.sequence);
+        const details = textElement('details', '', '');
+        details.dataset.recordIdentity = recordKey;
+        const summary = textElement('summary', '', eventSummaryText(event));
+        const pre = textElement('pre', '', JSON.stringify(event.payload, null, 2));
+        details.appendChild(summary);
+        details.appendChild(pre);
+        const li = textElement('li', 'event-item', '');
+        li.dataset.eventSequence = String(event.sequence);
+        li.appendChild(details);
+        rec = { li, details, summary, pre, event };
+        serviceEventRowMap.set(event.sequence, rec);
+      } else if (rec.event !== event) {
+        // Same plan identity & sequence on a fresh payload object (e.g. full resync):
+        // patch text in place without disturbing <details> identity or open state.
+        setText(rec.summary, eventSummaryText(event));
+        setText(rec.pre, JSON.stringify(event.payload, null, 2));
+        rec.event = event;
+      }
+      return rec;
+    }
+
+    function ensureServiceEventsLoadMoreRow() {
+      if (!serviceEventsLoadMoreRow) {
+        const li = textElement('li', 'event-window-control', '');
+        const btn = textElement('button', 'service-events-load-more', '');
+        btn.type = 'button';
+        btn.setAttribute('aria-controls', 'service-events');
+        btn.addEventListener('click', () => {
+          if (!serviceEventsLastRender) return;
+          const { events, sequence, identityPrefix, startIndex } = serviceEventsLastRender;
+          let remaining = SERVICE_EVENTS_WINDOW_SIZE;
+          for (let i = startIndex - 1; i >= 0 && remaining; i--) {
+            if (serviceEventRowMap.has(events[i].sequence)) continue;
+            oldestRevealedSequence = events[i].sequence;
+            remaining--;
+          }
+          renderServiceEventsList(events, sequence, identityPrefix);
+        });
+        li.appendChild(btn);
+        serviceEventsLoadMoreRow = { li, btn };
+      }
+      return serviceEventsLoadMoreRow;
+    }
+
+    function renderServiceEventsList(events, sequence, identityPrefix) {
+      const eventList = document.getElementById('service-events');
+      const activeEl = document.activeElement;
+      const focusInsideEventList = Boolean(
+        activeEl && typeof eventList.contains === 'function' && eventList.contains(activeEl)
+      );
+      const focusedLoadMore = Boolean(
+        focusInsideEventList && serviceEventsLoadMoreRow && activeEl === serviceEventsLoadMoreRow.btn
+      );
+      let focusedSeq = -Infinity;
+      if (focusInsideEventList && !focusedLoadMore && typeof activeEl.closest === 'function') {
+        const focusedRow = activeEl.closest('.event-item');
+        if (focusedRow && focusedRow.dataset && focusedRow.dataset.eventSequence != null) {
+          focusedSeq = Number(focusedRow.dataset.eventSequence);
+        }
+      }
+
+      if (serviceEventsLastRender?.identityPrefix !== identityPrefix) {
+        oldestRevealedSequence = Infinity;
+        serviceEventRowMap.clear();
+      }
+
+      const totalCount = events.length;
+      // Only an explicit "Show older" expands the range. An open disclosure
+      // keeps its own row, never the closed rows between it and that range.
+      let startIndex = totalCount > SERVICE_EVENTS_WINDOW_THRESHOLD ? totalCount - SERVICE_EVENTS_WINDOW_SIZE : 0;
+      while (startIndex > 0 && events[startIndex - 1].sequence >= oldestRevealedSequence) startIndex--;
+      serviceEventsLastRender = { events, sequence, identityPrefix, startIndex };
+      const olderOpen = startIndex && Array.from(serviceEventRowMap.values()).some(
+        row => row.details.open && row.event.sequence < events[startIndex].sequence
+      );
+      const visible = olderOpen
+        ? events.filter((event, i) => i >= startIndex || serviceEventRowMap.get(event.sequence)?.details.open)
+        : events.slice(startIndex);
+      const hiddenCount = totalCount - visible.length;
+
+      const summaryText = hiddenCount > 0
+        ? `${totalCount} committed events · showing ${olderOpen ? '' : 'latest '}${visible.length} (${hiddenCount} older hidden) · last plan event sequence ${sequence}. All pages consumed for this published state.`
+        : `${totalCount} committed events · last plan event sequence ${sequence}. All pages consumed for this published state.`;
+      setText(document.getElementById('events-summary'), summaryText);
+
+      const visibleSequences = new Set();
+      const desiredNodes = [];
+      let firstNewlyRevealedSummary = null;
+
+      if (hiddenCount > 0) {
+        const control = ensureServiceEventsLoadMoreRow();
+        setText(control.btn, `Show older events (${hiddenCount} remaining)`);
+        desiredNodes.push(control.li);
+      }
+
+      for (const event of visible) {
+        visibleSequences.add(event.sequence);
+        const existed = serviceEventRowMap.has(event.sequence);
+        const rec = ensureServiceEventRow(event, identityPrefix);
+        if (!existed && !firstNewlyRevealedSummary) {
+          firstNewlyRevealedSummary = rec.summary;
+        }
+        desiredNodes.push(rec.li);
+      }
+
+      for (const [seq, rec] of serviceEventRowMap.entries()) {
+        if (!visibleSequences.has(seq)) {
+          rec.li.remove();
+          serviceEventRowMap.delete(seq);
+        }
+      }
+
+      syncChildrenOrder(eventList, desiredNodes);
+
+      const focusLost = focusInsideEventList &&
+        (!document.activeElement || !eventList.contains(document.activeElement));
+      if (focusLost) {
+        let fallbackFocus = null;
+        if (hiddenCount > 0 && serviceEventsLoadMoreRow) {
+          fallbackFocus = serviceEventsLoadMoreRow.btn;
+        } else if (focusedLoadMore && firstNewlyRevealedSummary) {
+          fallbackFocus = firstNewlyRevealedSummary;
+        } else {
+          const target = visible.find(event => event.sequence >= focusedSeq) || visible[visible.length - 1];
+          fallbackFocus = target && serviceEventRowMap.get(target.sequence).summary;
+        }
+        if (fallbackFocus && typeof fallbackFocus.focus === 'function') {
+          fallbackFocus.focus({ preventScroll: true });
+        }
+      }
+    }
+
     let renderedResultVersions = null;
     let renderedResultVersionsText = '{}';
     let renderedCoordIdentity = null;
     let renderedCoordRecords = new Map();
     let renderedCoordEmptyNode = null;
-    let renderedEventsIdentity = null;
-    let renderedEventsCount = 0;
-    let renderedEventFirstSeq = 0;
-    let renderedEventsLastSeq = 0;
-    let renderedEventRecords = new Map();
 
     function renderCoordinationSummary(coord) {
       document.getElementById('published-state').dataset.storeSequence = String(coord.store_sequence);
@@ -3231,76 +3437,7 @@
       if (coord.has_unresolved_uses) recovery.push('Outstanding reservations require host work reconciliation.');
       if (coord.has_plan_holds) recovery.push('Plan holds require explicit resolution.');
       setText(document.getElementById('recovery-state'), recovery.join(' '));
-      setText(document.getElementById('events-summary'),
-        `${events.length} committed events · last plan event sequence ${sequence}. All pages consumed for this published state.`);
-      const eventList = document.getElementById('service-events');
-      const canAppend = renderedEventsIdentity === identityPrefix &&
-        events.length >= renderedEventsCount &&
-        eventList.childNodes.length === renderedEventsCount &&
-        (renderedEventsCount === 0 || (
-          events[0].sequence === renderedEventFirstSeq &&
-          events[renderedEventsCount - 1].sequence === renderedEventsLastSeq
-        ));
-      if (canAppend) {
-        for (let i = renderedEventsCount; i < events.length; i++) {
-          const event = events[i];
-          const key = eventRecordKey(identityPrefix, event.sequence);
-          const summary = eventSummaryText(event);
-          const details = textElement('details', '', '');
-          details.dataset.recordIdentity = key;
-          const summaryEl = textElement('summary', '', summary);
-          const preEl = textElement('pre', '', JSON.stringify(event.payload, null, 2));
-          details.appendChild(summaryEl);
-          details.appendChild(preEl);
-          const li = textElement('li', 'event-item', '');
-          li.appendChild(details);
-          renderedEventRecords.set(key, {li, details, summaryEl, preEl, summary, payload: event.payload});
-          eventList.appendChild(li);
-        }
-        renderedEventsCount = events.length;
-        renderedEventFirstSeq = events.length ? events[0].sequence : 0;
-        renderedEventsLastSeq = events.length ? events[events.length - 1].sequence : 0;
-        return;
-      }
-      if (renderedEventsIdentity !== identityPrefix) {
-        renderedEventsIdentity = identityPrefix;
-        renderedEventRecords.clear();
-      }
-      const nextEventRecords = new Map();
-      const eventNodes = [];
-      for (let i = 0; i < events.length; i++) {
-        const event = events[i];
-        const key = eventRecordKey(identityPrefix, event.sequence);
-        const summary = eventSummaryText(event);
-        let rec = renderedEventRecords.get(key);
-        if (!rec) {
-          const details = textElement('details', '', '');
-          details.dataset.recordIdentity = key;
-          const summaryEl = textElement('summary', '', summary);
-          const preEl = textElement('pre', '', JSON.stringify(event.payload, null, 2));
-          details.appendChild(summaryEl);
-          details.appendChild(preEl);
-          const li = textElement('li', 'event-item', '');
-          li.appendChild(details);
-          rec = {li, details, summaryEl, preEl, summary, payload: event.payload};
-        } else {
-          if (rec.summary !== summary) {
-            rec.summary = summary;
-            setText(rec.summaryEl, summary);
-          }
-          if (!deepEqual(event.payload, rec.payload)) {
-            rec.payload = event.payload;
-            setText(rec.preEl, JSON.stringify(event.payload, null, 2));
-          }
-        }
-        nextEventRecords.set(key, rec);
-        eventNodes.push(rec.li);
-      }
-      renderedEventRecords = nextEventRecords;
-      syncServiceChildren(eventList, eventNodes);
-      renderedEventsCount = events.length;
-      renderedEventFirstSeq = events.length ? events[0].sequence : 0;
-      renderedEventsLastSeq = events.length ? events[events.length - 1].sequence : 0;
+      renderServiceEventsList(events, sequence, identityPrefix);
     }
 
     function responseHeader(response, name) {

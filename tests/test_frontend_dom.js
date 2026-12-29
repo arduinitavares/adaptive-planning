@@ -18,6 +18,12 @@ class Element {
     };
   }
   get children() { return this.childNodes.filter(child => child.nodeType === 1); }
+  get firstElementChild() { return this.children[0] || null; }
+  get nextElementSibling() {
+    if (!this.parent) return null;
+    const siblings = this.parent.children;
+    return siblings[siblings.indexOf(this) + 1] || null;
+  }
   get firstChild() { return this.childNodes[0] || null; }
   set textContent(value) {
     const text = value == null ? '' : String(value);
@@ -3074,6 +3080,39 @@ function testIncrementalHistoryAndDetails() {
 }
 
 async function testKeyedRoadmapNodeIdentityAndFocus() {
+  {
+    const view = serviceView();
+    const a = roadmapStep('a', 'First', 'complete');
+    const b = roadmapStep('b', 'Second', 'complete');
+    const c = roadmapStep('c', 'Third', 'pending');
+    view.ready_step_ids = ['c'];
+    roadmapScope(view, [a, b, c], [], 'c');
+    const {h, state} = roadmapFixture(view);
+    await h.settle();
+    h.el('roadmap-completed').open = true;
+    const completed = h.el('roadmap-completed-list');
+    const [first, second] = completed.children;
+    const button = second.querySelector('button');
+    button.focus();
+    let interrupted = false;
+    const remove = completed.removeChild.bind(completed);
+    completed.removeChild = child => {
+      if (child.contains(h.context.document.activeElement)) {
+        h.context.document.activeElement = h.body;
+        interrupted = true;
+      }
+      return remove(child);
+    };
+    state.view.metadata.revision = state.view.legacy_snapshot.revision = state.view.coordination.store_sequence = 2;
+    roadmapScope(state.view, [{...a, status: 'in-progress'}, b, c], [], 'a');
+    await h.tick();
+    assert.equal(h.el('roadmap-list').children[0], first);
+    assert.equal(completed.children[0], second);
+    assert.equal(interrupted, false, 'Reopening a sibling must not detach a focused completed row');
+    assert.equal(h.context.document.activeElement, button);
+    assert.deepEqual(h.errors, []);
+  }
+
   const initial = serviceView();
   initial.status = initial.legacy_snapshot.status = 'running';
   const s1 = roadmapStep('s1', 'Stage one', 'in-progress');
@@ -3124,8 +3163,446 @@ async function testKeyedRoadmapNodeIdentityAndFocus() {
   assert.equal(row3.querySelector('button').textContent, 'Concrete stage three');
   assert.equal(row3.querySelector('.badge').textContent, 'Waiting');
   assert.equal(row3.querySelectorAll('dd').length, 1, 'Condition row removed on promotion to concrete step');
+
+  // Preserve focused button identity when updating another stage and during simultaneous bidirectional moves
+  const btn3 = row3.querySelector('button');
+  btn3.focus();
+  assert.equal(h.context.document.activeElement, btn3);
+  state.view.metadata.revision = state.view.legacy_snapshot.revision = state.view.coordination.store_sequence = 5;
+  roadmapScope(state.view, [
+    {...s1, status: 'in-progress'},
+    {...s2, status: 'complete'},
+    roadmapStep('s3', 'Concrete stage three', 'pending', ['s2'])
+  ], [], 's1');
+  state.events.push({...event(2), plan_revision: 5, kind: 'revise_plan', payload: {summary: 'Reopened stage one'}});
+  await h.tick();
+  assert.equal(list.children[0], row1, 'Reopened stage s1 moves back to active list reusing exact <li>');
+  assert.equal(list.children[1], row3, 'Stage s3 stays in active list reusing exact <li>');
+  assert.equal(h.el('roadmap-completed-list').children[0], row2, 'Completed stage s2 moves to completed list reusing exact <li>');
+  assert.equal(h.context.document.activeElement, btn3, 'Focus stays on exact button node while other stages swap lists');
+  assert.equal(h.el('roadmap-change').hidden, false);
+  assert.equal(h.el('roadmap-change-revision').textContent, 'Latest plan change · Rev #5');
+  assert.equal(h.el('roadmap-change-reason').textContent, 'Reopened stage one');
+
+  // Appending ordinary worker events keeps the latest plan change intact
+  state.view.coordination.store_sequence = 6;
+  state.events.push({...event(3), kind: 'record_checkpoint'});
+  await h.tick();
+  assert.equal(h.el('roadmap-change').hidden, false);
+  assert.equal(h.el('roadmap-change-reason').textContent, 'Reopened stage one');
+
+  // Retiring/removing a stage cleanly detaches the removed <li> without recreating surviving rows
+  state.view.metadata.revision = state.view.legacy_snapshot.revision = state.view.coordination.store_sequence = 7;
+  roadmapScope(state.view, [
+    {...s1, status: 'in-progress'},
+    {...s2, status: 'retired', retiredReason: 'No longer needed'},
+    roadmapStep('s3', 'Concrete stage three', 'pending', ['s1'])
+  ], [], 's1');
+  await h.tick();
+  assert.equal(row2.parent, null, 'Removed stage <li> must be detached cleanly');
+  assert.equal(h.el('roadmap-completed-list').children.length, 0);
+  assert.equal(h.el('roadmap-completed').hidden, true);
+  assert.equal(list.children[0], row1, 'Surviving active stage s1 keeps exact <li>');
+  assert.equal(list.children[1], row3, 'Surviving active stage s3 keeps exact <li>');
+  assert.equal(h.context.document.activeElement, btn3, 'Focus stays on surviving stage button after sibling removal');
+
+  // Plan identity change rebuilds fresh roadmap rows and resets change banner cleanly
+  state.view.metadata.epoch = 'epoch-roadmap-reset';
+  state.events = [{...event(1), kind: 'create_plan', payload: {}}];
+  state.view.coordination.store_sequence = 1;
+  await h.tick();
+  assert.notEqual(list.children[0], row1, 'Identity reset rebuilds fresh roadmap rows');
+  assert.equal(h.el('roadmap-change').hidden, true, 'Identity reset clears stale roadmap change banner');
   assert.deepEqual(h.errors, []);
-  console.log('Keyed renderRoadmap DOM identity, focus preservation, and promotion regressions passed');
+  console.log('Keyed renderRoadmap DOM identity, focus preservation, cleanup, and promotion regressions passed');
+}
+
+async function testServiceEventsWindowingAndReuse() {
+  // 1. Boundary test: 250 events (unwindowed, no button) -> 251 events (windowed to latest 100 + button)
+  const boundaryState = {view: serviceView(), eventCount: 250};
+  boundaryState.view.coordination.store_sequence = 250;
+  boundaryState.view.coordination.next_cursor = null;
+  const hBoundary = serviceHarness(url => {
+    if (url === '/api/plans/service-plan') return response(boundaryState.view);
+    if (url.startsWith('/api/plans/service-plan/coordination')) {
+      return response({plan_id: boundaryState.view.plan_id, revision: boundaryState.view.metadata.revision,
+        store_sequence: boundaryState.view.coordination.store_sequence,
+        total_counts: boundaryState.view.coordination.total_counts, items: [], next_cursor: null});
+    }
+    if (url.startsWith('/api/plans/service-plan/events')) {
+      const after = Number(new URLSearchParams(url.split('?')[1]).get('after'));
+      return response({events: Array.from(
+        {length: Math.min(100, Math.max(0, boundaryState.eventCount - after))},
+        (_, i) => event(after + i + 1)
+      )});
+    }
+    assert.fail('Unexpected endpoint ' + url);
+  }, {setup: ({el, body, context}) => {
+    body.ownerDocument = context.document;
+    body.appendChild(el('service-events'));
+  }});
+  await hBoundary.settle();
+
+  const bList = hBoundary.el('service-events');
+  assert.equal(bList.children.length, 250, '250 events render unwindowed with no button');
+  assert.equal(bList.querySelector('button'), null, 'No Show older events button at 250 events');
+  assert.equal(bList.children[0].dataset.eventSequence, '1', 'Oldest-first order starts at #1');
+  assert.equal(bList.children[249].dataset.eventSequence, '250', 'Oldest-first order ends at #250');
+
+  // Open event #200 before crossing the 250 -> 251 threshold
+  const event200Details = eventDetails(hBoundary, 200);
+  const event200Row = bList.children[199];
+  event200Details.open = true;
+
+  // Cross threshold to 251 events -> windowed to latest 100 (#152..#251) + control row
+  boundaryState.eventCount = 251;
+  boundaryState.view.coordination.store_sequence = 251;
+  await hBoundary.tick();
+  assert.equal(bList.children.length, 101, '251 events window to 100 rows + 1 load-more control');
+  assert.equal(bList.querySelectorAll('details').length, 100, 'Exactly 100 event disclosures rendered');
+  const controlRow = bList.children[0];
+  assert.equal(controlRow.dataset.eventSequence, undefined, 'Load-more control must not carry data-event-sequence');
+  const loadMoreBtn = controlRow.querySelector('button');
+  assert.ok(loadMoreBtn, 'Load-more button rendered');
+  assert.equal(loadMoreBtn.type, 'button');
+  assert.equal(loadMoreBtn.getAttribute('aria-controls'), 'service-events');
+  assert.equal(loadMoreBtn.textContent, 'Show older events (151 remaining)');
+  assert.equal(bList.children[1].dataset.eventSequence, '152', 'Window starts at #152 (oldest-first)');
+  assert.equal(bList.children[100].dataset.eventSequence, '251', 'Window ends at #251');
+  assert.equal(eventDetails(hBoundary, 200), event200Details, 'Event #200 <details> reused across 250->251 transition');
+  assert.equal(event200Details.open, true, 'Event #200 stays open across 250->251 transition');
+  assert.equal(bList.children[200 - 152 + 1], event200Row, 'Event #200 <li> reused across transition');
+
+  // Click "Show older events" with keyboard focus -> expands by +100 (51 remaining), keeps focus on button
+  loadMoreBtn.focus();
+  assert.equal(hBoundary.context.document.activeElement, loadMoreBtn);
+  loadMoreBtn.listeners.click();
+  assert.equal(bList.children.length, 201, 'First click expands to 200 events + 1 control');
+  assert.equal(loadMoreBtn.textContent, 'Show older events (51 remaining)');
+  assert.equal(bList.children[1].dataset.eventSequence, '52');
+  assert.equal(bList.children[200].dataset.eventSequence, '251');
+  assert.equal(eventDetails(hBoundary, 200), event200Details);
+  assert.equal(event200Details.open, true);
+  assert.equal(hBoundary.context.document.activeElement, loadMoreBtn, 'Focus stays on load-more button while more remain');
+
+  // Second click (<= 100 remain: 51) reveals all remaining events, removes button, moves focus cleanly
+  loadMoreBtn.listeners.click();
+  assert.equal(bList.children.length, 251, 'Second click shows all 251 events');
+  assert.equal(bList.querySelector('button'), null, 'Button removed once all events are visible');
+  assert.equal(bList.children[0].dataset.eventSequence, '1');
+  assert.equal(bList.children[250].dataset.eventSequence, '251');
+  assert.equal(eventDetails(hBoundary, 200), event200Details);
+  assert.equal(event200Details.open, true);
+  assert.equal(hBoundary.context.document.activeElement, bList.children[0].querySelector('summary'),
+    'Removing focused load-more button shifts focus to first newly revealed event summary');
+  assert.deepEqual(hBoundary.errors, []);
+
+  // 2. Large plan (600 events): bounded polling, open <details> reuse, batch expansion, and plan identity reset
+  const largeState = {view: serviceView(), eventCount: 600};
+  largeState.view.coordination.store_sequence = 600;
+  largeState.view.coordination.next_cursor = null;
+  const hLarge = serviceHarness(url => {
+    if (url === '/api/plans/service-plan') return response(largeState.view);
+    if (url.startsWith('/api/plans/service-plan/coordination')) {
+      return response({plan_id: largeState.view.plan_id, revision: largeState.view.metadata.revision,
+        store_sequence: largeState.view.coordination.store_sequence,
+        total_counts: largeState.view.coordination.total_counts, items: [], next_cursor: null});
+    }
+    if (url.startsWith('/api/plans/service-plan/events')) {
+      const after = Number(new URLSearchParams(url.split('?')[1]).get('after'));
+      return response({events: Array.from(
+        {length: Math.min(100, Math.max(0, largeState.eventCount - after))},
+        (_, i) => event(after + i + 1)
+      )});
+    }
+    assert.fail('Unexpected endpoint ' + url);
+  }, {setup: ({el, body, context}) => {
+    body.ownerDocument = context.document;
+    body.appendChild(el('service-events'));
+  }});
+  await hLarge.settle();
+
+  const lList = hLarge.el('service-events');
+  assert.equal(lList.children.length, 101, '600 events window to latest 100 + 1 control');
+  assert.equal(lList.querySelectorAll('details').length, 100);
+  const largeBtn = lList.children[0].querySelector('button');
+  assert.equal(largeBtn.textContent, 'Show older events (500 remaining)');
+  assert.match(hLarge.el('events-summary').textContent, /600 committed events.*showing latest 100.*500 older hidden/);
+  assert.equal(lList.children[1].dataset.eventSequence, '501');
+  assert.equal(lList.children[100].dataset.eventSequence, '600');
+
+  const row501 = lList.children[1];
+  const row550 = lList.children[50];
+  const details550 = eventDetails(hLarge, 550);
+  details550.open = true;
+
+  // Poll 5 new events one by one without expanding: DOM stays bounded at 101, evicted rows detach, #550 stays open
+  for (let seq = 601; seq <= 605; seq++) {
+    largeState.eventCount = seq;
+    largeState.view.coordination.store_sequence = seq;
+    await hLarge.tick();
+    assert.equal(lList.children.length, 101, `Window stays bounded at 101 children after event #${seq}`);
+    assert.equal(lList.querySelectorAll('details').length, 100);
+    assert.equal(largeBtn.textContent, `Show older events (${seq - 100} remaining)`);
+    assert.equal(lList.children[1].dataset.eventSequence, String(seq - 99));
+    assert.equal(lList.children[100].dataset.eventSequence, String(seq));
+    assert.equal(eventDetails(hLarge, 550), details550, `Event #550 <details> reused at #${seq}`);
+    assert.equal(details550.open, true, `Event #550 remains open at #${seq}`);
+    assert.equal(eventDetails(hLarge, seq).open, false, `New event #${seq} starts closed`);
+  }
+  assert.equal(row501.parent, null, 'Evicted out-of-window row #501 must be detached');
+  assert.equal(lList.children[550 - 506 + 1], row550, 'In-window row #550 <li> reused across sliding polls');
+
+  // Expand by +100 batches until all 605 events are revealed
+  largeBtn.listeners.click();
+  assert.equal(lList.children.length, 201);
+  assert.equal(largeBtn.textContent, 'Show older events (405 remaining)');
+  assert.equal(lList.children[1].dataset.eventSequence, '406');
+  assert.equal(eventDetails(hLarge, 550), details550);
+  assert.equal(details550.open, true);
+
+  for (const expectedRemaining of [305, 205, 105, 5]) {
+    largeBtn.listeners.click();
+    assert.equal(largeBtn.textContent, `Show older events (${expectedRemaining} remaining)`);
+  }
+  largeBtn.listeners.click();
+  assert.equal(lList.children.length, 605, 'All 605 events visible after exhausting remaining batches');
+  assert.equal(lList.querySelector('button'), null, 'Button removed once all 605 events are shown');
+  assert.equal(lList.children[0].dataset.eventSequence, '1');
+  assert.equal(lList.children[604].dataset.eventSequence, '605');
+  assert.equal(eventDetails(hLarge, 550), details550);
+  assert.equal(details550.open, true);
+
+  // Plan identity change (epoch) resets expanded window back to default 100 and clears open state
+  largeState.view.metadata.epoch = 'epoch-reset-1';
+  await hLarge.tick();
+  assert.equal(lList.children.length, 101, 'Epoch change resets expanded window to latest 100 + control');
+  assert.equal(lList.querySelectorAll('details').length, 100);
+  assert.equal(lList.children[0].querySelector('button').textContent, 'Show older events (505 remaining)');
+  assert.notEqual(eventDetails(hLarge, 550), details550, 'Epoch change creates fresh event <details>');
+  assert.equal(eventDetails(hLarge, 550).open, false, 'Epoch change resets open state');
+
+  // Expand once, then change plan generation -> resets expanded window back to default 100
+  lList.children[0].querySelector('button').listeners.click();
+  assert.equal(lList.children.length, 201);
+  largeState.view.metadata.generation = largeState.view.legacy_snapshot.generation = 'generation-reset-2';
+  await hLarge.tick();
+  assert.equal(lList.children.length, 101, 'Generation change resets expanded window to latest 100 + control');
+  assert.equal(lList.children[0].querySelector('button').textContent, 'Show older events (505 remaining)');
+  assert.deepEqual(hLarge.errors, []);
+
+  // 3. Native browser focus-loss regressions: removing a focused event row must not drop focus to document.body
+  function focusDropEventsFixture(initialCount) {
+    const state = {view: serviceView(), eventCount: initialCount};
+    state.view.coordination.store_sequence = initialCount;
+    state.view.coordination.next_cursor = null;
+    let droppedFocus = null;
+    const h = serviceHarness(url => {
+      if (url === '/api/plans/service-plan') return response(state.view);
+      if (url.startsWith('/api/plans/service-plan/coordination')) {
+        return response({plan_id: state.view.plan_id, revision: state.view.metadata.revision,
+          store_sequence: state.view.coordination.store_sequence,
+          total_counts: state.view.coordination.total_counts, items: [], next_cursor: null});
+      }
+      if (url.startsWith('/api/plans/service-plan/events')) {
+        const after = Number(new URLSearchParams(url.split('?')[1]).get('after'));
+        return response({events: Array.from(
+          {length: Math.min(100, Math.max(0, state.eventCount - after))},
+          (_, i) => event(after + i + 1)
+        )});
+      }
+      assert.fail('Unexpected endpoint ' + url);
+    }, {setup: ({el, body, context}) => {
+      const doc = context.document;
+      body.ownerDocument = doc;
+      const list = el('service-events');
+      const remove = list.removeChild.bind(list);
+      // Model Chromium dropping activeElement to document.body whenever a focused node/ancestor is removed.
+      list.removeChild = child => {
+        if (doc.activeElement && child.contains(doc.activeElement)) {
+          droppedFocus = doc.activeElement;
+          doc.activeElement = body;
+        }
+        return remove(child);
+      };
+      body.appendChild(list);
+      body.appendChild(el('details-title'));
+    }});
+    return {h, state, droppedFocus: () => droppedFocus, resetDroppedFocus: () => { droppedFocus = null; }};
+  }
+
+  // Reading an open event keeps that payload visible until it closes.
+  {
+    const {h, state, droppedFocus} = focusDropEventsFixture(600);
+    await h.settle();
+    const list = h.el('service-events');
+    const row = list.children[1];
+    const details = eventDetails(h, 501);
+    const summary = details.querySelector('summary');
+    details.open = true;
+    summary.focus();
+    state.eventCount = state.view.coordination.store_sequence = 601;
+    await h.tick();
+    assert.ok(list.children[1] === row, 'An open event must stay attached as new events arrive');
+    assert.equal(list.children[101].dataset.eventSequence, '601');
+    assert.equal(details.open, true);
+    assert.equal(h.context.document.activeElement, summary);
+    assert.equal(droppedFocus(), null);
+    details.open = false;
+    state.eventCount = state.view.coordination.store_sequence = 602;
+    await h.tick();
+    assert.equal(row.parent, null);
+    assert.equal(list.children.length, 101);
+    assert.equal(list.children[1].dataset.eventSequence, '503');
+    assert.equal(list.children[100].dataset.eventSequence, '602');
+    assert.equal(h.context.document.activeElement, list.querySelector('button'));
+    assert.deepEqual(h.errors, []);
+  }
+
+  // A long-lived open payload must not pin the closed events that follow it.
+  {
+    const {h, state, droppedFocus} = focusDropEventsFixture(600);
+    await h.settle();
+    const list = h.el('service-events');
+    const button = list.querySelector('button');
+    const first = eventDetails(h, 501);
+    first.open = true;
+    const summary = first.querySelector('summary');
+    summary.focus();
+    state.eventCount = state.view.coordination.store_sequence = 900;
+    await h.tick();
+    assert.equal(list.children.length, 102, 'Only the control, open event and latest 100 belong in the list');
+    assert.equal(list.children[1].dataset.eventSequence, '501');
+    assert.equal(list.children[2].dataset.eventSequence, '801');
+    assert.equal(list.children[101].dataset.eventSequence, '900');
+    assert.equal(button.textContent, 'Show older events (799 remaining)');
+    assert.equal(eventDetails(h, 501), first);
+    assert.equal(first.open, true);
+    assert.equal(h.context.document.activeElement, summary);
+    assert.equal(droppedFocus(), null);
+    button.listeners.click();
+    assert.equal(list.children.length, 202);
+    assert.equal(list.children[2].dataset.eventSequence, '701');
+    assert.equal(button.textContent, 'Show older events (699 remaining)');
+    button.listeners.click();
+    button.listeners.click();
+    assert.equal(button.textContent, 'Show older events (499 remaining)');
+    assert.equal(list.children[1].dataset.eventSequence, '500', 'A page reveals 100 hidden events, skipping open ones');
+    assert.equal(eventDetails(h, 501), first);
+    assert.equal(first.open, true);
+    assert.equal(h.context.document.activeElement, summary);
+    assert.equal(droppedFocus(), null);
+    assert.deepEqual(h.errors, []);
+  }
+
+  // A partially expanded window keeps its oldest event across a multi-page append.
+  {
+    const {h, state, droppedFocus} = focusDropEventsFixture(305);
+    await h.settle();
+    const list = h.el('service-events');
+    const button = list.querySelector('button');
+    button.listeners.click();
+    const edge = eventDetails(h, 106);
+    // Explicit expansion alone keeps the boundary, even without an open disclosure.
+    const summary = edge.querySelector('summary');
+    summary.focus();
+    state.eventCount = state.view.coordination.store_sequence = 410;
+    await h.tick();
+    assert.equal(button.textContent, 'Show older events (105 remaining)');
+    assert.equal(list.children[1].dataset.eventSequence, '106');
+    assert.equal(list.children[305].dataset.eventSequence, '410');
+    assert.equal(eventDetails(h, 106), edge);
+    assert.equal(edge.open, false);
+    assert.equal(droppedFocus(), null);
+    assert.equal(h.context.document.activeElement, summary);
+    button.listeners.click();
+    assert.equal(list.children[1].dataset.eventSequence, '6');
+    assert.equal(button.textContent, 'Show older events (5 remaining)');
+    assert.deepEqual(h.errors, []);
+  }
+
+  // Appending new events must preserve the history a reader explicitly revealed.
+  {
+    const {h, state, droppedFocus, resetDroppedFocus} = focusDropEventsFixture(300);
+    await h.settle();
+    const list = h.el('service-events');
+    const btn = list.children[0].querySelector('button');
+    assert.equal(btn.textContent, 'Show older events (200 remaining)');
+    btn.focus();
+    btn.listeners.click();
+    assert.equal(btn.textContent, 'Show older events (100 remaining)');
+    assert.equal(h.context.document.activeElement, btn);
+    btn.listeners.click();
+    assert.equal(list.children.length, 300);
+    assert.equal(list.querySelector('button'), null);
+    assert.equal(droppedFocus(), btn, 'Removing exhausted load-more control triggers native focus drop');
+    const row1 = list.children[0];
+    const details1 = eventDetails(h, 1);
+    const summary1 = details1.querySelector('summary');
+    assert.equal(h.context.document.activeElement, summary1, 'Final click focuses event #1 summary');
+
+    details1.open = true;
+    resetDroppedFocus();
+    state.eventCount = 301;
+    state.view.coordination.store_sequence = 301;
+    await h.tick();
+    assert.equal(list.children.length, 301);
+    assert.equal(list.children[0] === row1, true, 'The oldest revealed event must stay attached');
+    assert.equal(list.children[300].dataset.eventSequence, '301');
+    assert.equal(list.querySelector('button'), null);
+    assert.equal(eventDetails(h, 1), details1);
+    assert.equal(details1.open, true);
+    assert.equal(droppedFocus(), null);
+    assert.equal(h.context.document.activeElement, summary1);
+    assert.deepEqual(h.errors, []);
+  }
+
+  // Case 3b: 250 -> 251 threshold crossing with event #1 focused, plus unwindowed fallback & external focus non-interference
+  {
+    const {h, state, droppedFocus, resetDroppedFocus} = focusDropEventsFixture(250);
+    await h.settle();
+    const list = h.el('service-events');
+    assert.equal(list.children.length, 250);
+    const row1 = list.children[0];
+    const summary1 = eventDetails(h, 1).querySelector('summary');
+    summary1.focus();
+    assert.equal(h.context.document.activeElement, summary1);
+
+    state.eventCount = 251;
+    state.view.coordination.store_sequence = 251;
+    await h.tick();
+    assert.equal(row1.parent, null, 'Evicted event #1 row is detached on 250->251 crossing');
+    assert.equal(list.children.length, 101, 'Window stays bounded at 100 events + 1 load-more control');
+    assert.equal(droppedFocus(), summary1, 'Threshold crossing eviction triggered native focus drop');
+    const btn = list.children[0].querySelector('button');
+    assert.equal(btn.textContent, 'Show older events (151 remaining)');
+    assert.equal(h.context.document.activeElement, btn,
+      'Focus transfers to Show older events button on 250->251 crossing instead of document.body');
+
+    // When no load-more button survives (identity reset to <= 250 events), focus moves to nearest visible <summary>
+    const summary251 = eventDetails(h, 251).querySelector('summary');
+    summary251.focus();
+    resetDroppedFocus();
+    state.view.metadata.epoch = 'epoch-small-reset';
+    state.eventCount = 5;
+    state.view.coordination.store_sequence = 5;
+    await h.tick();
+    assert.equal(list.children.length, 5);
+    assert.equal(list.querySelector('button'), null);
+    assert.equal(droppedFocus(), summary251);
+    assert.equal(h.context.document.activeElement, eventDetails(h, 5).querySelector('summary'),
+      'Without a load-more button, focus falls back to the nearest visible event <summary>');
+
+    // Focus outside #service-events must never be stolen when events evict
+    const outside = h.el('details-title');
+    outside.focus();
+    state.eventCount = 260;
+    state.view.coordination.store_sequence = 260;
+    await h.tick();
+    assert.equal(h.context.document.activeElement, outside, 'External focus must not be stolen during window eviction');
+    assert.deepEqual(h.errors, []);
+  }
+  console.log('Service events windowing, load-more expansion, bounded polling reuse, focus transfer, and identity reset regressions passed');
 }
 
 function testResizeObserverAndRafCoalescing() {
@@ -3568,6 +4045,7 @@ function testCavemanLinearParityAndPerformance() {
   testIncrementalDagSvgAndNodes();
   testIncrementalHistoryAndDetails();
   await testKeyedRoadmapNodeIdentityAndFocus();
+  await testServiceEventsWindowingAndReuse();
   testResizeObserverAndRafCoalescing();
   testCavemanLinearParityAndPerformance();
 })().catch(error => {console.error(error); process.exitCode = 1;});
