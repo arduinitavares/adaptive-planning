@@ -300,9 +300,7 @@ def _eligibility_reasons(plan: _Plan, step: _Step, store_hold: bool, holds, clai
 
 
 @dataclasses.dataclass(frozen=True)
-class _Aggregates:
-    reservations: dict[int, ReservationView]
-    hidden_reservations: int
+class _StatusFacts:
     holds: tuple[HoldView, ...]
     ready_step_ids: tuple[str, ...]
     has_live_attempts: bool
@@ -315,9 +313,14 @@ class _Aggregates:
     counts: dict[str, int]
 
 
-def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
-    """Collect facts for the already loaded plan in this transaction only."""
-    from adaptive_planning.resources import reservation_projections
+@dataclasses.dataclass(frozen=True)
+class _Aggregates(_StatusFacts):
+    reservations: dict[int, ReservationView]
+    hidden_reservations: int
+
+
+def _status_facts(connection: sqlite3.Connection, plan: _Plan) -> _StatusFacts:
+    """Collect authoritative status inputs without decoding coordination history."""
     from adaptive_planning.store import store_is_held
     plan_id = plan.plan_id
     def one(sql: str, *args: Any) -> int:
@@ -329,16 +332,9 @@ def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
     nodes = {s.step_id: s for s in plan.steps}
     ready = tuple(s.step_id for s in plan.steps if s.state == "pending"
                   and not _eligibility_reasons(plan, s, store_hold, holds, claims, nodes))
-    reservations, hidden = reservation_projections(connection, plan_id)
     counts = {
         "attempts": one("SELECT COUNT(*) FROM attempts WHERE plan_id = ?", plan_id),
-        "reservations": sum(view.plan_id == plan_id for view in reservations.values()),
         "holds": len(holds),
-        "reviews": one("SELECT COUNT(*) FROM reviews WHERE plan_id = ?", plan_id),
-        "invalidations": one(
-            "SELECT COUNT(*) FROM events WHERE plan_id = ? AND kind = 'invalidate_result'", plan_id),
-        "orphan_uses": one(
-            "SELECT COUNT(*) FROM resource_uses WHERE plan_id IS NULL AND status != 'released'"),
         "recorded_nonstale_live_attempts": sum(state != "stale" for _, state in claims),
         "global_holds": sum(h.step_id is None for h in holds),
         "owned_nonreleased_uses": one("SELECT COUNT(*) FROM resource_uses WHERE plan_id=? AND status!='released'", plan_id),
@@ -346,8 +342,8 @@ def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
         "logical_executable_pending_steps": len(ready),
         "explicit_block_controls": int(bool(plan.draft_json.get("block_reason"))),
     }
-    return _Aggregates(
-        reservations=reservations, hidden_reservations=hidden, holds=holds, ready_step_ids=ready,
+    return _StatusFacts(
+        holds=holds, ready_step_ids=ready,
         has_live_attempts=bool(claims),
         has_stale_attempt=any(state == "stale" for _, state in claims),
         has_unresolved_uses=bool(one(
@@ -358,6 +354,23 @@ def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
         restore_cutoff=install[1],
         counts=counts,
     )
+
+
+def _aggregates(connection: sqlite3.Connection, plan: _Plan) -> _Aggregates:
+    """Add coordination details only for callers that need the full projection."""
+    from adaptive_planning.resources import reservation_projections
+    facts = _status_facts(connection, plan)
+    plan_id = plan.plan_id
+    reservations, hidden = reservation_projections(connection, plan_id)
+    facts.counts.update(
+        reservations=sum(view.plan_id == plan_id for view in reservations.values()),
+        reviews=connection.execute("SELECT COUNT(*) FROM reviews WHERE plan_id=?", (plan_id,)).fetchone()[0],
+        invalidations=connection.execute(
+            "SELECT COUNT(*) FROM events WHERE plan_id=? AND kind='invalidate_result'", (plan_id,)).fetchone()[0],
+        orphan_uses=connection.execute(
+            "SELECT COUNT(*) FROM resource_uses WHERE plan_id IS NULL AND status!='released'").fetchone()[0],
+    )
+    return _Aggregates(**vars(facts), reservations=reservations, hidden_reservations=hidden)
 
 
 def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts, has_unresolved_uses,
@@ -401,7 +414,7 @@ def _status_kernel(states, stop, block, counts, *, store_hold, has_live_attempts
     return "planning"
 
 
-def _derive_status(plan: _Plan, agg: _Aggregates) -> str:
+def _derive_status(plan: _Plan, agg: _StatusFacts) -> str:
     return _status_kernel([s.state for s in plan.steps], plan.draft_json.get("stop_reason"),
                           plan.draft_json.get("block_reason"), agg.counts, store_hold=agg.store_hold,
                           has_live_attempts=agg.has_live_attempts, has_unresolved_uses=agg.has_unresolved_uses,
@@ -780,7 +793,7 @@ def _decode_plan_index_cursor(cursor: str, direction: str) -> dict[str, Any]:
 def _plan_summary(connection: sqlite3.Connection, plan_id: PlanId) -> dict[str, Any]:
     """Compact public summary from the canonical authority kernel; never builds a snapshot, history or page."""
     plan = _load_plan(connection, plan_id)
-    status = _derive_status(plan, _aggregates(connection, plan))
+    status = _derive_status(plan, _status_facts(connection, plan))
     objective = plan.draft_json.get("objective")
     if not isinstance(objective, str) or type(plan.revision) is not int or not isinstance(plan.updated_at, str):
         raise DomainError("invalid", "A plan summary requires a text objective, integer revision and publication time")
