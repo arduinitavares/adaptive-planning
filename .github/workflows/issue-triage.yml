@@ -26,6 +26,7 @@ jobs:
       sparse_checkout: |
         /.github/ai-config.json
         /docs/agents/triage-labels.md
+        /docs/operations.md
         /.github/workflows/issue-triage.yml
         /README.md
         /SKILL.md
