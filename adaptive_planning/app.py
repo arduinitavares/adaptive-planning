@@ -1,7 +1,6 @@
 """Shared planning service: idempotent command execution and immutable, bounded reads."""
 from __future__ import annotations
 
-import math
 import sqlite3
 import uuid
 import zlib
@@ -20,7 +19,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from adaptive_planning.admin import load_service_token,resolve_store_hold
 from adaptive_planning.config import Config, DEFAULT_STALE_SECONDS, RequestBoundary, http_allowlists
 
-from adaptive_planning import attempts, checkpoints, imports, lifecycle, plans, recovery, resources, reviews
+from adaptive_planning import attempts, checkpoints, dashboard, imports, lifecycle, plans, recovery, resources, reviews
 from adaptive_planning.ownership import command_relay, require_kind_capabilities, require_orchestrator
 from adaptive_planning.store import Store,store_is_held
 from adaptive_planning.types import (
@@ -212,39 +211,26 @@ def _gzip_limiter() -> anyio.CapacityLimiter:
 
 def _accepts_gzip(scope: Scope) -> bool:
     values = [value.decode("latin-1") for name, value in scope.get("headers", ()) if name.lower() == b"accept-encoding"]
-    if not values:
+    return dashboard.accepts_gzip(values)
+
+
+def _weaken_strong_etag(headers: MutableHeaders) -> None:
+    etag = headers.get("etag")
+    if etag is not None:
+        stripped = etag.strip()
+        if stripped and not stripped.startswith("W/"):
+            headers["ETag"] = "W/" + stripped
+
+
+def _is_below_minimum_size(headers: Headers, minimum_size: int) -> bool:
+    raw = headers.get("content-length")
+    if raw is None:
         return False
-    gzip_q: float | None = None
-    wildcard_q: float | None = None
-    for item in ",".join(values).split(","):
-        parts = [part.strip() for part in item.split(";")]
-        coding = parts[0].lower()
-        if coding not in ("gzip", "x-gzip", "*"):
-            continue
-        q = 1.0
-        valid = True
-        for param in parts[1:]:
-            if not param:
-                continue
-            key, sep, val = param.partition("=")
-            if sep and key.strip().lower() == "q":
-                try:
-                    q = float(val.strip())
-                except ValueError:
-                    valid = False
-                    break
-                if not (0.0 <= q <= 1.0) or math.isnan(q):
-                    valid = False
-                    break
-        if not valid:
-            continue
-        if coding in ("gzip", "x-gzip"):
-            gzip_q = q if gzip_q is None else max(gzip_q, q)
-        else:
-            wildcard_q = q if wildcard_q is None else max(wildcard_q, q)
-    if gzip_q is not None:
-        return gzip_q > 0.0
-    return wildcard_q is not None and wildcard_q > 0.0
+    try:
+        length = int(raw.strip())
+    except ValueError:
+        return False
+    return 0 <= length < minimum_size
 
 
 def _is_excluded_type(content_type: str) -> bool:
@@ -299,6 +285,7 @@ class GZipResponseMiddleware:
         initial_message: Message | None = None
         passthrough = False
         started = False
+        head_body_sent = False
         compressor: zlib._Compress | None = None
 
         def compress_single(data: bytes) -> bytes:
@@ -320,7 +307,7 @@ class GZipResponseMiddleware:
             return fn(*args)
 
         async def compressed_send(message: Message) -> None:
-            nonlocal initial_message, passthrough, started
+            nonlocal initial_message, passthrough, started, head_body_sent
             message_type = message["type"]
             if message_type == "http.response.start":
                 status = message["status"]
@@ -339,8 +326,16 @@ class GZipResponseMiddleware:
                     await send(message)
                     return
                 prepared = {**message, "headers": raw_headers}
-                _add_vary_accept_encoding(MutableHeaders(raw=raw_headers))
-                if not accepts or method == "HEAD":
+                mutable_start = MutableHeaders(raw=raw_headers)
+                _add_vary_accept_encoding(mutable_start)
+                if not accepts:
+                    passthrough = True
+                    started = True
+                    await send(prepared)
+                    return
+                if method == "HEAD":
+                    if not _is_below_minimum_size(headers, self.minimum_size):
+                        del mutable_start["Content-Length"]
                     passthrough = True
                     started = True
                     await send(prepared)
@@ -349,6 +344,11 @@ class GZipResponseMiddleware:
                 return
 
             if passthrough:
+                if method == "HEAD" and message_type == "http.response.body":
+                    if not message.get("more_body", False) and not head_body_sent:
+                        head_body_sent = True
+                        await send({"type": "http.response.body", "body": b"", "more_body": False})
+                    return
                 await send(message)
                 return
 
@@ -379,6 +379,7 @@ class GZipResponseMiddleware:
                         mutable = MutableHeaders(raw=initial_message["headers"])
                         mutable["Content-Encoding"] = "gzip"
                         mutable["Content-Length"] = str(len(compressed))
+                        _weaken_strong_etag(mutable)
                         await send(initial_message)
                         await send({**message, "body": compressed})
                         return
@@ -389,6 +390,7 @@ class GZipResponseMiddleware:
                 mutable = MutableHeaders(raw=initial_message["headers"])
                 mutable["Content-Encoding"] = "gzip"
                 del mutable["Content-Length"]
+                _weaken_strong_etag(mutable)
                 await send(initial_message)
                 await send({**message, "body": chunk})
                 return

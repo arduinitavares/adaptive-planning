@@ -764,9 +764,22 @@ def check_plan_shell(connection: sqlite3.Connection, plan_id: PlanId) -> PlanId:
     ).fetchone()
     if row is None:
         raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
-    data = json.loads(row[1])
-    if not isinstance(data, dict) or not isinstance(data.get("draft"), dict):
-        raise ValueError("Stored plan payload is malformed")
+    try:
+        data = json.loads(row[1])
+        if not isinstance(data, dict):
+            raise ValueError("Stored plan payload is malformed")
+        draft_raw = data.get("draft")
+        if not isinstance(draft_raw, dict):
+            raise ValueError("Stored plan draft is malformed")
+        if "roadmap" in draft_raw and draft_raw["roadmap"] is not None and not isinstance(draft_raw["roadmap"], dict):
+            raise ValueError("Stored plan roadmap is malformed")
+        draft_check = {k: v for k, v in draft_raw.items() if k != "roadmap"}
+        draft_check["steps"] = []
+        parsed = _to_plan_draft(draft_check)
+        if not parsed.objective.strip():
+            raise ValueError("Stored plan objective is empty")
+    except (DomainError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Stored plan payload is malformed") from exc
     return row[0]
 
 

@@ -1020,11 +1020,42 @@ class TestService(unittest.TestCase):
         self.assertIn("accept-encoding", dict(headers).get("vary", "").lower())
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
 
-        # HEAD never sends a compressed body.
+        # HEAD matches GET representation metadata on cached static assets and omits unknown gzip lengths on dynamic routes.
+        _, _, plain_js = self.request("/app.js")
+        _, _, gz_js = self.request("/app.js", extra=(("accept-encoding", b"gzip"),))
+        status, headers, body = self.request("/app.js", method="HEAD")
+        self.assertEqual((status, body), (200, b""))
+        hmap = dict(headers)
+        self.assertNotIn("content-encoding", hmap)
+        self.assertEqual(hmap.get("content-length"), str(len(plain_js)))
+        self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+
         status, headers, body = self.request("/app.js", method="HEAD", extra=(("accept-encoding", b"gzip"),))
         self.assertEqual((status, body), (200, b""))
-        self.assertNotIn("content-encoding", dict(headers))
-        self.assertIn("accept-encoding", dict(headers).get("vary", "").lower())
+        hmap = dict(headers)
+        self.assertEqual(hmap.get("content-encoding"), "gzip")
+        self.assertEqual(hmap.get("content-length"), str(len(gz_js)))
+        self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+
+        for dyn_path, dyn_query in (
+            ("/", b""),
+            ("/plans/" + self.plan_id, b""),
+            ("/api/plans/" + self.plan_id, b"readiness=1"),
+        ):
+            with self.subTest(head_dynamic=dyn_path):
+                status, headers, body = self.request(
+                    dyn_path, query=dyn_query, method="HEAD", extra=(("accept-encoding", b"gzip"),)
+                )
+                self.assertEqual((status, body), (200, b""))
+                hmap = dict(headers)
+                self.assertNotIn("content-length", hmap)
+                self.assertIn("accept-encoding", hmap.get("vary", "").lower())
+
+        # Small HEAD (< 512 bytes) keeps exact uncompressed Content-Length even with Accept-Encoding: gzip.
+        status, headers, body = self.request("/api/plans/missing", method="HEAD", extra=(("accept-encoding", b"gzip"),))
+        self.assertEqual((status, body), (404, b""))
+        _, _, missing_body = self.request("/api/plans/missing", extra=(("accept-encoding", b"gzip"),))
+        self.assertEqual(dict(headers).get("content-length"), str(len(missing_body)))
 
         # MAX_PAGE_BYTES continues to evaluate against uncompressed canonical JSON even when gzip is negotiated.
         plain_one = plans.canonical_bytes(self.f.service.read_plan(self.plan_id))
@@ -1039,42 +1070,72 @@ class TestService(unittest.TestCase):
                 status, headers, body = self.request(path)
                 self.assertEqual(status, 200)
                 hmap = dict(headers)
-                expected_etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
-                self.assertEqual(hmap.get("etag"), expected_etag)
+                identity_etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+                self.assertEqual(hmap.get("etag"), identity_etag)
                 self.assertEqual(hmap.get("cache-control"), "no-cache")
                 self.assertIn("accept-encoding", hmap.get("vary", "").lower())
                 self.assertIn("content-security-policy", hmap)
                 self.assertEqual(hmap.get("x-content-type-options"), "nosniff")
                 self.assertEqual(hmap.get("x-frame-options"), "DENY")
 
-                # Exact, weak W/, comma-separated list, quoted-comma list, and wildcard all return 304.
-                for inm in (
-                    expected_etag,
-                    "W/" + expected_etag,
-                    '"stale-1", W/' + expected_etag + ', "stale-2"',
-                    '"has,comma", ' + expected_etag,
-                    "*",
-                ):
-                    s304, h304, b304 = self.request(
-                        path,
-                        extra=(("if-none-match", inm.encode()), ("accept-encoding", b"gzip")),
-                    )
-                    self.assertEqual((s304, b304), (304, b""), inm)
-                    m304 = dict(h304)
-                    self.assertEqual(m304.get("etag"), expected_etag)
-                    self.assertEqual(m304.get("cache-control"), "no-cache")
-                    self.assertIn("accept-encoding", m304.get("vary", "").lower())
-                    self.assertIn("content-security-policy", m304)
-                    self.assertEqual(m304.get("x-content-type-options"), "nosniff")
-                    self.assertEqual(m304.get("x-frame-options"), "DENY")
-                    self.assertNotIn("content-encoding", m304)
+                gz_status, gz_headers, gz_body = self.request(path, extra=(("accept-encoding", b"gzip"),))
+                self.assertEqual(gz_status, 200)
+                gz_map = dict(gz_headers)
+                gzip_etag = '"' + hashlib.sha256(gz_body).hexdigest()[:32] + '"'
+                self.assertEqual(gz_map.get("content-encoding"), "gzip")
+                self.assertEqual(gz_map.get("etag"), gzip_etag)
+                self.assertNotEqual(identity_etag, gzip_etag)
 
-                # HEAD with matching If-None-Match also returns 304.
-                s_head, _, b_head = self.request(path, method="HEAD", extra=(("if-none-match", expected_etag.encode()),))
+                # RFC 9110 §8.8.3.3: cross-encoding strong ETags must NOT produce 304.
+                cross_gz, _, cross_gz_body = self.request(
+                    path, extra=(("if-none-match", identity_etag.encode()), ("accept-encoding", b"gzip"))
+                )
+                self.assertEqual((cross_gz, cross_gz_body), (200, gz_body))
+                cross_id, _, cross_id_body = self.request(
+                    path, extra=(("if-none-match", gzip_etag.encode()),)
+                )
+                self.assertEqual((cross_id, cross_id_body), (200, body))
+
+                # Same-representation exact, weak W/, comma list, quoted-comma list, and wildcard return 304.
+                for extra_enc, rep_etag, expect_ce in (
+                    ((), identity_etag, None),
+                    ((("accept-encoding", b"gzip"),), gzip_etag, "gzip"),
+                ):
+                    for inm in (
+                        rep_etag,
+                        "W/" + rep_etag,
+                        '"stale-1", W/' + rep_etag + ', "stale-2"',
+                        '"has,comma", ' + rep_etag,
+                        "*",
+                    ):
+                        s304, h304, b304 = self.request(
+                            path,
+                            extra=(("if-none-match", inm.encode()), *extra_enc),
+                        )
+                        self.assertEqual((s304, b304), (304, b""), (expect_ce, inm))
+                        m304 = dict(h304)
+                        self.assertEqual(m304.get("etag"), rep_etag)
+                        self.assertEqual(m304.get("cache-control"), "no-cache")
+                        self.assertIn("accept-encoding", m304.get("vary", "").lower())
+                        self.assertIn("content-security-policy", m304)
+                        self.assertEqual(m304.get("x-content-type-options"), "nosniff")
+                        self.assertEqual(m304.get("x-frame-options"), "DENY")
+                        self.assertEqual(m304.get("content-encoding"), expect_ce)
+
+                # HEAD with matching If-None-Match also returns 304 for each representation.
+                s_head, _, b_head = self.request(path, method="HEAD", extra=(("if-none-match", identity_etag.encode()),))
                 self.assertEqual((s_head, b_head), (304, b""))
+                s_head_gz, h_head_gz, b_head_gz = self.request(
+                    path,
+                    method="HEAD",
+                    extra=(("if-none-match", gzip_etag.encode()), ("accept-encoding", b"gzip")),
+                )
+                self.assertEqual((s_head_gz, b_head_gz), (304, b""))
+                self.assertEqual(dict(h_head_gz).get("etag"), gzip_etag)
+                self.assertEqual(dict(h_head_gz).get("content-encoding"), "gzip")
 
                 # Non-matching or malformed (lowercase w/) If-None-Match returns 200 with full body.
-                for miss in ('"different"', "w/" + expected_etag, expected_etag + "garbage"):
+                for miss in ('"different"', "w/" + identity_etag, identity_etag + "garbage"):
                     s200, _, b200 = self.request(path, extra=(("if-none-match", miss.encode()),))
                     self.assertEqual((s200, b200), (200, body), miss)
 
@@ -1132,9 +1193,25 @@ class TestService(unittest.TestCase):
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
         self.assertEqual(dict(headers)["cache-control"], "no-store")
 
-        # Corrupt plans.payload (invalid JSON or non-dict draft) fails closed with constant 500.
-        for corrupt_payload in ("{CORRUPT PRIVATE MARKER", "[]", '{"draft": "not-an-object"}'):
-            with self.subTest(corrupt_payload=corrupt_payload):
+        # Corrupt plans.payload (invalid JSON, non-dict draft, empty draft, missing objective/authorization, bad roadmap)
+        # fails closed with constant public 500.
+        stored_row = self.f.store.read(
+            lambda db: db.execute("SELECT payload FROM plans WHERE plan_id = ?", (self.plan_id,)).fetchone()[0]
+        )
+        stored_obj = json.loads(stored_row)
+        missing_objective = {"draft": {k: v for k, v in stored_obj["draft"].items() if k != "objective"}}
+        missing_authorization = {"draft": {k: v for k, v in stored_obj["draft"].items() if k != "authorization"}}
+        bad_roadmap = {"draft": {**stored_obj["draft"], "roadmap": "not-an-object"}}
+        for corrupt_payload in (
+            "{CORRUPT PRIVATE MARKER",
+            "[]",
+            '{"draft": "not-an-object"}',
+            '{"draft": {}}',
+            json.dumps(missing_objective),
+            json.dumps(missing_authorization),
+            json.dumps(bad_roadmap),
+        ):
+            with self.subTest(corrupt_payload=corrupt_payload[:48]):
                 self.f.store.write(
                     lambda db, p=corrupt_payload: db.execute(
                         "UPDATE plans SET payload = ? WHERE plan_id = ?", (p, self.plan_id)

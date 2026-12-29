@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import threading
+import zlib
+from collections.abc import Iterable
 from datetime import datetime
 from html import escape
 from importlib import resources
@@ -33,14 +36,62 @@ STATIC_HEADERS = {"Cache-Control": "no-cache", "Content-Security-Policy": CSP,
                   "Vary": "Accept-Encoding"}
 
 _ASSET_CACHE_LOCK = threading.Lock()
-_ASSET_CACHE: dict[str, tuple[tuple[str, int, int, int, int], bytes, str]] = {}
+_ASSET_CACHE: dict[str, tuple[tuple[str, int, int, int, int], bytes, str, bytes | None, str | None]] = {}
+_STATIC_GZIP_MIN_BYTES = 512
+_STATIC_GZIP_LEVEL = 4
+
+
+def accepts_gzip(header_values: Iterable[str]) -> bool:
+    """RFC 9110 Accept-Encoding negotiation for gzip/x-gzip/wildcard with q-weights."""
+    values = [v for v in header_values if v]
+    if not values:
+        return False
+    gzip_q: float | None = None
+    wildcard_q: float | None = None
+    for item in ",".join(values).split(","):
+        parts = [part.strip() for part in item.split(";")]
+        coding = parts[0].lower()
+        if coding not in ("gzip", "x-gzip", "*"):
+            continue
+        q = 1.0
+        valid = True
+        for param in parts[1:]:
+            if not param:
+                continue
+            key, sep, val = param.partition("=")
+            if sep and key.strip().lower() == "q":
+                try:
+                    q = float(val.strip())
+                except ValueError:
+                    valid = False
+                    break
+                if not (0.0 <= q <= 1.0) or math.isnan(q):
+                    valid = False
+                    break
+        if not valid:
+            continue
+        if coding in ("gzip", "x-gzip"):
+            gzip_q = q if gzip_q is None else max(gzip_q, q)
+        else:
+            wildcard_q = q if wildcard_q is None else max(wildcard_q, q)
+    if gzip_q is not None:
+        return gzip_q > 0.0
+    return wildcard_q is not None and wildcard_q > 0.0
 
 
 def _etag(data: bytes) -> str:
     return '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
 
 
-def _asset_entry(name: str) -> tuple[bytes, str]:
+def _gzip_bytes(data: bytes) -> bytes | None:
+    if len(data) < _STATIC_GZIP_MIN_BYTES:
+        return None
+    comp = zlib.compressobj(_STATIC_GZIP_LEVEL, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+    compressed = comp.compress(data) + comp.flush()
+    return compressed if len(compressed) < len(data) else None
+
+
+def _asset_entry(name: str) -> tuple[bytes, str, bytes | None, str | None]:
     """Task 9 includes these same assets in the package; source checkouts reuse the original tree."""
     installed = resources.files("adaptive_planning").joinpath("assets", "dashboard", name)
     target = installed if installed.is_file() else (Path(__file__).resolve().parent.parent / "assets" / "dashboard" / name)
@@ -56,19 +107,21 @@ def _asset_entry(name: str) -> tuple[bytes, str]:
         with _ASSET_CACHE_LOCK:
             cached = _ASSET_CACHE.get(name)
             if cached is not None and cached[0] == cache_key:
-                return cached[1], cached[2]
+                return cached[1], cached[2], cached[3], cached[4]
 
     data = target.read_bytes()
     etag = _etag(data)
+    gz_data = _gzip_bytes(data)
+    gz_etag = _etag(gz_data) if gz_data is not None else None
     if cache_key is not None:
         try:
             st2 = resolved.stat()
             if (str(resolved), st2.st_dev, st2.st_ino, st2.st_mtime_ns, st2.st_size) == cache_key:
                 with _ASSET_CACHE_LOCK:
-                    _ASSET_CACHE[name] = (cache_key, data, etag)
+                    _ASSET_CACHE[name] = (cache_key, data, etag, gz_data, gz_etag)
         except OSError:
             pass
-    return data, etag
+    return data, etag, gz_data, gz_etag
 
 
 def _asset(name: str) -> bytes:
@@ -116,13 +169,18 @@ def _if_none_match(header_values: list[str], etag: str) -> bool:
 
 
 def _static_response(request, name: str, media_type: str) -> Response:
-    data, etag = _asset_entry(name)
+    raw_data, raw_etag, gz_data, gz_etag = _asset_entry(name)
+    use_gzip = gz_data is not None and gz_etag is not None and accepts_gzip(request.headers.getlist("accept-encoding"))
+    body = gz_data if use_gzip else raw_data
+    etag = gz_etag if use_gzip else raw_etag
     headers = {**STATIC_HEADERS, "ETag": etag}
+    if use_gzip:
+        headers["Content-Encoding"] = "gzip"
     if _if_none_match(request.headers.getlist("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
     if request.method == "HEAD":
-        return Response(media_type=media_type, headers={**headers, "Content-Length": str(len(data))})
-    return Response(data, media_type=media_type, headers=headers)
+        return Response(media_type=media_type, headers={**headers, "Content-Length": str(len(body))})
+    return Response(body, media_type=media_type, headers=headers)
 
 
 _CAVEMAN_STOP = {
