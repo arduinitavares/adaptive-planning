@@ -40,32 +40,32 @@ _RESOURCE_V1 = f"""
 """
 
 # Covering expression definitions shared by schema indexes and read queries.
-# Nested CASE avoids evaluating json_* on malformed, NUL-bearing, or non-text rows.
+# Guarded with json_valid(payload) so index builds never fail on malformed rows
+# while preserving exact SQLite json_extract/json_type semantics on valid rows.
 PLAN_TAB_PAUSED_EXPR: str = (
-    "CASE WHEN typeof(payload) = 'text' THEN "
-    "CASE WHEN instr(payload, char(0)) = 0 THEN "
     "CASE WHEN json_valid(payload) THEN "
     "CASE WHEN json_extract(payload, '$.draft.stop_reason') IS NOT NULL THEN 1 ELSE 0 END "
-    "ELSE NULL END ELSE NULL END ELSE NULL END"
+    "ELSE NULL END"
 )
 
 PLAN_TAB_UNBLOCKED_EXPR: str = (
-    "CASE WHEN typeof(payload) = 'text' THEN "
-    "CASE WHEN instr(payload, char(0)) = 0 THEN "
     "CASE WHEN json_valid(payload) THEN "
-    "CASE WHEN json_type(payload, '$.draft') = 'object' "
-    "AND json_extract(payload, '$.draft.stop_reason') IS NULL "
+    "CASE WHEN json_extract(payload, '$.draft.stop_reason') IS NULL "
     "AND json_extract(payload, '$.draft.block_reason') IS NULL "
     "AND (json_type(payload, '$.draft.roadmap') IS NULL "
     "OR (json_type(payload, '$.draft.roadmap') = 'array' "
     "AND json_array_length(payload, '$.draft.roadmap') = 0)) "
     "THEN 1 ELSE 0 END "
-    "ELSE NULL END ELSE NULL END ELSE NULL END"
+    "ELSE NULL END"
 )
 
-# Strictly shaped printable-ASCII 4-key host_work_declared payload; anything non-ASCII,
-# NUL-bearing, oversized, malformed, or duplicate-keyed indexes as NULL for Python fallback.
+# Strictly shaped printable-ASCII actor + 4-key host_work_declared payload;
+# any non-TEXT, NUL-bearing, non-ASCII/invalid-UTF-8, oversized, malformed,
+# or duplicate-keyed row indexes as NULL for Python fallback.
 HOST_WORK_DECLARED_PRODUCER_EXPR: str = (
+    "CASE WHEN typeof(actor) = 'text' THEN "
+    "CASE WHEN instr(actor, char(0)) = 0 THEN "
+    "CASE WHEN actor NOT GLOB '*[^ -~]*' THEN "
     "CASE WHEN typeof(payload) = 'text' THEN "
     "CASE WHEN instr(payload, char(0)) = 0 THEN "
     "CASE WHEN length(payload) < 4300 THEN "
@@ -79,7 +79,8 @@ HOST_WORK_DECLARED_PRODUCER_EXPR: str = (
     "AND json_type(payload, '$.record_digest') = 'text' "
     "AND json_remove(payload, '$.producer_id', '$.absent_work_id', '$.actor', '$.record_digest') = '{}' "
     "THEN json_extract(payload, '$.producer_id') "
-    "ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END"
+    "ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END "
+    "ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END"
 )
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -127,7 +128,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     payload TEXT NOT NULL DEFAULT '{}'
 );""",
     f"""CREATE INDEX IF NOT EXISTS idx_plans_tab_cover ON plans (
-    plan_id, generation, ownership_version, revision,
+    plan_id, generation, ownership_version,
     ({PLAN_TAB_PAUSED_EXPR}),
     ({PLAN_TAB_UNBLOCKED_EXPR})
 );""",

@@ -1215,7 +1215,7 @@ class _OrphanContext:
         self._res_meta: dict[str, tuple[str, str, str, str | None] | None] = {}
         self._preloaded_work_ids: set[str] | None = None
         self._parents: dict[str, tuple] = {}
-        self._declarations: dict[tuple[str, str], list[tuple]] = {}
+        self._declarations: dict[str, dict[str, list[tuple]]] = {}
         self._uses_by_work: dict[str, list[tuple]] = {}
         self._members_by_work: dict[str, list[tuple]] = {}
 
@@ -1272,8 +1272,7 @@ class _OrphanContext:
                 self._parents.pop(work_id, None)
                 self._uses_by_work.pop(work_id, None)
                 self._members_by_work.pop(work_id, None)
-                for key in [k for k in self._declarations if k[1] == work_id]:
-                    self._declarations.pop(key, None)
+                self._declarations.pop(work_id, None)
 
     def validate_restore_origin(self, restore_id: str) -> tuple[str, str]:
         from adaptive_planning import recovery
@@ -1304,7 +1303,7 @@ class _OrphanContext:
                 "FROM host_work_declarations WHERE absent_work_id IN (SELECT value FROM json_each(?))",
                 (payload,),
         ):
-            self._declarations.setdefault((row[0], row[1]), []).append(row[2:])
+            self._declarations.setdefault(row[1], {}).setdefault(row[0], []).append(row[2:])
         self._uses_by_work = {wid: [] for wid in ids}
         rids_needed: set[str] = set()
         for row in self.connection.execute(
@@ -1370,7 +1369,8 @@ class _OrphanContext:
 
     def get_declarations(self, producer_id: str, work_id: str):
         if self._preloaded_work_ids is not None and work_id in self._preloaded_work_ids:
-            return self._declarations.get((producer_id, work_id), [])
+            by_work = self._declarations.get(work_id)
+            return [] if by_work is None else by_work.get(producer_id, [])
         return self.connection.execute(
             "SELECT kind,actor,state,payload FROM host_work_declarations WHERE producer_id=? AND absent_work_id=?",
             (producer_id, work_id),

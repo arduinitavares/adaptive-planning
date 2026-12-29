@@ -15,7 +15,9 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest import mock
 
@@ -154,7 +156,7 @@ class TestPlanTabsCoveringIndexAndParity(unittest.TestCase):
             self.assertTrue(paused_map[ids[2]])
             self.assertFalse(paused_map[ids[1]])
 
-    def test_plan_tabs_malformed_nul_and_non_text_payload_fail_closed_and_upgrade_safely(self):
+    def test_plan_tabs_exact_base_parity_for_empty_blobs_nul_malformed_and_cursor_fences(self):
         # 1. Valid escaped \u0000 in objective still uses covering index cleanly.
         with make_service() as f:
             p = f.service.execute(f.command(
@@ -167,51 +169,76 @@ class TestPlanTabsCoveringIndexAndParity(unittest.TestCase):
             self.assertEqual(rows[0][4], 0)
             self.assertEqual(rows[0][5], "completed")
 
-        # 2. Missing/non-object draft classifies as open (never completed).
-        for bad_draft in ("{}", '{"draft":"not-an-object"}'):
-            with self.subTest(bad_draft=bad_draft), make_service() as f:
-                pid = f.create(creation_id="bad-draft").current_metadata.plan_id
-                complete_all_steps(f.store, pid)
-                f.store.write(lambda db, raw=bad_draft: db.execute("UPDATE plans SET payload=? WHERE plan_id=?", (raw, pid)))
-                self.assertEqual(f.store.read(plan_tabs._members)[0][5], "open")
+        # 2. Replacing an off-page completed plan's payload with '{}' or '[]' preserves
+        #    exact base counts and cursor fences (Finding #4).
+        for off_page_payload in ("{}", "[]"):
+            with self.subTest(off_page_payload=off_page_payload), make_service() as f:
+                done_ids = []
+                for idx in range(10):
+                    pid = f.create(creation_id=f"c-{idx}").current_metadata.plan_id
+                    complete_all_steps(f.store, pid)
+                    done_ids.append(pid)
+                for idx in range(6):
+                    f.create(creation_id=f"o-{idx}")
+                page1 = f.service._run_read(lambda db: plan_tabs.read_tab(db, "open", None, None, 2))
+                self.assertEqual(page1["counts"], {"open": 6, "completed": 10, "archived": 0})
+                cursor = page1["next_cursor"]
+                f.store.write(lambda db, raw=off_page_payload: db.execute(
+                    "UPDATE plans SET payload=? WHERE plan_id=?", (raw, done_ids[0])
+                ))
+                page2 = f.service._run_read(lambda db: plan_tabs.read_tab(db, "open", cursor, None, 2))
+                self.assertEqual(page2["counts"], {"open": 6, "completed": 10, "archived": 0})
+                self.assertEqual(len(page2["plans"]), 2)
 
-        # 3. Malformed JSON, trailing raw NUL, and invalid UTF-8 blob fail closed in _members
-        #    while still allowing ensure_indexes to create idx_plans_tab_cover safely.
-        for label, bad_payload in (
-            ("malformed", "{not-json"),
-            ("trailing_nul", '{"draft":{"stop_reason":null}}\x00junk'),
-            ("invalid_utf8_blob", b"\xff\xfe"),
+        # 3. Duplicate-key BLOBs and trailing raw NUL TEXT preserve exact SQLite base semantics.
+        sqlite_parity_cases = (
+            ("dup_blob_null_first", b'{"draft":{"stop_reason":null,"stop_reason":"paused"}}', 0, "completed"),
+            ("dup_blob_str_first", b'{"draft":{"stop_reason":"paused","stop_reason":null}}', 1, "open"),
+            ("trailing_nul_unpaused", '{"draft":{"stop_reason":null}}\x00junk', 0, "completed"),
+            ("trailing_nul_paused", '{"draft":{"stop_reason":"p"}}\x00junk', 1, "open"),
+            ("json5_extension", "{a:1}", 0, "completed"),
+        )
+        for label, raw_val, expected_paused, expected_tab in sqlite_parity_cases:
+            with self.subTest(label=label), make_service() as f:
+                pid = f.create(creation_id=f"par-{label}").current_metadata.plan_id
+                complete_all_steps(f.store, pid)
+                f.store.write(lambda db, v=raw_val: db.execute("UPDATE plans SET payload=? WHERE plan_id=?", (v, pid)))
+                rows = f.store.read(plan_tabs._members)
+                self.assertEqual(rows[0][4], expected_paused)
+                self.assertEqual(rows[0][5], expected_tab)
+
+        # 4. Malformed JSON, invalid UTF-8 BLOB, and invalid UTF-8 TEXT raise sqlite3.OperationalError
+        #    identically to base while still allowing ensure_indexes to create idx_plans_tab_cover safely.
+        for label, sql_expr, param in (
+            ("malformed", "?", "{not-json"),
+            ("invalid_utf8_blob", "?", b"\xff\xfe"),
+            ("invalid_utf8_text", "CAST(x'FF' AS TEXT)", None),
         ):
             with self.subTest(label=label), TemporaryDirectory() as tmp:
                 db_path = Path(tmp) / "planning.sqlite"
                 clock = FakeClock()
                 with Store(db_path, clock, host_id="h1") as store:
-                    store.write(lambda db, p=bad_payload: db.execute(
-                        "INSERT INTO plans VALUES('p-bad','g-bad',1,'planning','t',1,'2026-01-01','2026-01-01',?)",
-                        (p,),
-                    ))
-                    store.write(lambda db: db.execute(
-                        "INSERT INTO steps VALUES('p-bad','a','A','complete','v1','{\"definition\":{},\"evidence\":[\"ok\"],\"ordinal\":0}')"
-                    ))
+                    def seed_bad(db: sqlite3.Connection, expr=sql_expr, p=param):
+                        if p is None:
+                            db.execute(
+                                f"INSERT INTO plans VALUES('p-bad','g-bad',1,'planning','t',1,'2026-01-01','2026-01-01',{expr})"
+                            )
+                        else:
+                            db.execute(
+                                f"INSERT INTO plans VALUES('p-bad','g-bad',1,'planning','t',1,'2026-01-01','2026-01-01',{expr})",
+                                (p,),
+                            )
+                        db.execute(
+                            "INSERT INTO steps VALUES('p-bad','a','A','complete','v1','{\"definition\":{},\"evidence\":[\"ok\"],\"ordinal\":0}')"
+                        )
+                    store.write(seed_bad)
                 with closing(sqlite3.connect(db_path)) as raw:
                     raw.execute("DROP INDEX IF EXISTS idx_plans_tab_cover")
                     raw.commit()
                     raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                # Opening Store runs ensure_indexes; must succeed even with corrupt payload row.
                 with Store(db_path, clock, host_id="h1") as upgraded:
-                    with self.assertRaises((ValueError, UnicodeDecodeError)):
+                    with self.assertRaises(sqlite3.OperationalError):
                         upgraded.read(plan_tabs._members)
-
-        # 4. Valid UTF-8 JSON bytes stored as BLOB decode via Python fallback with exact parity.
-        with make_service() as f:
-            pid = f.create(creation_id="blob-valid").current_metadata.plan_id
-            complete_all_steps(f.store, pid)
-            f.store.write(lambda db: db.execute(
-                "UPDATE plans SET payload = CAST(payload AS BLOB) WHERE plan_id = ?", (pid,)
-            ))
-            rows = f.store.read(plan_tabs._members)
-            self.assertEqual(rows[0][4], 0)
-            self.assertEqual(rows[0][5], "completed")
 
 
 class TestSharedGlobalOrphansAndOmittedTerminalPlans(unittest.TestCase):
@@ -342,6 +369,160 @@ class TestSharedGlobalOrphansAndOmittedTerminalPlans(unittest.TestCase):
             with self.assertRaises(DomainError) as ctx:
                 f.service.list_plans(include_terminal=False, max_bytes=100)
             self.assertEqual(ctx.exception.code, "limit_exceeded")
+
+    def test_terminal_batching_preserves_python_draft_last_key_unicode_utf8_and_int_limit_parity(self):
+        # Finding #2: duplicate keys, \uXXXX-escaped keys, invalid UTF-8 TEXT, and 4301-digit integers in draft.
+        with make_service() as f:
+            base_pid = f.create(creation_id="seed-dup").current_metadata.plan_id
+            base_raw = f.store.read(lambda db: db.execute("SELECT payload FROM plans WHERE plan_id=?", (base_pid,)).fetchone()[0])
+            base_draft_str = json.dumps(json.loads(base_raw)["draft"], sort_keys=True)
+            inner = base_draft_str[1:-1]  # keys inside {"..."}
+
+        non_terminal_payloads = (
+            ("dup_stop_reason", f'{{"draft":{{{inner},"stop_reason":null,"stop_reason":"paused"}}}}', "stopped"),
+            ("dup_block_reason", f'{{"draft":{{{inner},"block_reason":null,"block_reason":"waiting"}}}}', "blocked"),
+            ("dup_draft_key", f'{{"draft":{base_draft_str},"draft":{{{inner},"stop_reason":"paused"}}}}', "stopped"),
+            ("dup_roadmap_nonempty",
+             '{"draft":{' + inner + ',"roadmap":[],"roadmap":[{"stage_id":"r1","title":"Later","dependencies":["a"],"condition":"if"}]}}',
+             "blocked"),
+            ("escaped_stop_key", f'{{"draft":{{{inner},"\\u0073top_reason":"paused"}}}}', "stopped"),
+        )
+        for label, raw_payload, expected_status in non_terminal_payloads:
+            with self.subTest(label=label), make_service() as f:
+                pid = f.create(creation_id=f"nk-{label}").current_metadata.plan_id
+                complete_all_steps(f.store, pid)
+                f.store.write(lambda db, raw=raw_payload: db.execute("UPDATE plans SET payload=? WHERE plan_id=?", (raw, pid)))
+                views = f.service.list_plans(include_terminal=False)
+                self.assertEqual(len(views), 1, f"{label} was silently omitted")
+                self.assertEqual(views[0].plan_id, pid)
+                self.assertEqual(views[0].status, expected_status)
+
+        # Duplicate roadmap ending in invalid type raises DomainError("invalid").
+        with make_service() as f:
+            pid = f.create(creation_id="dup-bad-rm").current_metadata.plan_id
+            complete_all_steps(f.store, pid)
+            raw = f'{{"draft":{{{inner},"roadmap":[],"roadmap":"oops"}}}}'
+            f.store.write(lambda db: db.execute("UPDATE plans SET payload=? WHERE plan_id=?", (raw, pid)))
+            with self.assertRaises(DomainError) as ctx:
+                f.service.list_plans(include_terminal=False)
+            self.assertEqual(ctx.exception.code, "invalid")
+
+        # Invalid UTF-8 TEXT in plans.payload raises OperationalError identically to read_plan.
+        with make_service() as f:
+            pid = f.create(creation_id="bad-utf8-draft").current_metadata.plan_id
+            complete_all_steps(f.store, pid)
+            f.store.write(lambda db: db.execute("UPDATE plans SET payload = CAST(x'FF' AS TEXT) WHERE plan_id=?", (pid,)))
+            with self.assertRaises(sqlite3.OperationalError):
+                f.service.read_plan(pid)
+            with self.assertRaises(sqlite3.OperationalError):
+                f.service.list_plans(include_terminal=False)
+
+        # 4,301-digit integer in plans.payload raises ValueError identically to read_plan.
+        with make_service() as f:
+            pid = f.create(creation_id="big-int-draft").current_metadata.plan_id
+            complete_all_steps(f.store, pid)
+            raw = f'{{"draft":{{{inner},"extra_num":' + ("9" * 4301) + "}}"
+            f.store.write(lambda db: db.execute("UPDATE plans SET payload=? WHERE plan_id=?", (raw, pid)))
+            with self.assertRaises(ValueError):
+                f.service.read_plan(pid)
+            with self.assertRaises(ValueError):
+                f.service.list_plans(include_terminal=False)
+
+    def test_terminal_history_bounded_top100_10k_events_and_failure_parity(self):
+        # Finding #5: 1 completed plan with 10,000 retained events must stay strictly bounded to top 100
+        # without ROW_NUMBER() or full-history scan (pre- and post-ANALYZE).
+        with make_service() as f:
+            pid = f.create(creation_id="ten-k-hist").current_metadata.plan_id
+            complete_all_steps(f.store, pid)
+
+            def seed_10k(db: sqlite3.Connection):
+                ts = "2026-10-06T12:00:00+00:00"
+                # Plant corrupt JSON on event revision 50 (OUTSIDE latest 100 of 10,000):
+                # proves revisions 1..9900 are never scanned or decoded.
+                rows = [
+                    (pid, rev, "revise_plan", "owner", ts, "{corrupt-outside-100" if rev == 50 else '{"summary":"ok"}')
+                    for rev in range(2, 10001)
+                ]
+                db.executemany(
+                    "INSERT INTO events(plan_id,plan_revision,kind,actor,published_at,payload) VALUES(?,?,?,?,?,?)",
+                    rows,
+                )
+                db.execute("UPDATE plans SET revision = 10000 WHERE plan_id = ?", (pid,))
+
+            f.store.write(seed_10k)
+            for stage in ("pre-ANALYZE", "post-ANALYZE"):
+                if stage == "post-ANALYZE":
+                    f.store.write(lambda db: db.execute("ANALYZE"))
+                eqp = f.store.read(lambda db: _eqp_text(
+                    db, plans._TERMINAL_BATCH_SQL, (json.dumps([[pid, 10000]]),)
+                ))
+                self.assertNotIn("SCAN events", eqp, f"{stage}:\n{eqp}")
+                self.assertIn("idx_events_plan", eqp, f"{stage}:\n{eqp}")
+
+                t0 = time.perf_counter()
+                views = f.service.list_plans(include_terminal=False)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(views, ())
+                self.assertLess(elapsed_ms, 50.0, f"{stage} 10k-event omitted plan took {elapsed_ms:.2f} ms")
+
+        # Finding #3a: invalid UTF-8 TEXT in current event's payload, kind, or published_at raises OperationalError.
+        for col in ("payload", "kind", "published_at"):
+            with self.subTest(col=col), make_service() as f:
+                pid = f.create(creation_id=f"utf8-ev-{col}").current_metadata.plan_id
+                complete_all_steps(f.store, pid)
+                f.store.write(lambda db, c=col: db.execute(
+                    f"UPDATE events SET {c} = CAST(x'FF' AS TEXT) WHERE plan_id = ? AND plan_revision = 1",
+                    (pid,),
+                ))
+                with self.assertRaises(sqlite3.OperationalError):
+                    f.service.read_plan(pid)
+                with self.assertRaises(sqlite3.OperationalError):
+                    f.service.list_plans(include_terminal=False)
+
+        # Finding #3b: lowered sys.set_int_max_str_digits(640) catches 641-digit event integer identically to base.
+        with make_service() as f:
+            pid = f.create(creation_id="int-641").current_metadata.plan_id
+            complete_all_steps(f.store, pid)
+            f.store.write(lambda db: db.execute(
+                "UPDATE events SET payload = ? WHERE plan_id = ? AND plan_revision = 1",
+                ('{"summary":"ok","n":' + ("9" * 641) + "}", pid),
+            ))
+            old_limit = sys.get_int_max_str_digits()
+            sys.set_int_max_str_digits(640)
+            try:
+                with self.assertRaises(ValueError):
+                    f.service.read_plan(pid)
+                with self.assertRaises(ValueError):
+                    f.service.list_plans(include_terminal=False)
+            finally:
+                sys.set_int_max_str_digits(old_limit)
+
+        # Finding #3c: missing revision + malformed step data raises history_incomplete (NOT KeyError).
+        with make_service() as f:
+            pid = f.create(creation_id="miss-rev-bad-step").current_metadata.plan_id
+            complete_all_steps(f.store, pid)
+            f.store.write(lambda db: (
+                db.execute("UPDATE steps SET payload = '{}' WHERE plan_id = ?", (pid,)),
+                db.execute("DELETE FROM events WHERE plan_id = ? AND plan_revision = 1", (pid,)),
+            ))
+            with self.assertRaises(DomainError) as ctx:
+                f.service.list_plans(include_terminal=False)
+            self.assertEqual(ctx.exception.code, "history_incomplete")
+
+        # Batch precedence: earlier completed plan missing revision raises history_incomplete BEFORE
+        # a subsequent completed plan with invalid UTF-8 in plans.payload is decoded.
+        with make_service() as f:
+            p0 = f.create(creation_id="batch-prec-0").current_metadata.plan_id
+            p1 = f.create(creation_id="batch-prec-1").current_metadata.plan_id
+            complete_all_steps(f.store, p0)
+            complete_all_steps(f.store, p1)
+            f.store.write(lambda db: (
+                db.execute("DELETE FROM events WHERE plan_id = ? AND plan_revision = 1", (p0,)),
+                db.execute("UPDATE plans SET payload = CAST(x'FF' AS TEXT) WHERE plan_id = ?", (p1,)),
+            ))
+            with self.assertRaises(DomainError) as ctx:
+                f.service.list_plans(include_terminal=False)
+            self.assertEqual(ctx.exception.code, "history_incomplete")
 
 
 class TestLinearResolveStoreHoldParity(unittest.TestCase):
@@ -495,6 +676,43 @@ class TestLinearResolveStoreHoldParity(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.code, "invalid")
 
+    def test_orphan_context_scoped_invalidation_is_strictly_linear_across_200_400_800(self):
+        # Finding #6: invalidating K preloaded works one by one must visit O(1) declaration entries
+        # per call (O(K) total), never scanning remaining _declarations keys (O(K^2)).
+        class _CountingDict(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.iter_steps = 0
+                self.pops = 0
+
+            def __iter__(self):
+                for key in super().__iter__():
+                    self.iter_steps += 1
+                    yield key
+
+            def pop(self, *args):
+                self.pops += 1
+                return super().pop(*args)
+
+        for count in (200, 400, 800):
+            with self.subTest(count=count), make_service() as f:
+                def check(db: sqlite3.Connection, n=count):
+                    ctx = resources._OrphanContext(db)
+                    work_ids = [f"w-{i}" for i in range(n)]
+                    ctx._preloaded_work_ids = set(work_ids)
+                    ctx._parents = {wid: (wid,) for wid in work_ids}
+                    ctx._uses_by_work = {wid: [] for wid in work_ids}
+                    ctx._members_by_work = {wid: [] for wid in work_ids}
+                    tracked = _CountingDict({wid: {f"prod-{i}": [("inventory", "a", "running", "{}")]} for i, wid in enumerate(work_ids)})
+                    ctx._declarations = tracked
+                    for wid in work_ids:
+                        ctx.invalidate_work(wid)
+                    self.assertEqual(tracked.iter_steps, 0, "invalidate_work scanned _declarations keys")
+                    self.assertEqual(tracked.pops, n)
+                    self.assertEqual(len(tracked), 0)
+                    self.assertEqual(len(ctx._preloaded_work_ids), 0)
+                f.store.read(check)
+
 
 class TestSevenSecondaryIndexesAndHostWorkDeclaredFallback(unittest.TestCase):
     def test_all_seven_secondary_indexes_hit_pre_and_post_analyze(self):
@@ -634,6 +852,62 @@ class TestSevenSecondaryIndexesAndHostWorkDeclaredFallback(unittest.TestCase):
                 ))
                 with self.assertRaises((DomainError, UnicodeDecodeError)):
                     f.store.read(lambda db: resources.select_orphan_stop(db, uid, (rid,)))
+
+        # 3. Finding #1: CAST(x'FF' AS TEXT) in an UNRELATED declaration's events.actor (or payload)
+        #    must fail closed with OperationalError on release_resource_use both pre- and post-ANALYZE,
+        #    leaving the clean orphan unresolved and appending no release event.
+        for stage in ("pre-ANALYZE", "post-ANALYZE"):
+            for col, expect_error in (
+                ("actor", True),
+                ("payload", True),
+                ("published_at", False),
+                ("kind", False),
+            ):
+                with self.subTest(stage=stage, col=col), TemporaryDirectory() as td:
+                    f, owner = _restored_fixture(self, Path(td))
+                    _run_inventory(
+                        f, owner,
+                        (
+                            HostWork("w-clean", "actor-clean", "running", (), (workspace("/synthetic/f1-a", 860),), checkpoint().evidence),
+                            HostWork("w-other", "actor-other", "running", (), (workspace("/synthetic/f1-b", 861),), checkpoint().evidence),
+                        ),
+                        complete=True,
+                    )
+                    clean_uid, clean_rid = f.store.read(lambda db: db.execute(
+                        "SELECT use_id, resource_id FROM resource_uses WHERE absent_work_id='w-clean'"
+                    ).fetchone())
+                    other_seq = f.store.read(lambda db: db.execute(
+                        "SELECT sequence FROM events WHERE kind='host_work_declared' "
+                        "AND json_extract(payload, '$.absent_work_id') = 'w-other'"
+                    ).fetchone()[0])
+                    release_cmd = f.command(
+                        "release_resource_use",
+                        {"use_id": clean_uid, "resource_ids": (clean_rid,), "stopped": True, "reason": "stop clean"},
+                        receipt=owner,
+                    )
+                    f.store.write(lambda db, c=col, seq=other_seq: db.execute(
+                        f"UPDATE events SET {c} = CAST(x'FF' AS TEXT) WHERE sequence = ?", (seq,)
+                    ))
+                    if stage == "post-ANALYZE":
+                        f.store.write(lambda db: db.execute("ANALYZE"))
+
+                    if expect_error:
+                        with self.assertRaises(sqlite3.OperationalError):
+                            f.service.execute(release_cmd)
+                        status_after = f.store.read(lambda db: db.execute(
+                            "SELECT status FROM resource_uses WHERE use_id=?", (clean_uid,)
+                        ).fetchone()[0])
+                        self.assertEqual(status_after, "unresolved")
+                        rel_events = f.store.read(lambda db: db.execute(
+                            "SELECT COUNT(*) FROM events WHERE kind='release_resource_use'"
+                        ).fetchone()[0])
+                        self.assertEqual(rel_events, 0)
+                    else:
+                        f.service.execute(release_cmd)
+                        status_after = f.store.read(lambda db: db.execute(
+                            "SELECT status FROM resource_uses WHERE use_id=?", (clean_uid,)
+                        ).fetchone()[0])
+                        self.assertEqual(status_after, "released")
 
     def test_recovery_warnings_and_mark_stale_exclude_stale_and_accepted_attempts(self):
         with make_service() as f:

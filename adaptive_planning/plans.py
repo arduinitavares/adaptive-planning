@@ -1504,11 +1504,72 @@ def list_plans(
     return tuple(iter_plan_views(connection, include_terminal, max_bytes=max_bytes))
 
 
+_TERMINAL_BATCH_SIZE = 200
+_TERMINAL_BATCH_SQL = """
+WITH RECURSIVE batch(idx, plan_id, revision) AS MATERIALIZED (
+    SELECT CAST(key AS INTEGER),
+           json_extract(value, '$[0]'),
+           CAST(json_extract(value, '$[1]') AS INTEGER)
+    FROM json_each(?)
+),
+recent(idx, plan_id, revision, seq, n) AS (
+    SELECT b.idx, b.plan_id, b.revision,
+           (SELECT e.sequence FROM events e
+             WHERE e.plan_id = b.plan_id AND e.plan_revision BETWEEN 1 AND b.revision
+             ORDER BY e.sequence DESC LIMIT 1),
+           1
+    FROM batch b
+    UNION ALL
+    SELECT r.idx, r.plan_id, r.revision,
+           (SELECT e.sequence FROM events e
+             WHERE e.plan_id = r.plan_id AND e.sequence < r.seq
+               AND e.plan_revision BETWEEN 1 AND r.revision
+             ORDER BY e.sequence DESC LIMIT 1),
+           r.n + 1
+    FROM recent r
+    WHERE r.seq IS NOT NULL AND r.n < 100
+),
+bounded AS MATERIALIZED (
+    SELECT r.idx, r.revision, r.seq, e.plan_revision
+    FROM recent r
+    CROSS JOIN events e ON e.sequence = r.seq
+    WHERE r.seq IS NOT NULL
+),
+valid_plans AS MATERIALIZED (
+    SELECT idx
+    FROM bounded
+    GROUP BY idx, revision
+    HAVING MAX(CASE WHEN plan_revision = revision THEN 1 ELSE 0 END) = 1
+),
+ordered_keys AS MATERIALIZED (
+    SELECT idx, phase, seq, missing FROM (
+        SELECT idx, 0 AS phase, 0 AS seq, 0 AS missing FROM batch
+        UNION ALL
+        SELECT b.idx, 1 AS phase, b.seq, 0 AS missing
+        FROM valid_plans v
+        CROSS JOIN bounded b ON b.idx = v.idx
+        UNION ALL
+        SELECT ba.idx, 1 AS phase, 0 AS seq, 1 AS missing
+        FROM batch ba
+        WHERE ba.idx NOT IN (SELECT idx FROM valid_plans)
+    )
+    ORDER BY idx, phase, seq
+)
+SELECT ok.idx, ok.phase, ok.missing,
+       CASE WHEN ok.phase = 0 THEN p.payload ELSE e.payload END,
+       e.plan_revision, e.published_at, e.kind
+FROM ordered_keys ok
+LEFT JOIN batch ba ON ok.phase = 0 AND ba.idx = ok.idx
+LEFT JOIN plans p ON ok.phase = 0 AND p.plan_id = ba.plan_id
+LEFT JOIN events e ON ok.phase = 1 AND ok.missing = 0 AND e.sequence = ok.seq
+"""
+
+
 def iter_plan_views(
     connection: sqlite3.Connection, include_terminal: bool = False, *, max_bytes: int | None = None,
 ) -> Iterator[PlanView]:
     """Yield views inside one read transaction, sharing its lazy resource registry and orphan cohorts."""
-    from adaptive_planning import resources, schema
+    from adaptive_planning import resources
     from adaptive_planning.store import store_is_held
 
     epoch, restore_cutoff = connection.execute("SELECT epoch, restore_cutoff FROM installation WHERE id = 1").fetchone()
@@ -1537,7 +1598,7 @@ def iter_plan_views(
         return orphan_cache[0]
 
     archived_ids: set[str] = set()
-    fast_skip_terminal_ids: set[str] = set()
+    sql_terminal_ids: set[str] = set()
     if not include_terminal:
         archived_ids = {
             row[0]
@@ -1550,94 +1611,127 @@ def iter_plan_views(
             )
         }
         if not store_hold:
-            unblocked_p = schema.PLAN_TAB_UNBLOCKED_EXPR.replace("payload", "p.payload")
-            fast_skip_terminal_ids = {
+            sql_terminal_ids = {
                 row[0]
                 for row in connection.execute(f"""
-                    WITH last_action AS (
-                        SELECT plan_id, MAX(sequence) AS seq FROM events
-                        WHERE kind IN ('archive_plan', 'restore_plan') GROUP BY plan_id
-                    ),
-                    candidates AS (
-                        SELECT p.plan_id, p.revision
-                        FROM plans p
-                        LEFT JOIN last_action a ON p.plan_id = a.plan_id
-                        LEFT JOIN events le ON le.sequence = a.seq
-                        WHERE (le.kind IS NULL OR le.kind != 'archive_plan')
-                          AND {unblocked_p} = 1
-                          AND EXISTS (SELECT 1 FROM steps s WHERE s.plan_id = p.plan_id)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM steps s
-                              WHERE s.plan_id = p.plan_id AND s.state NOT IN ('complete', 'retired')
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM attempts a
-                              WHERE a.plan_id = p.plan_id AND a.state IN ({_LIVE_SQL})
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM holds h
-                              WHERE h.plan_id = p.plan_id AND h.active = 1
-                          )
-                          AND NOT EXISTS (
-                              SELECT 1 FROM resource_uses u
-                              WHERE u.plan_id = p.plan_id AND u.status != 'released'
-                          )
-                    ),
-                    ranked AS (
-                        SELECT c.plan_id, c.revision, e.plan_revision, e.payload,
-                               ROW_NUMBER() OVER (PARTITION BY c.plan_id ORDER BY e.sequence DESC) AS rn
-                        FROM candidates c
-                        JOIN events e ON e.plan_id = c.plan_id
-                        WHERE e.plan_revision BETWEEN 1 AND c.revision
-                    )
-                    SELECT plan_id
-                    FROM ranked
-                    WHERE rn <= 100
-                    GROUP BY plan_id, revision
-                    HAVING MAX(CASE WHEN plan_revision = revision THEN 1 ELSE 0 END) = 1
-                       AND MIN(
-                           CASE WHEN typeof(payload) = 'text' THEN
-                               CASE WHEN instr(payload, char(0)) = 0 THEN
-                                   CASE WHEN length(payload) < 4300 THEN
-                                       CASE WHEN json_valid(payload) THEN
-                                           CASE WHEN json_type(payload) = 'object' THEN 1 ELSE 0 END
-                                       ELSE 0 END
-                                   ELSE 0 END
-                               ELSE 0 END
-                           ELSE 0 END
-                       ) = 1
+                    SELECT p.plan_id FROM plans p
+                    WHERE EXISTS (SELECT 1 FROM steps s WHERE s.plan_id = p.plan_id)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM steps s
+                          WHERE s.plan_id = p.plan_id AND s.state NOT IN ('complete', 'retired')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM attempts a
+                          WHERE a.plan_id = p.plan_id AND a.state IN ({_LIVE_SQL})
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM holds h
+                          WHERE h.plan_id = p.plan_id AND h.active = 1
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM resource_uses u
+                          WHERE u.plan_id = p.plan_id AND u.status != 'released'
+                      )
                 """)
-            }
+            } - archived_ids
 
     # Lower bound on compact UTF-8 JSON for {"plans":[...]}.
     running_bytes = len(b'{"plans":[]}')
     comma_bytes = 0
+
+    def _yield_full_plan(plan_id: PlanId) -> Iterator[PlanView]:
+        nonlocal running_bytes, comma_bytes
+        plan = _load_plan(connection, plan_id)
+        facts = _status_facts(connection, plan, store_hold=store_hold, restore_cutoff=restore_cutoff)
+        status = _derive_status(plan, facts)
+        if not include_terminal and status == "complete":
+            # Preserve the current-revision integrity check even for omitted plans.
+            _history(connection, plan)
+            return
+        agg = _aggregates_from_facts(
+            connection, plan, facts, orphan_uses=orphan_uses,
+            get_registry=get_registry, precomputed_orphans=get_orphans(),
+        )
+        view, view_bytes = _plan_view_with_size(
+            connection, plan, agg, status, epoch=epoch, store_sequence=store_sequence)
+        del plan, facts, agg
+        if max_bytes is not None:
+            running_bytes += view_bytes + comma_bytes
+            comma_bytes = 1
+            if running_bytes > max_bytes:
+                raise DomainError("limit_exceeded", "The public result exceeds the response limit")
+        yield view
+
+    def _drain_terminal_batch(batch_items: list[tuple[PlanId, int]]) -> Iterator[PlanView]:
+        offset = 0
+        while offset < len(batch_items):
+            chunk = batch_items[offset:]
+            blocked_idx: int | None = None
+            with contextlib.closing(connection.execute(
+                _TERMINAL_BATCH_SQL,
+                (json.dumps([[pid, rev] for pid, rev in chunk]),),
+            )) as rows:
+                for idx, phase, missing, payload, _rev, _published_at, kind in rows:
+                    if phase == 0:
+                        draft_json = json.loads(payload)["draft"]
+                        has_roadmap = _has_roadmap(draft_json)
+                        is_unblocked_terminal = (
+                            draft_json.get("stop_reason") is None
+                            and draft_json.get("block_reason") is None
+                            and not has_roadmap
+                        )
+                        del payload, draft_json
+                        if not is_unblocked_terminal:
+                            blocked_idx = idx
+                            break
+                    else:
+                        if missing:
+                            raise DomainError(
+                                "history_incomplete",
+                                f"No event is recorded for revision {chunk[idx][1]} of this plan",
+                            )
+                        data = json.loads(payload)
+                        _ = data.get("summary") or kind
+                        _ = data.get("authorization_note")
+                        del payload, data
+            if blocked_idx is None:
+                break
+            yield from _yield_full_plan(chunk[blocked_idx][0])
+            offset += blocked_idx + 1
+        batch_items.clear()
+
+    pending_terminal: list[tuple[PlanId, int]] = []
     with contextlib.closing(connection.execute(
         "SELECT plan_id, revision FROM plans ORDER BY created_at, rowid"
     )) as plan_identities:
         for plan_id, revision in plan_identities:
-            if not include_terminal and (plan_id in archived_ids or plan_id in fast_skip_terminal_ids):
+            if not include_terminal and plan_id in archived_ids:
                 continue
-            plan = _load_plan(connection, plan_id)
-            facts = _status_facts(connection, plan, store_hold=store_hold, restore_cutoff=restore_cutoff)
-            status = _derive_status(plan, facts)
-            if not include_terminal and status == "complete":
-                # Preserve the current-revision integrity check even for omitted plans.
-                _history(connection, plan)
-                continue
-            agg = _aggregates_from_facts(
-                connection, plan, facts, orphan_uses=orphan_uses,
-                get_registry=get_registry, precomputed_orphans=get_orphans(),
-            )
-            view, view_bytes = _plan_view_with_size(
-                connection, plan, agg, status, epoch=epoch, store_sequence=store_sequence)
-            del plan, facts, agg
-            if max_bytes is not None:
-                running_bytes += view_bytes + comma_bytes
-                comma_bytes = 1
-                if running_bytes > max_bytes:
-                    raise DomainError("limit_exceeded", "The public result exceeds the response limit")
-            yield view
+            if not include_terminal and plan_id in sql_terminal_ids:
+                if type(revision) is int and "\x00" not in plan_id:
+                    pending_terminal.append((plan_id, revision))
+                    if len(pending_terminal) >= _TERMINAL_BATCH_SIZE:
+                        yield from _drain_terminal_batch(pending_terminal)
+                    continue
+                if pending_terminal:
+                    yield from _drain_terminal_batch(pending_terminal)
+                raw_payload = connection.execute("SELECT payload FROM plans WHERE plan_id = ?", (plan_id,)).fetchone()[0]
+                draft_json = json.loads(raw_payload)["draft"]
+                has_roadmap = _has_roadmap(draft_json)
+                is_unblocked_terminal = (
+                    draft_json.get("stop_reason") is None
+                    and draft_json.get("block_reason") is None
+                    and not has_roadmap
+                )
+                del raw_payload, draft_json
+                if is_unblocked_terminal:
+                    _history_for(connection, plan_id, revision)
+                    continue
+            if pending_terminal:
+                yield from _drain_terminal_batch(pending_terminal)
+            yield from _yield_full_plan(plan_id)
+    if pending_terminal:
+        yield from _drain_terminal_batch(pending_terminal)
 
 
 def _encode_plan_index_cursor(direction: str, epoch: str, count: int, max_rowid: int, key: int) -> str:

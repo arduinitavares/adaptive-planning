@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import sqlite3
 
 from adaptive_planning import plans, schema
@@ -55,40 +54,44 @@ def _members(db: sqlite3.Connection):
         LEFT JOIN last_action a ON p.plan_id = a.plan_id
         LEFT JOIN events e ON e.sequence = a.seq
     """, (store_held,)).fetchall()
+    rows.sort(key=lambda r: r[0], reverse=True)
     for idx, row in enumerate(rows):
         if row[4] is None:
-            # Malformed JSON, raw NUL, or non-text payload: decode in Python to fail closed
-            # or preserve exact semantics for valid UTF-8 JSON bytes.
-            raw = db.execute("SELECT payload FROM plans WHERE rowid = ?", (row[0],)).fetchone()[0]
-            data = json.loads(raw)
-            draft = data.get("draft") if isinstance(data, dict) else None
-            if not isinstance(draft, dict):
-                paused = 0
-                unblocked = False
-            else:
-                stop = draft.get("stop_reason")
-                block = draft.get("block_reason")
-                paused = 1 if stop is not None else 0
-                has_rm = "roadmap" in draft
-                rm = draft.get("roadmap")
-                unblocked = (
-                    stop is None
-                    and block is None
-                    and (not has_rm or (isinstance(rm, list) and len(rm) == 0))
-                )
-            tab = row[5]
-            if tab != "archived" and not store_held and unblocked:
-                completed = bool(db.execute(
-                    f"SELECT EXISTS (SELECT 1 FROM steps s WHERE s.plan_id = ?1) "
-                    f"AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.plan_id = ?1 AND s.state NOT IN ('complete', 'retired')) "
-                    f"AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.plan_id = ?1 AND a.state IN ({plans._LIVE_SQL})) "
-                    f"AND NOT EXISTS (SELECT 1 FROM holds h WHERE h.plan_id = ?1 AND h.active = 1) "
-                    f"AND NOT EXISTS (SELECT 1 FROM resource_uses u WHERE u.plan_id = ?1 AND u.status != 'released')",
-                    (row[1],),
-                ).fetchone()[0])
-                tab = "completed" if completed else "open"
-            rows[idx] = (row[0], row[1], row[2], row[3], paused, tab)
-    rows.sort(key=lambda r: r[0], reverse=True)
+            # Row failed json_valid(payload): re-evaluate the exact base SQLite predicate
+            # on this single row so error/value semantics match base identically.
+            rows[idx] = db.execute(f"""
+                SELECT p.rowid, p.plan_id, p.generation, p.ownership_version,
+                       json_extract(p.payload, '$.draft.stop_reason') IS NOT NULL AS paused,
+                       CASE WHEN ? = 'archived' THEN 'archived'
+                            WHEN NOT ?
+                                 AND json_extract(p.payload, '$.draft.stop_reason') IS NULL
+                                 AND json_extract(p.payload, '$.draft.block_reason') IS NULL
+                                 AND (
+                                     json_type(p.payload, '$.draft.roadmap') IS NULL
+                                     OR (json_type(p.payload, '$.draft.roadmap') = 'array'
+                                         AND json_array_length(p.payload, '$.draft.roadmap') = 0)
+                                 )
+                                 AND EXISTS (SELECT 1 FROM steps s WHERE s.plan_id = p.plan_id)
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM steps s
+                                     WHERE s.plan_id = p.plan_id AND s.state NOT IN ('complete', 'retired')
+                                 )
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM attempts a
+                                     WHERE a.plan_id = p.plan_id AND a.state IN ({plans._LIVE_SQL})
+                                 )
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM holds h
+                                     WHERE h.plan_id = p.plan_id AND h.active = 1
+                                 )
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM resource_uses u
+                                     WHERE u.plan_id = p.plan_id AND u.status != 'released'
+                                 )
+                            THEN 'completed'
+                            ELSE 'open' END
+                FROM plans p WHERE p.rowid = ?
+            """, (row[5], store_held, row[0])).fetchone()
     return rows
 
 
