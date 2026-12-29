@@ -248,9 +248,11 @@ Preserve the selected execution workflow and its review gates.
    - Execute one bounded step with checkable verification.
    - Run the specified completion check and collect concrete evidence.
    - For fast feedback, run the smallest check that exercises the change.
-     Coordinate shared checks by revision, environment and command. Before
-     launching another copy, check for a matching run and its result. Keep
-     failure details privately so a retry can target the failing case.
+     Reuse a result only after confirming that the exact candidate, command,
+     environment and all relevant inputs match. Compare uncommitted changes
+     and untracked inputs even when the commit is identical. If you cannot
+     confirm a match, run the check locally. Keep failure details private
+     so a retry can target the failing case.
      Always run required final checks and independent reviews on the exact
      candidate. A focused pass cannot establish full coverage.
    - Do not batch subsequent dependent steps. If material evidence invalidates

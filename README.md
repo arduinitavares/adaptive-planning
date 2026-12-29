@@ -241,11 +241,11 @@ example, after changing receipt accounting, run this from the repository root.
 uv run --frozen --python 3.13 python -B -m unittest tests.test_measurements
 ```
 
-When several agents need the same result, identify the run by its commit,
-local changes, command and environment. Share the result and keep the log
-private. A failed run should identify the test by name so the next agent can
-reproduce it directly. Repeat verification when the inputs change or the
-review requires an independent run.
+Before sharing a check, compare the commit, uncommitted changes, untracked
+inputs, command and environment across worktrees. Reuse a result only if
+the exact candidate and all relevant inputs match. Run the check locally
+if you cannot confirm a match or an independent run is required. Keep logs
+private and record the failing test name so another agent can reproduce it.
 
 For full local verification with the locked dependencies and Node.js 22, run
 the following checks. The Python summary lists the ten slowest tests.
