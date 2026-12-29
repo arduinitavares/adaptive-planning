@@ -1,4 +1,4 @@
-"""Explicit packaging check. Run with UV_CACHE_DIR from the locked CI sync."""
+"""Explicit packaging check. Use the locked CI cache and provisioned BUILD_WHEELS."""
 
 import os
 from pathlib import Path
@@ -6,7 +6,6 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-import tomllib
 import unittest
 
 
@@ -62,15 +61,12 @@ class PackagingCacheIntegration(unittest.TestCase):
             # Use only the locked dependencies already provisioned by CI.
             run_uv("sync", "--frozen", "--no-dev", "--no-editable", "--no-install-project", "--compile-bytecode", "--offline",
                    "--python", sys.executable)
-            # uv rejects --offline with --refresh-package. Preinstall the
-            # backend from the same cache, then disable indexes for both builds.
-            # Keep these temporary build dependencies out of the product image.
-            backend = tomllib.loads((project / "pyproject.toml").read_text())["build-system"]["requires"]
-            run_uv("pip", "install", "--offline", *backend)
+            # uv rejects --offline with --refresh-package. Resolve the isolated
+            # backend only from the local wheelhouse, never a package index.
             refresh = (
                 "sync", "--frozen", "--no-dev", "--no-editable", "--compile-bytecode",
                 "--refresh-package", "adaptive-planning", "--python", sys.executable,
-                "--no-index", "--no-build-isolation-package", "adaptive-planning", "--inexact",
+                "--no-index", "--find-links", os.environ["BUILD_WHEELS"],
             )
             deps_only_venv = root / "deps-only-venv"
             shutil.copytree(project / ".venv", deps_only_venv, symlinks=True)

@@ -44,7 +44,12 @@ jobs:
         run: |
           uv run --frozen --python 3.13 python -m compileall -q adaptive_planning scripts tests
           uv run --frozen --python 3.13 python -B -m scripts.ci_tests
+      - name: Provision isolated package build dependencies
+        run: |
+          python3 -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"], sep="\n")' > "$RUNNER_TEMP/build-requirements.txt"
+          python3 -m pip download --only-binary=:all: --python-version 3.13 --dest "$RUNNER_TEMP/build-wheels" -r "$RUNNER_TEMP/build-requirements.txt"
       - name: Verify package rebuilds with the warm uv cache
         run: |
+          export BUILD_WHEELS="$RUNNER_TEMP/build-wheels"
           export UV_CACHE_DIR="$(uv cache dir)"
           uv run --offline --frozen --python 3.13 python -B -m unittest tests.packaging_cache_integration

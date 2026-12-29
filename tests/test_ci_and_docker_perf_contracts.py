@@ -103,6 +103,11 @@ class TestCIWorkflowPerfContract(unittest.TestCase):
 
     def test_packaging_check_uses_the_provisioned_cache_after_discovery(self) -> None:
         packages = next(s for s in self.steps if "tests.packaging_cache_integration" in s)
+        provision = next(s for s in self.steps if "pip download" in s)
+        self.assertLess(self.text.index(provision), self.text.index(packages))
+        self.assertIn('["build-system"]["requires"]', provision)
+        self.assertIn('--dest "$RUNNER_TEMP/build-wheels"', provision)
+        self.assertIn('export BUILD_WHEELS="$RUNNER_TEMP/build-wheels"', packages)
         self.assertIn('export UV_CACHE_DIR="$(uv cache dir)"', packages)
         self.assertIn("python -B -m unittest tests.packaging_cache_integration", packages)
         self.assertLess(self.text.index("scripts.ci_tests"), self.text.index(packages))
