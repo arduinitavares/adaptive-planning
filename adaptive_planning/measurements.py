@@ -663,6 +663,9 @@ class Ledger:
         self._close_gen = 0
         self._identity_gen = 0
         self._admitted_inode = self._path_identity()
+        # Independent of pool membership. A closing handle can still unlink
+        # sidecars until SQLite returns from close().
+        self._open_handles: set[sqlite3.Connection] = set()
         self._permanently_closed = False
         self._fork_fenced = False
         self._watermark_lock = threading.Lock()
@@ -849,11 +852,17 @@ class Ledger:
 
         for conn in to_close:
             try:
-                conn.close()
+                self._close_handle(conn)
             except Exception:
                 pass
 
-    def _admit_replacement(self, ident: tuple[int, int], *, readonly: bool) -> None:
+    def _close_handle(self, conn: sqlite3.Connection) -> None:
+        conn.close()
+        # On close failure the handle remains registered and replacement is
+        # fenced. Only opens add handles, under the SQLite open lock.
+        self._open_handles.discard(conn)
+
+    def _admit_replacement(self, ident: tuple[int, int]) -> None:
         """Called under the SQLite open lock, before touching a different main file.
 
         Never associate an old WAL with a replacement. Keep the prior identity
@@ -862,14 +871,11 @@ class Ledger:
         """
         if ident == self._admitted_inode:
             return
-        with self._pool_lock:
-            if self._active_reader_conns or self._read_pool or self._opening_readers > int(readonly):
-                raise DomainError("busy", "Measurement ledger readers still active")
-        if self._write_conn is not None:
-            raise DomainError("busy", "Measurement ledger writer still active")
-        for suffix in ("-wal", "-shm", "-journal"):
+        if self._open_handles:
+            raise DomainError("busy", "Measurement ledger connections still active")
+        for path in self._sidecar_only_paths():
             try:
-                os.lstat(str(self.path) + suffix)
+                os.lstat(path)
             except FileNotFoundError:
                 continue
             except OSError:
@@ -889,13 +895,14 @@ class Ledger:
             with _store_module._UMASK_LOCK:
                 if self._path_identity() != before_ident:
                     continue
-                self._admit_replacement(before_ident, readonly=readonly)
+                self._admit_replacement(before_ident)
                 old_umask = os.umask(0o077)
                 try:
                     conn = sqlite3.connect(self.path, timeout=2.0, check_same_thread=False)
+                    self._open_handles.add(conn)
                     # Do not run any SQL until we recheck the path after connect.
                     if self._path_identity() != before_ident:
-                        conn.close()
+                        self._close_handle(conn)
                         continue
                     conn.row_factory = sqlite3.Row
                     conn.execute("PRAGMA busy_timeout = 2000")
@@ -910,7 +917,7 @@ class Ledger:
                 except Exception:
                     if conn is not None:
                         try:
-                            conn.close()
+                            self._close_handle(conn)
                         except Exception:
                             pass
                     raise
@@ -920,7 +927,7 @@ class Ledger:
                 self._enforce_sidecar_permissions()
             except BaseException:
                 try:
-                    conn.close()
+                    self._close_handle(conn)
                 except Exception:
                     pass
                 raise
@@ -928,7 +935,7 @@ class Ledger:
             if after_ident is not None and after_ident == before_ident:
                 return conn, after_ident
             try:
-                conn.close()
+                self._close_handle(conn)
             except Exception:
                 pass
             self._fence_ledger_on_identity_change(after_ident, holding_write_lock=holding_write_lock)
@@ -948,7 +955,7 @@ class Ledger:
                         finally:
                             self._watermark_lock.release()
                     try:
-                        writer.close()
+                        self._close_handle(writer)
                     except Exception:
                         pass
             finally:
@@ -968,28 +975,15 @@ class Ledger:
                     finally:
                         self._watermark_lock.release()
                 try:
-                    conn.close()
+                    self._close_handle(conn)
                 except Exception:
                     pass
 
     def _reset_after_fork(self, new_pid: int) -> None:
         # Must NEVER acquire inherited locks or call sqlite3_close() on inherited handles.
-        writer = self._write_conn
-        readers = self._read_pool
-        active_readers = list(self._active_reader_conns)
-        inherited_live = (
-            writer is not None
-            or bool(readers)
-            or bool(active_readers)
-            or self._opening_readers > 0
-            or self._write_depth > 0
-        )
-        if writer is not None:
-            _FORK_ABANDONED.append(writer)
-        if readers:
-            _FORK_ABANDONED.extend(readers)
-        if active_readers:
-            _FORK_ABANDONED.extend(active_readers)
+        inherited_live = bool(self._open_handles or self._opening_readers or self._write_depth)
+        _FORK_ABANDONED.extend(self._open_handles)
+        self._open_handles = set()
         self._write_conn = None
         self._writer_inode = None
         self._write_depth = 0
@@ -1046,12 +1040,12 @@ class Ledger:
                 self._conn_dv.pop(conn, None)
                 self._conn_inode.pop(conn, None)
             try:
-                conn.close()
+                self._close_handle(conn)
             except Exception:
                 pass
         if writer is not None:
             try:
-                writer.close()
+                self._close_handle(writer)
             except Exception:
                 pass
 
@@ -1117,7 +1111,7 @@ class Ledger:
             self._writer_inode = None
         if conn is not None:
             try:
-                conn.close()
+                self._close_handle(conn)
             except Exception:
                 pass
 
@@ -1206,7 +1200,7 @@ class Ledger:
                             self._conn_inode.pop(dead, None)
                             self._watermark_gen += 1
                         try:
-                            dead.close()
+                            self._close_handle(dead)
                         except Exception:
                             pass
                         if identity_changed:
@@ -1275,7 +1269,7 @@ class Ledger:
                         self._conn_dv.pop(conn, None)
                         self._conn_inode.pop(conn, None)
                     try:
-                        conn.close()
+                        self._close_handle(conn)
                     except Exception:
                         pass
                 if fence_after_exit[0]:

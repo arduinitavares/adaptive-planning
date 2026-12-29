@@ -787,6 +787,57 @@ class MeasurementsEtagConditionalTests(unittest.TestCase):
             release.set()
             holder.join()
 
+    def test_replacement_waits_for_retiring_reader_close(self):
+        svc = self.app.state.service
+        led = measurement_service.ledger(svc)
+        replacement = self._build_restored_ledger_db(self.root / "next.sqlite", [])
+        closing_reader, release = threading.Event(), threading.Event()
+        old_reader = []
+        errors = []
+
+        class PausedReader(sqlite3.Connection):
+            def close(self):
+                if self in old_reader:
+                    closing_reader.set()
+                    release.wait(5)
+                super().close()
+
+        connect = sqlite3.connect
+
+        def retire():
+            try:
+                with led._read_connect() as reader:
+                    old_reader.append(reader)
+                    self._checkpoint_and_replace_ledger(led.path, replacement, connect_fn=connect)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def instrumented_connect(path, *args, **kwargs):
+            if path == led.path:
+                kwargs["factory"] = PausedReader
+            return connect(path, *args, **kwargs)
+
+        with patch.object(measurements.sqlite3, "connect", side_effect=instrumented_connect):
+            t = threading.Thread(target=retire)
+            t.start()
+            observation = dict(source_record_id="after-close", epoch=self.f.epoch, plan_id=self.plan_id,
+                               kind="context", step_id=None, attempt_id=None, checkpoint_sequence=None,
+                               observed_at=self.f.clock().isoformat(), data={"case_kind": "operational"})
+            try:
+                self.assertTrue(closing_reader.wait(3), errors)
+                with self.assertRaises(DomainError) as caught:
+                    svc.record_measurement(observation)
+                self.assertEqual(caught.exception.code, "busy")
+            finally:
+                release.set()
+                t.join(5)
+            self.assertFalse(t.is_alive())
+            self.assertFalse(errors)
+        self.assertFalse(svc.record_measurement(observation)["replayed"])
+        led.close()
+        with closing(connect(led.path)) as db:
+            self.assertEqual(db.execute("SELECT source_record_id FROM observations").fetchall(), [("after-close",)])
+
     def test_replacement_with_old_reader_and_live_wal_refuses_new_opens(self):
         svc = self.app.state.service
         led = measurement_service.ledger(svc)
