@@ -23,7 +23,6 @@ from starlette.routing import BaseRoute, Route
 from adaptive_planning import plans as projections, recovery
 from adaptive_planning.types import DomainError, PlanView
 from adaptive_planning.plan_tabs import TABS, read_tab
-from adaptive_planning.workers import workers_for
 
 if TYPE_CHECKING:
     from adaptive_planning.app import PlanningService
@@ -845,23 +844,18 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def measurements_stylesheet(request):
         return _static_response(request, "measurements.css", "text/css")
 
-    def read_route(path, endpoint):
-        async def serve(request):
-            return await workers_for(service).run(endpoint, request)
-        return Route(path, serve, methods=["GET", "HEAD"], name=endpoint.__name__)
-
-    return [read_route("/", index),
+    return [Route("/", index, methods=["GET", "HEAD"]),
             Route("/api/plan-actions", action_endpoint(service), methods=["POST"]),
-            read_route("/measurements", measurements_page),
-            read_route("/api/measurements", measurements_page),
-            read_route("/plans/{plan_id}", plan_page),
-            read_route("/api/plans", api_plans),
-            read_route("/api/plan-index", api_plan_index),
-            read_route("/api/plans/{plan_id}", api_plan),
-            read_route("/api/plans/{plan_id}/bundle", api_plan_bundle),
-            read_route("/api/plans/{plan_id}/coordination", api_coordination),
-            read_route("/api/plans/{plan_id}/events", api_events),
-            read_route("/api/plans/{plan_id}/recovery-warnings", api_recovery_warnings),
+            Route("/measurements", measurements_page, methods=["GET", "HEAD"]),
+            Route("/api/measurements", measurements_page, methods=["GET", "HEAD"]),
+            Route("/plans/{plan_id}", plan_page, methods=["GET", "HEAD"]),
+            Route("/api/plans", api_plans, methods=["GET", "HEAD"]),
+            Route("/api/plan-index", api_plan_index, methods=["GET", "HEAD"]),
+            Route("/api/plans/{plan_id}", api_plan, methods=["GET", "HEAD"]),
+            Route("/api/plans/{plan_id}/bundle", api_plan_bundle, methods=["GET", "HEAD"]),
+            Route("/api/plans/{plan_id}/coordination", api_coordination, methods=["GET", "HEAD"]),
+            Route("/api/plans/{plan_id}/events", api_events, methods=["GET", "HEAD"]),
+            Route("/api/plans/{plan_id}/recovery-warnings", api_recovery_warnings, methods=["GET", "HEAD"]),
             Route("/app.js", script, methods=["GET", "HEAD"]),
             Route("/measurements.css", measurements_stylesheet, methods=["GET", "HEAD"]),
             Route("/style.css", stylesheet, methods=["GET", "HEAD"])]

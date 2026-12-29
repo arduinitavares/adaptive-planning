@@ -7,7 +7,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import is_dataclass
-import functools
 import json
 import logging
 import math
@@ -32,7 +31,6 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from adaptive_planning import plans, types as domain
 from adaptive_planning.types import DomainError, Metadata, PlanView, parse_command
-from adaptive_planning.workers import workers_for
 
 if TYPE_CHECKING:
     from adaptive_planning.app import PlanningService
@@ -1168,6 +1166,7 @@ class _ToolSpec(NamedTuple):
     wrap_output: bool
     parameters_json: str
     output_schema_json: str | None
+    is_async: bool
     context_kwarg: str | None
     has_x_mcp_header: bool
 
@@ -1212,18 +1211,6 @@ def _wrap_read_tool(handler: Callable) -> Callable:
     return wrapped
 
 
-def _worker_tool(handler: Callable, service: PlanningService, *, read: bool) -> Callable:
-    """Offload the sync handler and any compact serialization under the service's limit."""
-    fn = _wrap_read_tool(handler) if read else handler
-
-    async def wrapped(**kwargs: Any) -> Any:
-        workers = workers_for(service)
-        run = workers.run if read else workers.write
-        return await run(functools.partial(fn, **kwargs))
-
-    return wrapped
-
-
 def _tool_spec(name: str, handler: Callable, annotations: ToolAnnotations) -> _ToolSpec:
     spec = _TOOL_SPECS.get(name)
     if spec is not None:
@@ -1242,6 +1229,7 @@ def _tool_spec(name: str, handler: Callable, annotations: ToolAnnotations) -> _T
             wrap_output=meta.wrap_output,
             parameters_json=json.dumps(template.parameters),
             output_schema_json=json.dumps(meta.output_schema) if meta.output_schema is not None else None,
+            is_async=template.is_async,
             context_kwarg=template.context_kwarg,
             has_x_mcp_header=_schema_has_x_mcp_header(template.parameters),
         )
@@ -1262,10 +1250,10 @@ def build_mcp(service: PlanningService) -> MCPServer:
         output_schema = json.loads(spec.output_schema_json) if spec.output_schema_json is not None else None
         metadata = FuncMetadata(arg_model=spec.arg_model, output_model=spec.output_model,
                                 output_schema=output_schema, wrap_output=spec.wrap_output)
-        tool_fn = _worker_tool(handler, service, read=name in _READ_NAMES)
+        tool_fn = _wrap_read_tool(handler) if name in _READ_NAMES else handler
         tools.append(Tool(fn=tool_fn, name=name, description=handler.__doc__ or "",
                           annotations=annotations, parameters=json.loads(spec.parameters_json),
-                          fn_metadata=metadata, is_async=True, context_kwarg=spec.context_kwarg))
+                          fn_metadata=metadata, is_async=spec.is_async, context_kwarg=spec.context_kwarg))
     server = _PlanningMCPServer("adaptive-planning", tools=tools, middleware=[_safe_protocol_errors])
     if not any_x_mcp_header and hasattr(server._lowlevel_server, "get_tool_input_schema"):
         server._lowlevel_server.get_tool_input_schema = _no_x_mcp_header_schema

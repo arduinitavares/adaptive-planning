@@ -6,6 +6,7 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 
@@ -17,7 +18,6 @@ from adaptive_planning.lifecycle import (
     item_error as _item_error,
 )
 from adaptive_planning.types import DomainError
-from adaptive_planning.workers import workers_for
 
 if TYPE_CHECKING:
     from adaptive_planning.app import PlanningService
@@ -156,7 +156,7 @@ def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[J
                     runnable_targets.append(target)
             if runnable_targets:
                 try:
-                    batch_results = await workers_for(service).write(manage_plans, action, runnable_targets)
+                    batch_results = await run_in_threadpool(manage_plans, action, runnable_targets)
                 except DomainError as error:
                     for idx, target in zip(runnable_indices, runnable_targets):
                         results[idx] = _domain_failure(target["plan_id"], error)
@@ -179,7 +179,7 @@ def action_endpoint(service: PlanningService) -> Callable[[Request], Awaitable[J
                 results.append(_item_error(plan_id, "forbidden"))
                 continue
             try:
-                receipt = await workers_for(service).write(service.manage_plan, action, target)
+                receipt = await run_in_threadpool(service.manage_plan, action, target)
                 result = _item_success(plan_id, action, receipt)
             except DomainError as error:
                 result = _domain_failure(plan_id, error)
