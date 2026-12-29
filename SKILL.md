@@ -248,13 +248,7 @@ Preserve the selected execution workflow and its review gates.
 
 3. **Act and verify.**
    - Execute one bounded step with checkable verification.
-   - Run each check in its declared execution context. Record a blocker if
-     that context is unavailable. Collect concrete evidence for the specified
-     completion check. Always run required final checks and independent
-     reviews on the exact candidate.
-   - For optional feedback, reuse a focused result only when the exact
-     candidate, command, environment and all relevant inputs match,
-     including uncommitted changes and untracked inputs.
+   - Run the specified completion check and collect concrete evidence.
    - Do not batch subsequent dependent steps. If material evidence invalidates
      the approach mid-step, pause and reassess before further dependent actions.
    - A successful tool call is not proof of the intended outcome. Failed

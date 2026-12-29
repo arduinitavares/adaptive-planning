@@ -241,11 +241,14 @@ example, after changing receipt accounting, run this from the repository root.
 uv run --frozen --python 3.13 python -B -m unittest tests.test_measurements
 ```
 
-Use the execution context specified for each check. If it is unavailable,
-record the blocker. Reuse prior results only for optional feedback when the
-candidate, command, environment and all relevant inputs match, including
-uncommitted changes and untracked inputs. Always run required checks and
-independent reviews on the exact candidate.
+Run required checks and independent reviews on the exact candidate in
+their declared environments. If a required check cannot run, record a
+blocker. If an optional check cannot run, note the skip in the evidence
+limitations. The required checks determine the verification outcome.
+
+Reuse a result only for optional feedback when the candidate, command,
+environment and all relevant inputs match, including uncommitted changes
+and untracked inputs.
 
 Keep raw logs private. In the checkpoint, name the failing test and
 assertion when available. Summarize what you expected and what happened
