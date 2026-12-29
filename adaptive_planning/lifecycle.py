@@ -271,6 +271,59 @@ def _validate_lifecycle_state(
         raise DomainError("invalid", "The action would leave the plan in an invalid state") from None
 
 
+def _projection_size_upper_bound(
+    db: sqlite3.Connection,
+    plan: plans._Plan,
+    revision: int,
+    plan_payload_bytes: int,
+    steps_payload_bytes: int,
+    epoch: str,
+    restore_cutoff: str | None,
+    actor: str,
+    dashboard_url: str,
+) -> int:
+    """Return a provably conservative upper bound on projected PlanView bytes (with cursor headroom)."""
+    history_bytes, rv_bytes = db.execute(
+        "SELECT "
+        "(SELECT COALESCE(SUM("
+        "  6 * (LENGTH(CAST(published_at AS BLOB)) + LENGTH(CAST(kind AS BLOB))) "
+        "  + LENGTH(CAST(payload AS BLOB)) + 128"
+        "), 0) FROM ("
+        "  SELECT published_at, kind, payload FROM events "
+        "  WHERE plan_id = ?1 AND plan_revision BETWEEN 1 AND ?2 "
+        "  ORDER BY sequence DESC LIMIT 100"
+        ")), "
+        "(SELECT COALESCE(SUM("
+        "  6 * (LENGTH(CAST(step_id AS BLOB)) + LENGTH(CAST(result_version AS BLOB))) + 16"
+        "), 0) FROM result_versions WHERE plan_id = ?1)",
+        (plan.plan_id, revision),
+    ).fetchone()
+
+    step_count = len(plan.steps)
+    draft_upper = plan_payload_bytes + steps_payload_bytes + 256 * step_count + 2048
+    snapshot_upper = (
+        plan_payload_bytes
+        + steps_payload_bytes
+        + 256 * step_count
+        + history_bytes
+        + 512
+    )
+    plan_id_bytes = len(plan.plan_id.encode("utf-8"))
+    epoch_bytes = len(epoch.encode("utf-8"))
+    scalar_raw = (
+        3 * plan_id_bytes
+        + epoch_bytes
+        + 3 * len(plan.generation.encode("utf-8"))
+        + len(dashboard_url.encode("utf-8"))
+        + len(actor.encode("utf-8"))
+        + (len(restore_cutoff.encode("utf-8")) if restore_cutoff else 0)
+    )
+    cursor_upper = 8 * (epoch_bytes + plan_id_bytes) + 256
+    # Always count legacy_publication as a full copy of legacy_snapshot (2x) so transitions
+    # that restore legacy_publication (e.g. resuming a paused plan-only draft) never bypass MAX_PAGE_BYTES.
+    return draft_upper + 2 * snapshot_upper + rv_bytes + 6 * scalar_raw + cursor_upper + 8192
+
+
 def _finish(plan, agg, status, live_count, active_uses, unresolved_uses) -> None:
     if status == "complete":
         return
@@ -366,15 +419,18 @@ def _manage_plan(
         raise DomainError("conflict", "The plan revision has changed")
 
     steps = []
+    steps_payload_bytes = 0
     for step_id, state, payload in db.execute(
         "SELECT step_id, state, payload FROM steps WHERE plan_id = ?", (request.plan_id,)
     ):
+        steps_payload_bytes += len(payload.encode("utf-8"))
         data = json.loads(payload)
         steps.append(plans._Step(
             step_id, state, data["definition"], list(data.get("evidence", [])),
             data.get("retired_reason"), data.get("ordinal", 0),
         ))
     steps.sort(key=lambda s: s.ordinal)
+    plan_payload_bytes = len(plan_row[5].encode("utf-8"))
     plan = plans._Plan(
         request.plan_id, plan_row[0], plan_row[1], plan_row[2], plan_row[3], plan_row[4],
         json.loads(plan_row[5])["draft"], steps,
@@ -389,44 +445,69 @@ def _manage_plan(
     stop_changed = stop != plan.draft_json.get("stop_reason")
     if stop_changed or archived != next_archived:
         revision = metadata.revision + 1
-        if stop_changed:
-            next_plan = replace(
-                plan,
-                revision=revision,
-                updated_at=ts,
-                draft_json={**plan.draft_json, "stop_reason": stop},
-            )
-            next_ready = _ready_step_ids(next_plan, store_hold, facts.holds, claims)
-            next_counts = {**facts.counts, "logical_executable_pending_steps": len(next_ready)}
-            next_facts = replace(facts, ready_step_ids=next_ready, counts=next_counts)
+        actor, _ = current_ownership(db, plan.plan_id)
+        upper_bound = _projection_size_upper_bound(
+            db, plan, revision, plan_payload_bytes, steps_payload_bytes,
+            epoch, restore_cutoff, actor, metadata.dashboard_url,
+        )
+        if upper_bound > plans.MAX_PAGE_BYTES:
+            if stop_changed:
+                db.execute(
+                    "UPDATE plans SET payload = json_set(payload, '$.draft.stop_reason', ?), "
+                    "revision = ?, updated_at = ? WHERE plan_id = ?",
+                    (stop, revision, ts, plan.plan_id),
+                )
+            else:
+                db.execute(
+                    "UPDATE plans SET revision = ?, updated_at = ? WHERE plan_id = ?",
+                    (revision, ts, plan.plan_id),
+                )
+            plans._insert_event(db, plan.plan_id, revision, kind, actor, ts, {"summary": _SUMMARIES[action]})
             try:
-                next_status = plans._derive_status(next_plan, next_facts)
+                view = plans._commit_projection(db, plan.plan_id, None)
             except DomainError as error:
                 if error.code != "invalid":
                     raise
                 raise DomainError("invalid", "The action would leave the plan in an invalid state") from None
+            status, metadata = view.status, view.metadata
         else:
-            next_plan = replace(plan, revision=revision, updated_at=ts)
-            next_facts = facts
-            next_status = status
+            if stop_changed:
+                next_plan = replace(
+                    plan,
+                    revision=revision,
+                    updated_at=ts,
+                    draft_json={**plan.draft_json, "stop_reason": stop},
+                )
+                next_ready = _ready_step_ids(next_plan, store_hold, facts.holds, claims)
+                next_counts = {**facts.counts, "logical_executable_pending_steps": len(next_ready)}
+                next_facts = replace(facts, ready_step_ids=next_ready, counts=next_counts)
+                try:
+                    next_status = plans._derive_status(next_plan, next_facts)
+                except DomainError as error:
+                    if error.code != "invalid":
+                        raise
+                    raise DomainError("invalid", "The action would leave the plan in an invalid state") from None
+            else:
+                next_plan = replace(plan, revision=revision, updated_at=ts)
+                next_facts = facts
+                next_status = status
 
-        # Lifecycle actions leave the graph intact. Validate graph/status invariants and persist.
-        _validate_lifecycle_state(next_plan, next_status, _SUMMARIES[action], next_facts, claims)
-        if stop_changed:
-            db.execute(
-                "UPDATE plans SET payload = json_set(payload, '$.draft.stop_reason', ?), "
-                "revision = ?, updated_at = ?, status = ? WHERE plan_id = ?",
-                (stop, revision, ts, next_status, plan.plan_id),
-            )
-        else:
-            db.execute(
-                "UPDATE plans SET revision = ?, updated_at = ?, status = ? WHERE plan_id = ?",
-                (revision, ts, next_status, plan.plan_id),
-            )
-        actor, _ = current_ownership(db, plan.plan_id)
-        plans._insert_event(db, plan.plan_id, revision, kind, actor, ts, {"summary": _SUMMARIES[action]})
-        status = next_status
-        metadata = replace(metadata, revision=revision)
+            # Lifecycle actions leave the graph intact. Validate graph/status invariants and persist.
+            _validate_lifecycle_state(next_plan, next_status, _SUMMARIES[action], next_facts, claims)
+            if stop_changed:
+                db.execute(
+                    "UPDATE plans SET payload = json_set(payload, '$.draft.stop_reason', ?), "
+                    "revision = ?, updated_at = ?, status = ? WHERE plan_id = ?",
+                    (stop, revision, ts, next_status, plan.plan_id),
+                )
+            else:
+                db.execute(
+                    "UPDATE plans SET revision = ?, updated_at = ?, status = ? WHERE plan_id = ?",
+                    (revision, ts, next_status, plan.plan_id),
+                )
+            plans._insert_event(db, plan.plan_id, revision, kind, actor, ts, {"summary": _SUMMARIES[action]})
+            status = next_status
+            metadata = replace(metadata, revision=revision)
 
     result = {"plan_id": plan.plan_id, "ok": True, "action": action, "status": status,
               "archived": next_archived, "revision": metadata.revision, "replayed": False}

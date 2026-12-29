@@ -24,6 +24,7 @@ from tests.service_fixtures import (
     FakeClock,
     checkpoint,
     context,
+    draft,
     make_service,
     seed_accepted_result,
     step,
@@ -545,6 +546,206 @@ class TestBatchPlanActionsParity(unittest.TestCase):
         insert_store_hold(fix.store, fix.epoch)
         with plans.service_context("http://127.0.0.1:8790", fix.clock):
             fix.store.read(compare_all)
+
+    def _create_near_limit_complete_task(self, fix, creation_id: str, headroom_bytes: int):
+        """Create a valid complete-task plan whose projected PlanView sits within headroom_bytes of MAX_PAGE_BYTES."""
+        big_text = "x" * 10000
+        # 172 steps * ~20,100 bytes * 3 copies (draft + legacy_snapshot + legacy_publication) ~= 10.37 MB
+        steps = tuple(
+            replace(step(f"s{i:03d}"), title=big_text, completion_check=big_text)
+            for i in range(172)
+        )
+        base_draft = draft(mode="complete-task", steps=steps)
+        probe = fix.service.execute(fix.command(
+            "create_plan",
+            {"creation_id": f"{creation_id}-probe", "draft": base_draft, "new_plan_intent": "Probe size"},
+        ))
+        probe_size = len(plans.canonical_bytes(fix.service.read_plan(probe.current_metadata.plan_id)))
+        delta = plans.MAX_PAGE_BYTES - headroom_bytes - probe_size
+        self.assertGreater(delta, 0)
+        # Adding characters to draft.facts increases PlanView size by exactly 1 byte per ASCII char
+        # (facts appear in draft only, not in legacy_snapshot/legacy_publication).
+        pad_chunks = []
+        remaining = delta - 3  # account for comma + quotes on first added fact
+        while remaining > 0:
+            chunk = min(remaining, 9000)
+            pad_chunks.append("p" * chunk)
+            remaining -= chunk + 3  # comma + two quotes for next fact
+        padded_draft = replace(base_draft, facts=(*base_draft.facts, *pad_chunks))
+        owner = fix.service.execute(fix.command(
+            "create_plan",
+            {"creation_id": creation_id, "draft": padded_draft, "new_plan_intent": "Near-limit plan"},
+        ))
+        view = fix.service.read_plan(owner.current_metadata.plan_id)
+        actual_size = len(plans.canonical_bytes(view))
+        self.assertLessEqual(actual_size, plans.MAX_PAGE_BYTES)
+        self.assertGreater(actual_size, plans.MAX_PAGE_BYTES - headroom_bytes - 512)
+        return owner
+
+    def test_resume_of_large_paused_plan_only_draft_enforces_max_page_bytes_and_rolls_back(self):
+        fix = self.enterContext(make_service())
+        big_text = "a" * 10000
+        steps = tuple(
+            replace(step(f"s{i:03d}"), title=big_text, completion_check=big_text)
+            for i in range(180)
+        )
+        paused_draft = replace(draft(mode="plan-only", steps=steps), stop_reason="Paused on creation")
+        owner = fix.service.execute(fix.command(
+            "create_plan",
+            {"creation_id": "huge-plan-only", "draft": paused_draft, "new_plan_intent": "Large paused plan-only"},
+        ))
+        plan_id = owner.current_metadata.plan_id
+        initial_view = fix.service.read_plan(plan_id)
+        self.assertEqual(initial_view.status, "stopped")
+        self.assertIsNone(initial_view.legacy_publication)
+
+        before = _raw_db_state(fix.store)
+
+        # Single manage_plan rejects with exact limit_exceeded and rolls back all tables
+        with self.assertRaises(DomainError) as exc:
+            fix.service.manage_plan("resume", _target_for(fix.service, owner))
+        self.assertEqual(exc.exception.code, "limit_exceeded")
+        self.assertEqual(_raw_db_state(fix.store), before)
+        self.assertEqual(fix.service.read_plan(plan_id).metadata.revision, 1)
+
+        # Batched manage_plans rejects with exact public error shape and rolls back savepoint cleanly
+        res = fix.service.manage_plans("resume", [_target_for(fix.service, owner)])
+        self.assertEqual(res, [lifecycle.item_error(plan_id, "internal_error")])
+        self.assertEqual(_raw_db_state(fix.store), before)
+        self.assertEqual(fix.service.read_plan(plan_id).status, "stopped")
+
+    def test_batch_archive_and_restore_isolate_near_limit_plan_from_siblings(self):
+        fix = self.enterContext(make_service())
+        sib_before = fix.create(creation_id="near-sib-before")
+        near_archive = self._create_near_limit_complete_task(fix, "near-archive", headroom_bytes=80)
+        sib_after = fix.create(creation_id="near-sib-after")
+        near_arch_id = near_archive.current_metadata.plan_id
+
+        before_near = fix.store.read(
+            lambda db: (
+                db.execute("SELECT revision, status, updated_at, payload FROM plans WHERE plan_id = ?", (near_arch_id,)).fetchone(),
+                db.execute("SELECT sequence, kind FROM events WHERE plan_id = ? ORDER BY sequence", (near_arch_id,)).fetchall(),
+                db.execute("SELECT key FROM requests WHERE plan_id = ?", (near_arch_id,)).fetchall(),
+            )
+        )
+
+        # Batch archive: near-limit plan overflows MAX_PAGE_BYTES and rolls back; siblings commit cleanly
+        res_archive = fix.service.manage_plans(
+            "archive",
+            [_target_for(fix.service, sib_before), _target_for(fix.service, near_archive), _target_for(fix.service, sib_after)],
+        )
+        self.assertEqual([r["ok"] for r in res_archive], [True, False, True])
+        self.assertEqual(res_archive[1], lifecycle.item_error(near_arch_id, "internal_error"))
+        self.assertTrue(fix.store.read(lambda db: lifecycle.is_archived(db, sib_before.current_metadata.plan_id)))
+        self.assertFalse(fix.store.read(lambda db: lifecycle.is_archived(db, near_arch_id)))
+        self.assertTrue(fix.store.read(lambda db: lifecycle.is_archived(db, sib_after.current_metadata.plan_id)))
+        after_near = fix.store.read(
+            lambda db: (
+                db.execute("SELECT revision, status, updated_at, payload FROM plans WHERE plan_id = ?", (near_arch_id,)).fetchone(),
+                db.execute("SELECT sequence, kind FROM events WHERE plan_id = ? ORDER BY sequence", (near_arch_id,)).fetchall(),
+                db.execute("SELECT key FROM requests WHERE plan_id = ?", (near_arch_id,)).fetchall(),
+            )
+        )
+        self.assertEqual(after_near, before_near)
+        self.assertEqual(fix.service.read_plan(near_arch_id).metadata.revision, 1)
+
+        # Now create a near-limit plan with just enough headroom to archive, then overflow on restore
+        near_restore = self._create_near_limit_complete_task(fix, "near-restore", headroom_bytes=260)
+        near_rest_id = near_restore.current_metadata.plan_id
+        archived_ok = fix.service.manage_plan("archive", _target_for(fix.service, near_restore))
+        self.assertTrue(archived_ok["archived"])
+        self.assertEqual(fix.service.read_plan(near_rest_id).metadata.revision, 2)
+
+        before_restore = fix.store.read(
+            lambda db: (
+                db.execute("SELECT revision, status, updated_at, payload FROM plans WHERE plan_id = ?", (near_rest_id,)).fetchone(),
+                db.execute("SELECT sequence, kind FROM events WHERE plan_id = ? ORDER BY sequence", (near_rest_id,)).fetchall(),
+                db.execute("SELECT key FROM requests WHERE plan_id = ?", (near_rest_id,)).fetchall(),
+            )
+        )
+
+        res_restore = fix.service.manage_plans(
+            "restore",
+            [_target_for(fix.service, sib_before), _target_for(fix.service, near_restore), _target_for(fix.service, sib_after)],
+        )
+        self.assertEqual([r["ok"] for r in res_restore], [True, False, True])
+        self.assertEqual(res_restore[1], lifecycle.item_error(near_rest_id, "internal_error"))
+        self.assertFalse(fix.store.read(lambda db: lifecycle.is_archived(db, sib_before.current_metadata.plan_id)))
+        self.assertTrue(fix.store.read(lambda db: lifecycle.is_archived(db, near_rest_id)))
+        self.assertFalse(fix.store.read(lambda db: lifecycle.is_archived(db, sib_after.current_metadata.plan_id)))
+        after_restore = fix.store.read(
+            lambda db: (
+                db.execute("SELECT revision, status, updated_at, payload FROM plans WHERE plan_id = ?", (near_rest_id,)).fetchone(),
+                db.execute("SELECT sequence, kind FROM events WHERE plan_id = ? ORDER BY sequence", (near_rest_id,)).fetchall(),
+                db.execute("SELECT key FROM requests WHERE plan_id = ?", (near_rest_id,)).fetchall(),
+            )
+        )
+        self.assertEqual(after_restore, before_restore)
+        self.assertEqual(fix.service.read_plan(near_rest_id).metadata.revision, 2)
+        self.assertEqual(fix.service.read_plan(sib_before.current_metadata.plan_id).metadata.revision, 3)
+        self.assertEqual(fix.service.read_plan(sib_after.current_metadata.plan_id).metadata.revision, 3)
+
+    def test_ordinary_plans_stay_on_fast_path_without_commit_projection(self):
+        fix = self.enterContext(make_service())
+        steps_50 = tuple(
+            replace(step(f"s{i:03d}"), title=f'Step {i} "quoted" \\ emoji 🚀\nline2')
+            for i in range(50)
+        )
+        p1 = fix.create(steps=steps_50, creation_id="fast-1")
+        ws_id = fix.register(workspace("/tmp/fast-ws", inode=9876), p1)
+        assigned = fix.service.execute(fix.command(
+            "assign_step",
+            {"step_id": "s000", "assignee": "worker-a", "context": context(ws_id, writes=True)},
+            receipt=p1,
+        ))
+        active = fix.start(p1, assigned)
+        cp = checkpoint()
+        sub = fix.submit(p1, active, cp)
+        fix.service.execute(fix.command(
+            "accept_step",
+            {
+                "step_id": "s000",
+                "artifact": cp.artifact,
+                "stopped_resource_ids": (ws_id,),
+                "stopped_reason": "Done",
+            },
+            receipt=p1,
+            attempt=sub,
+        ))
+        p2 = fix.create(steps=steps_50, creation_id="fast-2")
+
+        with patch.object(plans, "_commit_projection", side_effect=AssertionError("fast path must not call _commit_projection")):
+            res_archive = fix.service.manage_plans("archive", [_target_for(fix.service, p1), _target_for(fix.service, p2)])
+            self.assertEqual([r["ok"] for r in res_archive], [True, True])
+            res_restore = fix.service.manage_plans("restore", [_target_for(fix.service, p1), _target_for(fix.service, p2)])
+            self.assertEqual([r["ok"] for r in res_restore], [True, True])
+            res_resume = fix.service.manage_plans("resume", [_target_for(fix.service, p1), _target_for(fix.service, p2)])
+            self.assertEqual([r["ok"] for r in res_resume], [True, True])
+
+        # Verify upper bound strictly bounds actual projected PlanView size
+        for owner in (p1, p2):
+            pid = owner.current_metadata.plan_id
+            view = fix.service.read_plan(pid)
+            actual_bytes = len(plans.canonical_bytes(view))
+
+            def compute_bound(db: sqlite3.Connection, p=pid, v=view) -> int:
+                epoch, _, restore_cutoff = lifecycle._installation_state(db)
+                plan_payload = db.execute("SELECT payload FROM plans WHERE plan_id = ?", (p,)).fetchone()[0]
+                steps_bytes = sum(
+                    len(row[0].encode("utf-8"))
+                    for row in db.execute("SELECT payload FROM steps WHERE plan_id = ?", (p,))
+                )
+                plan = plans._load_plan(db, p)
+                actor, _ = lifecycle.current_ownership(db, p)
+                return lifecycle._projection_size_upper_bound(
+                    db, plan, plan.revision, len(plan_payload.encode("utf-8")), steps_bytes,
+                    epoch, restore_cutoff, actor, v.metadata.dashboard_url,
+                )
+
+            with plans.service_context("http://127.0.0.1:8790", fix.clock):
+                bound = fix.store.read(compute_bound)
+            self.assertGreaterEqual(bound, actual_bytes)
+            self.assertLess(bound, plans.MAX_PAGE_BYTES)
 
 
 class TestBatchPlanActionsEndpointIntegration(unittest.IsolatedAsyncioTestCase):
