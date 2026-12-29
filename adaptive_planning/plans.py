@@ -58,6 +58,8 @@ from adaptive_planning.types import (
     _to_evidence,
     _to_execution_context,
     _to_plan_draft,
+    _to_roadmap_stage,
+    _MAX_ROADMAP_STAGES,
 )
 
 Command = Any
@@ -771,8 +773,16 @@ def check_plan_shell(connection: sqlite3.Connection, plan_id: PlanId) -> PlanId:
         draft_raw = data.get("draft")
         if not isinstance(draft_raw, dict):
             raise ValueError("Stored plan draft is malformed")
-        if "roadmap" in draft_raw and draft_raw["roadmap"] is not None and not isinstance(draft_raw["roadmap"], dict):
-            raise ValueError("Stored plan roadmap is malformed")
+        if "roadmap" in draft_raw:
+            roadmap_raw = draft_raw["roadmap"]
+            if not isinstance(roadmap_raw, list) or len(roadmap_raw) > _MAX_ROADMAP_STAGES:
+                raise ValueError("Stored plan roadmap is malformed")
+            seen_stages: set[str] = set()
+            for item in roadmap_raw:
+                stage = _to_roadmap_stage(item)
+                if stage.stage_id in seen_stages:
+                    raise ValueError("Stored plan roadmap has duplicate stage IDs")
+                seen_stages.add(stage.stage_id)
         draft_check = {k: v for k, v in draft_raw.items() if k != "roadmap"}
         draft_check["steps"] = []
         parsed = _to_plan_draft(draft_check)

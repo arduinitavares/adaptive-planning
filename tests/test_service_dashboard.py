@@ -1193,6 +1193,27 @@ class TestService(unittest.TestCase):
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
         self.assertEqual(dict(headers)["cache-control"], "no-store")
 
+        # Valid roadmap plans (populated array and empty array) return 200 on the HTML shell.
+        for label, roadmap_value in (
+            ("populated", ({"stage_id": "stage-1", "title": "Future stage", "dependencies": ("a",), "condition": "After step a"},)),
+            ("empty", ()),
+        ):
+            with self.subTest(valid_roadmap=label):
+                roadmap_draft = {**plans.to_jsonable(draft()), "roadmap": roadmap_value}
+                roadmap_receipt = self.f.service.execute(self.f.command(
+                    "create_plan",
+                    {"creation_id": f"shell-roadmap-{label}", "draft": roadmap_draft,
+                     "new_plan_intent": f"Separate {label} roadmap plan"},
+                ))
+                roadmap_pid = roadmap_receipt.current_metadata.plan_id
+                with mock.patch("adaptive_planning.plans.project_plan", side_effect=AssertionError("full projection must not run")):
+                    s_rm, h_rm, b_rm = self.request("/plans/" + roadmap_pid)
+                self.assertEqual(s_rm, 200)
+                self.assertIn(roadmap_pid.encode(), b_rm)
+                self.assertEqual(dict(h_rm)["cache-control"], "no-store")
+                s_api, _, _ = self.request("/api/plans/" + roadmap_pid, query=b"readiness=1")
+                self.assertEqual(s_api, 200)
+
         # Corrupt plans.payload (invalid JSON, non-dict draft, empty draft, missing objective/authorization, bad roadmap)
         # fails closed with constant public 500.
         stored_row = self.f.store.read(
@@ -1201,7 +1222,10 @@ class TestService(unittest.TestCase):
         stored_obj = json.loads(stored_row)
         missing_objective = {"draft": {k: v for k, v in stored_obj["draft"].items() if k != "objective"}}
         missing_authorization = {"draft": {k: v for k, v in stored_obj["draft"].items() if k != "authorization"}}
-        bad_roadmap = {"draft": {**stored_obj["draft"], "roadmap": "not-an-object"}}
+        bad_roadmap_str = {"draft": {**stored_obj["draft"], "roadmap": "not-an-array"}}
+        bad_roadmap_dict = {"draft": {**stored_obj["draft"], "roadmap": {}}}
+        bad_roadmap_null = {"draft": {**stored_obj["draft"], "roadmap": None}}
+        bad_roadmap_stage = {"draft": {**stored_obj["draft"], "roadmap": [{"stage_id": "s1"}]}}
         for corrupt_payload in (
             "{CORRUPT PRIVATE MARKER",
             "[]",
@@ -1209,7 +1233,10 @@ class TestService(unittest.TestCase):
             '{"draft": {}}',
             json.dumps(missing_objective),
             json.dumps(missing_authorization),
-            json.dumps(bad_roadmap),
+            json.dumps(bad_roadmap_str),
+            json.dumps(bad_roadmap_dict),
+            json.dumps(bad_roadmap_null),
+            json.dumps(bad_roadmap_stage),
         ):
             with self.subTest(corrupt_payload=corrupt_payload[:48]):
                 self.f.store.write(
