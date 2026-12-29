@@ -1273,6 +1273,13 @@ def dashboard_plan(connection: sqlite3.Connection, plan_id: PlanId, *, fence: st
 def list_plans(
     connection: sqlite3.Connection, include_terminal: bool = False, *, max_bytes: int | None = None,
 ) -> tuple[PlanView, ...]:
+    return tuple(iter_plan_views(connection, include_terminal, max_bytes=max_bytes))
+
+
+def iter_plan_views(
+    connection: sqlite3.Connection, include_terminal: bool = False, *, max_bytes: int | None = None,
+) -> Iterator[PlanView]:
+    """Yield views inside one read transaction, sharing its lazy resource registry."""
     from adaptive_planning import resources
     from adaptive_planning.store import store_is_held
 
@@ -1321,47 +1328,46 @@ def list_plans(
                 """)
             }
 
-    views: list[PlanView] = []
     # Lower bound on compact UTF-8 JSON for {"plans":[...]}.
     running_bytes = len(b'{"plans":[]}')
-    # Load only lightweight identities up front; fetch each draft payload on demand to bound peak RAM.
-    plan_identities = connection.execute(
+    comma_bytes = 0
+    with contextlib.closing(connection.execute(
         "SELECT plan_id, revision FROM plans ORDER BY created_at, rowid"
-    ).fetchall()
-    for plan_id, revision in plan_identities:
-        if not include_terminal and plan_id in archived_ids:
-            continue
-        if not include_terminal and plan_id in sql_terminal_ids:
-            raw_payload = connection.execute("SELECT payload FROM plans WHERE plan_id = ?", (plan_id,)).fetchone()[0]
-            draft_json = json.loads(raw_payload)["draft"]
-            has_roadmap = _has_roadmap(draft_json)
-            is_unblocked_terminal = (
-                draft_json.get("stop_reason") is None
-                and draft_json.get("block_reason") is None
-                and not has_roadmap
-            )
-            del raw_payload, draft_json
-            if is_unblocked_terminal:
-                # Preserve exact _history validation without loading steps or aggregates.
-                _history_for(connection, plan_id, revision)
+    )) as plan_identities:
+        for plan_id, revision in plan_identities:
+            if not include_terminal and plan_id in archived_ids:
                 continue
-        plan = _load_plan(connection, plan_id)
-        facts = _status_facts(connection, plan, store_hold=store_hold, restore_cutoff=restore_cutoff)
-        status = _derive_status(plan, facts)
-        if not include_terminal and status == "complete":
-            # Preserve the current-revision integrity check even for omitted plans.
-            _history(connection, plan)
-            continue
-        agg = _aggregates_from_facts(connection, plan, facts, orphan_uses=orphan_uses, get_registry=get_registry)
-        view, view_bytes = _plan_view_with_size(
-            connection, plan, agg, status, epoch=epoch, store_sequence=store_sequence)
-        del plan, facts, agg
-        if max_bytes is not None:
-            running_bytes += view_bytes + (1 if views else 0)
-            if running_bytes > max_bytes:
-                raise DomainError("limit_exceeded", "The public result exceeds the response limit")
-        views.append(view)
-    return tuple(views)
+            if not include_terminal and plan_id in sql_terminal_ids:
+                raw_payload = connection.execute("SELECT payload FROM plans WHERE plan_id = ?", (plan_id,)).fetchone()[0]
+                draft_json = json.loads(raw_payload)["draft"]
+                has_roadmap = _has_roadmap(draft_json)
+                is_unblocked_terminal = (
+                    draft_json.get("stop_reason") is None
+                    and draft_json.get("block_reason") is None
+                    and not has_roadmap
+                )
+                del raw_payload, draft_json
+                if is_unblocked_terminal:
+                    # Preserve exact _history validation without loading steps or aggregates.
+                    _history_for(connection, plan_id, revision)
+                    continue
+            plan = _load_plan(connection, plan_id)
+            facts = _status_facts(connection, plan, store_hold=store_hold, restore_cutoff=restore_cutoff)
+            status = _derive_status(plan, facts)
+            if not include_terminal and status == "complete":
+                # Preserve the current-revision integrity check even for omitted plans.
+                _history(connection, plan)
+                continue
+            agg = _aggregates_from_facts(connection, plan, facts, orphan_uses=orphan_uses, get_registry=get_registry)
+            view, view_bytes = _plan_view_with_size(
+                connection, plan, agg, status, epoch=epoch, store_sequence=store_sequence)
+            del plan, facts, agg
+            if max_bytes is not None:
+                running_bytes += view_bytes + comma_bytes
+                comma_bytes = 1
+                if running_bytes > max_bytes:
+                    raise DomainError("limit_exceeded", "The public result exceeds the response limit")
+            yield view
 
 
 def _encode_plan_index_cursor(direction: str, epoch: str, count: int, max_rowid: int, key: int) -> str:

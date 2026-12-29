@@ -1,6 +1,7 @@
 """Explicit local installation: the only place a service credential is ever generated."""
 from __future__ import annotations
 
+import errno
 import os
 import re
 import secrets
@@ -917,59 +918,136 @@ def _public_event_payload(db,event,raw):
     if event['kind']=='record_review' and isinstance(value,dict):
         # Review events retain links; the immutable public findings/evidence
         # live in the linked review row, including old submission cycles.
-        row=db.execute('SELECT findings,evidence FROM reviews WHERE review_id=? AND plan_id=? AND attempt_id=?',
-                       (value.get('review_id'),event['plan_id'],value.get('attempt_id'))).fetchone()
+        with closing(db.execute('SELECT findings,evidence FROM reviews WHERE review_id=? AND plan_id=? AND attempt_id=?',
+                                (value.get('review_id'),event['plan_id'],value.get('attempt_id')))) as cursor:
+            row=cursor.fetchone()
         if row is not None:
             value={**value,'findings':json.loads(row[0]),'evidence':json.loads(row[1])}
     return _public_fields(value,schema)
+
+
+def _write_json_array(handle, items, encode) -> None:
+    with closing(items):
+        handle.write("[")
+        first = True
+        for item in items:
+            if first:
+                first = False
+            else:
+                handle.write(", ")
+            handle.write(encode(item))
+        handle.write("]")
 
 
 def export_database(store, destination: Path) -> None:
     """Export only public projections, excluding grants and private origins."""
     from adaptive_planning import plans
     destination = _destination(store.path, destination)
-    def snapshot(db):
-        installation = dict(zip(("epoch", "schema_version", "host_id", "store_hold", "restore_cutoff"),
-                                db.execute("SELECT epoch,schema_version,host_id,store_hold,restore_cutoff FROM installation").fetchone()))
-        events=[]
-        for row in db.execute("SELECT sequence,plan_id,plan_revision,kind,actor,origin_worker,relay,published_at,payload FROM events ORDER BY sequence"):
-            event=dict(zip(('sequence','plan_id','plan_revision','kind','actor','origin_worker','relay','published_at'),row[:-1]))
-            public=_public_event_payload(db,event,row[-1])
-            if public is not _PUBLIC_OMIT:event['payload']=public
-            events.append(event)
-        public_plans=plans.to_jsonable(plans.list_plans(db, True))
+    encode = json.JSONEncoder(sort_keys=True).encode
+
+    def iter_aliases(db):
+        with closing(db.execute("SELECT alias_id,host_id,canonical_path,resource_id,created_at FROM aliases ORDER BY alias_id")) as cursor:
+            for row in cursor:
+                yield dict(zip(("alias_id", "host_id", "canonical_path", "resource_id", "created_at"), row))
+
+    def iter_events(db):
+        with closing(db.execute(
+            "SELECT sequence,plan_id,plan_revision,kind,actor,origin_worker,relay,published_at,payload "
+            "FROM events ORDER BY sequence"
+        )) as cursor:
+            for row in cursor:
+                event = dict(zip(
+                    ("sequence", "plan_id", "plan_revision", "kind", "actor", "origin_worker", "relay", "published_at"),
+                    row[:-1],
+                ))
+                public = _public_event_payload(db, event, row[-1])
+                if public is not _PUBLIC_OMIT:
+                    event["payload"] = public
+                yield event
+
+    def iter_plans(db):
         # The ordinary renderer's legacy history accepts arbitrary summary values.
         # Export instead reconstructs its explicit public history fields, admitting
         # text only from the two known summary producers.
-        for view in public_plans:
-            history=[]
-            for revision,published,kind,raw in db.execute('SELECT plan_revision,published_at,kind,payload FROM events WHERE plan_id=? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100',(view['plan_id'],view['metadata']['revision'])).fetchall()[::-1]:
-                entry=dict(revision=revision,timestamp=published,summary=kind)
-                if kind in ('create_plan','revise_plan'):
-                    data=json.loads(raw)
-                    if isinstance(data,dict):
-                        if isinstance(data.get('summary'),str):
-                            entry['summary']=data['summary']
-                        if isinstance(data.get('authorization_note'),str):
-                            entry['authorizationNote']=data['authorization_note']
-                history.append(entry)
-            view['legacy_snapshot']['history']=history
-            view['legacy_snapshot']['changeSummary']=history[-1]['summary'] if history else ''
-        return dict(format_version=1, installation=installation,
-                    plans=public_plans, events=events,
-                    aliases=[dict(zip(('alias_id','host_id','canonical_path','resource_id','created_at'),row)) for row in db.execute('SELECT alias_id,host_id,canonical_path,resource_id,created_at FROM aliases ORDER BY alias_id')],
-                    redirects=[dict(zip(('retired_id','survivor_id','created_at'),row)) for row in db.execute('SELECT retired_id,survivor_id,created_at FROM resource_redirects ORDER BY retired_id')],
-                    registry=[dict(zip(("resource_id", "host_id", "kind", "repository_id", "canonical_path"), row))
-                              for row in db.execute("SELECT resource_id,host_id,kind,repository_id,canonical_path FROM resources")])
-    with plans.service_context("http://127.0.0.1:8790", store.clock):
-        data = store.read(snapshot)
-    stage = _stage(destination.parent, ".planning-export-")
+        with closing(plans.iter_plan_views(db, include_terminal=True)) as views:
+            for plan in views:
+                view = plans.to_jsonable(plan)
+                history = []
+                with closing(db.execute(
+                    "SELECT plan_revision,published_at,kind,payload FROM events "
+                    "WHERE plan_id=? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
+                    (view["plan_id"], view["metadata"]["revision"]),
+                )) as hist_cursor:
+                    hist_rows = hist_cursor.fetchall()[::-1]
+                for revision, published, kind, raw in hist_rows:
+                    entry = dict(revision=revision, timestamp=published, summary=kind)
+                    if kind in ("create_plan", "revise_plan"):
+                        data = json.loads(raw)
+                        if isinstance(data, dict):
+                            if isinstance(data.get("summary"), str):
+                                entry["summary"] = data["summary"]
+                            if isinstance(data.get("authorization_note"), str):
+                                entry["authorizationNote"] = data["authorization_note"]
+                    history.append(entry)
+                view["legacy_snapshot"]["history"] = history
+                view["legacy_snapshot"]["changeSummary"] = history[-1]["summary"] if history else ""
+                yield view
+
+    def iter_redirects(db):
+        with closing(db.execute("SELECT retired_id,survivor_id,created_at FROM resource_redirects ORDER BY retired_id")) as cursor:
+            for row in cursor:
+                yield dict(zip(("retired_id", "survivor_id", "created_at"), row))
+
+    def iter_registry(db):
+        with closing(db.execute("SELECT resource_id,host_id,kind,repository_id,canonical_path FROM resources")) as cursor:
+            for row in cursor:
+                yield dict(zip(("resource_id", "host_id", "kind", "repository_id", "canonical_path"), row))
+
+    def render_snapshot(db, handle):
+        installation = dict(zip(
+            ("epoch", "schema_version", "host_id", "store_hold", "restore_cutoff"),
+            db.execute("SELECT epoch,schema_version,host_id,store_hold,restore_cutoff FROM installation").fetchone(),
+        ))
+        handle.write('{"aliases": ')
+        _write_json_array(handle, iter_aliases(db), encode)
+        handle.write(', "events": ')
+        _write_json_array(handle, iter_events(db), encode)
+        handle.write(', "format_version": 1, "installation": ')
+        handle.write(encode(installation))
+        handle.write(', "plans": ')
+        _write_json_array(handle, iter_plans(db), encode)
+        handle.write(', "redirects": ')
+        _write_json_array(handle, iter_redirects(db), encode)
+        handle.write(', "registry": ')
+        _write_json_array(handle, iter_registry(db), encode)
+        handle.write("}")
+
+    # Render once on the installation volume. Publishing the completed file
+    # by hard link is atomic and cannot overwrite a competing destination.
+    snapshot = _stage(store.path.parent, ".planning-export-")
     try:
-        with stage.open("w") as handle:
-            json.dump(data, handle, sort_keys=True)
-        _publish(stage, destination)
+        with snapshot.open("w", encoding="utf-8") as handle, plans.service_context(
+            "http://127.0.0.1:8790", store.clock
+        ):
+            store.read(lambda db: render_snapshot(db, handle))
+        try:
+            _publish(snapshot, destination)
+            return
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+
+        # Only a cross-device export needs a second stage. The database read
+        # has already ended, so a slow destination cannot hold the WAL open.
+        stage = _stage(destination.parent, ".planning-export-copy-")
+        try:
+            with snapshot.open("rb") as source, stage.open("wb") as target:
+                shutil.copyfileobj(source, target, length=64 * 1024)
+            _publish(stage, destination)
+        finally:
+            stage.unlink(missing_ok=True)
     finally:
-        stage.unlink(missing_ok=True)
+        snapshot.unlink(missing_ok=True)
 
 
 def _declare_inventory_work(db,work,restore_id,epoch,ts,*,orphan_ctx=None):
