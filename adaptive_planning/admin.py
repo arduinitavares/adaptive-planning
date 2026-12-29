@@ -748,7 +748,6 @@ def _restore_stage(stage: Path, source_metadata: dict, source_digest: str, sourc
             # Rewriting every plan generation can journal most of the backup.
             # Keep the rollback pages on disk even for this disposable stage.
             db.execute("PRAGMA journal_mode = DELETE")
-            db.execute("PRAGMA temp_store = MEMORY")
             db.execute("PRAGMA cache_size = -65536")
             db.execute("BEGIN IMMEDIATE")
             generations={pid:[generation,'generation-'+uuid.uuid4().hex] for pid,generation in db.execute('SELECT plan_id,generation FROM plans')}
