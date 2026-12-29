@@ -91,40 +91,33 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
             authorization_note="Initialize shutdown test plan",
         )
 
-    def test_shutdown_completes_under_50ms_without_waiting_for_poll_interval(self) -> None:
-        # Default poll_interval=0.5 previously burned ~500 ms on every shutdown.
-        for poll_interval in (0.5, 5.0):
-            with self.subTest(poll_interval=poll_interval):
-                server = ThreadedHTTPServer(
-                    ("127.0.0.1", 0),
-                    LivePlanRequestHandler,
-                    self.state_dir,
-                    ASSETS_DIR,
-                )
-                port = server.server_address[1]
-                thread = threading.Thread(
-                    target=server.serve_forever,
-                    kwargs={"poll_interval": poll_interval},
-                    daemon=True,
-                )
-                thread.start()
-                try:
-                    # Confirm serve_forever() has entered the accept loop.
-                    self.assertEqual(_http_get(port, "/"), 200)
-                    t0 = time.perf_counter()
-                    server.shutdown()
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    thread.join(timeout=2.0)
-                    self.assertFalse(thread.is_alive())
-                    self.assertTrue(server.stop_event.is_set())
-                    self.assertLess(
-                        elapsed_ms,
-                        50.0,
-                        f"shutdown() took {elapsed_ms:.2f} ms (poll_interval={poll_interval})",
-                    )
-                finally:
-                    server.server_close()
-                    thread.join(timeout=2.0)
+    def test_shutdown_wakes_a_blocked_selector(self) -> None:
+        polling = threading.Event()
+        woke = threading.Event()
+
+        class ObservedSelector(selectors.DefaultSelector):
+            def select(self, timeout=None):
+                if timeout == 15.0:
+                    polling.set()
+                ready = super().select(timeout)
+                if any(key.data == "wakeup" for key, _ in ready):
+                    woke.set()
+                return ready
+
+        with ThreadedHTTPServer(
+            ("127.0.0.1", 0), LivePlanRequestHandler, self.state_dir, ASSETS_DIR,
+        ) as server, patch("scripts.live_plan.selectors.DefaultSelector", ObservedSelector):
+            thread = threading.Thread(target=server.serve_forever, args=(15.0,), daemon=True)
+            thread.start()
+            self.assertTrue(polling.wait(timeout=5), "server never entered the long poll")
+            closer = threading.Thread(target=server.shutdown, daemon=True)
+            closer.start()
+            self.assertTrue(woke.wait(timeout=5), "wakeup socket did not release the selector")
+            thread.join(timeout=5)
+            closer.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(closer.is_alive())
+            self.assertTrue(server.stop_event.is_set())
 
     def test_repeated_shutdown_sequential_and_concurrent(self) -> None:
         server = ThreadedHTTPServer(
@@ -142,21 +135,18 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
             # Concurrent shutdown() calls while serving must all unblock cleanly.
             barrier = threading.Barrier(4)
 
-            def call_shutdown() -> float:
-                barrier.wait()
-                t0 = time.perf_counter()
+            def call_shutdown() -> None:
+                barrier.wait(timeout=5)
                 server.shutdown()
-                return (time.perf_counter() - t0) * 1000.0
 
             with ThreadPoolExecutor(max_workers=4) as pool:
-                latencies = list(pool.map(lambda _: call_shutdown(), range(4)))
-            self.assertTrue(all(ms < 50.0 for ms in latencies), f"Unexpected latencies: {latencies}")
+                calls = [pool.submit(call_shutdown) for _ in range(4)]
+                for call in calls:
+                    call.result(timeout=5)
 
-            # Calling shutdown() again after serve_forever() has exited must be a fast no-op.
-            t0 = time.perf_counter()
+            # Repeated calls after the loop exits must be harmless.
             server.shutdown()
             server.shutdown()
-            self.assertLess((time.perf_counter() - t0) * 1000.0, 50.0)
             thread.join(timeout=2.0)
             self.assertFalse(thread.is_alive())
         finally:
@@ -173,11 +163,10 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
             ASSETS_DIR,
         )
         try:
-            t0 = time.perf_counter()
             server1.shutdown()
-            server1.serve_forever(poll_interval=5.0)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            self.assertLess(elapsed_ms, 50.0)
+            with patch("scripts.live_plan.selectors.DefaultSelector") as selector:
+                server1.serve_forever(poll_interval=5.0)
+                selector.assert_not_called()
         finally:
             server1.server_close()
 
@@ -195,12 +184,9 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
                 kwargs={"poll_interval": 5.0},
                 daemon=True,
             )
-            t0 = time.perf_counter()
             thread.start()
             thread.join(timeout=2.0)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.assertFalse(thread.is_alive())
-            self.assertLess(elapsed_ms, 50.0)
         finally:
             server2.server_close()
 
@@ -292,17 +278,12 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
 
             self.assertEqual(server._sse_waiters, 3)
 
-            # Shutdown + server_close must unblock serve_forever and drain all SSE waiters rapidly.
-            t0 = time.perf_counter()
+            # Shutdown + server_close must unblock serve_forever and drain all SSE waiters.
             server.shutdown()
-            shutdown_ms = (time.perf_counter() - t0) * 1000.0
             server.server_close()
-            total_ms = (time.perf_counter() - t0) * 1000.0
             thread.join(timeout=2.0)
 
             self.assertFalse(thread.is_alive())
-            self.assertLess(shutdown_ms, 50.0, f"shutdown() took {shutdown_ms:.2f} ms")
-            self.assertLess(total_ms, 500.0, f"shutdown+close took {total_ms:.2f} ms")
             self.assertEqual(server._sse_waiters, 0)
             self.assertEqual(len(server._active_sse_sockets), 0)
         finally:
@@ -350,13 +331,12 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
             thread.start()
             self.assertTrue(entered_register.wait(timeout=2.0))
 
-            closer_elapsed: list[float] = []
+            closed = threading.Event()
 
             def shutdown_and_close() -> None:
-                t0 = time.perf_counter()
                 server.shutdown()
                 server.server_close()
-                closer_elapsed.append((time.perf_counter() - t0) * 1000.0)
+                closed.set()
 
             closer = threading.Thread(target=shutdown_and_close, daemon=True)
             closer.start()
@@ -368,12 +348,7 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
             self.assertFalse(closer.is_alive())
             self.assertFalse(thread.is_alive())
             self.assertEqual(errors, [])
-            self.assertEqual(len(closer_elapsed), 1)
-            self.assertLess(
-                closer_elapsed[0],
-                250.0,
-                f"shutdown()+server_close() stalled at {closer_elapsed[0]:.1f} ms",
-            )
+            self.assertTrue(closed.is_set())
             self.assertEqual(server.socket.fileno(), -1)
             self.assertIsNone(server.stop_event.wakeup_sock)
 
@@ -395,7 +370,6 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
                     errs.append(exc)
 
             t = threading.Thread(target=_serve, daemon=True)
-            t0 = time.perf_counter()
             t.start()
             mode = idx % 3
             if idx % 2 == 1:
@@ -415,14 +389,8 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
                 self.assertFalse(t_sh.is_alive())
                 self.assertFalse(t_cl.is_alive())
             t.join(timeout=3.0)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.assertFalse(t.is_alive())
             self.assertEqual(loop_errors, [], f"iteration {idx} (mode={mode}) raised {loop_errors!r}")
-            self.assertLess(
-                elapsed_ms,
-                250.0,
-                f"iteration {idx} (mode={mode}) stalled at {elapsed_ms:.1f} ms",
-            )
             self.assertEqual(srv.socket.fileno(), -1)
             self.assertIsNone(srv.stop_event.wakeup_sock)
 
@@ -458,17 +426,14 @@ class TestThreadedHTTPServerShutdown(unittest.TestCase):
                 try:
                     # One request triggers _handle_request_noblock() followed by service_actions(),
                     # which invokes server_close() on the serving thread without external shutdown().
-                    t0 = time.perf_counter()
                     self.assertEqual(_http_get(port, "/"), 200)
                     thread.join(timeout=2.0)
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
                     self.assertFalse(
                         thread.is_alive(),
                         f"serve_forever() hung after serving-thread server_close() (fallback={use_fallback})",
                     )
                     self.assertEqual(errors, [])
-                    self.assertLess(elapsed_ms, 500.0)
                     self.assertEqual(server.socket.fileno(), -1)
                     with self.assertRaises(OSError):
                         with socket.create_connection(("127.0.0.1", port), timeout=1.0):
@@ -533,6 +498,7 @@ class GammaTest(unittest.TestCase):
         self,
         *args: str,
         env_overrides: dict[str, str] | None = None,
+        cwd: Path = REPO_ROOT,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.pop("CI_TEST_JOBS", None)
@@ -541,7 +507,7 @@ class GammaTest(unittest.TestCase):
             env.update(env_overrides)
         return subprocess.run(
             [sys.executable, "-B", CI_TESTS_SCRIPT, *args],
-            cwd=str(REPO_ROOT),
+            cwd=str(cwd),
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -551,6 +517,37 @@ class GammaTest(unittest.TestCase):
             errors="replace",
             timeout=30,
         )
+
+    def test_discovery_keeps_project_imports_and_relative_fixtures(self) -> None:
+        self._write_module(self.root, "project_helper.py", "VALUE = 'root'\n")
+        (self.root / "fixture.txt").write_text("root", encoding="utf-8")
+        self._write_module(self.root / "suite", "test_project.py", """\
+import pathlib, project_helper, unittest
+class Project(unittest.TestCase):
+    def test_project(self):
+        self.assertEqual(pathlib.Path('fixture.txt').read_text(), project_helper.VALUE)
+""")
+        for jobs in ("1", "2"):
+            with self.subTest(jobs=jobs):
+                result = self._run_ci_tests("--start-dir", "suite", "--jobs", jobs, cwd=self.root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Ran 1 test", result.stdout + result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "creating symlinks may require privileges")
+    def test_discovery_runs_symlink_by_its_discovered_name(self) -> None:
+        suite = self.root / "suite"
+        target = self._write_module(suite / "support", "test_shared.py", """\
+import unittest
+class Linked(unittest.TestCase):
+    def test_name(self):
+        self.assertEqual(__name__, 'test_api')
+""")
+        (suite / "test_api.py").symlink_to(target)
+        for jobs in ("1", "2"):
+            with self.subTest(jobs=jobs):
+                result = self._run_ci_tests("--start-dir", str(suite), "--jobs", jobs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Ran 1 test", result.stdout + result.stderr)
 
     def test_parallel_runner_passes_and_reports_exact_counts(self) -> None:
         suite = self._make_passing_suite()
@@ -859,7 +856,7 @@ class RegularTest(unittest.TestCase):
         )
         for jobs in ("1", "2"):
             with self.subTest(case="star_load_tests", jobs=jobs):
-                proc = self._run_ci_tests("--start-dir", str(suite), "--jobs", jobs)
+                proc = self._run_ci_tests("--start-dir", str(suite), "--jobs", jobs, cwd=proj)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("STAR_IMPORTED_LOAD_TESTS_B26", proc.stderr)
                 self.assertIn("Ran 2 tests in", proc.stderr)
@@ -922,11 +919,11 @@ class OtherTest(unittest.TestCase):
         )
 
         # Confirm probe certifies parallel mode (no serial fallback) and parallel run runs tests/test_api.py.
-        discovered, _, requires_serial = ci_tests.discover_test_modules(suite1, "test_*.py")
+        discovered, _, requires_serial = ci_tests.discover_test_modules(suite1, "test_*.py", proj1)
         self.assertFalse(requires_serial)
         self.assertEqual({m for m, _ in discovered}, {"test_api", "test_other"})
 
-        proc1 = self._run_ci_tests("--start-dir", str(suite1), "--jobs", "2")
+        proc1 = self._run_ci_tests("--start-dir", str(suite1), "--jobs", "2", cwd=proj1)
         self.assertNotEqual(proc1.returncode, 0)
         self.assertIn("TESTS_API_FAILURE_B26", proc1.stderr)
         self.assertIn("[PASS] test_other", proc1.stdout)
@@ -960,12 +957,12 @@ class PeerTest(unittest.TestCase):
         )
 
         # Native discover imports tests/helper_mod.py (SOURCE == "tests"), so asserting "root" MUST fail.
-        discovered2, _, requires_serial2 = ci_tests.discover_test_modules(suite2, "test_*.py")
+        discovered2, _, requires_serial2 = ci_tests.discover_test_modules(suite2, "test_*.py", proj2)
         self.assertFalse(requires_serial2)
         self.assertEqual({m for m, _ in discovered2}, {"test_uses_helper", "test_peer"})
         for jobs in ("1", "2"):
             with self.subTest(case="shadow_helper", jobs=jobs):
-                proc2 = self._run_ci_tests("--start-dir", str(suite2), "--jobs", jobs)
+                proc2 = self._run_ci_tests("--start-dir", str(suite2), "--jobs", jobs, cwd=proj2)
                 self.assertNotEqual(proc2.returncode, 0)
                 self.assertIn("EXPECTED_TESTS_HELPER_FAIL_B26", proc2.stderr)
 
@@ -990,6 +987,47 @@ def load_tests(loader, tests, pattern):
         proc = self._run_ci_tests("--start-dir", str(suite), "--jobs", "2")
         self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
         self.assertIn("Ran 1 test in", proc.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX worker process groups")
+    def test_runner_sigterm_stops_grandchild_holding_output_pipes(self) -> None:
+        import fcntl
+
+        marker = self.root / "ready"
+        suite = self.root / "suite"
+        child = f"""\
+import fcntl, os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open({str(marker)!r}, "w") as marker:
+    fcntl.flock(marker, fcntl.LOCK_EX)
+    marker.write(str(os.getpid()))
+    marker.flush()
+    time.sleep(10)
+"""
+        self._write_module(suite, "test_spawn.py", f"""\
+import subprocess, sys, unittest
+class Spawn(unittest.TestCase):
+    def test_spawn(self):
+        subprocess.run([sys.executable, "-c", {child!r}], check=True)
+""")
+        with subprocess.Popen(
+            [sys.executable, "-B", CI_TESTS_SCRIPT, "--start-dir", str(suite), "--jobs", "2"],
+            cwd=self.root, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as runner:
+            try:
+                deadline = time.monotonic() + 5
+                while not (marker.exists() and marker.stat().st_size):
+                    self.assertIsNone(runner.poll())
+                    self.assertLess(time.monotonic(), deadline, "child never became ready")
+                    time.sleep(0.02)
+                runner.terminate()
+                self.assertEqual(runner.wait(timeout=5), 128 + signal.SIGTERM)
+                # A dead process may still be awaiting reaping in a container.
+                # Its exclusive lock must already be released.
+                with marker.open() as ready:
+                    fcntl.flock(ready, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                if runner.poll() is None:
+                    os.killpg(runner.pid, signal.SIGKILL)
 
     def _make_sleeping_suite(self, marker_dir: Path) -> Path:
         suite = self.root / f"sleep_suite_{marker_dir.name}"

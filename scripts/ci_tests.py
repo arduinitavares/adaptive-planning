@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 import os
@@ -105,7 +106,7 @@ try:
         if entry.is_file() and entry.name.endswith(".py") and fnmatch.fnmatch(entry.name, pattern):
             stem = entry.name[:-3]
             if stem.isidentifier():
-                flat_paths[stem] = os.path.realpath(entry.path)
+                flat_paths[stem] = entry.path
 except OSError:
     emit({"requires_serial": True, "modules": []})
     sys.exit(0)
@@ -141,9 +142,8 @@ for case in cases:
     real_mod_file = os.path.realpath(mod_file) if mod_file else ""
     if (
         not real_mod_file
-        or real_mod_file != flat_paths[mod_name]
+        or real_mod_file != os.path.realpath(flat_paths[mod_name])
         or not real_mod_file.startswith(prefix)
-        or not fnmatch.fnmatch(os.path.basename(real_mod_file), pattern)
     ):
         emit({"requires_serial": True, "modules": []})
         sys.exit(0)
@@ -236,11 +236,14 @@ def _module_leaf(module: str) -> str:
     return module.rsplit(".", 1)[-1]
 
 
-def _resolve_base_dir(start_path: Path, top_level_dir: str | Path | None = None) -> Path:
-    if top_level_dir is not None:
-        return Path(top_level_dir).resolve()
-    is_pkg = (start_path / "__init__.py").is_file() and start_path.name.isidentifier()
-    return start_path.parent if is_pkg else start_path
+def _capture_worker(cmd: list[str], cwd: Path) -> subprocess.Popen[str]:
+    # Own a separate POSIX process group so cancelling a worker also releases
+    # its pipes when a test spawns a child that inherits stdout or stderr.
+    return subprocess.Popen(
+        cmd, cwd=cwd, start_new_session=os.name == "posix",
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
+    )
 
 
 def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
@@ -262,7 +265,8 @@ def discover_test_modules(
     if not start_path.is_dir():
         raise FileNotFoundError(f"Test directory not found: {start_path}")
 
-    base_dir = _resolve_base_dir(start_path, top_level_dir)
+    # Native unittest adds start_dir to sys.path and preserves the caller's cwd.
+    base_dir = Path(top_level_dir).resolve() if top_level_dir is not None else Path.cwd()
     prev_sigterm = None
     installed_sigterm = False
     if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
@@ -275,15 +279,9 @@ def discover_test_modules(
         except (ValueError, OSError):
             installed_sigterm = False
 
-    proc = subprocess.Popen(
+    proc = _capture_worker(
         [sys.executable, "-B", "-c", _DISCOVERY_PROBE, str(start_path), pattern],
-        cwd=str(base_dir),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        base_dir,
     )
     try:
         stdout, _stderr = proc.communicate()
@@ -388,12 +386,20 @@ def _format_module_line(result: ModuleResult) -> str:
 
 
 def _terminate_and_reap_procs(procs: Sequence[subprocess.Popen[str]], grace_s: float = 1.0) -> None:
-    for proc in procs:
-        if proc.poll() is None:
-            try:
+    def stop(proc: subprocess.Popen[str], *, force: bool) -> None:
+        try:
+            if os.name == "posix":
+                # The leader may have exited while a descendant still owns a pipe.
+                os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+            elif force:
+                proc.kill()
+            else:
                 proc.terminate()
-            except OSError:
-                pass
+        except ProcessLookupError:
+            pass
+
+    for proc in procs:
+        stop(proc, force=False)
     deadline = time.monotonic() + grace_s
     for proc in procs:
         if proc.poll() is not None:
@@ -405,11 +411,7 @@ def _terminate_and_reap_procs(procs: Sequence[subprocess.Popen[str]], grace_s: f
             except subprocess.TimeoutExpired:
                 pass
     for proc in procs:
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        stop(proc, force=True)
     for proc in procs:
         try:
             proc.wait(timeout=5.0)
@@ -432,35 +434,12 @@ def _run_single_module(
     else:
         cmd = [sys.executable, "-B", "-m", "unittest", module]
     t0 = time.monotonic()
-    if proc_lock is not None:
-        with proc_lock:
-            if cancel_event is not None and cancel_event.is_set():
-                return None
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(cwd),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            if active_procs is not None:
-                active_procs.add(proc)
-    else:
+    with proc_lock or nullcontext():
         if cancel_event is not None and cancel_event.is_set():
             return None
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        proc = _capture_worker(cmd, cwd)
+        if active_procs is not None:
+            active_procs.add(proc)
 
     try:
         stdout, stderr = proc.communicate()
@@ -741,7 +720,7 @@ def _run_serial_unittest(
         except (ValueError, OSError):
             installed_sigterm = False
 
-    proc = subprocess.Popen(cmd, cwd=str(cwd))
+    proc = subprocess.Popen(cmd, cwd=cwd, start_new_session=os.name == "posix")
     try:
         return proc.wait()
     except KeyboardInterrupt:
@@ -806,10 +785,14 @@ def main(argv: Sequence[str] | None = None, *, allow_exec: bool = False) -> int:
 
     discover_dir: Path | None = None
     requires_serial = False
+    base_dir = Path.cwd()
 
     if ns.modules:
         modules = list(ns.modules)
-        base_dir = _resolve_base_dir(start_dir) if ns.start_dir is not None else Path.cwd().resolve()
+        if ns.start_dir is not None:
+            # Explicit module names bypass unittest discovery and its sys.path setup.
+            is_pkg = (start_dir / "__init__.py").is_file() and start_dir.name.isidentifier()
+            base_dir = start_dir.parent if is_pkg else start_dir
         path_map: dict[str, Path] = {}
         serial_args: tuple[str, ...] = tuple(modules)
     elif ns.start_dir is None and focused(
@@ -819,12 +802,11 @@ def main(argv: Sequence[str] | None = None, *, allow_exec: bool = False) -> int:
     ):
         print("Running guidance and client contract tests", flush=True)
         modules = list(GUIDANCE_TESTS)
-        base_dir = _resolve_base_dir(start_dir) if (start_dir / "__init__.py").is_file() else repo_root
+        base_dir = start_dir.parent if (start_dir / "__init__.py").is_file() else repo_root
         path_map = {}
         serial_args = GUIDANCE_TESTS
     else:
         print("Running full Python discovery", flush=True)
-        base_dir = _resolve_base_dir(start_dir)
         serial_args = ("discover", "-s", str(start_dir), "-p", ns.pattern)
         if jobs == 1:
             return _run_serial_unittest(serial_args, cwd=base_dir, allow_exec=allow_exec)
