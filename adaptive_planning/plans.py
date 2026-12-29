@@ -601,12 +601,14 @@ def _status_facts(
 
 def _aggregates_from_facts(
     connection: sqlite3.Connection, plan: _Plan, facts: _StatusFacts, *,
-    orphan_uses: int | None = None, get_registry=None,
+    orphan_uses: int | None = None, get_registry=None, precomputed_orphans=None,
 ) -> _Aggregates:
     """Attach coordination aggregates to already-computed status facts."""
     from adaptive_planning.resources import reservation_projections
     plan_id = plan.plan_id
-    reservations, hidden = reservation_projections(connection, plan_id, get_registry=get_registry)
+    reservations, hidden = reservation_projections(
+        connection, plan_id, get_registry=get_registry, precomputed_orphans=precomputed_orphans,
+    )
     if orphan_uses is None:
         orphan_uses = connection.execute(
             "SELECT COUNT(*) FROM resource_uses WHERE plan_id IS NULL AND status!='released'").fetchone()[0]
@@ -1505,8 +1507,8 @@ def list_plans(
 def iter_plan_views(
     connection: sqlite3.Connection, include_terminal: bool = False, *, max_bytes: int | None = None,
 ) -> Iterator[PlanView]:
-    """Yield views inside one read transaction, sharing its lazy resource registry."""
-    from adaptive_planning import resources
+    """Yield views inside one read transaction, sharing its lazy resource registry and orphan cohorts."""
+    from adaptive_planning import resources, schema
     from adaptive_planning.store import store_is_held
 
     epoch, restore_cutoff = connection.execute("SELECT epoch, restore_cutoff FROM installation WHERE id = 1").fetchone()
@@ -1514,10 +1516,28 @@ def iter_plan_views(
     store_sequence = _store_sequence(connection)
     orphan_uses = connection.execute(
         "SELECT COUNT(*) FROM resource_uses WHERE plan_id IS NULL AND status!='released'").fetchone()[0]
-    get_registry = functools.cache(lambda: resources._Registry(connection))
+
+    registry_cache: list[resources._Registry] = []
+
+    def get_registry() -> resources._Registry:
+        if not registry_cache:
+            registry_cache.append(resources._Registry(connection))
+            get_registry._loaded = True
+        return registry_cache[0]
+    get_registry._loaded = False
+
+    orphan_cache: list[tuple[dict[int, ReservationView], int]] = []
+
+    def get_orphans() -> tuple[dict[int, ReservationView], int]:
+        if not orphan_cache:
+            if orphan_uses == 0:
+                orphan_cache.append(({}, 0))
+            else:
+                orphan_cache.append(resources.orphan_reservation_projections(connection, get_registry=get_registry))
+        return orphan_cache[0]
 
     archived_ids: set[str] = set()
-    sql_terminal_ids: set[str] = set()
+    fast_skip_terminal_ids: set[str] = set()
     if not include_terminal:
         archived_ids = {
             row[0]
@@ -1530,27 +1550,62 @@ def iter_plan_views(
             )
         }
         if not store_hold:
-            sql_terminal_ids = {
+            unblocked_p = schema.PLAN_TAB_UNBLOCKED_EXPR.replace("payload", "p.payload")
+            fast_skip_terminal_ids = {
                 row[0]
                 for row in connection.execute(f"""
-                    SELECT p.plan_id FROM plans p
-                    WHERE EXISTS (SELECT 1 FROM steps s WHERE s.plan_id = p.plan_id)
-                      AND NOT EXISTS (
-                          SELECT 1 FROM steps s
-                          WHERE s.plan_id = p.plan_id AND s.state NOT IN ('complete', 'retired')
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM attempts a
-                          WHERE a.plan_id = p.plan_id AND a.state IN ({_LIVE_SQL})
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM holds h
-                          WHERE h.plan_id = p.plan_id AND h.active = 1
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM resource_uses u
-                          WHERE u.plan_id = p.plan_id AND u.status != 'released'
-                      )
+                    WITH last_action AS (
+                        SELECT plan_id, MAX(sequence) AS seq FROM events
+                        WHERE kind IN ('archive_plan', 'restore_plan') GROUP BY plan_id
+                    ),
+                    candidates AS (
+                        SELECT p.plan_id, p.revision
+                        FROM plans p
+                        LEFT JOIN last_action a ON p.plan_id = a.plan_id
+                        LEFT JOIN events le ON le.sequence = a.seq
+                        WHERE (le.kind IS NULL OR le.kind != 'archive_plan')
+                          AND {unblocked_p} = 1
+                          AND EXISTS (SELECT 1 FROM steps s WHERE s.plan_id = p.plan_id)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM steps s
+                              WHERE s.plan_id = p.plan_id AND s.state NOT IN ('complete', 'retired')
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM attempts a
+                              WHERE a.plan_id = p.plan_id AND a.state IN ({_LIVE_SQL})
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM holds h
+                              WHERE h.plan_id = p.plan_id AND h.active = 1
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM resource_uses u
+                              WHERE u.plan_id = p.plan_id AND u.status != 'released'
+                          )
+                    ),
+                    ranked AS (
+                        SELECT c.plan_id, c.revision, e.plan_revision, e.payload,
+                               ROW_NUMBER() OVER (PARTITION BY c.plan_id ORDER BY e.sequence DESC) AS rn
+                        FROM candidates c
+                        JOIN events e ON e.plan_id = c.plan_id
+                        WHERE e.plan_revision BETWEEN 1 AND c.revision
+                    )
+                    SELECT plan_id
+                    FROM ranked
+                    WHERE rn <= 100
+                    GROUP BY plan_id, revision
+                    HAVING MAX(CASE WHEN plan_revision = revision THEN 1 ELSE 0 END) = 1
+                       AND MIN(
+                           CASE WHEN typeof(payload) = 'text' THEN
+                               CASE WHEN instr(payload, char(0)) = 0 THEN
+                                   CASE WHEN length(payload) < 4300 THEN
+                                       CASE WHEN json_valid(payload) THEN
+                                           CASE WHEN json_type(payload) = 'object' THEN 1 ELSE 0 END
+                                       ELSE 0 END
+                                   ELSE 0 END
+                               ELSE 0 END
+                           ELSE 0 END
+                       ) = 1
                 """)
             }
 
@@ -1561,22 +1616,8 @@ def iter_plan_views(
         "SELECT plan_id, revision FROM plans ORDER BY created_at, rowid"
     )) as plan_identities:
         for plan_id, revision in plan_identities:
-            if not include_terminal and plan_id in archived_ids:
+            if not include_terminal and (plan_id in archived_ids or plan_id in fast_skip_terminal_ids):
                 continue
-            if not include_terminal and plan_id in sql_terminal_ids:
-                raw_payload = connection.execute("SELECT payload FROM plans WHERE plan_id = ?", (plan_id,)).fetchone()[0]
-                draft_json = json.loads(raw_payload)["draft"]
-                has_roadmap = _has_roadmap(draft_json)
-                is_unblocked_terminal = (
-                    draft_json.get("stop_reason") is None
-                    and draft_json.get("block_reason") is None
-                    and not has_roadmap
-                )
-                del raw_payload, draft_json
-                if is_unblocked_terminal:
-                    # Preserve exact _history validation without loading steps or aggregates.
-                    _history_for(connection, plan_id, revision)
-                    continue
             plan = _load_plan(connection, plan_id)
             facts = _status_facts(connection, plan, store_hold=store_hold, restore_cutoff=restore_cutoff)
             status = _derive_status(plan, facts)
@@ -1584,7 +1625,10 @@ def iter_plan_views(
                 # Preserve the current-revision integrity check even for omitted plans.
                 _history(connection, plan)
                 continue
-            agg = _aggregates_from_facts(connection, plan, facts, orphan_uses=orphan_uses, get_registry=get_registry)
+            agg = _aggregates_from_facts(
+                connection, plan, facts, orphan_uses=orphan_uses,
+                get_registry=get_registry, precomputed_orphans=get_orphans(),
+            )
             view, view_bytes = _plan_view_with_size(
                 connection, plan, agg, status, epoch=epoch, store_sequence=store_sequence)
             del plan, facts, agg

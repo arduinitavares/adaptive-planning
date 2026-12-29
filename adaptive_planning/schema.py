@@ -39,6 +39,49 @@ _RESOURCE_V1 = f"""
                     '$.case_insensitive', '$.external_identity') = '{{}}'
 """
 
+# Covering expression definitions shared by schema indexes and read queries.
+# Nested CASE avoids evaluating json_* on malformed, NUL-bearing, or non-text rows.
+PLAN_TAB_PAUSED_EXPR: str = (
+    "CASE WHEN typeof(payload) = 'text' THEN "
+    "CASE WHEN instr(payload, char(0)) = 0 THEN "
+    "CASE WHEN json_valid(payload) THEN "
+    "CASE WHEN json_extract(payload, '$.draft.stop_reason') IS NOT NULL THEN 1 ELSE 0 END "
+    "ELSE NULL END ELSE NULL END ELSE NULL END"
+)
+
+PLAN_TAB_UNBLOCKED_EXPR: str = (
+    "CASE WHEN typeof(payload) = 'text' THEN "
+    "CASE WHEN instr(payload, char(0)) = 0 THEN "
+    "CASE WHEN json_valid(payload) THEN "
+    "CASE WHEN json_type(payload, '$.draft') = 'object' "
+    "AND json_extract(payload, '$.draft.stop_reason') IS NULL "
+    "AND json_extract(payload, '$.draft.block_reason') IS NULL "
+    "AND (json_type(payload, '$.draft.roadmap') IS NULL "
+    "OR (json_type(payload, '$.draft.roadmap') = 'array' "
+    "AND json_array_length(payload, '$.draft.roadmap') = 0)) "
+    "THEN 1 ELSE 0 END "
+    "ELSE NULL END ELSE NULL END ELSE NULL END"
+)
+
+# Strictly shaped printable-ASCII 4-key host_work_declared payload; anything non-ASCII,
+# NUL-bearing, oversized, malformed, or duplicate-keyed indexes as NULL for Python fallback.
+HOST_WORK_DECLARED_PRODUCER_EXPR: str = (
+    "CASE WHEN typeof(payload) = 'text' THEN "
+    "CASE WHEN instr(payload, char(0)) = 0 THEN "
+    "CASE WHEN length(payload) < 4300 THEN "
+    "CASE WHEN payload NOT GLOB '*[^ -~]*' THEN "
+    "CASE WHEN instr(payload, char(92) || 'u') = 0 THEN "
+    "CASE WHEN json_valid(payload) THEN "
+    "CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.producer_id') = 'text' "
+    "AND json_type(payload, '$.absent_work_id') = 'text' "
+    "AND json_type(payload, '$.actor') = 'text' "
+    "AND json_type(payload, '$.record_digest') = 'text' "
+    "AND json_remove(payload, '$.producer_id', '$.absent_work_id', '$.actor', '$.record_digest') = '{}' "
+    "THEN json_extract(payload, '$.producer_id') "
+    "ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END ELSE NULL END"
+)
+
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS restore_origins (
     restore_id TEXT PRIMARY KEY,
@@ -58,6 +101,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     FOREIGN KEY(restore_id) REFERENCES restore_origins(restore_id) ON DELETE RESTRICT,
     FOREIGN KEY(plan_id,attempt_id) REFERENCES attempts(plan_id,attempt_id) ON DELETE RESTRICT
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_restore_attempt_origins_plan_att ON restore_attempt_origins (plan_id, attempt_id);""",
     # 1. installation singleton
     """CREATE TABLE IF NOT EXISTS installation (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -81,6 +125,11 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}'
+);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_plans_tab_cover ON plans (
+    plan_id, generation, ownership_version, revision,
+    ({PLAN_TAB_PAUSED_EXPR}),
+    ({PLAN_TAB_UNBLOCKED_EXPR})
 );""",
     # 3. steps
     """CREATE TABLE IF NOT EXISTS steps (
@@ -255,6 +304,7 @@ END;""",
     FOREIGN KEY (resource_id) REFERENCES resources (resource_id) ON DELETE RESTRICT
 );""",
     """CREATE INDEX IF NOT EXISTS idx_absent_host_work_host ON absent_host_work (host_id);""",
+    """CREATE INDEX IF NOT EXISTS idx_absent_host_work_anchor ON absent_host_work (anchor_use_id);""",
     """CREATE TABLE IF NOT EXISTS absent_host_work_members (
     absent_work_id TEXT NOT NULL,
     resource_id TEXT NOT NULL,
@@ -287,6 +337,7 @@ END;""",
     created_at TEXT NOT NULL,
     FOREIGN KEY(absent_work_id) REFERENCES absent_host_work(absent_work_id) ON DELETE RESTRICT
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_host_work_declarations_work ON host_work_declarations (absent_work_id);""",
     # 10. store_hold_reasons
     """CREATE TABLE IF NOT EXISTS store_hold_reasons (
     reason_id TEXT PRIMARY KEY,
@@ -390,6 +441,7 @@ END;""",
 );""",
     """CREATE INDEX IF NOT EXISTS idx_holds_plan_active ON holds (plan_id, active)
 WHERE active = 1;""",
+    """CREATE INDEX IF NOT EXISTS idx_holds_plan ON holds (plan_id);""",
     # 15. reviews
     """CREATE TABLE IF NOT EXISTS reviews (
     review_id TEXT PRIMARY KEY,
@@ -439,6 +491,8 @@ WHERE active = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_host_work_declared_producer ON events (({HOST_WORK_DECLARED_PRODUCER_EXPR}))
+WHERE plan_id IS NULL AND plan_revision IS NULL AND kind = 'host_work_declared';""",
     # 18. requests
     """CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY,
@@ -475,6 +529,7 @@ WHERE kind IN ('archive_plan', 'restore_plan');""",
     FOREIGN KEY (plan_id) REFERENCES plans (plan_id) ON DELETE CASCADE
 );""",
     """CREATE INDEX IF NOT EXISTS idx_imports_plan ON imports (plan_id);""",
+    """CREATE INDEX IF NOT EXISTS idx_imports_host_task ON imports (host_id, original_task_id);""",
 )
 
 SCHEMA_DDL: str = "\n\n".join(SCHEMA_STATEMENTS)

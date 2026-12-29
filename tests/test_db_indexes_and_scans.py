@@ -35,13 +35,17 @@ def _eqp_text(db: sqlite3.Connection, sql: str, params=()) -> str:
 
 class TestCoreSqliteIndexes(unittest.TestCase):
     EXPECTED_INDEXES = (
+        "idx_plans_tab_cover",
+        "idx_restore_attempt_origins_plan_att",
         "idx_capabilities_lookup",
         "idx_capabilities_active_orch",
         "idx_events_plan_kind_seq",
         "idx_events_lifecycle",
+        "idx_events_host_work_declared_producer",
         "idx_reviews_plan_step_attempt",
         "idx_reviews_plan_attempt_step",
         "idx_holds_plan_active",
+        "idx_holds_plan",
         "idx_requests_plan",
         "idx_store_hold_reasons_open",
         "idx_steps_unfinished",
@@ -49,7 +53,10 @@ class TestCoreSqliteIndexes(unittest.TestCase):
         "idx_resource_uses_nonreleased_plan",
         "idx_checkpoints_plan_seq",
         "idx_imports_plan",
+        "idx_imports_host_task",
         "idx_result_versions_plan_step",
+        "idx_absent_host_work_anchor",
+        "idx_host_work_declarations_work",
     )
 
     def test_query_plans_use_targeted_indexes(self):
