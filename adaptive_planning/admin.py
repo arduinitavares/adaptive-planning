@@ -226,14 +226,14 @@ def _logical_identity(path: Path) -> str:
             digest.update(encode(name).encode("utf-8"))
             digest.update(b", [")
             quoted = '"' + name.replace('"', '""') + '"'
-            cursor = db.execute(f"SELECT rowid,* FROM {quoted} ORDER BY rowid")
-            first_row = True
-            while batch := cursor.fetchmany(256):
-                if first_row:
-                    first_row = False
-                else:
-                    digest.update(b", ")
-                digest.update(encode(batch)[1:-1].encode("utf-8"))
+            with closing(db.execute(f"SELECT rowid,* FROM {quoted} ORDER BY rowid")) as cursor:
+                first_row = True
+                while batch := cursor.fetchmany(256):
+                    if first_row:
+                        first_row = False
+                    else:
+                        digest.update(b", ")
+                    digest.update(encode(batch)[1:-1].encode("utf-8"))
             digest.update(b"]]")
         digest.update(b"]]")
     return digest.hexdigest()
@@ -747,23 +747,29 @@ def _public_event_payload(db,event,raw):
     if event['kind']=='record_review' and isinstance(value,dict):
         # Review events retain links; the immutable public findings/evidence
         # live in the linked review row, including old submission cycles.
-        row=db.execute('SELECT findings,evidence FROM reviews WHERE review_id=? AND plan_id=? AND attempt_id=?',
-                       (value.get('review_id'),event['plan_id'],value.get('attempt_id'))).fetchone()
+        with closing(db.execute('SELECT findings,evidence FROM reviews WHERE review_id=? AND plan_id=? AND attempt_id=?',
+                                (value.get('review_id'),event['plan_id'],value.get('attempt_id')))) as cursor:
+            row=cursor.fetchone()
         if row is not None:
             value={**value,'findings':json.loads(row[0]),'evidence':json.loads(row[1])}
     return _public_fields(value,schema)
 
 
 def _write_json_array(handle, items, encode) -> None:
-    handle.write("[")
-    first = True
-    for item in items:
-        if first:
-            first = False
-        else:
-            handle.write(", ")
-        handle.write(encode(item))
-    handle.write("]")
+    close = getattr(items, "close", None)
+    try:
+        handle.write("[")
+        first = True
+        for item in items:
+            if first:
+                first = False
+            else:
+                handle.write(", ")
+            handle.write(encode(item))
+        handle.write("]")
+    finally:
+        if close is not None:
+            close()
 
 
 def export_database(store, destination: Path) -> None:
@@ -774,40 +780,43 @@ def export_database(store, destination: Path) -> None:
     stage: Path | None = None
 
     def iter_aliases(db):
-        cursor = db.execute("SELECT alias_id,host_id,canonical_path,resource_id,created_at FROM aliases ORDER BY alias_id")
-        while batch := cursor.fetchmany(256):
-            for row in batch:
-                yield dict(zip(("alias_id", "host_id", "canonical_path", "resource_id", "created_at"), row))
+        with closing(db.execute("SELECT alias_id,host_id,canonical_path,resource_id,created_at FROM aliases ORDER BY alias_id")) as cursor:
+            while batch := cursor.fetchmany(256):
+                for row in batch:
+                    yield dict(zip(("alias_id", "host_id", "canonical_path", "resource_id", "created_at"), row))
 
     def iter_events(db):
-        cursor = db.execute(
+        with closing(db.execute(
             "SELECT sequence,plan_id,plan_revision,kind,actor,origin_worker,relay,published_at,payload "
             "FROM events ORDER BY sequence"
-        )
-        while batch := cursor.fetchmany(256):
-            for row in batch:
-                event = dict(zip(
-                    ("sequence", "plan_id", "plan_revision", "kind", "actor", "origin_worker", "relay", "published_at"),
-                    row[:-1],
-                ))
-                public = _public_event_payload(db, event, row[-1])
-                if public is not _PUBLIC_OMIT:
-                    event["payload"] = public
-                yield event
+        )) as cursor:
+            while batch := cursor.fetchmany(256):
+                for row in batch:
+                    event = dict(zip(
+                        ("sequence", "plan_id", "plan_revision", "kind", "actor", "origin_worker", "relay", "published_at"),
+                        row[:-1],
+                    ))
+                    public = _public_event_payload(db, event, row[-1])
+                    if public is not _PUBLIC_OMIT:
+                        event["payload"] = public
+                    yield event
 
     def iter_plans(db):
         # The ordinary renderer's legacy history accepts arbitrary summary values.
         # Export instead reconstructs its explicit public history fields, admitting
         # text only from the two known summary producers.
-        plan_ids = [row[0] for row in db.execute("SELECT plan_id FROM plans ORDER BY created_at, rowid")]
+        with closing(db.execute("SELECT plan_id FROM plans ORDER BY created_at, rowid")) as cursor:
+            plan_ids = [row[0] for row in cursor]
         for plan_id in plan_ids:
             view = plans.to_jsonable(plans.project_plan(db, plan_id))
             history = []
-            for revision, published, kind, raw in db.execute(
+            with closing(db.execute(
                 "SELECT plan_revision,published_at,kind,payload FROM events "
                 "WHERE plan_id=? AND plan_revision BETWEEN 1 AND ? ORDER BY sequence DESC LIMIT 100",
                 (view["plan_id"], view["metadata"]["revision"]),
-            ).fetchall()[::-1]:
+            )) as hist_cursor:
+                hist_rows = hist_cursor.fetchall()[::-1]
+            for revision, published, kind, raw in hist_rows:
                 entry = dict(revision=revision, timestamp=published, summary=kind)
                 if kind in ("create_plan", "revise_plan"):
                     data = json.loads(raw)
@@ -822,16 +831,16 @@ def export_database(store, destination: Path) -> None:
             yield view
 
     def iter_redirects(db):
-        cursor = db.execute("SELECT retired_id,survivor_id,created_at FROM resource_redirects ORDER BY retired_id")
-        while batch := cursor.fetchmany(256):
-            for row in batch:
-                yield dict(zip(("retired_id", "survivor_id", "created_at"), row))
+        with closing(db.execute("SELECT retired_id,survivor_id,created_at FROM resource_redirects ORDER BY retired_id")) as cursor:
+            while batch := cursor.fetchmany(256):
+                for row in batch:
+                    yield dict(zip(("retired_id", "survivor_id", "created_at"), row))
 
     def iter_registry(db):
-        cursor = db.execute("SELECT resource_id,host_id,kind,repository_id,canonical_path FROM resources")
-        while batch := cursor.fetchmany(256):
-            for row in batch:
-                yield dict(zip(("resource_id", "host_id", "kind", "repository_id", "canonical_path"), row))
+        with closing(db.execute("SELECT resource_id,host_id,kind,repository_id,canonical_path FROM resources")) as cursor:
+            while batch := cursor.fetchmany(256):
+                for row in batch:
+                    yield dict(zip(("resource_id", "host_id", "kind", "repository_id", "canonical_path"), row))
 
     def stream_snapshot(db):
         nonlocal stage

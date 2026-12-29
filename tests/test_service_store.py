@@ -1379,17 +1379,28 @@ class TestService(unittest.TestCase):
                     self.assertEqual(read_proxies[0].close_count, 0)
                     self.assertFalse(read_proxies[0].in_transaction)
 
-                # 3. Non-SQLite callback failure in read rolls back cleanly without leaking connections
+                # 3. Non-SQLite callback failure in read immediately closes & discards the connection
                 with self.assertRaises(RuntimeError):
                     store.read(lambda db: (_ for _ in ()).throw(RuntimeError("cb error")))
-                self.assertEqual(len(store._all_conns), 1)
-                self.assertFalse(read_proxies[0].in_transaction)
-
-                # 4. SQLite error in read immediately closes and discards the pooled read connection
-                with self.assertRaises(sqlite3.OperationalError):
-                    store.read(lambda db: db.execute("SELECT * FROM nonexistent_table_for_test"))
                 self.assertEqual(read_proxies[0].close_count, 1)
                 self.assertEqual(len(store._all_conns), 0)
+                self.assertEqual(store._read_checked_out, 0)
+
+                # 4. SQLite error in read immediately closes and discards the pooled read connection
+                sql_err_proxies: list[TrackingConnection] = []
+
+                def track_sql_err_read(*args: object, **kwargs: object) -> TrackingConnection:
+                    proxy = TrackingConnection(real_connect(*args, **kwargs))
+                    sql_err_proxies.append(proxy)
+                    return proxy
+
+                with patch("sqlite3.connect", side_effect=track_sql_err_read):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        store.read(lambda db: db.execute("SELECT * FROM nonexistent_table_for_test"))
+                self.assertEqual(len(sql_err_proxies), 1)
+                self.assertEqual(sql_err_proxies[0].close_count, 1)
+                self.assertEqual(len(store._all_conns), 0)
+                self.assertEqual(store._read_checked_out, 0)
 
                 # 5. Busy during write immediately closes and discards the write connection
                 busy_proxy: TrackingConnection | None = None
@@ -1406,8 +1417,25 @@ class TestService(unittest.TestCase):
                     self.assertIsNotNone(busy_proxy)
                     self.assertEqual(busy_proxy.close_count, 1)
                     self.assertEqual(len(store._all_conns), 0)
+                    self.assertEqual(store._write_checked_out, 0)
 
-                # 6. Successful writes reuse a pooled write connection; non-SQLite callback failure rolls back cleanly
+                # 6. Non-SQLite callback failure in write immediately closes & discards the write connection
+                cb_write_proxies: list[TrackingConnection] = []
+
+                def track_cb_write(*args: object, **kwargs: object) -> TrackingConnection:
+                    proxy = TrackingConnection(real_connect(*args, **kwargs))
+                    cb_write_proxies.append(proxy)
+                    return proxy
+
+                with patch("sqlite3.connect", side_effect=track_cb_write):
+                    with self.assertRaises(RuntimeError):
+                        store.write(lambda db: (_ for _ in ()).throw(RuntimeError("cb error")))
+                self.assertEqual(len(cb_write_proxies), 1)
+                self.assertEqual(cb_write_proxies[0].close_count, 1)
+                self.assertEqual(len(store._all_conns), 0)
+                self.assertEqual(store._write_checked_out, 0)
+
+                # 7. Successful writes & reads reuse pooled connections until SQLite error or Store.close()
                 pooled_proxies: list[TrackingConnection] = []
 
                 def track_pooled_connect(*args: object, **kwargs: object) -> TrackingConnection:
@@ -1418,24 +1446,24 @@ class TestService(unittest.TestCase):
                 with patch("sqlite3.connect", side_effect=track_pooled_connect):
                     store.write(lambda db: db.execute("SELECT 1").fetchone())
                     store.write(lambda db: db.execute("SELECT 2").fetchone())
-                    with self.assertRaises(RuntimeError):
-                        store.write(lambda db: (_ for _ in ()).throw(RuntimeError("cb error")))
                     store.read(lambda db: db.execute("SELECT 3").fetchone())
+                    store.read(lambda db: db.execute("SELECT 4").fetchone())
                     # 1 pooled write connection + 1 pooled read connection
                     self.assertEqual(len(pooled_proxies), 2)
                     self.assertEqual([p.close_count for p in pooled_proxies], [0, 0])
                     self.assertEqual(len(store._all_conns), 2)
                     self.assertFalse(any(p.in_transaction for p in pooled_proxies))
 
-                # 7. SQLite error in write immediately closes and discards the write connection
+                # 8. SQLite error in write immediately closes and discards the write connection
                 with self.assertRaises(sqlite3.OperationalError):
                     store.write(lambda db: db.execute("INSERT INTO nonexistent_table_for_test VALUES (1)"))
                 self.assertEqual(pooled_proxies[0].close_count, 1)
                 self.assertEqual(len(store._all_conns), 1)
+                self.assertEqual(store._write_checked_out, 0)
             finally:
                 store.close()
 
-            # 8. Store.close() deterministically closes every remaining pooled connection
+            # 9. Store.close() deterministically closes every remaining pooled connection
             self.assertEqual(len(store._all_conns), 0)
             self.assertTrue(all(p.close_count == 1 for p in pooled_proxies))
 

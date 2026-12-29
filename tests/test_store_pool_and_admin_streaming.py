@@ -1,6 +1,7 @@
 """Focused tests for Store connection pooling, fast boot, admin streaming/migration, and CLI lazy imports."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -145,26 +147,519 @@ class TestStorePoolingAndLifecycle(unittest.TestCase):
                 self.assertEqual(busy, 0)
                 self.assertEqual(log_frames, checkpointed)
 
-    def test_read_pool_cap_closes_overflow_connections(self) -> None:
+    def test_bounded_checkout_capacity_and_busy_timeout(self) -> None:
+        """Finding 5: Checkout concurrency is strictly capped at _MAX_READ_POOL and _MAX_WRITE_POOL."""
         with TemporaryDirectory() as td:
             path = Path(td) / "planning.sqlite"
             clock = FakeClock()
-            with patch.object(store_mod, "_MAX_READ_POOL", 2):
-                with Store(path, clock) as s:
-                    barrier = threading.Barrier(5)
+            now = clock().isoformat()
+            with Store(path, clock) as s:
+                # 1. 48 concurrent readers must never exceed _MAX_READ_POOL (32) simultaneous connections
+                metrics_lock = threading.Lock()
+                active_reads = 0
+                peak_active_reads = 0
+                opened_reads = 0
+                peak_all_conns = 0
+                real_open_read = s._open_read_connection
 
-                    def read_with_barrier() -> int:
-                        def cb(db: sqlite3.Connection) -> int:
+                def tracked_open_read() -> sqlite3.Connection:
+                    nonlocal opened_reads
+                    with metrics_lock:
+                        opened_reads += 1
+                    return real_open_read()
+
+                def slow_read() -> int:
+                    nonlocal active_reads, peak_active_reads, peak_all_conns
+                    def cb(db: sqlite3.Connection) -> int:
+                        nonlocal active_reads, peak_active_reads, peak_all_conns
+                        with metrics_lock:
+                            active_reads += 1
+                            peak_active_reads = max(peak_active_reads, active_reads)
+                            peak_all_conns = max(peak_all_conns, len(s._all_conns))
+                        try:
                             val = db.execute("SELECT 1").fetchone()[0]
-                            barrier.wait(timeout=5.0)
+                            time.sleep(0.03)
                             return val
-                        return s.read(cb)
+                        finally:
+                            with metrics_lock:
+                                active_reads -= 1
+                    return s.read(cb)
 
-                    with ThreadPoolExecutor(max_workers=5) as pool:
-                        results = [f.result() for f in [pool.submit(read_with_barrier) for _ in range(5)]]
-                    self.assertEqual(results, [1] * 5)
-                    self.assertEqual(len(s._read_idle), 2)
-                    self.assertEqual(len(s._all_conns), 2)
+                with patch.object(s, "_open_read_connection", side_effect=tracked_open_read):
+                    with ThreadPoolExecutor(max_workers=48) as pool:
+                        results = [f.result() for f in [pool.submit(slow_read) for _ in range(48)]]
+                self.assertEqual(results, [1] * 48)
+                self.assertLessEqual(peak_active_reads, store_mod._MAX_READ_POOL)
+                self.assertLessEqual(opened_reads, store_mod._MAX_READ_POOL)
+                self.assertLessEqual(peak_all_conns, store_mod._MAX_READ_POOL)
+                self.assertEqual(s._read_checked_out, 0)
+
+                # 2. 8 concurrent writers must never exceed _MAX_WRITE_POOL (1) simultaneous connection
+                active_writes = 0
+                peak_active_writes = 0
+                opened_writes = 0
+                real_open_write = s._open_write_connection
+
+                def tracked_open_write() -> sqlite3.Connection:
+                    nonlocal opened_writes
+                    with metrics_lock:
+                        opened_writes += 1
+                    return real_open_write()
+
+                def slow_write(idx: int) -> None:
+                    nonlocal active_writes, peak_active_writes
+                    def cb(db: sqlite3.Connection) -> None:
+                        nonlocal active_writes, peak_active_writes
+                        with metrics_lock:
+                            active_writes += 1
+                            peak_active_writes = max(peak_active_writes, active_writes)
+                        try:
+                            db.execute(
+                                "INSERT INTO events(kind, actor, published_at, payload) VALUES('cap_w', ?, ?, '{}')",
+                                (f"w-{idx}", now),
+                            )
+                            time.sleep(0.01)
+                        finally:
+                            with metrics_lock:
+                                active_writes -= 1
+                    s.write(cb)
+
+                with patch.object(s, "_open_write_connection", side_effect=tracked_open_write):
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        for fut in [pool.submit(slow_write, i) for i in range(8)]:
+                            fut.result()
+                self.assertEqual(peak_active_writes, 1)
+                self.assertEqual(opened_writes, 1)
+                self.assertEqual(s._write_checked_out, 0)
+                self.assertEqual(s.get_store_sequence(), 8)
+
+                # 3. Exhausting capacity past timeout raises DomainError("busy") cleanly
+                with patch.object(store_mod, "_MAX_READ_POOL", 2), patch.object(store_mod, "LOCK_SECONDS", 0.15):
+                    holders_ready = threading.Barrier(3)
+                    release_holders = threading.Event()
+
+                    def hold_read() -> None:
+                        def cb(db: sqlite3.Connection) -> None:
+                            holders_ready.wait(timeout=5.0)
+                            release_holders.wait(timeout=5.0)
+                        s.read(cb)
+
+                    t1 = threading.Thread(target=hold_read)
+                    t2 = threading.Thread(target=hold_read)
+                    t1.start()
+                    t2.start()
+                    try:
+                        holders_ready.wait(timeout=5.0)
+                        with self.assertRaises(DomainError) as err:
+                            s.read(lambda db: db.execute("SELECT 1").fetchone()[0])
+                        self.assertEqual(err.exception.code, "busy")
+                    finally:
+                        release_holders.set()
+                        t1.join(timeout=5.0)
+                        t2.join(timeout=5.0)
+                    self.assertEqual(s._read_checked_out, 0)
+
+                with patch.object(store_mod, "LOCK_SECONDS", 0.15):
+                    w_ready = threading.Event()
+                    w_release = threading.Event()
+
+                    def hold_write() -> None:
+                        def cb(db: sqlite3.Connection) -> None:
+                            w_ready.set()
+                            w_release.wait(timeout=5.0)
+                        s.write(cb)
+
+                    tw = threading.Thread(target=hold_write)
+                    tw.start()
+                    try:
+                        self.assertTrue(w_ready.wait(timeout=5.0))
+                        with self.assertRaises(DomainError) as err:
+                            s.write(lambda db: db.execute("SELECT 1").fetchone())
+                        self.assertEqual(err.exception.code, "busy")
+                    finally:
+                        w_release.set()
+                        tw.join(timeout=5.0)
+                    self.assertEqual(s._write_checked_out, 0)
+
+    def test_warm_parent_fork_allows_fresh_child_store_commits_to_persist_after_parent_close(self) -> None:
+        """Finding 1a: Warm parent writer drains before fork so child's fresh Store commits survive parent close."""
+        if not hasattr(os, "fork"):
+            self.skipTest("POSIX fork required")
+        script = """
+import os, sqlite3, sys
+from contextlib import closing
+from pathlib import Path
+from adaptive_planning.store import Store
+from tests.service_fixtures import FakeClock
+
+path = Path(sys.argv[1])
+clock = FakeClock()
+now = clock().isoformat()
+
+parent_store = Store(path, clock)
+for label in ("e1", "e2"):
+    parent_store.write(lambda db, label=label: db.execute(
+        "INSERT INTO events(kind, actor, published_at, payload) VALUES(?, 'parent', ?, '{}')", (label, now)
+    ))
+# Parent has a warmed idle pooled writer connection right before fork()
+assert len(parent_store._all_conns) >= 1
+
+p2c_r, p2c_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(p2c_w)
+    try:
+        assert os.read(p2c_r, 16) == b"closed"
+        os.close(p2c_r)
+        with Store(path, clock) as child_store:
+            child_store.write(lambda db: db.execute(
+                "INSERT INTO events(kind, actor, published_at, payload) VALUES('e3', 'child', ?, '{}')", (now,)
+            ))
+            seqs = child_store.read(lambda db: [r[0] for r in db.execute("SELECT sequence FROM events ORDER BY sequence")])
+            assert seqs == [1, 2, 3], f"child saw {seqs}"
+    except BaseException as exc:
+        print(f"CHILD_ERR: {exc!r}", flush=True)
+        os._exit(1)
+    os._exit(0)
+
+os.close(p2c_r)
+# Parent closes its Store (removing WAL/SHM) BEFORE child opens fresh Store
+parent_store.close()
+os.write(p2c_w, b"closed")
+os.close(p2c_w)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child failed: {status}"
+
+# Reopen and verify all 3 events persisted durably!
+with Store(path, clock) as reopened:
+    rows = reopened.read(lambda db: db.execute("SELECT sequence, kind FROM events ORDER BY sequence").fetchall())
+assert rows == [(1, "e1"), (2, "e2"), (3, "e3")], f"reopened saw {rows}"
+with closing(sqlite3.connect(path)) as raw:
+    raw_rows = raw.execute("SELECT sequence, kind FROM events ORDER BY sequence").fetchall()
+assert raw_rows == [(1, "e1"), (2, "e2"), (3, "e3")], f"raw saw {raw_rows}"
+print("WARM_FORK_OK")
+"""
+        with TemporaryDirectory() as td:
+            path = Path(td) / "planning.sqlite"
+            result = subprocess.run(
+                [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", script, str(path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(result.stdout.strip(), "WARM_FORK_OK")
+
+    def test_contended_mid_write_fork_fences_fresh_child_store_while_parent_commits(self) -> None:
+        """Finding 1b: Contended fork while parent is mid-write fences fresh Store(path) in child."""
+        if not hasattr(os, "fork"):
+            self.skipTest("POSIX fork required")
+        script = """
+import os, sys
+from pathlib import Path
+from adaptive_planning.store import Store
+from adaptive_planning.types import DomainError
+from tests.service_fixtures import FakeClock
+
+path = Path(sys.argv[1])
+clock = FakeClock()
+now = clock().isoformat()
+
+with Store(path, clock) as parent_store:
+    parent_store.write(lambda db: db.execute(
+        "INSERT INTO events(kind, actor, published_at, payload) VALUES('e1', 'parent', ?, '{}')", (now,)
+    ))
+    c2p_r, c2p_w = os.pipe()
+
+    def mid_write_fork(db):
+        db.execute(
+            "INSERT INTO events(kind, actor, published_at, payload) VALUES('e2', 'parent', ?, '{}')", (now,)
+        )
+        child = os.fork()
+        if child == 0:
+            os.close(c2p_r)
+            return "child"
+        os.close(c2p_w)
+        return f"parent:{child}"
+
+    try:
+        out = parent_store.write(mid_write_fork)
+    except DomainError as err:
+        # Child exited mid-write transaction with DomainError("fenced")
+        assert err.code == "fenced", err.code
+        try:
+            Store(path, clock)
+            os.write(c2p_w, b"UNEXPECTED_OPEN")
+        except DomainError as open_err:
+            os.write(c2p_w, open_err.code.encode())
+        finally:
+            os.close(c2p_w)
+            os._exit(0)
+
+    assert out.startswith("parent:"), out
+    child_pid = int(out.split(":")[1])
+    try:
+        child_result = os.read(c2p_r, 1024).decode()
+    finally:
+        os.close(c2p_r)
+        _, status = os.waitpid(child_pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+    assert child_result == "fenced", f"expected fenced, got {child_result!r}"
+    rows = parent_store.read(lambda db: db.execute("SELECT sequence, kind FROM events ORDER BY sequence").fetchall())
+    assert rows == [(1, "e1"), (2, "e2")], rows
+
+with Store(path, clock) as verify:
+    rows = verify.read(lambda db: db.execute("SELECT sequence, kind FROM events ORDER BY sequence").fetchall())
+assert rows == [(1, "e1"), (2, "e2")], rows
+print("CONTENDED_FORK_OK")
+"""
+        with TemporaryDirectory() as td:
+            path = Path(td) / "planning.sqlite"
+            result = subprocess.run(
+                [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", script, str(path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(result.stdout.strip(), "CONTENDED_FORK_OK")
+
+    def test_sibling_store_admission_preserves_sqlite_posix_locks(self) -> None:
+        """Finding 3: Opening a sibling Store in the same process does not leave canceled SQLite locks."""
+        if sys.platform not in ("darwin", "linux"):
+            self.skipTest("POSIX F_GETLK probe required")
+        probe_script = """
+import fcntl, os, struct, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    if sys.platform == 'darwin':
+        fl = struct.pack('qqihh', 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        res = fcntl.fcntl(fd, fcntl.F_GETLK, fl)
+        start, length, pid, ltype, whence = struct.unpack('qqihh', res)
+    else:
+        fl = struct.pack('hhqqii', fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0, 0)
+        res = fcntl.fcntl(fd, fcntl.F_GETLK, fl)
+        ltype, whence, start, length, pid, _ = struct.unpack('hhqqii', res)
+    print(f'{ltype}:{fcntl.F_RDLCK}:{fcntl.F_UNLCK}')
+finally:
+    os.close(fd)
+"""
+
+        def probe_lock(db_path: Path) -> tuple[int, int, int]:
+            out = subprocess.check_output([sys.executable, "-B", "-c", probe_script, str(db_path)], text=True).strip()
+            ltype, rdlck, unlck = (int(part) for part in out.split(":"))
+            return ltype, rdlck, unlck
+
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            path = directory / "planning.sqlite"
+            clock = FakeClock()
+            now = clock().isoformat()
+            store_a = Store(path, clock, host_id="sibling-host")
+            store_b: Store | None = None
+            try:
+                store_a.write(
+                    lambda db: db.execute(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('a1', 'a', ?, '{}')",
+                        (now,),
+                    )
+                )
+                self.assertEqual(store_a.read(lambda db: db.execute("SELECT COUNT(*) FROM events").fetchone()[0]), 1)
+                ltype, rdlck, _ = probe_lock(path)
+                self.assertEqual(ltype, rdlck)
+
+                # Open sibling Store B in the same process (triggers admission file copy on WAL DB)
+                store_b = Store(path, clock, host_id="sibling-host")
+
+                # Subsequent read & write on Store A must hold an intact kernel POSIX lock
+                self.assertEqual(store_a.read(lambda db: db.execute("SELECT COUNT(*) FROM events").fetchone()[0]), 1)
+                ltype, rdlck, _ = probe_lock(path)
+                self.assertEqual(ltype, rdlck, "Store A lost its SQLite kernel POSIX lock after sibling admission")
+
+                store_a.write(
+                    lambda db: db.execute(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('a2', 'a', ?, '{}')",
+                        (now,),
+                    )
+                )
+                ltype, rdlck, _ = probe_lock(path)
+                self.assertEqual(ltype, rdlck)
+
+                # Refused sibling admission (wrong host_id) marks Store A stale without mutating files,
+                # and Store A's next op restores an intact POSIX lock.
+                with self.assertRaises(DomainError) as err:
+                    Store(path, clock, host_id="wrong-host")
+                self.assertEqual(err.exception.code, "invalid")
+                self.assertEqual(store_a.read(lambda db: db.execute("SELECT COUNT(*) FROM events").fetchone()[0]), 2)
+                ltype, rdlck, _ = probe_lock(path)
+                self.assertEqual(ltype, rdlck, "Store A lost its SQLite kernel POSIX lock after refused sibling admission")
+
+                # Store B also operates cleanly
+                store_b.write(
+                    lambda db: db.execute(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('b3', 'b', ?, '{}')",
+                        (now,),
+                    )
+                )
+                self.assertEqual(store_a.get_store_sequence(), 3)
+            finally:
+                if store_b is not None:
+                    store_b.close()
+                store_a.close()
+
+    def test_store_close_waits_for_concurrent_admission_gate(self) -> None:
+        """Finding 4: Store.close() acquires shared gate_fd before closing SQLite so admission WAL copy never races."""
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            path = directory / "planning.sqlite"
+            clock = FakeClock()
+            now = clock().isoformat()
+            store1 = Store(path, clock)
+            store1.write(
+                lambda db: db.execute(
+                    "INSERT INTO events(kind, actor, published_at, payload) VALUES('live-wal', 'w', ?, '{}')",
+                    (now,),
+                )
+            )
+            self.assertTrue(Path(str(path) + "-wal").exists())
+
+            entered_wal_copy = threading.Event()
+            release_wal_copy = threading.Event()
+            real_copyfile = store_mod.shutil.copyfile
+
+            def paused_copyfile(src, dst, *args, **kwargs):
+                if str(src).endswith("-wal"):
+                    entered_wal_copy.set()
+                    if not release_wal_copy.wait(timeout=5.0):
+                        raise RuntimeError("Timed out waiting to release WAL copy")
+                return real_copyfile(src, dst, *args, **kwargs)
+
+            store2_box: list[Store] = []
+            errors: list[BaseException] = []
+
+            def open_store2() -> None:
+                try:
+                    store2_box.append(Store(path, clock))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            close_done = threading.Event()
+
+            def close_store1() -> None:
+                try:
+                    store1.close()
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    close_done.set()
+
+            with patch.object(store_mod.shutil, "copyfile", side_effect=paused_copyfile):
+                t_open = threading.Thread(target=open_store2)
+                t_open.start()
+                self.assertTrue(entered_wal_copy.wait(timeout=5.0))
+
+                # Call store1.close() while store2 holds LOCK_EX on gate_fd mid-WAL admission
+                t_close = threading.Thread(target=close_store1)
+                t_close.start()
+                # store1.close() must stay blocked on gate_fd and NOT unlink -wal yet!
+                self.assertFalse(close_done.wait(timeout=0.1))
+                self.assertTrue(Path(str(path) + "-wal").exists())
+
+                release_wal_copy.set()
+                t_open.join(timeout=5.0)
+                t_close.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(store2_box), 1)
+            try:
+                self.assertEqual(store2_box[0].get_store_sequence(), 1)
+            finally:
+                store2_box[0].close()
+
+    def test_failed_streaming_export_enospc_releases_snapshot_and_allows_maintenance(self) -> None:
+        """Finding 2: ENOSPC mid-export with retained exception must not pin WAL snapshot or block maintenance."""
+        with TemporaryDirectory() as td:
+            directory = Path(td)
+            path = directory / "planning.sqlite"
+            clock = FakeClock()
+            now = clock().isoformat()
+            s = Store(path, clock)
+            try:
+                s.write(
+                    lambda db: db.executemany(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('create_plan', 'u', ?, '{}')",
+                        [(now,) for _ in range(600)],
+                    )
+                )
+                self.assertEqual(s.get_store_sequence(), 600)
+
+                real_path_open = Path.open
+                write_calls = 0
+
+                class EnospcWriter:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def write(self, data: str) -> int:
+                        nonlocal write_calls
+                        write_calls += 1
+                        if write_calls >= 300:
+                            raise OSError(errno.ENOSPC, "No space left on device")
+                        return self._inner.write(data)
+
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, *args):
+                        return self._inner.__exit__(*args)
+
+                    def __getattr__(self, name: str):
+                        return getattr(self._inner, name)
+
+                def failing_open(self_path: Path, mode: str = "r", *args, **kwargs):
+                    handle = real_path_open(self_path, mode, *args, **kwargs)
+                    if ".planning-export-" in self_path.name and "w" in mode:
+                        return EnospcWriter(handle)
+                    return handle
+
+                retained_exc: OSError | None = None
+                with patch.object(Path, "open", failing_open):
+                    try:
+                        admin.export_database(s, directory / "export.json")
+                    except OSError as exc:
+                        retained_exc = exc
+
+                self.assertIsNotNone(retained_exc)
+                self.assertEqual(retained_exc.errno, errno.ENOSPC)
+                self.assertEqual(s._read_checked_out, 0)
+                self.assertEqual(len(s._read_idle), 0)
+
+                # Commit event 601 while retained_exc (with its traceback) stays alive!
+                s.write(
+                    lambda db: db.execute(
+                        "INSERT INTO events(kind, actor, published_at, payload) VALUES('create_plan', 'u', ?, '{}')",
+                        (now,),
+                    )
+                )
+                # Subsequent read must immediately observe 601 (never pinned at stale 600!)
+                self.assertEqual(
+                    s.read(lambda db: db.execute("SELECT MAX(sequence) FROM events").fetchone()[0]),
+                    601,
+                )
+            finally:
+                s.close()
+
+            # While retained_exc is STILL alive, WAL TRUNCATE checkpoint and maintenance normalization must succeed!
+            with closing(sqlite3.connect(path, isolation_level=None)) as ckpt:
+                busy, log_frames, checkpointed = ckpt.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            self.assertEqual(busy, 0)
+            self.assertEqual(log_frames, checkpointed)
+            with maintenance_ownership(directory):
+                admin._normalize_target(path)
+            self.assertIsNotNone(retained_exc)
 
     def test_fork_after_pool_population_and_mid_transaction_never_closes_inherited_handles(self) -> None:
         if not hasattr(os, "fork"):
