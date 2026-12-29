@@ -218,7 +218,6 @@ def _has_no_sidecars_regular(path: Path) -> bool:
 def _stream_logical_identity(db: sqlite3.Connection, *, original_metadata: dict | None = None) -> str:
     db.execute("PRAGMA temp_store=MEMORY")
     db.execute("PRAGMA cache_size=-65536")
-    db.execute("PRAGMA mmap_size=268435456")
     target_cutoff = None
     if original_metadata is not None:
         target_cutoff = original_metadata["restore_cutoff"]
@@ -279,7 +278,10 @@ def _logical_identity(path: Path, *, original_metadata: dict | None = None) -> s
     """Bind a quiesced main/WAL image across SQLite journal normalization."""
     path = Path(path)
     if _has_no_sidecars_regular(path):
-        uri = Path(os.path.abspath(path)).as_uri() + "?immutable=1"
+        resolved = Path(os.path.realpath(path.parent)) / path.name
+        if resolved.is_symlink() or not resolved.is_file():
+            raise DomainError("invalid", "Installation image or sidecar cannot be a symlink")
+        uri = resolved.as_uri() + "?mode=ro&immutable=1"
         with closing(sqlite3.connect(uri, uri=True)) as db:
             return _stream_logical_identity(db, original_metadata=original_metadata)
     with _clone_image(path) as clone, closing(sqlite3.connect(clone)) as db:
@@ -354,16 +356,25 @@ def _retain_backup(directory: Path, manifest: dict) -> tuple[Path, dict]:
 
 
 def _replace_authority(authority: Path, stage: Path, preserved: Path, metadata: dict, kind: str,
-                       preserved_digest: str, *, stage_metadata: dict | None = None) -> dict:
+                       preserved_digest: str) -> dict:
     from adaptive_planning.store import inspect_image
-    manifest=dict(format=1,operation_id=uuid.uuid4().hex,kind=kind,host_id=metadata['host_id'],
-                  target=str(authority),stage=str(stage),preserved=str(preserved),phase='prepared',
-                  original_metadata=metadata,original_identity=_logical_identity(authority),
-                  original_file_identity=[authority.stat().st_dev,authority.stat().st_ino],
-                  preserved_sha256=preserved_digest,stage_sha256=_digest(stage),
-                  stage_metadata=inspect_image(stage) if stage_metadata is None else stage_metadata)
+    original_identity = _logical_identity(authority)
+    stage_sha256 = _digest(stage)
+    stage_metadata = inspect_image(stage)
+    manifest = dict(
+        format=1, operation_id=uuid.uuid4().hex, kind=kind, host_id=metadata['host_id'],
+        target=str(authority), stage=str(stage), preserved=str(preserved), phase='prepared',
+        original_metadata=metadata, original_identity=original_identity,
+        original_file_identity=[authority.stat().st_dev, authority.stat().st_ino],
+        preserved_sha256=preserved_digest, stage_sha256=stage_sha256,
+        stage_metadata=stage_metadata,
+    )
     _, manifest["preserved_metadata"] = _retain_backup(authority.parent, manifest)
+    if stage.is_symlink():
+        raise DomainError("invalid", "Staged authority cannot be a symlink")
     _fsync_file(stage)
+    if stage.is_symlink() or _digest(stage) != stage_sha256:
+        raise DomainError("invalid", "Staged authority changed before publication")
     _manifest_write(authority.parent,manifest)
     _normalize_target(authority)
     manifest['phase']='normalized'
@@ -393,11 +404,12 @@ def recover_maintenance(config: Config, *, operation_id: str, decision: str) -> 
                 raise ValueError('Image mismatch')
             preserved, _ = _retain_backup(authority.parent, manifest)
             inspect_image(authority,versions=(1,2),host_id=manifest['host_id'])
+            current=_logical_identity(authority)
+            is_original=current==manifest['original_identity']
             authority_digest=_digest(authority)
             is_published=authority_digest==manifest['stage_sha256']
             resolution=manifest.get('resolution_stage')
             is_rollback=bool(resolution and authority_digest==manifest['resolution_sha256'])
-            is_original=(not (is_published or is_rollback)) and _logical_identity(authority)==manifest['original_identity']
             if not (is_original or is_published or is_rollback):
                 raise ValueError('Current authority is not a recorded adjacent phase')
             if decision=='finish':
@@ -499,9 +511,54 @@ def _cold_backup(authority: Path, destination: Path) -> str:
         _unlink_sqlite_files(stage)
 
 
+def _resolve_migration_resource_id(
+    rid: str,
+    host: str,
+    lookup,
+    roots: dict[str, tuple[str, str]],
+) -> str:
+    """Resolve a resource redirect chain in amortized O(1) per node with exact error parity."""
+    cached = roots.get(rid)
+    if cached is not None:
+        return cached[0]
+    origin = lookup(rid)
+    if origin is None:
+        raise DomainError("not_found", "The resource is not registered")
+    if origin[0] != host:
+        raise DomainError("invalid", "The resource belongs to a different host")
+    origin_kind = origin[1]
+    visited: set[str] = set()
+    current = rid
+    row = origin
+    while True:
+        if current in visited or row is None or row[0] != host or row[1] != origin_kind:
+            raise DomainError("held", "Resource redirects are not consistent")
+        visited.add(current)
+        status, target = row[2], row[3]
+        if (
+            (status == "active" and target is not None)
+            or (status == "retired" and target is None)
+            or status not in ("active", "retired")
+        ):
+            raise DomainError("held", "Resource canonical status is not consistent")
+        if target is None:
+            resolved = (current, origin_kind)
+            for item in visited:
+                roots[item] = resolved
+            return current
+        cached_next = roots.get(target)
+        if cached_next is not None:
+            if cached_next[1] != origin_kind:
+                raise DomainError("held", "Resource redirects are not consistent")
+            for item in visited:
+                roots[item] = cached_next
+            return cached_next[0]
+        current = target
+        row = lookup(current)
+
+
 def _migrate_stage(stage: Path, metadata: dict) -> None:
     from adaptive_planning.schema import SCHEMA_STATEMENTS, initialize_schema
-    from adaptive_planning import resources
     with closing(sqlite3.connect(stage, isolation_level=None)) as db:
         db.execute("PRAGMA foreign_keys=OFF")
         db.execute("PRAGMA synchronous=OFF")
@@ -519,10 +576,10 @@ def _migrate_stage(stage: Path, metadata: dict) -> None:
                     members_by_work.setdefault(row[5], []).append(row)
                 inst_host: str | None = None
                 resource_info: dict[str, tuple[str, str, str, str | None]] = {}
-                roots: dict[str, str] = {}
+                roots: dict[str, tuple[str, str]] = {}
 
                 def resolve(rid: str) -> str:
-                    return resources._resolve_identity(rid, inst_host, resource_info.get, roots)
+                    return _resolve_migration_resource_id(rid, inst_host, resource_info.get, roots)
 
                 for parent in parents:
                     _, work_id, host, resource, scope, actor, status, created = parent
@@ -634,8 +691,7 @@ def migrate_installation(config: Config, backup_directory: Path) -> None:
             if _digest(stage) != digest:
                 raise DomainError("invalid", "Migration backup changed before staging")
             _migrate_stage(stage, metadata)
-            stage_metadata = inspect_image(stage)
-            _replace_authority(authority, stage, backup, metadata, 'migration', digest, stage_metadata=stage_metadata)
+            _replace_authority(authority, stage, backup, metadata, 'migration', digest)
         finally:
             if not (authority.parent/MANIFEST_FILENAME).exists():
                 _unlink_sqlite_files(stage)
@@ -1008,8 +1064,7 @@ def restore_database(config: Config, source: Path, *, preserve_current: Path) ->
                 if source_metadata['schema_version']==1:
                     _migrate_stage(stage,source_metadata)
                 restore_id=_restore_stage(stage,source_metadata,source_digest,source_binding)
-                stage_metadata=inspect_image(stage)
-                _replace_authority(authority,stage,preserve_current,metadata,'restore',digest,stage_metadata=stage_metadata)
+                _replace_authority(authority,stage,preserve_current,metadata,'restore',digest)
                 return dict(restore_id=restore_id,restore_cutoff=source_metadata['restore_cutoff'])
             finally:
                 if not (authority.parent/MANIFEST_FILENAME).exists():

@@ -217,6 +217,22 @@ os._exit(0)
                 self.assertEqual(admin._logical_identity(tricky_db), expected_tricky)
             self.assertEqual(clone_spy.call_count, 0)
 
+            # Symlinked parent directory resolves cleanly via realpath without mmap_size or file creation
+            parent_alias = root / "parent-alias"
+            parent_alias.symlink_to(tricky_dir, target_is_directory=True)
+            aliased_db = parent_alias / tricky_db.name
+            sql_seen: list[str] = []
+            real_connect = admin.sqlite3.connect
+
+            def traced_connect(*args, **kwargs):
+                conn = real_connect(*args, **kwargs)
+                conn.set_trace_callback(sql_seen.append)
+                return conn
+
+            with patch.object(admin.sqlite3, "connect", side_effect=traced_connect):
+                self.assertEqual(admin._logical_identity(aliased_db), expected_tricky)
+            self.assertFalse(any("mmap_size" in stmt.lower() for stmt in sql_seen))
+
     def test_types_edge_cases_empty_tables_multibatch_and_error_parity(self):
         with TemporaryDirectory() as td:
             root = Path(td)
@@ -502,6 +518,131 @@ class TestLinearMigrateStage(unittest.TestCase):
                 if before_dump is not None:
                     self.assertEqual(_dump_tables_normalized(new_stage), before_dump)
 
+    def test_redirect_resolution_is_strictly_linear_on_shortest_first_chains_and_preserves_errors(self):
+        from adaptive_planning import resources
+
+        host = "h1"
+        # 1. Shortest-first lookup scaling on 128, 256, and 512 chained resources: O(N), not O(N^2)
+        for n in (128, 256, 512):
+            with self.subTest(chain_length=n):
+                table: dict[str, tuple[str, str, str, str | None]] = {
+                    "r0": (host, "workspace", "active", None),
+                }
+                for i in range(1, n):
+                    table[f"r{i}"] = (host, "workspace", "retired", f"r{i - 1}")
+                calls = 0
+
+                def counting_lookup(rid: str):
+                    nonlocal calls
+                    calls += 1
+                    return table.get(rid)
+
+                roots: dict[str, tuple[str, str]] = {}
+                for i in range(n):
+                    self.assertEqual(
+                        admin._resolve_migration_resource_id(f"r{i}", host, counting_lookup, roots),
+                        "r0",
+                    )
+                self.assertEqual(calls, n)
+                # Cached second pass performs zero lookups
+                for i in range(n):
+                    self.assertEqual(
+                        admin._resolve_migration_resource_id(f"r{i}", host, counting_lookup, roots),
+                        "r0",
+                    )
+                self.assertEqual(calls, n)
+
+        # 2. Cached suffix kind mismatch + cycle/dangling/host/status error parity with resources._resolve_identity
+        def check_error_parity(
+            table: dict[str, tuple[str, str, str, str | None]],
+            rid: str,
+            expected_code: str,
+            prewarm: tuple[str, ...] = (),
+        ) -> None:
+            roots: dict[str, tuple[str, str]] = {}
+            for pre in prewarm:
+                admin._resolve_migration_resource_id(pre, host, table.get, roots)
+            with self.assertRaises(DomainError) as ref_err:
+                resources._resolve_identity(rid, host, table.get, {})
+            with self.assertRaises(DomainError) as new_err:
+                admin._resolve_migration_resource_id(rid, host, table.get, roots)
+            self.assertEqual(new_err.exception.code, expected_code)
+            self.assertEqual(new_err.exception.code, ref_err.exception.code)
+            self.assertEqual(new_err.exception.message, ref_err.exception.message)
+            self.assertNotIn(rid, roots)
+
+        # Cached suffix has kind='workspace', incoming retired node has kind='repository'
+        check_error_parity(
+            {
+                "surv": (host, "workspace", "active", None),
+                "bad_kind": (host, "repository", "retired", "surv"),
+            },
+            "bad_kind",
+            "held",
+            prewarm=("surv",),
+        )
+        check_error_parity({}, "missing", "not_found")
+        check_error_parity({"foreign": ("other-host", "workspace", "active", None)}, "foreign", "invalid")
+        check_error_parity(
+            {
+                "a": (host, "workspace", "retired", "b"),
+                "b": ("other-host", "workspace", "active", None),
+            },
+            "a",
+            "held",
+        )
+        check_error_parity({"a": (host, "workspace", "retired", "missing")}, "a", "held")
+        check_error_parity({"a": (host, "workspace", "retired", "a")}, "a", "held")
+        check_error_parity(
+            {
+                "a": (host, "workspace", "retired", "b"),
+                "b": (host, "workspace", "retired", "a"),
+            },
+            "a",
+            "held",
+        )
+        check_error_parity({"a": (host, "workspace", "active", "b"), "b": (host, "workspace", "active", None)}, "a", "held")
+        check_error_parity({"a": (host, "workspace", "retired", None)}, "a", "held")
+
+        # 3. Full _migrate_stage parity on a 128-node shortest-first redirect chain
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "chain128.sqlite"
+            shutil.copyfile(Path(__file__).parent / "fixtures/service_v1.sqlite", src)
+            with closing(sqlite3.connect(src)) as db:
+                db.execute("PRAGMA foreign_keys=OFF")
+                inst_host = db.execute("SELECT host_id FROM installation WHERE id=1").fetchone()[0]
+                ts = "2026-10-06T00:00:00+00:00"
+                db.execute(
+                    "INSERT INTO resources(resource_id,host_id,kind,status,created_at) VALUES('c0',?,'workspace','active',?)",
+                    (inst_host, ts),
+                )
+                for i in range(1, 128):
+                    db.execute(
+                        "INSERT INTO resources(resource_id,host_id,kind,status,created_at) VALUES(?,?,'workspace','retired',?)",
+                        (f"c{i}", inst_host, ts),
+                    )
+                    db.execute("INSERT INTO resource_redirects VALUES(?,?,?)", (f"c{i}", f"c{i - 1}", ts))
+                for i in range(128):
+                    wid = f"chain-work-{i:03d}"
+                    db.execute(
+                        "INSERT INTO absent_host_work VALUES(?,?,?,'workspace','worker','unresolved',?)",
+                        (wid, inst_host, f"c{i}", ts),
+                    )
+                    db.execute(
+                        "INSERT INTO resource_uses VALUES(?,?,NULL,NULL,?,'workspace','unresolved',?)",
+                        (f"chain-use-{i:03d}", f"c{i}", wid, ts),
+                    )
+                db.commit()
+            meta = inspect_image(src, versions=(1, 2))
+            ref_stage = root / "ref.sqlite"
+            new_stage = root / "new.sqlite"
+            shutil.copyfile(src, ref_stage)
+            shutil.copyfile(src, new_stage)
+            _reference_migrate_stage(ref_stage, meta)
+            admin._migrate_stage(new_stage, meta)
+            self.assertEqual(_dump_tables_normalized(new_stage), _dump_tables_normalized(ref_stage))
+
 
 class TestCopyColdBackupAndPR55Preservation(unittest.TestCase):
     def test_cold_backup_zero_sidecar_and_wal_fallback_paths_and_deadline(self):
@@ -634,7 +775,120 @@ os._exit(0)
                 with closing(sqlite3.connect(inst / "planning.sqlite")) as db:
                     self.assertIn((latest,), db.execute("SELECT plan_id FROM plans").fetchall())
 
-    def test_recover_maintenance_short_circuits_authority_identity_only_when_published_or_rollback(self):
+    def test_stage_truncation_during_authority_hashing_or_retention_fails_closed(self):
+        for op, when in (
+            ("migrate", "authority-hash"),
+            ("restore", "authority-hash"),
+            ("restore", "retain-backup"),
+        ):
+            with self.subTest(op=op, when=when), TemporaryDirectory() as td:
+                root = Path(td)
+                inst = root / "inst"
+                auth = inst / "planning.sqlite"
+                if op == "migrate":
+                    inst.mkdir(mode=0o700)
+                    shutil.copyfile(Path(__file__).parent / "fixtures/service_v1.sqlite", auth)
+                    stage_prefix = ".planning-migration-"
+                else:
+                    with make_service(inst) as f:
+                        f.create(creation_id="old")
+                        src_bkp = root / "src.sqlite"
+                        admin.backup_database(f.store, src_bkp)
+                        latest = f.create(creation_id="new").current_metadata.plan_id
+                    stage_prefix = ".planning-restore-"
+
+                before_bytes = auth.read_bytes()
+                real_identity = admin._logical_identity
+                truncated = False
+
+                def truncating_identity(path, *args, **kwargs):
+                    nonlocal truncated
+                    p = Path(path).resolve()
+                    should_trigger = (
+                        (when == "authority-hash" and p == auth.resolve())
+                        or (when == "retain-backup" and p.name.startswith(".planning-retain-"))
+                    )
+                    if should_trigger and not truncated:
+                        stages = list(inst.glob(f"{stage_prefix}*"))
+                        self.assertEqual(len(stages), 1)
+                        with stages[0].open("r+b") as handle:
+                            handle.truncate(8192)
+                        truncated = True
+                    return real_identity(path, *args, **kwargs)
+
+                with patch.object(admin, "_logical_identity", side_effect=truncating_identity):
+                    with self.assertRaises(DomainError) as err:
+                        if op == "migrate":
+                            admin.migrate_installation(Config(inst), root / "backups")
+                        else:
+                            admin.restore_database(Config(inst), src_bkp, preserve_current=root / "pres.sqlite")
+
+                self.assertTrue(truncated)
+                self.assertEqual(err.exception.code, "invalid")
+                self.assertFalse((inst / admin.MANIFEST_FILENAME).exists())
+                self.assertFalse(list(inst.glob(f"{stage_prefix}*")))
+                self.assertEqual(auth.read_bytes(), before_bytes)
+                if op == "migrate":
+                    with closing(sqlite3.connect(auth)) as db:
+                        self.assertEqual(db.execute("SELECT schema_version FROM installation").fetchone()[0], 1)
+                else:
+                    with closing(sqlite3.connect(auth)) as db:
+                        self.assertIn((latest,), db.execute("SELECT plan_id FROM plans").fetchall())
+
+    def test_recover_maintenance_rejects_invalid_utf8_and_blob_payloads_after_interrupted_publish(self):
+        for corruption in ("invalid-utf8", "blob"):
+            with self.subTest(corruption=corruption), TemporaryDirectory() as td:
+                root = Path(td)
+                inst = root / "inst"
+                with make_service(inst) as f:
+                    f.create(creation_id="old")
+                    bad_bkp = root / "bad.sqlite"
+                    admin.backup_database(f.store, bad_bkp)
+                    f.create(creation_id="new")
+
+                # Inject an event payload that passes SQLite PRAGMA integrity_check but
+                # fails logical-identity UTF-8 decoding / JSON encoding.
+                with closing(sqlite3.connect(bad_bkp)) as db, db:
+                    if corruption == "invalid-utf8":
+                        db.execute(
+                            "INSERT INTO events(kind,actor,published_at,payload) "
+                            "VALUES('corrupt_utf8','test','2026-10-06T00:00:00Z', CAST(X'fffe' AS TEXT))"
+                        )
+                    else:
+                        db.execute(
+                            "INSERT INTO events(kind,actor,published_at,payload) "
+                            "VALUES('corrupt_blob','test','2026-10-06T00:00:00Z', X'deadbeef')"
+                        )
+                    self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+
+                auth = inst / "planning.sqlite"
+                actual_replace = os.replace
+
+                def crash_after_publish(src, dst, *args, **kwargs):
+                    res = actual_replace(src, dst, *args, **kwargs)
+                    if Path(dst).resolve() == auth.resolve():
+                        raise OSError("crash after publish")
+                    return res
+
+                with patch("adaptive_planning.admin.os.replace", side_effect=crash_after_publish):
+                    with self.assertRaises(OSError):
+                        admin.restore_database(Config(inst), bad_bkp, preserve_current=root / "pres.sqlite")
+
+                manifest_path = inst / admin.MANIFEST_FILENAME
+                self.assertTrue(manifest_path.is_file())
+                manifest = json.loads(manifest_path.read_text())
+                self.assertEqual(admin._digest(auth), manifest["stage_sha256"])
+
+                for decision in ("finish", "rollback"):
+                    with self.subTest(decision=decision):
+                        with self.assertRaises(DomainError) as err:
+                            admin.recover_maintenance(
+                                Config(inst), operation_id=manifest["operation_id"], decision=decision
+                            )
+                        self.assertEqual(err.exception.code, "invalid")
+                        self.assertTrue(manifest_path.is_file())
+
+    def test_recover_maintenance_always_validates_authority_identity_on_healthy_published_finish(self):
         with TemporaryDirectory() as td:
             root = Path(td)
             inst = root / "inst"
@@ -667,8 +921,7 @@ os._exit(0)
             with patch.object(admin, "_logical_identity", side_effect=spy_id):
                 admin.recover_maintenance(Config(inst), operation_id=op_id, decision="finish")
 
-            # _retain_backup still verified the preserved copy, while already-published authority skipped _logical_identity
-            self.assertNotIn(auth.resolve(), identity_paths)
+            self.assertIn(auth.resolve(), identity_paths)
             self.assertTrue(any(p.name.startswith(".planning-preserved-") for p in identity_paths))
 
 
