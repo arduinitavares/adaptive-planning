@@ -163,7 +163,7 @@ def _reject_constant(val: str) -> None:
     raise ValueError(f"Constant '{val}' not allowed in JSON")
 
 
-def _read_bounded_json(path: str, *, reject_symlink: bool = False) -> tuple[Any, bytes]:
+def _read_bounded_bytes(path: str, *, reject_symlink: bool = False) -> bytes:
     """Read at most the serialized limit, including when a file grows during a read."""
     if reject_symlink and os.path.islink(path):
         raise PermissionError("Symlinked canonical state is forbidden")
@@ -174,6 +174,11 @@ def _read_bounded_json(path: str, *, reject_symlink: bool = False) -> tuple[Any,
         content = stream.read(MAX_FILE_BYTES + 1)
     if len(content) > MAX_FILE_BYTES:
         raise PlanValidationError(f"JSON file exceeds maximum allowed size ({MAX_FILE_BYTES} bytes)")
+    return content
+
+
+def _read_bounded_json(path: str, *, reject_symlink: bool = False) -> tuple[Any, bytes]:
+    content = _read_bounded_bytes(path, reject_symlink=reject_symlink)
     try:
         return json.loads(content.decode("utf-8"), parse_constant=_reject_constant), content
     except (ValueError, UnicodeError, RecursionError) as exc:
@@ -531,7 +536,11 @@ _STATIC_ASSET_CACHE_CONTROL = "no-cache"
 _MIN_GZIP_BYTES = 256
 
 
-def _stat_key(st: os.stat_result) -> tuple[int, int, int, int, int, int]:
+_FileKey = tuple[int, int, int, int, int, int]
+_SnapshotKey = tuple[_FileKey, bytes | None]
+
+
+def _stat_key(st: os.stat_result) -> _FileKey:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_mode)
 
 
@@ -640,7 +649,7 @@ def _if_none_match_matches(header_value: str | None, current_etag: str) -> bool:
 @dataclass(frozen=True, slots=True)
 class _CachedSnapshot:
     path: str
-    stat_key: tuple[int, int, int, int, int, int]
+    stat_key: _SnapshotKey
     data: dict[str, Any]
     content: bytes
     content_sha256: bytes
@@ -652,7 +661,7 @@ class _CachedSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class _CachedAsset:
-    stat_key: tuple[int, int, int, int, int, int]
+    stat_key: _FileKey
     content: bytes
     gz_content: bytes | None
     etag_identity: str
@@ -661,7 +670,7 @@ class _CachedAsset:
 
 def _build_cached_snapshot(
     canonical_path: str,
-    stat_key: tuple[int, int, int, int, int, int],
+    stat_key: _SnapshotKey,
     data: dict[str, Any],
     content: bytes,
 ) -> _CachedSnapshot:
@@ -803,13 +812,17 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 close_fn()
         super().server_close()
 
-    def _lstat_regular_snapshot(self, canonical_path: str) -> tuple[int, int, int, int, int, int]:
+    def _lstat_regular_snapshot(self, canonical_path: str) -> _SnapshotKey:
         st = os.lstat(canonical_path)
         if stat.S_ISLNK(st.st_mode):
             raise PermissionError("Symlinked canonical state is forbidden")
         if not stat.S_ISREG(st.st_mode):
             raise PlanValidationError("Plan state corrupted or unreadable")
-        return _stat_key(st)
+        # Windows ctime can be the creation time. Verify file bytes even if size and mtime match.
+        digest = None
+        if sys.platform == "win32":
+            digest = hashlib.sha256(_read_bounded_bytes(canonical_path, reject_symlink=True)).digest()
+        return _stat_key(st), digest
 
     def get_published_snapshot(self) -> _CachedSnapshot:
         """Return a shared immutable validated snapshot keyed by os.lstat metadata."""
@@ -887,12 +900,12 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         cache_key = (file_path, resolved_path)
         skey = _stat_key(st)
         cached = self._asset_cache.get(cache_key)
-        if cached is not None and cached.stat_key == skey:
+        if sys.platform != "win32" and cached is not None and cached.stat_key == skey:
             return cached
 
         with self._asset_lock:
             cached = self._asset_cache.get(cache_key)
-            if cached is not None and cached.stat_key == skey:
+            if sys.platform != "win32" and cached is not None and cached.stat_key == skey:
                 return cached
 
             flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -903,7 +916,11 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                     raise PermissionError("Symlinked asset is forbidden") from exc
                 raise
             with os.fdopen(fd, "rb") as stream:
+                if not os.path.samestat(st, os.fstat(stream.fileno())):
+                    raise OSError("Asset changed while opening")
                 content = stream.read()
+            if cached is not None and cached.stat_key == skey and cached.content == content:
+                return cached
 
             etag_identity = _strong_etag(content)
             if len(content) >= _MIN_GZIP_BYTES:

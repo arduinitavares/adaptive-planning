@@ -1603,6 +1603,48 @@ class TestLegacyServerCachingAndTransport(unittest.TestCase):
             # Concurrent misses across 8 clients coalesced to a single read_published_snapshot call
             self.assertEqual(spy.call_count, 1)
 
+    def test_windows_snapshot_cache_catches_same_size_in_place_restore(self):
+        plan = self._publish_initial()
+        with open(self.canonical_path, "rb") as stream:
+            original = stream.read()
+        replacement = original.replace(b"task-test-01", b"task-test-02")
+        self.assertNotEqual(original, replacement)
+        self.assertEqual(len(original), len(replacement))
+        st = os.stat(self.canonical_path)
+        # Model a Windows stat result with a fixed creation time and preserved mtime.
+        with patch("scripts.live_plan.sys.platform", "win32"), patch("scripts.live_plan._stat_key", return_value=(1,) * 6):
+            with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)) as conn:
+                conn.request("GET", "/events", headers={"Host": f"127.0.0.1:{self.port}"})
+                with conn.getresponse() as response:
+                    first = read_sse_event(response)
+                    self.assertEqual(json.loads(first["data"]), plan)
+                    with open(self.canonical_path, "r+b") as stream:
+                        stream.write(replacement)
+                    os.utime(self.canonical_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    expected = json.loads(replacement)
+                    self.assertEqual(json.loads(self._request("GET", "/api/plan")[2]), expected)
+                    updated = read_sse_event(response)
+                    self.assertEqual(json.loads(updated["data"]), expected)
+                    self.assertNotEqual(updated["id"], first["id"])
+
+    def test_asset_opened_during_directory_swap_never_poisons_cache(self):
+        filename = os.path.join(self.assets_dir, "style.css")
+        temporary = os.path.join(self.test_dir, "temporary.css")
+        with open(temporary, "wb") as stream:
+            stream.write(b"temporary")
+        real_open = os.open
+
+        def swapped_open(path, flags, *args, **kwargs):
+            return real_open(temporary if path == filename else path, flags, *args, **kwargs)
+
+        with patch("scripts.live_plan.os.open", side_effect=swapped_open):
+            status, _, body = self._request("GET", "/style.css")
+        self.assertEqual(status, 500)
+        self.assertNotIn(b"temporary", body)
+        self.assertFalse(self.server._asset_cache)
+        with open(filename, "rb") as stream:
+            self.assertEqual(self._request("GET", "/style.css")[2], stream.read())
+
     def test_symlink_rejection_bypasses_snapshot_and_asset_caches(self):
         self._publish_initial()
         # Prime snapshot cache
