@@ -661,8 +661,11 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def plan_page(request):
         def read():
             plan_id = service.check_plan_shell(request.path_params["plan_id"])
-            base = "/api/plans/" + quote(plan_id, safe="")
+            raw_prefix = (request.scope.get("root_path") or "").rstrip("/")
+            prefix = raw_prefix if (raw_prefix.startswith("/") and not raw_prefix.startswith("//")) else ""
+            base = prefix + "/api/plans/" + quote(plan_id, safe="")
             bundle_url = base + "/bundle"
+            bundle_bootstrap_url = bundle_url + "?events_mode=tail&include_warnings=1"
             attrs = {"mode": "service", "plan-id": plan_id, "plan-url": base + "?readiness=1",
                      "bundle-url": bundle_url,
                      "coordination-url": base + "/coordination", "events-url": base + "/events",
@@ -670,12 +673,16 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             body = "<body " + " ".join(f'data-{key}="{escape(value, quote=True)}"'
                                           for key, value in attrs.items()) + ">"
             template = _asset("index.html").decode("utf-8")
-            report = "/measurements?" + urlencode({"plan_id": plan_id})
+            report = prefix + "/measurements?" + urlencode({"plan_id": plan_id})
             template = template.replace('href="/measurements"', f'href="{escape(report, quote=True)}"', 1)
+            if prefix:
+                template = template.replace('href="/style.css"', f'href="{escape(prefix + "/style.css", quote=True)}"', 1)
+                template = template.replace('src="/app.js"', f'src="{escape(prefix + "/app.js", quote=True)}"', 1)
+                template = template.replace('href="/"', f'href="{escape(prefix + "/", quote=True)}"', 1)
             if "</head>" not in template:
                 raise RuntimeError("Packaged dashboard head marker is missing")
             preload = (
-                f'  <link rel="preload" as="fetch" href="{escape(bundle_url, quote=True)}" '
+                f'  <link rel="preload" as="fetch" href="{escape(bundle_bootstrap_url, quote=True)}" '
                 'crossorigin="anonymous">\n</head>'
             )
             template = template.replace("</head>", preload, 1)

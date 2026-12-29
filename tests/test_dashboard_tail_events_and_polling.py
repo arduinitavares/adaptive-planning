@@ -603,13 +603,27 @@ class TestDashboardTailEventsAndPolling(unittest.TestCase):
         self.assertEqual(st_409, 409)
         self.assertIn(b"plan list changed", b_409)
 
-        # Mounted /tools prefix ASGI app works cleanly for GET /tools/ ETag/304, /bundle?events_mode=tail, and /events?before=.
+        # Mounted /tools prefix ASGI app works cleanly for GET /tools/ ETag/304, /tools/plans/{id} preload,
+        # /tools/api/plans/{id}/bundle?events_mode=tail, and /tools/api/plans/{id}/events?before=.
         mounted_app = Starlette(routes=[Mount("/tools", routes=dashboard.dashboard_routes(self.f.service))])
         ms1, mh1, _ = http_call(mounted_app, "GET", "/tools/", headers=[])
         self.assertEqual(ms1, 200)
         m_etag = dict(mh1)["etag"]
         ms304, _, mb304 = http_call(mounted_app, "GET", "/tools/", headers=[("if-none-match", m_etag.encode())])
         self.assertEqual((ms304, mb304), (304, b""))
+        ms_page, _, mb_page = http_call(mounted_app, "GET", f"/tools/plans/{self.plan_id}", headers=[])
+        self.assertEqual(ms_page, 200)
+        m_html = mb_page.decode("utf-8")
+        expected_m_bundle = f"/tools/api/plans/{self.plan_id}/bundle"
+        self.assertIn(
+            f'<link rel="preload" as="fetch" href="{expected_m_bundle}?events_mode=tail&amp;include_warnings=1" crossorigin="anonymous">',
+            m_html,
+        )
+        self.assertIn(f'data-bundle-url="{expected_m_bundle}"', m_html)
+        self.assertIn('src="/tools/app.js"', m_html)
+        self.assertIn('href="/tools/style.css"', m_html)
+        self.assertIn('href="/tools/"', m_html)
+        self.assertIn(f'href="/tools/measurements?plan_id={self.plan_id}"', m_html)
         ms_b, _, mb_b = http_call(
             mounted_app, "GET", f"/tools/api/plans/{self.plan_id}/bundle", query=b"events_mode=tail&include_warnings=1"
         )
