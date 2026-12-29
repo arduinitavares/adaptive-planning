@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -18,6 +19,18 @@ from adaptive_planning import admin, plans, resources
 from adaptive_planning.store import Store, maintenance_ownership
 from adaptive_planning.types import Review
 from tests.service_fixtures import FakeClock, checkpoint, context, make_service, step, workspace
+
+
+def cross_device_export():
+    """Simulate an export volume that cannot link the original stage."""
+    real_link = os.link
+
+    def link(source, destination):
+        if not source.name.startswith(".planning-export-copy-"):
+            raise OSError(errno.EXDEV, "Different filesystems")
+        return real_link(source, destination)
+
+    return patch.object(os, "link", link)
 
 
 class TestStreamingExport(unittest.TestCase):
@@ -92,6 +105,25 @@ with TemporaryDirectory() as td, make_service(Path(td)) as f:
 """
         subprocess.run([sys.executable, "-B", "-c", script], check=True, timeout=20)
 
+    def test_same_volume_export_needs_space_for_just_one_public_file(self):
+        with TemporaryDirectory() as td, make_service(Path(td)) as f:
+            f.create()
+            output = Path(td) / "public.json"
+            copy = admin.shutil.copyfileobj
+
+            def shared_quota(source, target, **kwargs):
+                staged = os.fstat(source.fileno())
+                dest = os.fstat(target.fileno())
+                if staged.st_dev == dest.st_dev and staged.st_size:
+                    raise OSError(errno.ENOSPC, "Only one export fits on this volume")
+                return copy(source, target, **kwargs)
+
+            with patch.object(admin.shutil, "copyfileobj", shared_quota):
+                admin.export_database(f.store, output)
+            self.assertEqual(len(json.loads(output.read_text())["plans"]), 1)
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(list(Path(td).glob(".planning-export-*")))
+
     def test_failed_streaming_export_enospc_releases_snapshot_and_allows_maintenance(self) -> None:
         """ENOSPC mid-export with retained exception must not pin WAL snapshot or block maintenance."""
         with TemporaryDirectory() as td:
@@ -110,14 +142,13 @@ with TemporaryDirectory() as td, make_service(Path(td)) as f:
                 self.assertEqual(s.get_store_sequence(), 600)
 
                 real_path_open = Path.open
-                real_temp = admin.tempfile.TemporaryFile
 
                 class EnospcWriter:
                     def __init__(self, inner, fail_at):
                         self._inner = inner
                         self._remaining = fail_at
 
-                    def write(self, data: str) -> int:
+                    def write(self, data: str | bytes) -> int:
                         self._remaining -= 1
                         if not self._remaining:
                             raise OSError(errno.ENOSPC, "No space left on device")
@@ -135,18 +166,13 @@ with TemporaryDirectory() as td, make_service(Path(td)) as f:
 
                 def failing_open(self_path: Path, mode: str = "r", *args, **kwargs):
                     handle = real_path_open(self_path, mode, *args, **kwargs)
-                    if ".planning-export-" in self_path.name and "w" in mode:
-                        return EnospcWriter(handle, 2)
+                    if self_path.name.startswith(failed_prefix) and "w" in mode:
+                        return EnospcWriter(handle, fail_at)
                     return handle
 
-                def failing_temp(*args, **kwargs):
-                    self.assertTrue(directory.samefile(kwargs["dir"]))
-                    return EnospcWriter(real_temp(*args, **kwargs), 300)
-
                 retained = []
-                for failure in (patch.object(admin.tempfile, "TemporaryFile", failing_temp),
-                                patch.object(Path, "open", failing_open)):
-                    with failure:
+                for failed_prefix, fail_at in ((".planning-export-", 300), (".planning-export-copy-", 2)):
+                    with cross_device_export(), patch.object(Path, "open", failing_open):
                         try:
                             admin.export_database(s, directory / "export.json")
                         except OSError as exc:
@@ -204,7 +230,7 @@ with TemporaryDirectory() as td, make_service(Path(td)) as f:
                         self._inner = inner
                         self._paused_once = False
 
-                    def write(self, data: str) -> int:
+                    def write(self, data: str | bytes) -> int:
                         if not self._paused_once:
                             self._paused_once = True
                             write_paused.set()
@@ -224,7 +250,7 @@ with TemporaryDirectory() as td, make_service(Path(td)) as f:
 
                 def slow_open(self_path: Path, mode: str = "r", *args, **kwargs):
                     handle = real_path_open(self_path, mode, *args, **kwargs)
-                    if ".planning-export-" in self_path.name and "w" in mode:
+                    if self_path.name.startswith(".planning-export-copy-") and "w" in mode:
                         return SlowWriter(handle)
                     return handle
 
@@ -236,7 +262,7 @@ with TemporaryDirectory() as td, make_service(Path(td)) as f:
                     except BaseException as exc:
                         export_errors.append(exc)
 
-                with patch.object(Path, "open", slow_open):
+                with cross_device_export(), patch.object(Path, "open", slow_open):
                     t_exp = threading.Thread(target=run_export)
                     t_exp.start()
                     self.assertTrue(write_paused.wait(timeout=5.0))
@@ -257,6 +283,7 @@ with TemporaryDirectory() as td, make_service(Path(td)) as f:
                     t_exp.join(timeout=5.0)
 
                 self.assertEqual(export_errors, [])
+                self.assertFalse(list(directory.glob(".planning-export-*")))
                 exported = json.loads(export_path.read_text(encoding="utf-8"))
                 self.assertEqual(len(exported["events"]), 20)
                 self.assertFalse(any(e["kind"] == "pause_plan" for e in exported["events"]))

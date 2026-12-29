@@ -1,6 +1,7 @@
 """Explicit local installation: the only place a service credential is ever generated."""
 from __future__ import annotations
 
+import errno
 import os
 import re
 import secrets
@@ -1021,19 +1022,32 @@ def export_database(store, destination: Path) -> None:
         _write_json_array(handle, iter_registry(db), encode)
         handle.write("}")
 
-    # Only public JSON needs local staging space. Release the live read before
-    # opening a possibly slow destination, even when the export spans many pages.
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=store.path.parent) as snapshot:
-        with plans.service_context("http://127.0.0.1:8790", store.clock):
-            store.read(lambda db: render_snapshot(db, snapshot))
-        snapshot.seek(0)
-        stage = _stage(destination.parent, ".planning-export-")
+    # Render once on the installation volume. Publishing the completed file
+    # by hard link is atomic and cannot overwrite a competing destination.
+    snapshot = _stage(store.path.parent, ".planning-export-")
+    try:
+        with snapshot.open("w", encoding="utf-8") as handle, plans.service_context(
+            "http://127.0.0.1:8790", store.clock
+        ):
+            store.read(lambda db: render_snapshot(db, handle))
         try:
-            with stage.open("w", encoding="utf-8") as handle:
-                shutil.copyfileobj(snapshot, handle, length=64 * 1024)
+            _publish(snapshot, destination)
+            return
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+
+        # Only a cross-device export needs a second stage. The database read
+        # has already ended, so a slow destination cannot hold the WAL open.
+        stage = _stage(destination.parent, ".planning-export-copy-")
+        try:
+            with snapshot.open("rb") as source, stage.open("wb") as target:
+                shutil.copyfileobj(source, target, length=64 * 1024)
             _publish(stage, destination)
         finally:
             stage.unlink(missing_ok=True)
+    finally:
+        snapshot.unlink(missing_ok=True)
 
 
 def _declare_inventory_work(db,work,restore_id,epoch,ts,*,orphan_ctx=None):
