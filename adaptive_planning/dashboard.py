@@ -912,7 +912,10 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
 
     def api_events(request):
         def read():
-            values = _query(request, {"after", "before", "limit"})
+            values = _query(request, {"after", "before", "limit", "epoch", "generation"})
+            if "epoch" in values or "generation" in values:
+                if "before" not in values or not values.get("epoch") or not values.get("generation"):
+                    raise DomainError("invalid", "Older event pages require both epoch and generation when supplied")
             if "after" in values and "before" in values:
                 raise DomainError("invalid", "after and before are mutually exclusive")
             after = _integer(values, "after", 0) if "after" in values else None
@@ -921,7 +924,8 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             plan_id = request.path_params["plan_id"]
             data = service._run_read(
                 lambda db: projections.read_events_page(
-                    db, plan_id, after=after, before=before, limit=limit, max_bytes=projections.MAX_PAGE_BYTES
+                    db, plan_id, after=after, before=before, limit=limit, max_bytes=projections.MAX_PAGE_BYTES,
+                    epoch=values.get("epoch"), generation=values.get("generation"),
                 )
             )
             encoded = json.dumps(

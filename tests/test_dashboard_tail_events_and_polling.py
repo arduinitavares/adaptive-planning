@@ -424,6 +424,29 @@ class TestDashboardTailEventsAndPolling(unittest.TestCase):
     # ------------------------------------------------------------------
     # 3. /api/plans/{id}/events?before= paging, validation, 413, parity
     # ------------------------------------------------------------------
+    def test_older_events_reject_a_restored_publication_with_the_same_plan_id(self):
+        self._insert_bulk_events(self.plan_id, 5)
+        endpoint = f"/api/plans/{self.plan_id}/events"
+        query = {"before": 5, "limit": 2, "epoch": self.f.epoch, "generation": self.p.current_metadata.generation}
+        def status(**overrides):
+            return self.request(endpoint, query=urlencode({**query, **overrides}).encode())[0]
+
+        self.assertEqual(status(), 200)
+        self.assertEqual(status(generation="other"), 409)
+        self.assertEqual(status(epoch="other"), 409)
+        self.assertEqual(self.request(endpoint, query=b"before=5&epoch=only")[0], 400)
+
+        backup = self.root / "history-backup.sqlite"
+        admin.backup_database(self.f.store, backup)
+        self.app.state.close()
+        self.f.store.close()
+        admin.restore_database(self.config, backup, preserve_current=self.root / "history-original.sqlite")
+        self.app = build_app(self.config)
+        self.addCleanup(self.app.state.close)
+        self.assertEqual(status(), 409)
+        # The plan is still present and clients without a retained snapshot can page it.
+        self.assertEqual(self.request(endpoint, query=b"before=5&limit=2")[0], 200)
+
     def test_events_before_paging_validation_413_and_direct_json_parity(self):
         self._insert_bulk_events(self.plan_id, 540)  # total = 541 events (seq 1..541)
 

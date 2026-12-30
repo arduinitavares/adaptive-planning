@@ -2154,6 +2154,8 @@ def read_events_page(
     before: int | None = None,
     limit: int = EVENTS_LIMIT_DEFAULT,
     max_bytes: int | None = MAX_PAGE_BYTES,
+    epoch: str | None = None,
+    generation: str | None = None,
 ) -> dict[str, Any]:
     """Read an event slice directly as plain JSON-ready dicts, enforcing MAX_PAGE_BYTES without to_jsonable."""
     if after is not None and before is not None:
@@ -2167,8 +2169,12 @@ def read_events_page(
         after_val = 0 if after is None else after
         if type(after_val) is not int or not 0 <= after_val <= 2**63 - 1:
             raise DomainError("invalid", "after must be a non-negative integer")
-    if connection.execute("SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)).fetchone() is None:
+    row = connection.execute("SELECT generation FROM plans WHERE plan_id = ?", (plan_id,)).fetchone()
+    if row is None:
         raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
+    if epoch is not None or generation is not None:
+        if generation != row[0] or epoch != _installation_epoch(connection):
+            raise DomainError("conflict", "The plan changed during paging. Refresh to load its history.")
 
     if before is not None:
         events: list[dict[str, Any]] = []

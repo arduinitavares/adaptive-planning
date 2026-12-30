@@ -4829,13 +4829,14 @@ function testCavemanLinearParityAndPerformance() {
   await testBundleFallbackAndUpgradedPaginationLimits();
   await testEventDrain413HalvingAndBundle413Fallback();
   await testTailBootstrapBeforePaging413AndFocus();
+  await testTailBootstrapBeforePaging413AndFocus(true);
   await testQuietSingleRequestWarningsTransition();
   await testSyncServiceChildrenFocusAndO1Prepend();
   await testMountedToolsPrefixLinks();
   testCavemanLinearParityAndPerformance();
 })().catch(error => {console.error(error); process.exitCode = 1;});
 
-async function testTailBootstrapBeforePaging413AndFocus() {
+async function testTailBootstrapBeforePaging413AndFocus(exerciseFailures = false) {
   // 600-event plan with a revise_plan at seq #2 (outside tail-250 [351..600]).
   const view = serviceView();
   view.metadata.revision = view.legacy_snapshot.revision = 2;
@@ -4920,7 +4921,9 @@ async function testTailBootstrapBeforePaging413AndFocus() {
       assert.ok(q.has('before'), 'Older event clicks must use ?before=, never forward drain');
       const before = Number(q.get('before'));
       const limit = Number(q.get('limit'));
-      beforeRequests.push([before, limit]);
+      beforeRequests.push([before, limit, q.get('epoch'), q.get('generation')]);
+      if (exerciseFailures && beforeRequests.length === 1) return response({error: {code: 'conflict'}}, 409);
+      if (exerciseFailures && beforeRequests.length === 2) throw new Error('Offline');
       if (limit > maxBeforeLimit) {
         return response({error: {code: 'limit_exceeded', message: 'Page exceeds 10MB'}}, 413);
       }
@@ -4994,7 +4997,23 @@ async function testTailBootstrapBeforePaging413AndFocus() {
   // Click 2: only 50 events remain in memory -> fetches ?before=351&limit=250 with 413 halving 250->125->62!
   btn.listeners.click();
   await h.settle();
-  assert.deepEqual(beforeRequests, [[351, 250], [351, 125], [351, 62]]);
+  const page = limit => [351, limit, view.metadata.epoch, view.metadata.generation];
+  if (exerciseFailures) {
+    assert.equal(list.children.length, 201, 'A 409 cannot splice restored history into this publication');
+    assert.match(btn.textContent, /refresh/i);
+    btn.listeners.click();
+    await h.settle();
+    assert.equal(list.children.length, 251, 'A dropped connection still reveals the 50 buffered events');
+    assert.equal(list.children[1].dataset.eventSequence, '351');
+    assert.match(btn.textContent, /retry/i);
+    assert.equal(h.context.document.activeElement, btn);
+    btn.listeners.click();
+    await h.settle();
+    assert.deepEqual(beforeRequests, [page(250), page(250), page(250), page(125), page(62)]);
+    assert.equal(list.children[1].dataset.eventSequence, '289');
+    return;
+  }
+  assert.deepEqual(beforeRequests, [page(250), page(125), page(62)]);
   assert.equal(list.children.length, 301);
   assert.equal(list.children[1].dataset.eventSequence, '301');
   assert.equal(btn.textContent, 'Show older events (300 remaining)');

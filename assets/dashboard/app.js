@@ -3425,15 +3425,15 @@
         const btn = serviceEventsLoadMoreRow && serviceEventsLoadMoreRow.btn;
         const expectedIdentity = serviceIdentity;
         const beforeSeq = serviceNextBefore;
-        const planId = serviceView ? serviceView.plan_id : bodyData.planId;
+        const view = serviceView;
         const anchorSeq = startIndex < events.length ? events[startIndex].sequence : Infinity;
         if (btn) {
           btn.setAttribute('aria-busy', 'true');
           setText(btn, 'Loading older events…');
         }
         try {
-          const olderPage = await fetchOlderEventsPage(beforeSeq, SERVICE_EVENTS_OLDER_PAGE_SIZE, planId);
-          if (serviceIdentity !== expectedIdentity || !serviceEventsLastRender ||
+          const olderPage = await fetchOlderEventsPage(beforeSeq, SERVICE_EVENTS_OLDER_PAGE_SIZE, view);
+          if (serviceIdentity !== expectedIdentity || serviceNextBefore !== beforeSeq || !serviceEventsLastRender ||
               serviceEventsLastRender.identityPrefix !== identityPrefix) {
             return;
           }
@@ -3461,10 +3461,17 @@
             remaining--;
           }
           renderServiceEventsList(currentEvents, serviceSequence, identityPrefix, { explicitExpand: true });
-        } catch {
-          if (serviceIdentity === expectedIdentity &&
+        } catch (error) {
+          if (serviceIdentity === expectedIdentity && serviceNextBefore === beforeSeq &&
               serviceEventsLastRender?.identityPrefix === identityPrefix) {
-            renderServiceEventsList(serviceEvents, serviceSequence, identityPrefix);
+            const changed = error?.status === 409;
+            // A temporary failure must not hide events already on this device.
+            // Keep the cursor unchanged so a retry asks for the same page.
+            if (!changed && availableInMemory && events.length) {
+              oldestRevealedSequence = events[0].sequence;
+            }
+            renderServiceEventsList(serviceEvents, serviceSequence, identityPrefix, { explicitExpand: true });
+            if (btn) setText(btn, changed ? 'Plan changed. Refresh to see older events.' : 'Retry loading older events');
           }
         } finally {
           serviceLoadingOlderEvents = false;
@@ -3941,14 +3948,16 @@
       return nextSeq;
     }
 
-    async function fetchOlderEventsPage(beforeSeq, limit, planId, signal = null) {
+    async function fetchOlderEventsPage(beforeSeq, limit, view, signal = null) {
+      const { plan_id: planId, metadata: { epoch, generation } } = view;
       let effectiveLimit = limit;
       while (true) {
         let page;
         try {
           const url = appendQuery(bodyData.eventsUrl, new URLSearchParams({
             before: String(beforeSeq),
-            limit: String(effectiveLimit)
+            limit: String(effectiveLimit),
+            epoch, generation
           }));
           const res = await fetchPublicDetailed(url, null, signal);
           page = res.value;
@@ -4062,7 +4071,7 @@
         const [items, history, advisory] = await Promise.all([
           drainCoordinationPages(view, viewFence, firstCoord, SERVICE_COORD_FALLBACK_LIMIT, signal),
           tailFetchBefore !== null
-            ? fetchOlderEventsPage(tailFetchBefore, SERVICE_EVENTS_OLDER_PAGE_SIZE, view.plan_id, signal)
+            ? fetchOlderEventsPage(tailFetchBefore, SERVICE_EVENTS_OLDER_PAGE_SIZE, view, signal)
                 .then(olderPage => ({
                   events: olderPage.events,
                   sequence: olderPage.events.length
