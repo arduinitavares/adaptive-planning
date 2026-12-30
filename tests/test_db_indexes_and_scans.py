@@ -66,6 +66,7 @@ class TestCoreSqliteIndexes(unittest.TestCase):
         "idx_checkpoints_passed",
         "idx_imports_plan",
         "idx_result_versions_plan_step",
+        "idx_resource_redirects_survivor",
     )
 
     def test_query_plans_use_targeted_indexes(self):
@@ -140,6 +141,8 @@ class TestCoreSqliteIndexes(unittest.TestCase):
                      "SELECT import_id FROM imports WHERE plan_id = ?", (pid,)),
                     ("result_versions_step", "idx_result_versions_plan_step",
                      "SELECT result_version FROM result_versions WHERE plan_id = ? AND step_id = ?", (pid, "a")),
+                    ("resource_redirects_survivor", "idx_resource_redirects_survivor",
+                     "SELECT retired_id FROM resource_redirects WHERE survivor_id = ?", ("res-1",)),
                 )
                 for label, expected_idx, sql, params in cases:
                     with self.subTest(label=label):

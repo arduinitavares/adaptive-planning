@@ -633,6 +633,7 @@ END;""",
     FOREIGN KEY (retired_id) REFERENCES resources (resource_id) ON DELETE CASCADE,
     FOREIGN KEY (survivor_id) REFERENCES resources (resource_id) ON DELETE CASCADE
 );""",
+    """CREATE INDEX IF NOT EXISTS idx_resource_redirects_survivor ON resource_redirects (survivor_id);""",
     """CREATE TRIGGER IF NOT EXISTS trg_resource_redirects_no_cycle_insert
 BEFORE INSERT ON resource_redirects
 BEGIN
