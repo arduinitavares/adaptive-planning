@@ -1057,7 +1057,6 @@ class TestSseAndFrontendDecision(unittest.TestCase):
 
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
-        time.sleep(0.1)
 
     def tearDown(self):
         self.server.stop_event.set()

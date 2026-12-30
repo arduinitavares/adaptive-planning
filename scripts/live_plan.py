@@ -14,43 +14,142 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
-import gzip
-import hashlib
-import http.server
-import json
 import os
-import random
-import secrets
-import selectors
-import shutil
-import socket
-import socketserver
 import stat
 import sys
 import threading
 import time
-import urllib.parse
-import uuid
 from typing import Any, Callable
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    import http.server
+    import selectors
+    import socket
+    import socketserver
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "VALID_TASK_STATUSES",
+    "VALID_EXECUTION_MODES",
+    "VALID_STEP_STATUSES",
+    "MAX_STEPS",
+    "MAX_HISTORY",
+    "MAX_TEXT_LEN",
+    "MAX_EVIDENCE_ITEMS",
+    "MAX_FILE_BYTES",
+    "PUBLISHER_OWNED_FIELDS",
+    "PlanValidationError",
+    "RetryableStorageError",
+    "FileLock",
+    "validate_proposal_schema",
+    "validate_plan_steps_and_graph",
+    "validate_plan",
+    "validate_published_snapshot",
+    "read_published_snapshot",
+    "prepare_publication",
+    "publish",
+    "recover",
+    "ThreadedHTTPServer",
+    "LivePlanRequestHandler",
+    "serve",
+    "build_cli",
+    "main",
+]
 
 # Ensure package root is in sys.path when invoked directly or from outside checkout
 _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PACKAGE_ROOT not in sys.path:
     sys.path.insert(0, _PACKAGE_ROOT)
 
-from adaptive_planning.core import (
-    PlanValidationError,
-    validate_proposal_schema,
-    validate_plan_steps_and_graph,
-    validate_plan,
-    validate_published_snapshot as _core_validate_published_snapshot,
-    prepare_publication,
-    _prepare_publication_with_bytes,
-    _validate_existing_published_snapshot_from_bytes,
-)
+_LAZY_LOAD_LOCK = threading.RLock()
+_CORE_LOADED = False
+_SERVER_LOADED = False
+
+_CORE_EXPORTS = frozenset({
+    "PlanValidationError",
+    "validate_proposal_schema",
+    "validate_plan_steps_and_graph",
+    "validate_plan",
+    "_core_validate_published_snapshot",
+    "prepare_publication",
+    "_prepare_publication_with_bytes",
+    "_validate_existing_published_snapshot_from_bytes",
+})
+
+_SERVER_EXPORTS = frozenset({
+    "ThreadedHTTPServer",
+    "LivePlanRequestHandler",
+})
+
+_LAZY_STDLIB_EXPORTS = frozenset({
+    "gzip",
+    "hashlib",
+    "http",
+    "json",
+    "random",
+    "secrets",
+    "select",
+    "selectors",
+    "shutil",
+    "socket",
+    "socketserver",
+    "struct",
+    "urllib",
+    "uuid",
+})
+
+
+def _ensure_stdlib(*names: str) -> None:
+    """Lazily populate stdlib modules into module globals without clobbering test patches."""
+    g = globals()
+    missing = [name for name in names if name not in g]
+    if not missing:
+        return
+    with _LAZY_LOAD_LOCK:
+        for name in missing:
+            if name in g:
+                continue
+            if name == "http":
+                import http.server
+                g.setdefault("http", sys.modules["http"])
+            elif name == "urllib":
+                import urllib.parse
+                g.setdefault("urllib", sys.modules["urllib"])
+            else:
+                g.setdefault(name, __import__(name))
+
+
+def _load_core() -> None:
+    """Lazily import adaptive_planning.core exports on first command/attribute use."""
+    global _CORE_LOADED
+    if _CORE_LOADED:
+        return
+    with _LAZY_LOAD_LOCK:
+        if _CORE_LOADED:
+            return
+        from adaptive_planning.core import (
+            PlanValidationError as _PlanValidationError,
+            validate_proposal_schema as _validate_proposal_schema,
+            validate_plan_steps_and_graph as _validate_plan_steps_and_graph,
+            validate_plan as _validate_plan,
+            validate_published_snapshot as _core_val_pub_snap,
+            prepare_publication as _prepare_publication,
+            _prepare_publication_with_bytes as _prep_pub_bytes,
+            _validate_existing_published_snapshot_from_bytes as _val_exist_pub_bytes,
+        )
+        g = globals()
+        g.setdefault("PlanValidationError", _PlanValidationError)
+        g.setdefault("validate_proposal_schema", _validate_proposal_schema)
+        g.setdefault("validate_plan_steps_and_graph", _validate_plan_steps_and_graph)
+        g.setdefault("validate_plan", _validate_plan)
+        g.setdefault("_core_validate_published_snapshot", _core_val_pub_snap)
+        g.setdefault("prepare_publication", _prepare_publication)
+        g.setdefault("_prepare_publication_with_bytes", _prep_pub_bytes)
+        g.setdefault("_validate_existing_published_snapshot_from_bytes", _val_exist_pub_bytes)
+        _CORE_LOADED = True
 
 SCHEMA_VERSION = 2
 VALID_TASK_STATUSES = {"planning", "running", "stopped", "blocked", "complete"}
@@ -300,6 +399,7 @@ class FileLock:
                 time.sleep(0)
             else:
                 if rng is None:
+                    _ensure_stdlib("random")
                     rng = random.Random(os.urandom(8))
                 time.sleep(min(delay * rng.uniform(0.5, 1.0), remaining))
             after = time.monotonic()
@@ -453,6 +553,7 @@ def _reject_constant(val: str) -> None:
 
 def _read_bounded_bytes(path: str, *, reject_symlink: bool = False) -> bytes:
     """Read at most the serialized limit, including when a file grows during a read."""
+    _load_core()
     if reject_symlink and os.path.islink(path):
         raise PermissionError("Symlinked canonical state is forbidden")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
@@ -471,6 +572,8 @@ def _read_bounded_json(path: str, *, reject_symlink: bool = False) -> tuple[Any,
 
 
 def _decode_json(content: bytes) -> Any:
+    _load_core()
+    _ensure_stdlib("json")
     try:
         return json.loads(content.decode("utf-8"), parse_constant=_reject_constant)
     except (ValueError, UnicodeError, RecursionError) as exc:
@@ -478,6 +581,7 @@ def _decode_json(content: bytes) -> Any:
 
 
 def _utc_timestamp(value: Any) -> datetime:
+    _load_core()
     if not isinstance(value, str) or len(value) > 128:
         raise PlanValidationError("Published timestamps must be UTC ISO strings")
     try:
@@ -496,6 +600,7 @@ def validate_published_snapshot(
     max_history: int | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Validate a complete snapshot for reading or before any persistence side effect."""
+    _load_core()
     limit = max_file_bytes if max_file_bytes is not None else MAX_FILE_BYTES
     hist_limit = max_history if max_history is not None else MAX_HISTORY
     return _core_validate_published_snapshot(data, max_file_bytes=limit, max_history=hist_limit)
@@ -586,6 +691,8 @@ def publish(
     authorization_note: str | None = None,
 ) -> dict[str, Any]:
     """Publish a validated plan update under an exclusive lock with atomic replacement."""
+    _load_core()
+    _ensure_stdlib("uuid")
     if type(expected_revision) is not int or expected_revision < 0:
         raise PlanValidationError("Field 'expected-revision' must be a non-negative integer (>= 0)")
 
@@ -659,6 +766,8 @@ def recover(
     authorization_note: str | None = None,
 ) -> dict[str, Any]:
     """Recover from a corrupt or unreadable canonical plan under lock."""
+    _load_core()
+    _ensure_stdlib("json", "secrets", "shutil", "uuid")
     if not isinstance(recovery_note, str) or not recovery_note.strip() or len(recovery_note) > MAX_TEXT_LEN:
         raise PlanValidationError("Recovery requires a non-empty recoveryNote (<= 10000 characters)")
 
@@ -844,6 +953,7 @@ _SSE_PROBE_FRAME = b":\n\n"
 _SSE_POLL_INTERVAL_S = 0.5
 _SSE_HEARTBEAT_INTERVAL_S = 15.0
 _SSE_HALF_CLOSED_PROBE_INTERVAL_S = 2.0
+_NEGATIVE_CACHE_GRACE_NS = 1_000_000_000
 _NO_STORE_CACHE_CONTROL = "no-store, no-cache, must-revalidate"
 _STATIC_ASSET_CACHE_CONTROL = "no-cache"
 _MIN_GZIP_BYTES = 256
@@ -851,17 +961,28 @@ _MIN_GZIP_BYTES = 256
 
 _FileKey = tuple[int, int, int, int, int, int]
 _SnapshotKey = tuple[_FileKey, bytes | None]
+_NegativeCacheEntry = tuple[str, _FileKey, str, str]
 
 
 def _stat_key(st: os.stat_result) -> _FileKey:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_mode)
 
 
+def _is_racy_stat(stat_key: _FileKey, now_ns: int) -> bool:
+    """Return True when mtime or ctime is inside the racy-clean grace window (or in the future)."""
+    return (
+        now_ns - stat_key[2] < _NEGATIVE_CACHE_GRACE_NS
+        or now_ns - stat_key[4] < _NEGATIVE_CACHE_GRACE_NS
+    )
+
+
 def _strong_etag(payload: bytes) -> str:
+    _ensure_stdlib("hashlib")
     return f'"{hashlib.sha256(payload).hexdigest()[:32]}"'
 
 
 def _gzip_deterministic(payload: bytes) -> bytes:
+    _ensure_stdlib("gzip")
     return gzip.compress(payload, compresslevel=6, mtime=0)
 
 
@@ -959,26 +1080,60 @@ def _if_none_match_matches(header_value: str | None, current_etag: str) -> bool:
     return False
 
 
-@dataclass(frozen=True, slots=True)
 class _CachedSnapshot:
-    path: str
-    stat_key: _SnapshotKey
-    data: dict[str, Any]
-    content: bytes
-    content_sha256: bytes
-    revision: int
-    event_id: str
-    sse_frame: bytes
-    etag_identity: str
+    __slots__ = (
+        "path",
+        "stat_key",
+        "data",
+        "content",
+        "content_sha256",
+        "revision",
+        "event_id",
+        "sse_frame",
+        "etag_identity",
+    )
+
+    def __init__(
+        self,
+        *,
+        path: str,
+        stat_key: _SnapshotKey,
+        data: dict[str, Any],
+        content: bytes,
+        content_sha256: bytes,
+        revision: int,
+        event_id: str,
+        sse_frame: bytes,
+        etag_identity: str,
+    ) -> None:
+        self.path = path
+        self.stat_key = stat_key
+        self.data = data
+        self.content = content
+        self.content_sha256 = content_sha256
+        self.revision = revision
+        self.event_id = event_id
+        self.sse_frame = sse_frame
+        self.etag_identity = etag_identity
 
 
-@dataclass(frozen=True, slots=True)
 class _CachedAsset:
-    stat_key: _FileKey
-    content: bytes
-    gz_content: bytes | None
-    etag_identity: str
-    etag_gzip: str | None
+    __slots__ = ("stat_key", "content", "gz_content", "etag_identity", "etag_gzip")
+
+    def __init__(
+        self,
+        *,
+        stat_key: _FileKey,
+        content: bytes,
+        gz_content: bytes | None,
+        etag_identity: str,
+        etag_gzip: str | None,
+    ) -> None:
+        self.stat_key = stat_key
+        self.content = content
+        self.gz_content = gz_content
+        self.etag_identity = etag_identity
+        self.etag_gzip = etag_gzip
 
 
 def _build_cached_snapshot(
@@ -987,6 +1142,7 @@ def _build_cached_snapshot(
     data: dict[str, Any],
     content: bytes,
 ) -> _CachedSnapshot:
+    _ensure_stdlib("hashlib")
     content_sha256 = hashlib.sha256(content).digest()
     digest_hex = content_sha256.hex()[:32]
     revision = int(data["revision"])
@@ -1006,11 +1162,824 @@ def _build_cached_snapshot(
     )
 
 
+_IN_MODIFY = 0x00000002
+_IN_ATTRIB = 0x00000004
+_IN_CLOSE_WRITE = 0x00000008
+_IN_MOVED_FROM = 0x00000040
+_IN_MOVED_TO = 0x00000080
+_IN_CREATE = 0x00000100
+_IN_DELETE = 0x00000200
+_IN_DELETE_SELF = 0x00000400
+_IN_MOVE_SELF = 0x00000800
+_IN_Q_OVERFLOW = 0x00004000
+_IN_IGNORED = 0x00008000
+_IN_WATCH_MASK = (
+    _IN_MOVED_TO
+    | _IN_MOVED_FROM
+    | _IN_CLOSE_WRITE
+    | _IN_CREATE
+    | _IN_DELETE
+    | _IN_ATTRIB
+    | _IN_MODIFY
+    | _IN_DELETE_SELF
+    | _IN_MOVE_SELF
+)
+
+
+def _lstat_target_sig(canonical_path: str) -> _FileKey | None:
+    try:
+        st = os.lstat(canonical_path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_mode)
+
+
+def _parse_inotify_events(
+    buf: bytes,
+    target_name: bytes = b"live_plan.json",
+) -> tuple[bool, bool, bool]:
+    """Parse raw Linux inotify_event bytes into (dir_invalidated, notify_immediate, notify_coalesce)."""
+    _ensure_stdlib("struct")
+    dir_invalidated = False
+    notify_immediate = False
+    notify_coalesce = False
+    offset = 0
+    total = len(buf)
+    while offset + 16 <= total:
+        _wd, mask, _cookie, name_len = struct.unpack_from("=iIII", buf, offset)
+        offset += 16
+        if offset + name_len > total:
+            break
+        raw_name = buf[offset : offset + name_len].split(b"\x00", 1)[0]
+        offset += name_len
+        if mask & (_IN_DELETE_SELF | _IN_MOVE_SELF | _IN_IGNORED):
+            dir_invalidated = True
+            notify_immediate = True
+        elif mask & _IN_Q_OVERFLOW:
+            notify_immediate = True
+        elif raw_name in (target_name, b""):
+            if mask & (_IN_MOVED_TO | _IN_MOVED_FROM | _IN_CLOSE_WRITE | _IN_DELETE | _IN_ATTRIB):
+                notify_immediate = True
+            elif mask & (_IN_CREATE | _IN_MODIFY):
+                notify_coalesce = True
+    return dir_invalidated, notify_immediate, notify_coalesce
+
+
+class _SseNotifier:
+    """Non-blocking wakeable pipe notifier for a single SSE client."""
+
+    __slots__ = ("_lock", "_r_fd", "_w_fd", "_pending", "_closed")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        r_fd, w_fd = os.pipe()
+        try:
+            os.set_blocking(r_fd, False)
+            os.set_blocking(w_fd, False)
+        except BaseException:
+            os.close(r_fd)
+            os.close(w_fd)
+            raise
+        self._r_fd: int | None = r_fd
+        self._w_fd: int | None = w_fd
+        self._pending = False
+        self._closed = False
+
+    @property
+    def fileno_read(self) -> int | None:
+        return self._r_fd
+
+    def notify(self) -> None:
+        with self._lock:
+            if self._closed or self._w_fd is None or self._pending:
+                return
+            self._pending = True
+            try:
+                os.write(self._w_fd, b"\x01")
+            except BlockingIOError:
+                pass
+            except OSError:
+                self._pending = False
+
+    def drain(self) -> None:
+        with self._lock:
+            self._pending = False
+            r_fd = self._r_fd
+            if self._closed or r_fd is None:
+                return
+            while True:
+                try:
+                    chunk = os.read(r_fd, 4096)
+                    if not chunk:
+                        break
+                except (BlockingIOError, OSError):
+                    break
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            r_fd, w_fd = self._r_fd, self._w_fd
+            self._r_fd = None
+            self._w_fd = None
+        for fd in (w_fd, r_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+_DIR_IDENTITY_CHECK_INTERVAL_S = 0.5
+
+
+class _BaseDirWatcher:
+    """Common wake-pipe + daemon-thread lifecycle for platform directory watchers."""
+
+    _thread_name = "live-plan-fs-watcher"
+
+    def __init__(
+        self,
+        state_dir: str,
+        on_change: Callable[[], None],
+        on_degraded: Callable[[Any], None],
+    ) -> None:
+        self._state_dir = state_dir
+        self._on_change = on_change
+        self._on_degraded = on_degraded
+        self._stop_event = threading.Event()
+        self._wake_lock = threading.Lock()
+        self._wake_r: int | None = None
+        self._wake_w: int | None = None
+        self._dir_identity: tuple[int, int] | None = None
+        self._thread: threading.Thread | None = None
+
+    def _init_wake_pipe(self) -> None:
+        wake_r, wake_w = os.pipe()
+        self._wake_r = wake_r
+        self._wake_w = wake_w
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+
+    def _state_dir_matches(self) -> bool:
+        if self._dir_identity is None:
+            return False
+        try:
+            cur = os.stat(self._state_dir)
+        except OSError:
+            return False
+        return (cur.st_dev, cur.st_ino) == self._dir_identity
+
+    def start(self) -> None:
+        thread = threading.Thread(
+            target=self._run,
+            name=self._thread_name,
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except BaseException:
+            self._close_all_fds()
+            raise
+        self._thread = thread
+
+    def _close_wake_w(self, *, write_byte: bool) -> None:
+        with self._wake_lock:
+            w_fd = self._wake_w
+            self._wake_w = None
+            if w_fd is not None:
+                if write_byte:
+                    try:
+                        os.write(w_fd, b"\x01")
+                    except OSError:
+                        pass
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+
+    def _close_extra_fds(self) -> None:
+        pass
+
+    def _close_all_fds(self) -> None:
+        self._close_wake_w(write_byte=False)
+        self._close_extra_fds()
+        r_fd = self._wake_r
+        self._wake_r = None
+        if r_fd is not None:
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
+
+    def _run(self) -> None:
+        raise NotImplementedError
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_event.set()
+        self._close_wake_w(write_byte=True)
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread() and thread.ident is not None:
+            thread.join(timeout=timeout)
+        if thread is None or not thread.is_alive():
+            self._close_all_fds()
+
+
+class _KqueueDirWatcher(_BaseDirWatcher):
+    """macOS/BSD kqueue vnode watcher on state_dir and live_plan.json with wake pipe."""
+
+    _thread_name = "live-plan-kqueue-watcher"
+
+    def __init__(
+        self,
+        state_dir: str,
+        on_change: Callable[[], None],
+        on_degraded: Callable[[Any], None],
+    ) -> None:
+        _ensure_stdlib("select")
+        super().__init__(state_dir, on_change, on_degraded)
+        self._canonical_path = os.path.join(state_dir, "live_plan.json")
+        self._vnode_fflags = (
+            select.KQ_NOTE_WRITE
+            | select.KQ_NOTE_RENAME
+            | select.KQ_NOTE_DELETE
+            | select.KQ_NOTE_EXTEND
+            | select.KQ_NOTE_ATTRIB
+            | getattr(select, "KQ_NOTE_REVOKE", 0)
+        )
+        self._dir_invalidation_flags = (
+            select.KQ_NOTE_DELETE
+            | select.KQ_NOTE_RENAME
+            | getattr(select, "KQ_NOTE_REVOKE", 0)
+        )
+        self._dir_fd: int | None = None
+        self._file_fd: int | None = None
+        self._file_identity: tuple[int, int] | None = None
+        self._kq: Any = None
+        self._last_sig: _FileKey | None = None
+
+        try:
+            self._init_wake_pipe()
+            dir_flags = (
+                getattr(os, "O_EVTONLY", os.O_RDONLY)
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            dir_fd = os.open(state_dir, dir_flags)
+            self._dir_fd = dir_fd
+            dir_st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise OSError(errno.ENOTDIR, "State path is not a directory", state_dir)
+            self._dir_identity = (dir_st.st_dev, dir_st.st_ino)
+            if not self._state_dir_matches():
+                raise OSError(errno.ENOENT, "State directory changed during watch setup", state_dir)
+
+            kq = select.kqueue()
+            self._kq = kq
+            kq.control(
+                [
+                    select.kevent(self._wake_r, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD),
+                    select.kevent(
+                        dir_fd,
+                        filter=select.KQ_FILTER_VNODE,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                        fflags=self._vnode_fflags,
+                    ),
+                ],
+                0,
+                0,
+            )
+            self._last_sig = self._sync_file_watch()
+        except BaseException:
+            self._close_all_fds()
+            raise
+
+    def _close_file_fd(self) -> None:
+        fd = self._file_fd
+        self._file_fd = None
+        self._file_identity = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _close_extra_fds(self) -> None:
+        self._close_file_fd()
+        kq = self._kq
+        self._kq = None
+        if kq is not None:
+            try:
+                kq.close()
+            except OSError:
+                pass
+        dir_fd = self._dir_fd
+        self._dir_fd = None
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+    def _sync_file_watch(self) -> _FileKey | None:
+        try:
+            st = os.lstat(self._canonical_path)
+        except FileNotFoundError:
+            self._close_file_fd()
+            return None
+        except OSError:
+            self._close_file_fd()
+            raise
+
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            self._close_file_fd()
+            return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_mode)
+
+        identity = (st.st_dev, st.st_ino)
+        if self._file_fd is not None and self._file_identity == identity:
+            return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_mode)
+
+        self._close_file_fd()
+        file_flags = (
+            getattr(os, "O_EVTONLY", os.O_RDONLY)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(self._canonical_path, file_flags)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in FileLock._SYMLINK_ERRNOS or os.path.islink(self._canonical_path):
+                return _lstat_target_sig(self._canonical_path)
+            raise
+
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                os.close(fd)
+                return (fst.st_dev, fst.st_ino, fst.st_mtime_ns, fst.st_size, fst.st_ctime_ns, fst.st_mode)
+            self._kq.control(
+                [
+                    select.kevent(
+                        fd,
+                        filter=select.KQ_FILTER_VNODE,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                        fflags=self._vnode_fflags,
+                    )
+                ],
+                0,
+                0,
+            )
+            fst_after = os.fstat(fd)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+        # Commit fd ownership only after open, fstat, kqueue registration, and post-check all succeed.
+        self._file_fd = fd
+        self._file_identity = (fst.st_dev, fst.st_ino)
+        return (
+            fst_after.st_dev,
+            fst_after.st_ino,
+            fst_after.st_mtime_ns,
+            fst_after.st_size,
+            fst_after.st_ctime_ns,
+            fst_after.st_mode,
+        )
+
+    def _run(self) -> None:
+        try:
+            kq_ev_error = getattr(select, "KQ_EV_ERROR", 0)
+            while not self._stop_event.is_set():
+                try:
+                    events = self._kq.control(None, 32, _DIR_IDENTITY_CHECK_INTERVAL_S)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    if not self._stop_event.is_set():
+                        self._on_degraded(self)
+                    break
+
+                if self._stop_event.is_set():
+                    break
+
+                if not events:
+                    if not self._state_dir_matches():
+                        self._on_degraded(self)
+                        break
+                    continue
+
+                stop_hit = False
+                dir_invalidated = False
+                file_changed = False
+                file_detached = False
+
+                for ev in events:
+                    if ev.ident == self._wake_r:
+                        stop_hit = True
+                        break
+                    if ev.ident == self._dir_fd:
+                        if (ev.fflags & self._dir_invalidation_flags) or (ev.flags & kq_ev_error):
+                            dir_invalidated = True
+                    elif self._file_fd is not None and ev.ident == self._file_fd:
+                        file_changed = True
+                        if (ev.fflags & self._dir_invalidation_flags) or (ev.flags & kq_ev_error):
+                            file_detached = True
+
+                if stop_hit or self._stop_event.is_set():
+                    break
+                if dir_invalidated or not self._state_dir_matches():
+                    self._on_degraded(self)
+                    break
+                if file_detached:
+                    self._close_file_fd()
+
+                try:
+                    new_sig = self._sync_file_watch()
+                except OSError:
+                    if not self._stop_event.is_set():
+                        self._on_degraded(self)
+                    break
+
+                # Briefly coalesce the gap between O_CREAT/O_TRUNC (size 0) and write()
+                # for non-atomic in-place overwrites; atomic os.replace commits with size > 0 (0 ms).
+                if (
+                    (file_changed or new_sig != self._last_sig)
+                    and new_sig is not None
+                    and new_sig[3] == 0
+                    and stat.S_ISREG(new_sig[5])
+                ):
+                    deadline = time.monotonic() + 0.005
+                    while not self._stop_event.is_set():
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        try:
+                            follow = self._kq.control(None, 32, rem)
+                        except InterruptedError:
+                            continue
+                        except OSError:
+                            dir_invalidated = True
+                            break
+                        if not follow:
+                            break
+                        if any(fe.ident == self._wake_r for fe in follow):
+                            stop_hit = True
+                            break
+                        if any(
+                            fe.ident == self._dir_fd
+                            and ((fe.fflags & self._dir_invalidation_flags) or (fe.flags & kq_ev_error))
+                            for fe in follow
+                        ) or not self._state_dir_matches():
+                            dir_invalidated = True
+                            break
+                        if any(
+                            self._file_fd is not None
+                            and fe.ident == self._file_fd
+                            and (fe.fflags & self._dir_invalidation_flags)
+                            for fe in follow
+                        ):
+                            self._close_file_fd()
+                        try:
+                            new_sig = self._sync_file_watch()
+                        except OSError:
+                            dir_invalidated = True
+                            break
+                        if new_sig is None or new_sig[3] > 0:
+                            break
+                    if stop_hit or self._stop_event.is_set():
+                        break
+                    if dir_invalidated:
+                        self._on_degraded(self)
+                        break
+
+                sig_changed = new_sig != self._last_sig
+                self._last_sig = new_sig
+                if file_changed or sig_changed:
+                    self._on_change()
+        finally:
+            self._close_all_fds()
+
+
+class _InotifyDirWatcher(_BaseDirWatcher):
+    """Linux inotify watcher via ctypes with non-blocking O_CLOEXEC fd and wake pipe."""
+
+    _thread_name = "live-plan-inotify-watcher"
+
+    def __init__(
+        self,
+        state_dir: str,
+        on_change: Callable[[], None],
+        on_degraded: Callable[[Any], None],
+    ) -> None:
+        _ensure_stdlib("select", "struct")
+        import ctypes
+
+        super().__init__(state_dir, on_change, on_degraded)
+        self._inotify_fd: int | None = None
+
+        try:
+            dir_st = os.stat(state_dir)
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise OSError(errno.ENOTDIR, "State path is not a directory", state_dir)
+            self._dir_identity = (dir_st.st_dev, dir_st.st_ino)
+
+            libc = ctypes.CDLL(None, use_errno=True)
+            inotify_init1 = getattr(libc, "inotify_init1", None)
+            if inotify_init1 is not None:
+                inotify_init1.argtypes = [ctypes.c_int]
+                inotify_init1.restype = ctypes.c_int
+                flags = getattr(os, "O_NONBLOCK", 0x800) | getattr(os, "O_CLOEXEC", 0x80000)
+                ifd = int(inotify_init1(flags))
+                if ifd < 0:
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err))
+                self._inotify_fd = ifd
+            else:
+                inotify_init = libc.inotify_init
+                inotify_init.argtypes = []
+                inotify_init.restype = ctypes.c_int
+                ifd = int(inotify_init())
+                if ifd < 0:
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err))
+                self._inotify_fd = ifd
+                os.set_blocking(ifd, False)
+                os.set_inheritable(ifd, False)
+
+            inotify_add_watch = libc.inotify_add_watch
+            inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            inotify_add_watch.restype = ctypes.c_int
+            wd = int(inotify_add_watch(self._inotify_fd, os.fsencode(state_dir), _IN_WATCH_MASK))
+            if wd < 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err), state_dir)
+
+            if not self._state_dir_matches():
+                raise OSError(errno.ENOENT, "State directory changed during watch setup", state_dir)
+
+            self._init_wake_pipe()
+        except BaseException:
+            self._close_all_fds()
+            raise
+
+    def _close_extra_fds(self) -> None:
+        ifd = self._inotify_fd
+        self._inotify_fd = None
+        if ifd is not None:
+            try:
+                os.close(ifd)
+            except OSError:
+                pass
+
+    def _drain_inotify(self) -> tuple[bool, bool, bool]:
+        dir_invalidated = False
+        notify_immediate = False
+        notify_coalesce = False
+        while True:
+            try:
+                buf = os.read(self._inotify_fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                return True, True, False
+            if not buf:
+                break
+            d_inv, n_imm, n_coal = _parse_inotify_events(buf)
+            dir_invalidated = dir_invalidated or d_inv
+            notify_immediate = notify_immediate or n_imm
+            notify_coalesce = notify_coalesce or n_coal
+        return dir_invalidated, notify_immediate, notify_coalesce
+
+    def _run(self) -> None:
+        try:
+            poller = select.poll()
+            poller.register(self._wake_r, select.POLLIN)
+            poller.register(self._inotify_fd, select.POLLIN)
+            err_mask = select.POLLERR | select.POLLHUP | select.POLLNVAL
+            poll_timeout_ms = int(_DIR_IDENTITY_CHECK_INTERVAL_S * 1000)
+
+            while not self._stop_event.is_set():
+                try:
+                    ready = poller.poll(poll_timeout_ms)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    if not self._stop_event.is_set():
+                        self._on_degraded(self)
+                    break
+
+                if self._stop_event.is_set():
+                    break
+
+                if not ready:
+                    if not self._state_dir_matches():
+                        self._on_degraded(self)
+                        break
+                    continue
+
+                stop_hit = False
+                ino_ready = False
+                ino_err = False
+                for fd, mask in ready:
+                    if fd == self._wake_r:
+                        stop_hit = True
+                        break
+                    if fd == self._inotify_fd:
+                        if mask & err_mask:
+                            ino_err = True
+                        if mask & select.POLLIN:
+                            ino_ready = True
+
+                if stop_hit or self._stop_event.is_set():
+                    break
+                if ino_err:
+                    self._on_degraded(self)
+                    break
+                if not ino_ready:
+                    continue
+
+                dir_invalidated, notify_immediate, notify_coalesce = self._drain_inotify()
+                if dir_invalidated or not self._state_dir_matches():
+                    self._on_degraded(self)
+                    break
+                if notify_immediate:
+                    self._on_change()
+                elif notify_coalesce:
+                    deadline = time.monotonic() + 0.005
+                    while not self._stop_event.is_set():
+                        rem_ms = (deadline - time.monotonic()) * 1000.0
+                        if rem_ms <= 0:
+                            break
+                        try:
+                            follow = poller.poll(rem_ms)
+                        except InterruptedError:
+                            continue
+                        except OSError:
+                            dir_invalidated = True
+                            break
+                        if not follow:
+                            break
+                        if any(fd == self._wake_r for fd, _ in follow):
+                            stop_hit = True
+                            break
+                        d2, imm2, _ = self._drain_inotify()
+                        if d2 or not self._state_dir_matches():
+                            dir_invalidated = True
+                            break
+                        if imm2:
+                            break
+                    if stop_hit or self._stop_event.is_set():
+                        break
+                    if dir_invalidated:
+                        self._on_degraded(self)
+                        break
+                    self._on_change()
+        finally:
+            self._close_all_fds()
+
+
+def _create_dir_watcher(
+    state_dir: str,
+    on_change: Callable[[], None],
+    on_degraded: Callable[[Any], None],
+) -> Any | None:
+    """Create platform-native directory watcher (kqueue on macOS/BSD, inotify on Linux) or None."""
+    if sys.platform == "win32":
+        return None
+    _ensure_stdlib("select")
+    if sys.platform.startswith("linux"):
+        try:
+            return _InotifyDirWatcher(state_dir, on_change, on_degraded)
+        except (OSError, AttributeError, ImportError):
+            return None
+    if hasattr(select, "kqueue") and hasattr(select, "KQ_FILTER_VNODE"):
+        try:
+            return _KqueueDirWatcher(state_dir, on_change, on_degraded)
+        except (OSError, AttributeError):
+            return None
+    return None
+
+
+class _DirWatcherManager:
+    """Server-level ref-counted directory watcher fan-out to connected SSE subscribers."""
+
+    def __init__(self, get_state_dir: Callable[[], str]) -> None:
+        self._get_state_dir = get_state_dir
+        self._lock = threading.Lock()
+        self._subscribers: set[_SseNotifier] = set()
+        self._active_watcher: Any | None = None
+        self._retired_watchers: list[Any] = []
+        self._closed = False
+
+    @property
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._active_watcher is not None and not self._closed
+
+    def _notify_all(self) -> None:
+        with self._lock:
+            subscribers = tuple(self._subscribers)
+        for sub in subscribers:
+            sub.notify()
+
+    def _on_watcher_degraded(self, instance: Any) -> None:
+        with self._lock:
+            if self._active_watcher is instance:
+                self._active_watcher = None
+                self._retired_watchers.append(instance)
+            subscribers = tuple(self._subscribers)
+        for sub in subscribers:
+            sub.notify()
+
+    def subscribe(self, notifier: _SseNotifier) -> bool:
+        """Register an SSE notifier and start the server watcher synchronously if needed."""
+        existing_to_wake: tuple[_SseNotifier, ...] = ()
+        with self._lock:
+            if self._closed:
+                return False
+            if self._retired_watchers:
+                self._retired_watchers = [
+                    w
+                    for w in self._retired_watchers
+                    if getattr(w, "_thread", None) is not None and w._thread.is_alive()
+                ]
+            installed_replacement = False
+            if self._active_watcher is None:
+                try:
+                    watcher = _create_dir_watcher(
+                        self._get_state_dir(),
+                        self._notify_all,
+                        self._on_watcher_degraded,
+                    )
+                except Exception:
+                    watcher = None
+                if watcher is not None:
+                    try:
+                        watcher.start()
+                    except Exception:
+                        try:
+                            watcher.stop()
+                        except Exception:
+                            pass
+                        watcher = None
+                if watcher is not None:
+                    self._active_watcher = watcher
+                    installed_replacement = True
+            if self._active_watcher is None:
+                return False
+            if installed_replacement and self._subscribers:
+                existing_to_wake = tuple(self._subscribers)
+            self._subscribers.add(notifier)
+        for sub in existing_to_wake:
+            sub.notify()
+        return True
+
+    def unsubscribe(self, notifier: _SseNotifier) -> None:
+        """Unregister an SSE notifier and stop the server watcher once no subscribers remain."""
+        to_stop: list[Any] = []
+        with self._lock:
+            self._subscribers.discard(notifier)
+            if not self._subscribers:
+                if self._active_watcher is not None:
+                    to_stop.append(self._active_watcher)
+                    self._active_watcher = None
+                if self._retired_watchers:
+                    to_stop.extend(self._retired_watchers)
+                    self._retired_watchers.clear()
+        for watcher in to_stop:
+            watcher.stop()
+
+    def close(self) -> None:
+        """Stop all watcher threads and wake any remaining subscribers."""
+        to_stop: list[Any] = []
+        with self._lock:
+            self._closed = True
+            if self._active_watcher is not None:
+                to_stop.append(self._active_watcher)
+                self._active_watcher = None
+            if self._retired_watchers:
+                to_stop.extend(self._retired_watchers)
+                self._retired_watchers.clear()
+            subscribers = tuple(self._subscribers)
+        for sub in subscribers:
+            sub.notify()
+        for watcher in to_stop:
+            watcher.stop()
+
+
 class _WakeupEvent(threading.Event):
     """threading.Event backed by a non-blocking socketpair for instant selector wakeup."""
 
     def __init__(self) -> None:
         super().__init__()
+        _ensure_stdlib("socket")
         self._sock_lock = threading.Lock()
         self._r: socket.socket | None = None
         self._w: socket.socket | None = None
@@ -1060,12 +2029,18 @@ class _WakeupEvent(threading.Event):
             self._r = None
 
 
-class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+class _ThreadedHTTPServerMixin:
     """Multi-threaded localhost HTTP server with daemon threads and stat-keyed caching."""
     daemon_threads = True
     request_queue_size = 128
 
-    def __init__(self, server_address: tuple[str, int], RequestHandlerClass: type[http.server.BaseHTTPRequestHandler], state_dir: str, assets_dir: str) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[http.server.BaseHTTPRequestHandler],
+        state_dir: str,
+        assets_dir: str,
+    ) -> None:
         if sys.platform == "win32":
             self.allow_reuse_address = False
         else:
@@ -1077,8 +2052,10 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._sse_waiters = 0
         self._sse_waiters_cond = threading.Condition()
         self._active_sse_sockets: set[socket.socket] = set()
+        self._sse_watcher = _DirWatcherManager(lambda: self.state_dir)
         self._snapshot_lock = threading.Lock()
         self._snapshot_cache: _CachedSnapshot | None = None
+        self._negative_snapshot_cache: _NegativeCacheEntry | None = None
         self._snapshot_gz_cache: tuple[bytes, bytes, str] | None = None
         self._asset_lock = threading.Lock()
         self._asset_cache: dict[tuple[str, str], _CachedAsset] = {}
@@ -1094,6 +2071,15 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._is_shut_down = threading.Event()
         self._is_shut_down.set()
         super().__init__(server_address, RequestHandlerClass)
+
+    def _subscribe_sse(self, notifier: _SseNotifier) -> bool:
+        return self._sse_watcher.subscribe(notifier)
+
+    def _unsubscribe_sse(self, notifier: _SseNotifier) -> None:
+        self._sse_watcher.unsubscribe(notifier)
+
+    def _is_sse_watcher_active(self) -> bool:
+        return self._sse_watcher.is_active
 
     def serve_forever(self, poll_interval: float = 0.5) -> None:
         """Handle requests until shutdown, waking immediately via stop_event.wakeup_sock."""
@@ -1179,6 +2165,9 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             call_base_shutdown = self._serving and not self._wakeup_loop_active
         if stop_ev is not None:
             stop_ev.set()
+        watcher_mgr = getattr(self, "_sse_watcher", None)
+        if watcher_mgr is not None:
+            watcher_mgr._notify_all()
         if call_base_shutdown:
             super().shutdown()
         if wait_for_loop:
@@ -1201,6 +2190,9 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             stop_ev = getattr(self, "stop_event", None)
             if stop_ev is not None:
                 stop_ev.set()
+            watcher_mgr = getattr(self, "_sse_watcher", None)
+            if watcher_mgr is not None:
+                watcher_mgr._notify_all()
             waiters_cond = getattr(self, "_sse_waiters_cond", None)
             if waiters_cond is not None:
                 with waiters_cond:
@@ -1223,13 +2215,18 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                         if remaining <= 0:
                             break
                         waiters_cond.wait(timeout=min(remaining, 0.05))
+                    if watcher_mgr is not None:
+                        watcher_mgr.close()
                     close_fn = getattr(stop_ev, "close", None)
                     if callable(close_fn):
                         close_fn()
-            elif stop_ev is not None:
-                close_fn = getattr(stop_ev, "close", None)
-                if callable(close_fn):
-                    close_fn()
+            else:
+                if watcher_mgr is not None:
+                    watcher_mgr.close()
+                if stop_ev is not None:
+                    close_fn = getattr(stop_ev, "close", None)
+                    if callable(close_fn):
+                        close_fn()
             super().server_close()
         finally:
             if close_lock is not None:
@@ -1262,6 +2259,9 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             call_base_shutdown = loop_active and not wakeup_active and not on_serving_thread
         if stop_ev is not None:
             stop_ev.set()
+        watcher_mgr = getattr(self, "_sse_watcher", None)
+        if watcher_mgr is not None:
+            watcher_mgr._notify_all()
         if mark_base_shutdown:
             self._BaseServer__shutdown_request = True
         if call_base_shutdown:
@@ -1281,15 +2281,33 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         return _stat_key(st)
 
     def get_published_snapshot(self) -> _CachedSnapshot:
-        """Reuse a validated snapshot while its file identity is unchanged."""
+        """Reuse a validated snapshot or POSIX corrupt-file validation error while file identity is unchanged."""
         canonical_path = os.path.join(self.state_dir, "live_plan.json")
         if sys.platform != "win32":
             cached = self._snapshot_cache
-            if cached is not None and cached.path == canonical_path:
-                if cached.stat_key == (self._lstat_regular_snapshot(canonical_path), None):
-                    return cached
+            neg_cached = self._negative_snapshot_cache
+            if (cached is not None and cached.path == canonical_path) or (
+                neg_cached is not None and neg_cached[0] == canonical_path
+            ):
+                try:
+                    fast_meta = self._lstat_regular_snapshot(canonical_path)
+                except (PlanValidationError, OSError):
+                    fast_meta = None
+                if fast_meta is not None:
+                    if cached is not None and cached.path == canonical_path and cached.stat_key == (fast_meta, None):
+                        return cached
+                    if (
+                        neg_cached is not None
+                        and neg_cached[0] == canonical_path
+                        and neg_cached[1] == fast_meta
+                        and neg_cached[2] == "validation_error"
+                    ):
+                        raise PlanValidationError(neg_cached[3])
 
         with self._snapshot_lock:
+            metadata: _FileKey | None = None
+            parsed = False
+            neg_hit_msg: str | None = None
             try:
                 metadata = self._lstat_regular_snapshot(canonical_path)
                 # Windows ctime may be creation time. Fingerprint and validate the
@@ -1303,17 +2321,49 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 cached = self._snapshot_cache
                 if cached is not None and cached.path == canonical_path and cached.stat_key == key:
                     return cached
-
-                if raw is None:
-                    raw = _read_bounded_bytes(canonical_path, reject_symlink=True)
-                data, content = validate_published_snapshot(_decode_json(raw))
-                snapshot = _build_cached_snapshot(canonical_path, key, data, content)
-                stable = self._lstat_regular_snapshot(canonical_path) == metadata
-            except (PlanValidationError, OSError):
+                if sys.platform != "win32":
+                    neg_cached = self._negative_snapshot_cache
+                    if (
+                        neg_cached is not None
+                        and neg_cached[0] == canonical_path
+                        and neg_cached[1] == metadata
+                        and neg_cached[2] == "validation_error"
+                    ):
+                        neg_hit_msg = neg_cached[3]
+                if neg_hit_msg is None:
+                    parsed = True
+                    if raw is None:
+                        raw = _read_bounded_bytes(canonical_path, reject_symlink=True)
+                    data, content = validate_published_snapshot(_decode_json(raw))
+                    snapshot = _build_cached_snapshot(canonical_path, key, data, content)
+                    stable = self._lstat_regular_snapshot(canonical_path) == metadata
+            except PlanValidationError as exc:
                 self._snapshot_cache = None
                 self._snapshot_gz_cache = None
+                neg_entry: _NegativeCacheEntry | None = None
+                if parsed and sys.platform != "win32" and metadata is not None:
+                    try:
+                        after_meta = self._lstat_regular_snapshot(canonical_path)
+                    except (PlanValidationError, OSError):
+                        after_meta = None
+                    if (
+                        after_meta is not None
+                        and after_meta == metadata
+                        and not _is_racy_stat(after_meta, time.time_ns())
+                    ):
+                        neg_entry = (canonical_path, metadata, "validation_error", str(exc))
+                self._negative_snapshot_cache = neg_entry
+                raise
+            except OSError:
+                self._snapshot_cache = None
+                self._snapshot_gz_cache = None
+                self._negative_snapshot_cache = None
                 raise
 
+            if neg_hit_msg is not None:
+                raise PlanValidationError(neg_hit_msg)
+
+            self._negative_snapshot_cache = None
             self._snapshot_cache = snapshot if stable else None
             if self._snapshot_gz_cache is not None and self._snapshot_gz_cache[0] != snapshot.content_sha256:
                 self._snapshot_gz_cache = None
@@ -1394,8 +2444,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 self._asset_cache[cache_key] = asset
             return asset
 
-
-class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
+class _LivePlanRequestHandlerMixin:
     """Strict localhost request handler serving dashboard assets and live SSE plan events."""
     server_version = "LivePlanDashboard/2.0"
     protocol_version = "HTTP/1.1"
@@ -1746,8 +2795,9 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
         selector: selectors.BaseSelector | None,
         has_wakeup: bool,
         client_read_eof: bool,
+        fs_notifier: _SseNotifier | None = None,
     ) -> tuple[bool, bool, bool]:
-        """Wait up to timeout seconds.
+        """Wait up to timeout seconds, or wake immediately on filesystem/shutdown/disconnect events.
 
         Returns (should_continue, client_read_eof, sent_probe).
         Exits immediately on peer RST/close or server stop; keeps streaming on genuine TCP half-close.
@@ -1768,7 +2818,7 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                 if client_read_eof and self._socket_has_error():
                     return False, True, sent_probe
                 return True, client_read_eof, sent_probe
-            if client_read_eof and not has_wakeup:
+            if client_read_eof and not has_wakeup and fs_notifier is None:
                 if self.server.stop_event.wait(remaining):
                     return False, True, sent_probe
                 if self._socket_has_error():
@@ -1781,11 +2831,15 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                 return not self.server.stop_event.is_set(), client_read_eof, sent_probe
             if not ready:
                 continue
+            fs_woken = False
+            client_broke = False
             for key, _ in ready:
                 if key.data == "wakeup":
                     if self.server.stop_event.is_set():
                         return False, client_read_eof, sent_probe
-                    return not self.server.stop_event.wait(max(0.0, deadline - time.monotonic())), client_read_eof, sent_probe
+                    if self.server.stop_event.wait(min(0.05, max(0.0, deadline - time.monotonic()))):
+                        return False, client_read_eof, sent_probe
+                    break
                 if key.data == "client":
                     status = self._peek_client_status()
                     if status == "closed":
@@ -1799,11 +2853,27 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                         sent_probe = True
                         if not self._probe_peer_alive_after_eof():
                             return False, True, True
-                        break
+                        deadline = min(deadline, time.monotonic() + _SSE_HALF_CLOSED_PROBE_INTERVAL_S)
+                        client_broke = True
+                        continue
                     if status == "data":
                         if drained_unexpected:
-                            return not self.server.stop_event.wait(max(0.0, deadline - time.monotonic())), client_read_eof, sent_probe
-                        drained_unexpected = True
+                            if self.server.stop_event.wait(min(0.05, max(0.0, deadline - time.monotonic()))):
+                                return False, client_read_eof, sent_probe
+                        else:
+                            drained_unexpected = True
+                elif key.data == "fs":
+                    if fs_notifier is not None:
+                        fs_notifier.drain()
+                    fs_woken = True
+            if fs_woken:
+                if self.server.stop_event.is_set():
+                    return False, client_read_eof, sent_probe
+                if client_read_eof and self._socket_has_error():
+                    return False, True, sent_probe
+                return True, client_read_eof, sent_probe
+            if client_broke:
+                continue
         return False, client_read_eof, sent_probe
 
     def _serve_events(self, send_body: bool) -> None:
@@ -1824,6 +2894,9 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
         selector: selectors.BaseSelector | None = None
         has_wakeup = False
+        fs_notifier: _SseNotifier | None = None
+        subscribed_fs = False
+        has_fs_watch = False
         registered_waiter = False
         try:
             with self.server._sse_waiters_cond:
@@ -1872,6 +2945,34 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 selector = None
 
+            # Register directory watcher BEFORE initial snapshot read so no publish()
+            # racing with startup can ever be missed.
+            if selector is not None and sys.platform != "win32" and self.server.poll_hook is None:
+                try:
+                    notifier = _SseNotifier()
+                except OSError:
+                    notifier = None
+                if notifier is not None:
+                    fs_notifier = notifier
+                    try:
+                        subscribed_fs = self.server._subscribe_sse(notifier)
+                    except Exception:
+                        subscribed_fs = False
+                    if subscribed_fs:
+                        read_fd = notifier.fileno_read
+                        if read_fd is not None:
+                            try:
+                                selector.register(read_fd, selectors.EVENT_READ, data="fs")
+                                has_fs_watch = True
+                            except (OSError, ValueError):
+                                has_fs_watch = False
+                    if not has_fs_watch:
+                        if subscribed_fs:
+                            self.server._unsubscribe_sse(notifier)
+                            subscribed_fs = False
+                        notifier.close()
+                        fs_notifier = None
+
             while not self.server.stop_event.is_set():
                 if self.server.poll_hook is not None:
                     try:
@@ -1911,11 +3012,23 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.flush()
                     last_write_at = now
 
-                should_continue, client_read_eof, sent_probe = self._wait_for_poll_or_disconnect(
+                # A live watcher can miss cross-filesystem changes (e.g. WSL).
+                # Notifications still wake the selector immediately. On timeout,
+                # unchanged snapshots cost only the cache's metadata check.
+                wait_timeout = min(
                     _SSE_POLL_INTERVAL_S,
+                    max(0.0, _SSE_HEARTBEAT_INTERVAL_S - (now - last_heartbeat)),
+                )
+                if client_read_eof:
+                    probe_wait = max(0.0, _SSE_HALF_CLOSED_PROBE_INTERVAL_S - (now - last_write_at))
+                    wait_timeout = min(wait_timeout, probe_wait)
+
+                should_continue, client_read_eof, sent_probe = self._wait_for_poll_or_disconnect(
+                    wait_timeout,
                     selector,
                     has_wakeup,
                     client_read_eof,
+                    fs_notifier if has_fs_watch else None,
                 )
                 if sent_probe:
                     last_write_at = time.monotonic()
@@ -1929,12 +3042,40 @@ class LivePlanRequestHandler(http.server.BaseHTTPRequestHandler):
                     selector.close()
                 except OSError:
                     pass
+            if fs_notifier is not None:
+                if subscribed_fs:
+                    self.server._unsubscribe_sse(fs_notifier)
+                fs_notifier.close()
             if registered_waiter:
                 with self.server._sse_waiters_cond:
                     self.server._active_sse_sockets.discard(self.connection)
                     self.server._sse_waiters -= 1
                     if self.server._sse_waiters == 0:
                         self.server._sse_waiters_cond.notify_all()
+
+def _load_server() -> None:
+    """Lazily import http.server/socketserver and construct HTTP server/handler classes."""
+    global _SERVER_LOADED
+    if _SERVER_LOADED:
+        return
+    with _LAZY_LOAD_LOCK:
+        if _SERVER_LOADED:
+            return
+        _load_core()
+        _ensure_stdlib("gzip", "hashlib", "http", "select", "selectors", "socket", "socketserver", "struct", "urllib")
+
+        class ThreadedHTTPServer(_ThreadedHTTPServerMixin, socketserver.ThreadingMixIn, http.server.HTTPServer):
+            """Multi-threaded localhost HTTP server with daemon threads and stat-keyed caching."""
+
+        class LivePlanRequestHandler(_LivePlanRequestHandlerMixin, http.server.BaseHTTPRequestHandler):
+            """Strict localhost request handler serving dashboard assets and live SSE plan events."""
+
+        ThreadedHTTPServer.__qualname__ = "ThreadedHTTPServer"
+        LivePlanRequestHandler.__qualname__ = "LivePlanRequestHandler"
+        g = globals()
+        g.setdefault("ThreadedHTTPServer", ThreadedHTTPServer)
+        g.setdefault("LivePlanRequestHandler", LivePlanRequestHandler)
+        _SERVER_LOADED = True
 
 
 def serve(
@@ -1945,6 +3086,8 @@ def serve(
     stop_event: threading.Event | None = None,
 ) -> None:
     """Start the localhost server and write ready-file upon successful bind."""
+    _load_server()
+    _ensure_stdlib("json", "secrets")
     if assets_dir is None:
         script_dir = os.path.dirname(os.path.abspath(__file__))
         repo_root = os.path.dirname(script_dir)
@@ -2062,6 +3205,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "publish":
+        _load_core()
         result = None
         try:
             result = publish(
@@ -2086,6 +3230,7 @@ def main() -> None:
             sys.exit(1)
 
     elif args.command == "recover":
+        _load_core()
         result = None
         try:
             result = recover(
@@ -2109,11 +3254,29 @@ def main() -> None:
             sys.exit(1)
 
     elif args.command == "serve":
+        _load_server()
         try:
             serve(args.state_dir, args.port, args.ready_file, args.assets_dir)
         except Exception as e:
             sys.stderr.write(f"Server error: {e}\n")
             sys.exit(1)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _CORE_EXPORTS:
+        _load_core()
+        return globals()[name]
+    if name in _SERVER_EXPORTS:
+        _load_server()
+        return globals()[name]
+    if name in _LAZY_STDLIB_EXPORTS:
+        _ensure_stdlib(name)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _CORE_EXPORTS | _SERVER_EXPORTS | _LAZY_STDLIB_EXPORTS)
 
 
 if __name__ == "__main__":

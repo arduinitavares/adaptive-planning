@@ -30,7 +30,7 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: '0.10.12'
-          enable-cache: false
+          enable-cache: true
       - name: Check dashboard scripts and run DOM and triage tests
         run: |
           node --check assets/dashboard/app.js
@@ -40,4 +40,16 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: uv run --frozen --python 3.13 python -B -m scripts.ci_tests
+          UV_COMPILE_BYTECODE: "1"
+        run: |
+          uv run --frozen --python 3.13 python -m compileall -q adaptive_planning scripts tests
+          uv run --frozen --python 3.13 python -B -m scripts.ci_tests
+      - name: Provision isolated package build dependencies
+        run: |
+          python3 -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"], sep="\n")' > "$RUNNER_TEMP/build-requirements.txt"
+          python3 -m pip download --only-binary=:all: --python-version 3.13 --dest "$RUNNER_TEMP/build-wheels" -r "$RUNNER_TEMP/build-requirements.txt"
+      - name: Verify package rebuilds with the warm uv cache
+        run: |
+          export BUILD_WHEELS="$RUNNER_TEMP/build-wheels"
+          export UV_CACHE_DIR="$(uv cache dir)"
+          uv run --offline --frozen --python 3.13 python -B -m unittest tests.packaging_cache_integration

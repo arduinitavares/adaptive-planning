@@ -313,7 +313,7 @@ class GZipResponseMiddleware:
         app: ASGIApp,
         *,
         minimum_size: int = 512,
-        compresslevel: int = 4,
+        compresslevel: int = 1,
         thread_minimum_size: int = 128 * 1024,
     ) -> None:
         self.app = app
@@ -503,7 +503,7 @@ def _compose_app(config, token, clock, store):
     # complete eagerly built stack inside GZipResponseMiddleware and then RequestBoundary
     # so Host/Origin/Bearer checks run outermost and MCPHttpErrors inspects uncompressed JSON.
     app.middleware_stack = RequestBoundary(
-        GZipResponseMiddleware(app.build_middleware_stack(), minimum_size=512, compresslevel=4),
+        GZipResponseMiddleware(app.build_middleware_stack(), minimum_size=512, compresslevel=1),
         config,
         token,
     )
