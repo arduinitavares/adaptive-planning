@@ -603,12 +603,14 @@ def _status_facts(
 
 def _aggregates_from_facts(
     connection: sqlite3.Connection, plan: _Plan, facts: _StatusFacts, *,
-    orphan_uses: int | None = None, get_registry=None,
+    orphan_uses: int | None = None, get_registry=None, precomputed_orphans=None,
 ) -> _Aggregates:
     """Attach coordination aggregates to already-computed status facts."""
     from adaptive_planning.resources import reservation_projections
     plan_id = plan.plan_id
-    reservations, hidden = reservation_projections(connection, plan_id, get_registry=get_registry)
+    reservations, hidden = reservation_projections(
+        connection, plan_id, get_registry=get_registry, precomputed_orphans=precomputed_orphans,
+    )
     if orphan_uses is None:
         orphan_uses = connection.execute(
             "SELECT COUNT(*) FROM resource_uses WHERE plan_id IS NULL AND status!='released'").fetchone()[0]
@@ -1793,7 +1795,7 @@ def list_plans(
 def iter_plan_views(
     connection: sqlite3.Connection, include_terminal: bool = False, *, max_bytes: int | None = None,
 ) -> Iterator[PlanView]:
-    """Yield views inside one read transaction, sharing its lazy resource registry."""
+    """Yield views inside one read transaction, sharing its lazy resource registry and orphan cohorts."""
     from adaptive_planning import resources
     from adaptive_planning.store import store_is_held
 
@@ -1802,7 +1804,25 @@ def iter_plan_views(
     store_sequence = _store_sequence(connection)
     orphan_uses = connection.execute(
         "SELECT COUNT(*) FROM resource_uses WHERE plan_id IS NULL AND status!='released'").fetchone()[0]
-    get_registry = functools.cache(lambda: resources._Registry(connection))
+
+    registry_cache: list[resources._Registry] = []
+
+    def get_registry() -> resources._Registry:
+        if not registry_cache:
+            registry_cache.append(resources._Registry(connection))
+            get_registry._loaded = True
+        return registry_cache[0]
+    get_registry._loaded = False
+
+    orphan_cache: list[tuple[dict[int, ReservationView], int]] = []
+
+    def get_orphans() -> tuple[dict[int, ReservationView], int]:
+        if not orphan_cache:
+            if orphan_uses == 0:
+                orphan_cache.append(({}, 0))
+            else:
+                orphan_cache.append(resources.orphan_reservation_projections(connection, get_registry=get_registry))
+        return orphan_cache[0]
 
     archived_ids: set[str] = set()
     sql_terminal_ids: set[str] = set()
@@ -1872,7 +1892,10 @@ def iter_plan_views(
                 # Preserve the current-revision integrity check even for omitted plans.
                 _history(connection, plan)
                 continue
-            agg = _aggregates_from_facts(connection, plan, facts, orphan_uses=orphan_uses, get_registry=get_registry)
+            agg = _aggregates_from_facts(
+                connection, plan, facts, orphan_uses=orphan_uses,
+                get_registry=get_registry, precomputed_orphans=get_orphans(),
+            )
             view, view_bytes = _plan_view_with_size(
                 connection, plan, agg, status, epoch=epoch, store_sequence=store_sequence)
             del plan, facts, agg

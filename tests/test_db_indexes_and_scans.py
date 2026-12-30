@@ -37,6 +37,8 @@ class TestCoreSqliteIndexes(unittest.TestCase):
     EXPECTED_INDEXES = (
         "idx_plans_dup_obj",
         "idx_plans_dup_fallback",
+        "idx_plans_tab_cover",
+        "idx_restore_attempt_origins_plan_att",
         "idx_capabilities_lookup",
         "idx_capabilities_active_orch",
         "idx_capabilities_attempt_cancel",
@@ -54,6 +56,8 @@ class TestCoreSqliteIndexes(unittest.TestCase):
         "idx_holds_plan_active",
         "idx_holds_plan_active_source",
         "idx_holds_plan_source",
+        "idx_events_host_work_declared_producer",
+        "idx_holds_plan",
         "idx_requests_plan",
         "idx_store_hold_reasons_open",
         "idx_steps_unfinished",
@@ -68,8 +72,11 @@ class TestCoreSqliteIndexes(unittest.TestCase):
         "idx_checkpoints_plan_outcome_disp",
         "idx_checkpoints_passed",
         "idx_imports_plan",
+        "idx_imports_host_task",
         "idx_result_versions_plan_step",
         "idx_resource_redirects_survivor",
+        "idx_absent_host_work_anchor",
+        "idx_host_work_declarations_work",
     )
 
     def test_query_plans_use_targeted_indexes(self):

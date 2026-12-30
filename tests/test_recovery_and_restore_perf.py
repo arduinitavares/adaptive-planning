@@ -194,16 +194,15 @@ class TestIndexEQPAndEnsureIndexesAnalyze(unittest.TestCase):
         "idx_capabilities_plan_attempt",
     )
 
-    def test_pr72_indexes_not_duplicated(self):
-        names = {name for name, _ in schema.NONUNIQUE_INDEX_STATEMENTS}
-        self.assertNotIn("idx_restore_attempt_origins_plan_att", names)
-        self.assertNotIn("idx_imports_host_task", names)
+    def test_restore_and_import_indexes_installed_exactly_once(self):
+        names = [name for name, _ in schema.NONUNIQUE_INDEX_STATEMENTS]
+        shared = ("idx_restore_attempt_origins_plan_att", "idx_imports_host_task")
+        for name in shared:
+            self.assertEqual(names.count(name), 1)
         with closing(sqlite3.connect(":memory:")) as db:
             schema.initialize_schema(db)
             existing = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-            self.assertNotIn("idx_restore_attempt_origins_plan_att", existing)
-            self.assertNotIn("idx_imports_host_task", existing)
-            for name in self.NEW_INDEXES:
+            for name in (*shared, *self.NEW_INDEXES):
                 self.assertIn(name, existing)
 
     def _assert_all_eqps(self, db: sqlite3.Connection, pid: str, epoch: str, phase: str) -> None:

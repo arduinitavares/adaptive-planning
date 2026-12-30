@@ -1528,20 +1528,24 @@ def export_database(store, destination: Path) -> None:
         snapshot.unlink(missing_ok=True)
 
 
-def _declare_inventory_work(db,work,restore_id,epoch,ts,*,orphan_ctx=None):
+def _declare_inventory_work(db,work,restore_id,epoch,ts,*,orphan_ctx=None,get_batch_state=None,work_json=None):
     from adaptive_planning import resources,plans
-    ids=[resources.resolve_resource_id(db,rid) for rid in work.resource_ids]
+    if orphan_ctx is not None:
+        ids=[orphan_ctx.resolve_rid(rid) for rid in work.resource_ids]
+    else:
+        ids=[resources.resolve_resource_id(db,rid) for rid in work.resource_ids]
+    batch_state=get_batch_state() if get_batch_state is not None else None
     claimed=[]
     for claim in sorted(work.resource_claims,key=lambda claim:claim.kind!='repository'):
-        rid=resources.register_claim(db,claim)
+        rid=batch_state.register_claim(claim,immediate=True) if batch_state is not None else resources.register_claim(db,claim)
         if rid in claimed:
             raise DomainError('invalid','Inventory claims collapse to an ambiguous duplicate canonical identity')
         claimed.append(rid)
         ids.append(rid)
-    if claimed and orphan_ctx is not None:
+    if claimed and orphan_ctx is not None and batch_state is None:
         orphan_ctx.invalidate_work(work.work_id, resources_changed=True)
     ids=list(dict.fromkeys(ids))
-    registry=resources._Registry(db)
+    registry=batch_state.registry if batch_state is not None else resources._Registry(db)
     known=bool(ids) and all(any((attestation:=registry.attestations[member.resource_id]) is not None and (attestation.physical is not None or attestation.external_identity is not None) for member in registry.members(rid)) for rid in ids)
     existing=db.execute('SELECT 1 FROM absent_host_work WHERE absent_work_id=?',(work.work_id,)).fetchone()
     if existing:
@@ -1576,7 +1580,7 @@ def _declare_inventory_work(db,work,restore_id,epoch,ts,*,orphan_ctx=None):
             if reason is None or reason[:3]!=(previous['epoch'],'absent-identity',expected):
                 raise DomainError('invalid','Identity reason is not this work original producer obligation')
             db.execute('UPDATE store_hold_reasons SET resolved=1 WHERE reason_id=? AND epoch=?',(identity,reason[0]))
-        record=dict(format=1,producer='inventory',restore_id=restore_id,epoch=epoch,work=plans.to_jsonable(work),members=members,identity_reason_id=identity,prior_producer_id=cohort['parent'][8])
+        record=dict(format=1,producer='inventory',restore_id=restore_id,epoch=epoch,work=plans.to_jsonable(work) if work_json is None else work_json,members=members,identity_reason_id=identity,prior_producer_id=cohort['parent'][8])
         raw=json.dumps(record,sort_keys=True)
         db.execute('INSERT INTO host_work_declarations VALUES(?,?,?,?,?,?,?)',(producer,work.work_id,'inventory',work.actor,work.state,raw,ts))
         db.execute('UPDATE absent_host_work SET producer_id=?,anchor_use_id=coalesce(anchor_use_id,?) WHERE absent_work_id=?',(producer,members[0]['use_id'],work.work_id))
@@ -1605,7 +1609,7 @@ def _declare_inventory_work(db,work,restore_id,epoch,ts,*,orphan_ctx=None):
     if not known:
         identity='absent-identity:'+producer
         db.execute('INSERT INTO store_hold_reasons VALUES(?,?,?,?,0,?)',(identity,epoch,'absent-identity',json.dumps(dict(restore_id=restore_id,work_id=work.work_id,actor=work.actor,producer_id=producer),sort_keys=True),ts))
-    record=dict(format=1,producer='inventory',restore_id=restore_id,epoch=epoch,work=plans.to_jsonable(work),members=members,identity_reason_id=identity)
+    record=dict(format=1,producer='inventory',restore_id=restore_id,epoch=epoch,work=plans.to_jsonable(work) if work_json is None else work_json,members=members,identity_reason_id=identity)
     raw=json.dumps(record,sort_keys=True)
     db.execute('INSERT INTO host_work_declarations VALUES(?,?,?,?,?,?,?)',(producer,work.work_id,'inventory',work.actor,work.state,raw,ts))
     event=dict(producer_id=producer,absent_work_id=work.work_id,actor=work.actor,record_digest=hashlib.sha256(raw.encode()).hexdigest())
@@ -1617,11 +1621,12 @@ def _declare_inventory_work(db,work,restore_id,epoch,ts,*,orphan_ctx=None):
 
 
 def resolve_store_hold(db,command):
-    from adaptive_planning import checkpoints,plans,resources,recovery,reviews
+    from adaptive_planning import checkpoints,imports,plans,resources,recovery,reviews
     from adaptive_planning.types import MutationReceipt
     plan=checkpoints._owner_target(db,command,'resolve_store_hold')
     payload=command.payload
-    checkpoints._event_limits(plans.to_jsonable(payload))
+    payload_json=plans.to_jsonable(payload)
+    checkpoints._event_limits(payload_json)
     checkpoints._text(payload['reason'],'Inventory reason')
     epoch,cutoff=db.execute('SELECT epoch,restore_cutoff FROM installation').fetchone()
     origins=db.execute('SELECT restore_id FROM restore_origins WHERE new_epoch=? AND source_cutoff=?',(epoch,cutoff)).fetchall()
@@ -1637,15 +1642,28 @@ def resolve_store_hold(db,command):
     declared={work.work_id for work in payload['absent_work_inventory']}
     if len(declared)!=len(payload['absent_work_inventory']):
         raise DomainError('invalid','Inventory work identities must be distinct')
+    stopped_resolutions_by_work={}
+    for resolution in payload['resource_resolutions']:
+        if resolution.absent_work_id is not None and resolution.use_id is None and resolution.resolution=='stopped':
+            stopped_resolutions_by_work.setdefault(resolution.absent_work_id,[]).append(resolution)
     for work in payload['absent_work_inventory']:
-        if work.state=='stopped' and not any(resolution.absent_work_id==work.work_id and resolution.use_id is None and resolution.resolution=='stopped' for resolution in payload['resource_resolutions']):
+        if work.state=='stopped' and work.work_id not in stopped_resolutions_by_work:
             raise DomainError('invalid','Stopped work declaration needs an explicit exact whole-work stop resolution')
     all_work_ids=[work_id for work_id, in db.execute('SELECT absent_work_id FROM absent_host_work')]
     preload_ids=list(all_work_ids)
     for resolution in payload['resource_resolutions']:
         if resolution.absent_work_id is not None:
             preload_ids.append(resolution.absent_work_id)
-    orphan_ctx=resources._OrphanContext(db,validated_origins=validated_origins)
+    batch_box=[]
+    def get_batch_state():
+        if not batch_box:
+            batch_box.append(imports._BatchImportState(db,resources._Registry(db)))
+            get_reg._loaded=True
+        return batch_box[0]
+    def get_reg():
+        return get_batch_state().registry
+    get_reg._loaded=False
+    orphan_ctx=resources._OrphanContext(db,get_registry=get_reg,validated_origins=validated_origins)
     orphan_ctx.preload(preload_ids)
     cohorts={}
     def get_cohort(wid):
@@ -1677,17 +1695,16 @@ def resolve_store_hold(db,command):
     if payload['inventory_complete'] and not required<=covered:
         raise DomainError('held','Complete inventory omitted a retained declared writer obligation')
     known=True
-    for work in payload['absent_work_inventory']:
+    for work,work_json in zip(payload['absent_work_inventory'],payload_json['absent_work_inventory']):
         checkpoints._text(work.work_id,'Host work identity')
         checkpoints._text(work.actor,'Host work actor')
-        known=_declare_inventory_work(db,work,restore_id,epoch,ts,orphan_ctx=orphan_ctx) and known
+        known=_declare_inventory_work(db,work,restore_id,epoch,ts,orphan_ctx=orphan_ctx,get_batch_state=get_batch_state,work_json=work_json) and known
         cohorts.pop(work.work_id,None)
         if work.state=='stopped':
             cohort=resources.orphan_cohort(db,work.work_id,_ctx=orphan_ctx)
             cohorts[work.work_id]=cohort
-            if not any(resolution.absent_work_id==work.work_id and resolution.use_id is None and resolution.resolution=='stopped' and
-                       (not resolution.resource_ids or {orphan_ctx.resolve_rid(rid) for rid in resolution.resource_ids}==set(cohort['resource_ids']))
-                       for resolution in payload['resource_resolutions']):
+            if not any((not resolution.resource_ids or {orphan_ctx.resolve_rid(rid) for rid in resolution.resource_ids}==set(cohort['resource_ids']))
+                       for resolution in stopped_resolutions_by_work.get(work.work_id,())):
                 raise DomainError('invalid','Stopped work must resolve its complete exact cohort')
     for resolution in payload['resource_resolutions']:
         checkpoints._text(resolution.reason,'Inventory resolution reason')
@@ -1701,9 +1718,11 @@ def resolve_store_hold(db,command):
             plans._insert_event(db,None,None,'orphan_inventory_unresolved',command.actor,ts,dict(absent_work_id=resolution.absent_work_id,resource_ids=sorted(selected or set(cohort['resource_ids'])),reason=resolution.reason))
             continue
         if resolution.use_id is not None and resolution.absent_work_id is None and resolution.resolution in ('stopped','unresolved'):
+            affected_work_row=db.execute('SELECT absent_work_id FROM resource_uses WHERE use_id=?',(resolution.use_id,)).fetchone()
             reviews.release_resource_use(db,recovery._internal_command(db,command,'release_resource_use',dict(use_id=resolution.use_id,resource_ids=resolution.resource_ids,stopped=resolution.resolution=='stopped',reason=resolution.reason)))
-            orphan_ctx.invalidate_work()
-            cohorts.clear()
+            if affected_work_row is not None and affected_work_row[0] is not None:
+                orphan_ctx.invalidate_work(affected_work_row[0])
+                cohorts.pop(affected_work_row[0],None)
             plan=plans._load_plan(db,plan.plan_id)
             previous=plans._snapshot_proposal(plan)
             continue

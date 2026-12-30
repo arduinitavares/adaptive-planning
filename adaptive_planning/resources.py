@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import PurePosixPath
 
-from adaptive_planning import plans
+from adaptive_planning import plans, schema
 from adaptive_planning.core import MAX_FILE_BYTES, MAX_TEXT_LEN
 from adaptive_planning.ownership import require_kind_capabilities, require_orchestrator
 from adaptive_planning.schema import EVENTS_USE_AUDIT_EXPR
@@ -1915,7 +1915,7 @@ class _OrphanContext:
         self._res_meta: dict[str, tuple[str, str, str, str | None] | None] = {}
         self._preloaded_work_ids: set[str] | None = None
         self._parents: dict[str, tuple] = {}
-        self._declarations: dict[tuple[str, str], list[tuple]] = {}
+        self._declarations: dict[str, dict[str, list[tuple]]] = {}
         self._uses_by_work: dict[str, list[tuple]] = {}
         self._members_by_work: dict[str, list[tuple]] = {}
 
@@ -1972,8 +1972,7 @@ class _OrphanContext:
                 self._parents.pop(work_id, None)
                 self._uses_by_work.pop(work_id, None)
                 self._members_by_work.pop(work_id, None)
-                for key in [k for k in self._declarations if k[1] == work_id]:
-                    self._declarations.pop(key, None)
+                self._declarations.pop(work_id, None)
 
     def validate_restore_origin(self, restore_id: str) -> tuple[str, str]:
         from adaptive_planning import recovery
@@ -2004,7 +2003,7 @@ class _OrphanContext:
                 "FROM host_work_declarations WHERE absent_work_id IN (SELECT value FROM json_each(?))",
                 (payload,),
         ):
-            self._declarations.setdefault((row[0], row[1]), []).append(row[2:])
+            self._declarations.setdefault(row[1], {}).setdefault(row[0], []).append(row[2:])
         self._uses_by_work = {wid: [] for wid in ids}
         rids_needed: set[str] = set()
         for row in self.connection.execute(
@@ -2078,7 +2077,8 @@ class _OrphanContext:
 
     def get_declarations(self, producer_id: str, work_id: str):
         if self._preloaded_work_ids is not None and work_id in self._preloaded_work_ids:
-            return self._declarations.get((producer_id, work_id), [])
+            by_work = self._declarations.get(work_id)
+            return [] if by_work is None else by_work.get(producer_id, [])
         return self.connection.execute(
             "SELECT kind,actor,state,payload FROM host_work_declarations WHERE producer_id=? AND absent_work_id=?",
             (producer_id, work_id),
@@ -2128,7 +2128,16 @@ def _inventory_declaration(connection, producer_id, work_id, actor, host, visite
         matches=_ctx.declared_events().get(producer_id, [])
     else:
         matches=[]
-        for event_actor,raw in connection.execute("SELECT actor,payload FROM events WHERE plan_id IS NULL AND plan_revision IS NULL AND kind='host_work_declared'"):
+        for event_actor,raw in connection.execute(
+            f"SELECT actor,payload FROM events "
+            f"WHERE plan_id IS NULL AND plan_revision IS NULL AND kind='host_work_declared' "
+            f"AND {schema.HOST_WORK_DECLARED_PRODUCER_EXPR} = ? "
+            f"UNION ALL "
+            f"SELECT actor,payload FROM events "
+            f"WHERE plan_id IS NULL AND plan_revision IS NULL AND kind='host_work_declared' "
+            f"AND {schema.HOST_WORK_DECLARED_PRODUCER_EXPR} IS NULL",
+            (producer_id,),
+        ):
             event=_json_object(raw,'host work producer event')
             if event.get('producer_id')==producer_id:
                 matches.append((event_actor,event))
@@ -2228,14 +2237,30 @@ def select_orphan_stop(connection,use_id,resource_ids):
     return work,[member[0] for member in work['remaining']]
 
 
-def reservation_projections(connection, plan_id, *, get_registry=None):
+def orphan_reservation_projections(connection, *, get_registry=None):
+    """Project all unresolved store-global orphan cohorts once per read snapshot."""
+    # With no plan ID, only the global branch of the existing query can
+    # match. Keep cohort checks and hidden counts identical to a single read.
+    return reservation_projections(connection, None, get_registry=get_registry)
+
+
+def reservation_projections(connection, plan_id, *, get_registry=None, precomputed_orphans=None):
     """One coherent verifier anchor or conservative physical fallback, shared by counts and pages."""
-    rows = tuple(connection.execute(
-        "SELECT u.use_id,u.resource_id,u.plan_id,u.attempt_id,u.absent_work_id,u.scope,u.status,u.created_at,u.rowid,"
-        "h.declared_identity FROM resource_uses u LEFT JOIN absent_host_work h ON h.absent_work_id=u.absent_work_id "
-        "WHERE u.plan_id=? OR (u.plan_id IS NULL AND u.status!='released') ORDER BY u.rowid", (plan_id,)))
-    if not rows:
-        return {}, 0
+    if precomputed_orphans is not None:
+        orphan_views, orphan_hidden = precomputed_orphans
+        rows = tuple(connection.execute(
+            "SELECT u.use_id,u.resource_id,u.plan_id,u.attempt_id,u.absent_work_id,u.scope,u.status,u.created_at,u.rowid,"
+            "NULL FROM resource_uses u WHERE u.plan_id=? ORDER BY u.rowid", (plan_id,)))
+        if not rows:
+            return dict(orphan_views), orphan_hidden
+    else:
+        orphan_views, orphan_hidden = None, 0
+        rows = tuple(connection.execute(
+            "SELECT u.use_id,u.resource_id,u.plan_id,u.attempt_id,u.absent_work_id,u.scope,u.status,u.created_at,u.rowid,"
+            "h.declared_identity FROM resource_uses u LEFT JOIN absent_host_work h ON h.absent_work_id=u.absent_work_id "
+            "WHERE u.plan_id=? OR (u.plan_id IS NULL AND u.status!='released') ORDER BY u.rowid", (plan_id,)))
+        if not rows:
+            return {}, 0
     decoded, failed = {}, set()
     # Keep this lazy and local. Legacy rows may not need a registry, and even
     # the same transaction can change identities between projections.
@@ -2361,4 +2386,9 @@ def reservation_projections(connection, plan_id, *, get_registry=None):
             resource_ids=tuple(dict.fromkeys(resolve_rid(item[1]) for item in selected)),
             actor=actor, writer_active=writer, unresolved=any(item[6] == "unresolved" for item in selected),
             repository_exclusive=any(item[5] == "repository" for item in selected))
+    if orphan_views is not None:
+        plan_hidden = len(rows) - len(result)
+        if orphan_views:
+            result = dict(sorted((*result.items(), *orphan_views.items())))
+        return result, plan_hidden + orphan_hidden
     return result, len(rows) - len(result)

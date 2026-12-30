@@ -46,7 +46,7 @@ def _mark_stale(connection, plan_id, now, threshold_seconds, actor):
     items = []
     for row in connection.execute(
             "SELECT attempt_id,step_id,assignee,state,version,definition_version,started_at,payload "
-            "FROM attempts WHERE plan_id=? AND state IN ('assigned','active','submitted') ORDER BY rowid", (plan_id,)):
+            "FROM attempts WHERE plan_id=? AND state IN ('assigned','active','submitted','stale') AND state != 'stale' ORDER BY rowid", (plan_id,)):
         data = attempts._object(row[7], "attempt")
         activity = attempts.activity_timestamp(data)
         if (now - activity).total_seconds() < threshold_seconds:
@@ -1663,7 +1663,7 @@ def recovery_warnings(connection, plan_id, now, threshold_seconds):
     overdue, unassessable = [], []
     for identity, state, version, started_at, raw in connection.execute(
             "SELECT attempt_id,state,version,started_at,payload FROM attempts WHERE plan_id=? "
-            "AND state IN ('assigned','active','submitted') ORDER BY rowid", (plan_id,)):
+            "AND state IN ('assigned','active','submitted','stale') AND state != 'stale' ORDER BY rowid", (plan_id,)):
         try:
             data = attempts._object(raw, "activity observation")
         except DomainError:
