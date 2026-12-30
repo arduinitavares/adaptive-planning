@@ -371,20 +371,20 @@ def _review_after_invalidation(connection, plan_id, invalidation_sequence, revie
     if not reviews:
         return False
     seen = set()
-    for sequence, raw in connection.execute(
-            "SELECT sequence,payload FROM events WHERE plan_id=? ORDER BY sequence", (plan_id,)):
-        try:
-            data = _object(raw, "review audit event")
-        except DomainError:
-            continue
-        review_id = data.get("review_id")
-        if not _nonblank(review_id) or review_id not in reviews or review_id in seen:
-            continue
-        seen.add(review_id)
-        if sequence > invalidation_sequence and _audit_links(data, **links):
-            return True
-        if len(seen) == len(reviews):
-            break
+    with contextlib.closing(_iter_review_provenance_events(connection, plan_id)) as events:
+        for sequence, raw in events:
+            try:
+                data = _object(raw, "review audit event")
+            except DomainError:
+                continue
+            review_id = data.get("review_id")
+            if not _nonblank(review_id) or review_id not in reviews or review_id in seen:
+                continue
+            seen.add(review_id)
+            if sequence > invalidation_sequence and _audit_links(data, **links):
+                return True
+            if len(seen) == len(reviews):
+                break
     return False
 
 
@@ -1359,6 +1359,64 @@ def reopen_attempt(connection: sqlite3.Connection, command: Command) -> Mutation
                            view.metadata, view.metadata, False, None)
 
 
+_BASE_CANCEL_CAPS_SQL: str = (
+    "SELECT capability_id,secret_hash,payload FROM capabilities "
+    "WHERE epoch=? AND plan_id=? AND role='attempt'"
+)
+
+
+def _iter_attempt_cancel_capabilities(
+    connection: sqlite3.Connection,
+    epoch: str,
+    plan_id: PlanId,
+    attempt_id: AttemptId,
+):
+    """Yield (capability_id, secret_hash, payload) for attempt capabilities with exact base error precedence."""
+    int_limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if type(attempt_id) is not str or (0 < int_limit < schema.SAFE_JSON_BYTE_LIMIT):
+        with contextlib.closing(connection.execute(_BASE_CANCEL_CAPS_SQL, (epoch, plan_id))) as cursor:
+            yield from cursor
+        return
+    if not (attempt_id.isascii() and "\x00" not in attempt_id):
+        has_fallback = connection.execute(
+            "SELECT 1 FROM capabilities "
+            f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) IS NULL "
+            "LIMIT 1",
+            (epoch, plan_id),
+        ).fetchone() is not None
+        if has_fallback:
+            with contextlib.closing(connection.execute(_BASE_CANCEL_CAPS_SQL, (epoch, plan_id))) as cursor:
+                yield from cursor
+        return
+    sql = (
+        "SELECT rowid, 0, capability_id, secret_hash, payload FROM capabilities "
+        f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR})=? "
+        "UNION ALL "
+        "SELECT rowid, 1, NULL, NULL, NULL FROM capabilities "
+        f"WHERE epoch=? AND plan_id=? AND role='attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) IS NULL "
+        "ORDER BY 1"
+    )
+    was_in_transaction = bool(getattr(connection, "in_transaction", False))
+    matched: list[tuple[object, object, object]] = []
+    use_base = False
+    try:
+        with contextlib.closing(connection.execute(sql, (epoch, plan_id, attempt_id, epoch, plan_id))) as cursor:
+            for _, is_fallback, cid, secret_hash, raw in cursor:
+                if is_fallback:
+                    use_base = True
+                    break
+                matched.append((cid, secret_hash, raw))
+    except (sqlite3.OperationalError, OverflowError) as exc:
+        if not _is_batch_prefetch_fallback_error(exc, connection, was_in_transaction):
+            raise
+        use_base = True
+    if use_base:
+        with contextlib.closing(connection.execute(_BASE_CANCEL_CAPS_SQL, (epoch, plan_id))) as cursor:
+            yield from cursor
+        return
+    yield from matched
+
+
 def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: AttemptId, reason: str, *,
                    restored_proof_value=None, imported_proof_value=None) -> None:
     """Logically cancel an exact claim; unresolved writer use and scope are never released by cancellation."""
@@ -1392,17 +1450,16 @@ def cancel_attempt(connection: sqlite3.Connection, plan_id: PlanId, attempt_id: 
             or row[5] != step.definition["definition_version"]):
         raise DomainError("invalid", "The attempt has no coherent frozen definition")
     capability_ids = []
-    for cid, secret_hash, raw in connection.execute(
-            "SELECT capability_id,secret_hash,payload FROM capabilities WHERE epoch=? AND plan_id=? AND role='attempt'",
-            (epoch, plan_id)):
-        try:
-            binding = json.loads(raw)
-        except (ValueError, TypeError):
-            continue
-        if (isinstance(binding, dict) and binding.get("attempt_id") == attempt_id
-                and binding.get("generation") == plan.generation and isinstance(secret_hash, str)
-                and len(secret_hash) == 64):
-            capability_ids.append(cid)
+    with contextlib.closing(_iter_attempt_cancel_capabilities(connection, epoch, plan_id, attempt_id)) as caps:
+        for cid, secret_hash, raw in caps:
+            try:
+                binding = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if (isinstance(binding, dict) and binding.get("attempt_id") == attempt_id
+                    and binding.get("generation") == plan.generation and isinstance(secret_hash, str)
+                    and len(secret_hash) == 64):
+                capability_ids.append(cid)
     if restored:
         recovery.clear_restored_stale(
             connection, plan_id, attempt_id,

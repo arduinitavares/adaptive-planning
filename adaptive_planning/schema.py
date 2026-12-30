@@ -217,6 +217,20 @@ HOLDS_SOURCE_ID_EXPR: str = (
     "ELSE NULL END"
 )
 
+CAPABILITIES_ATTEMPT_CANCEL_EXPR: str = (
+    f"CASE WHEN {_safe_ascii_text('capability_id')} "
+    f"AND {_safe_ascii_text('secret_hash')} "
+    f"AND {_safe_ascii_text('payload')} "
+    f"AND (length(CAST(payload AS BLOB)) < {SAFE_JSON_BYTE_LIMIT} OR payload NOT GLOB '*{_SAFE_JSON_DIGIT16}*') "
+    r"AND instr(payload, '\u') = 0 "
+    f"AND {_single_json_key_guard('payload', 'attempt_id')} "
+    "AND json_valid(payload) "
+    "THEN CASE WHEN json_type(payload) = 'object' "
+    "AND json_type(payload, '$.attempt_id') = 'text' "
+    "THEN json_extract(payload, '$.attempt_id') ELSE NULL END "
+    "ELSE NULL END"
+)
+
 # Clean non-attempt capabilities without an "attempt_id" key evaluate to
 # CAST(capability_id AS BLOB): a per-row unique BLOB value that never equals
 # any TEXT attempt_id, never enters the IS NULL fail-closed sentinel bucket,
@@ -546,6 +560,9 @@ WHERE revoked = 0;""",
     json_extract(payload, '$.generation')
 )
 WHERE role = 'attempt' AND revoked = 0 AND valid_until IS NULL AND json_valid(payload);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_capabilities_attempt_cancel
+ON capabilities (epoch, plan_id, ({CAPABILITIES_ATTEMPT_CANCEL_EXPR}))
+WHERE role = 'attempt';""",
     f"""CREATE INDEX IF NOT EXISTS idx_capabilities_plan_attempt
 ON capabilities (plan_id, ({CAPS_ATTEMPT_ID_EXPR}));""",
     # 6. resources
@@ -867,6 +884,9 @@ ON holds (plan_id, ({HOLDS_SOURCE_ID_EXPR}));""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan ON events (plan_id);""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_published ON events (plan_id, kind, published_at);""",
     """CREATE INDEX IF NOT EXISTS idx_events_plan_kind_seq ON events (plan_id, kind, sequence);""",
+    """CREATE INDEX IF NOT EXISTS idx_events_plan_has_rev_seq
+ON events (plan_id, (plan_revision IS NOT NULL), sequence DESC)
+WHERE (plan_revision IS NOT NULL) = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
     f"""CREATE INDEX IF NOT EXISTS idx_events_plan_use_audit ON events (plan_id, ({EVENTS_USE_AUDIT_EXPR}), sequence)
@@ -1003,22 +1023,21 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
             tbl = _index_table_name(name, statement)
             if tbl is not None and tbl not in stale_stat1_tables:
                 stale_stat1_tables.append(tbl)
-        for idx_name, tbl in _FULL_COVERAGE_ANALYZE_INDEXES:
-            if idx_name not in existing or tbl in stale_stat1_tables:
+        # Missing stats only signal a stale index when it covers the table.
+        # Empty partial indexes need no stat row on many SQLite versions.
+        stats = {(tbl, idx) for tbl, idx in connection.execute("SELECT tbl, idx FROM sqlite_stat1")}
+        analyzed = {tbl for tbl, _ in stats}
+        for tbl in sorted(analyzed.intersection(_NONUNIQUE_INDEX_TABLES.values())):
+            if tbl in stale_stat1_tables:
                 continue
-            has_tbl_stats = connection.execute(
-                "SELECT 1 FROM sqlite_stat1 WHERE tbl = ? LIMIT 1", (tbl,)
-            ).fetchone() is not None
-            if not has_tbl_stats:
+            missing = {name for name, table in _NONUNIQUE_INDEX_TABLES.items()
+                       if table == tbl and name in existing and (tbl, name) not in stats}
+            if not missing:
                 continue
-            has_idx_stats = connection.execute(
-                "SELECT 1 FROM sqlite_stat1 WHERE tbl = ? AND idx = ? LIMIT 1",
-                (tbl, idx_name),
-            ).fetchone() is not None
-            if not has_idx_stats and connection.execute(
-                f'SELECT 1 FROM "{tbl}" LIMIT 1'
-            ).fetchone() is not None:
-                stale_stat1_tables.append(tbl)
+            if any(row[1] in missing and (not row[4] or (row[1], tbl) in _FULL_COVERAGE_ANALYZE_INDEXES)
+                   for row in connection.execute(f'PRAGMA index_list("{tbl}")')):
+                if connection.execute(f'SELECT 1 FROM "{tbl}" LIMIT 1').fetchone() is not None:
+                    stale_stat1_tables.append(tbl)
 
     if not to_apply and not stale_stat1_tables:
         return ()
