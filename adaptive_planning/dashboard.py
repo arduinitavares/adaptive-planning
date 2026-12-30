@@ -591,10 +591,9 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     def tab_page(tab, after, before, limit):
         return service._run_read(lambda db: read_tab(db, tab, after, before, limit))
 
-    def measurements_page(request):
+    def _measurements_response(request, *, is_api: bool):
         def read():
             from adaptive_planning.measurement_dashboard import COHORTS, render_measurement_limit, render_measurements
-            is_api = request.url.path == "/api/measurements"
             allowed = {"plan_id", "after", "limit"} | (set() if is_api else {"cohort"})
             values = _query(request, allowed)
             cohort = values.get("cohort", "all" if values.get("plan_id") else "operational")
@@ -620,8 +619,19 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
                                     status_code=413 if plan_id else 200, headers=HEADERS)
             if is_api:
                 return Response(content=encoded, media_type="application/json", headers=HEADERS)
-            return HTMLResponse(render_measurements(data, cohort, values), headers=HEADERS)
+            raw_root = str(request.scope.get("root_path") or "").rstrip("/")
+            base_path = raw_root if (raw_root.startswith("/") and not raw_root.startswith("//")) else ""
+            return HTMLResponse(
+                render_measurements(data, cohort, values, json_bytes=len(encoded), base_path=base_path),
+                headers=HEADERS,
+            )
         return _public_read(read)
+
+    def measurements_page(request):
+        return _measurements_response(request, is_api=False)
+
+    def measurements_api(request):
+        return _measurements_response(request, is_api=True)
 
     def index(request):
         def read():
@@ -968,7 +978,7 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
     return [Route("/", index, methods=["GET", "HEAD"]),
             Route("/api/plan-actions", action_endpoint(service), methods=["POST"]),
             Route("/measurements", measurements_page, methods=["GET", "HEAD"]),
-            Route("/api/measurements", measurements_page, methods=["GET", "HEAD"]),
+            Route("/api/measurements", measurements_api, methods=["GET", "HEAD"]),
             Route("/plans/{plan_id}", plan_page, methods=["GET", "HEAD"]),
             Route("/api/plans", api_plans, methods=["GET", "HEAD"]),
             Route("/api/plan-index", api_plan_index, methods=["GET", "HEAD"]),

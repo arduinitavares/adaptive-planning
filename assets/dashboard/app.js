@@ -445,7 +445,7 @@
     let edgeElementsMap = new Map(); // edgeKey -> { el, fromId, toId, d, state }
     let incidentEdgesMap = new Map(); // stepId -> Array<edgeEntry>
     let lastStepStatuses = new Map(); // stepId -> status
-    let cachedLayout = null; // { stepIds, stepDeps, availableWidth, positions, totalWidth, totalHeight, horizontal }
+    let cachedLayout = null; // { stepIds, stepDeps, availableWidth, minFixedAvail, maxFixedAvail, maxFixedInclusive, positions, totalWidth, totalHeight, horizontal, nodeWidth, fixedWidth, routeRef, planStepsRef, executableOnly, selectedStepId }
     let lastObservedGraphWidth = null;
     let hasResizeObserver = false;
     let pendingLegacyRafId = null;
@@ -723,6 +723,11 @@
       return count;
     }
 
+    const MAX_HORIZONTAL_NODE_WIDTH = 248;
+    const MIN_VERTICAL_NODE_WIDTH = 124;
+    const MAX_VERTICAL_NODE_WIDTH = 240;
+    const COMPACT_GRAPH_BREAKPOINT = 400;
+
     function computeDagLayout(steps, availableWidth) {
       const stepsById = new Map();
       for (let i = 0; i < steps.length; i++) {
@@ -785,33 +790,73 @@
 
       const containerEl = availableWidth == null ? document.getElementById('graph-container') : null;
       const available = availableWidth != null ? availableWidth : (containerEl ? containerEl.clientWidth : 800);
-      const padding = available < 400 ? 10 : 24;
+      const compact = available < COMPACT_GRAPH_BREAKPOINT;
+      const padding = compact ? 10 : 24;
+      const regimeMin = compact ? -Infinity : COMPACT_GRAPH_BREAKPOINT;
+      const regimeMax = compact ? COMPACT_GRAPH_BREAKPOINT : Infinity;
       // Give each 2px stroke a 4px lane, including at the turns. Reserve the
       // 12px arrowhead and keep any overflow inside the scrollable graph.
       const pitch = 4;
       const gutter = (assignTracks(layers, branches) + 1) * pitch;
       const extra = Math.max(0, gutter - padding);
       const gap = Math.max(36, 2 * gutter + 12);
-      const horizontal = layers.length * 200 + (layers.length - 1) * gap + padding * 2 <= available;
+      const horizThreshold = layers.length * 200 + (layers.length - 1) * gap + padding * 2;
+      const horizontal = horizThreshold <= available;
       let maxSiblings = 1;
       for (let i = 0; i < layers.length; i++) {
         if (layers[i].length > maxSiblings) maxSiblings = layers[i].length;
       }
       const nodeWidth = horizontal
-        ? Math.min(248, (available - padding * 2 - gap * (Math.max(1, layers.length) - 1)) / Math.max(1, layers.length))
-        : Math.max(124, Math.min(240, (available - padding * 2 - extra - 16 * (maxSiblings - 1)) / maxSiblings));
+        ? Math.min(MAX_HORIZONTAL_NODE_WIDTH, (available - padding * 2 - gap * (Math.max(1, layers.length) - 1)) / Math.max(1, layers.length))
+        : Math.max(MIN_VERTICAL_NODE_WIDTH, Math.min(MAX_VERTICAL_NODE_WIDTH, (available - padding * 2 - extra - 16 * (maxSiblings - 1)) / maxSiblings));
       const nodeHeight = 128;
       const positions = new Map();
-      const totalWidth = horizontal ? available : Math.max(available, maxSiblings * (nodeWidth + 16) - 16 + padding * 2 + extra);
+      // Once cards reach a fixed width, CSS can center the whole graph without
+      // changing the coordinates of every node and dependency.
+      const rowWidth = layers.length * nodeWidth + (layers.length - 1) * gap;
+      const vertSpan = maxSiblings * (nodeWidth + 16) - 16;
+      const vertIntrinsicWidth = vertSpan + padding * 2 + extra;
+      const totalWidth = horizontal
+        ? Math.min(available, rowWidth + padding * 2)
+        : (nodeWidth > MIN_VERTICAL_NODE_WIDTH && nodeWidth < MAX_VERTICAL_NODE_WIDTH
+          ? available
+          : vertIntrinsicWidth);
       const totalHeight = horizontal
         ? maxSiblings * (nodeHeight + 24) - 24 + padding * 2 + extra
         : layers.length * (nodeHeight + gap) - gap + padding * 2;
 
-      const left = (totalWidth - layers.length * nodeWidth - (layers.length - 1) * gap) / 2;
+      const fixedWidth = horizontal
+        ? nodeWidth === MAX_HORIZONTAL_NODE_WIDTH
+        : nodeWidth === MAX_VERTICAL_NODE_WIDTH;
+      let minFixedAvail = available;
+      let maxFixedAvail = available;
+      let maxFixedInclusive = true;
+      if (horizontal && nodeWidth === MAX_HORIZONTAL_NODE_WIDTH) {
+        const horizMaxWidth = layers.length * MAX_HORIZONTAL_NODE_WIDTH + (layers.length - 1) * gap + padding * 2;
+        minFixedAvail = Math.max(regimeMin, horizMaxWidth);
+        maxFixedAvail = regimeMax;
+        maxFixedInclusive = false;
+      } else if (!horizontal && nodeWidth === MAX_VERTICAL_NODE_WIDTH) {
+        minFixedAvail = Math.max(regimeMin, vertIntrinsicWidth);
+        maxFixedAvail = Math.min(regimeMax, horizThreshold);
+        maxFixedInclusive = false;
+      } else if (!horizontal && nodeWidth === MIN_VERTICAL_NODE_WIDTH) {
+        const strictCap = Math.min(regimeMax, horizThreshold);
+        minFixedAvail = regimeMin;
+        if (vertIntrinsicWidth < strictCap) {
+          maxFixedAvail = vertIntrinsicWidth;
+          maxFixedInclusive = true;
+        } else {
+          maxFixedAvail = strictCap;
+          maxFixedInclusive = false;
+        }
+      }
+
+      const left = (totalWidth - rowWidth) / 2;
       let margin = horizontal ? totalHeight : totalWidth;
       for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
         const layerSteps = layers[layerIdx];
-        const width = !horizontal && layerSteps.length === 1 ? Math.min(240, totalWidth - padding * 2 - extra) : nodeWidth;
+        const width = !horizontal && layerSteps.length === 1 ? Math.min(MAX_VERTICAL_NODE_WIDTH, totalWidth - padding * 2 - extra) : nodeWidth;
         const span = layerSteps.length * (horizontal ? nodeHeight + 24 : width + 16) - (horizontal ? 24 : 16);
         for (let stepIdx = 0; stepIdx < layerSteps.length; stepIdx++) {
           const step = layerSteps[stepIdx];
@@ -838,7 +883,18 @@
           if (!target.inputs.has(pos)) target.inputs.set(pos, target.inputs.size + 1);
         }
       }
-      return { positions, totalWidth, totalHeight, horizontal, nodeWidth, availableWidth: available };
+      return {
+        positions,
+        totalWidth,
+        totalHeight,
+        horizontal,
+        nodeWidth,
+        fixedWidth,
+        availableWidth: available,
+        minFixedAvail,
+        maxFixedAvail,
+        maxFixedInclusive
+      };
     }
 
     function isSameTopology(activeSteps, layout) {
@@ -965,6 +1021,8 @@
       }
       incidentEdgesMap.clear();
       const seenEdgeKeys = new Set();
+      const useFrag = typeof document.createDocumentFragment === 'function';
+      let edgeFrag = null;
 
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i];
@@ -1003,7 +1061,12 @@
             pathEl.classList.add('edge-path');
             entry = { el: pathEl, fromId: depId, toId: step.id, d: pathData, state: null };
             applyEdgeState(entry, nextState);
-            graphSvg.appendChild(pathEl);
+            if (useFrag) {
+              if (!edgeFrag) edgeFrag = document.createDocumentFragment();
+              edgeFrag.appendChild(pathEl);
+            } else {
+              graphSvg.appendChild(pathEl);
+            }
             edgeElementsMap.set(key, entry);
           }
 
@@ -1030,6 +1093,8 @@
           edgeElementsMap.delete(key);
         }
       }
+
+      if (edgeFrag) graphSvg.appendChild(edgeFrag);
     }
 
     function renderNodes(steps, positions, topologyChanged) {
@@ -1044,6 +1109,9 @@
           }
         }
       }
+
+      const useFrag = typeof document.createDocumentFragment === 'function';
+      let nodeFrag = null;
 
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i];
@@ -1103,7 +1171,12 @@
             }
           });
 
-          graphNodes.appendChild(nodeEl);
+          if (useFrag) {
+            if (!nodeFrag) nodeFrag = document.createDocumentFragment();
+            nodeFrag.appendChild(nodeEl);
+          } else {
+            graphNodes.appendChild(nodeEl);
+          }
           rec = {
             nodeEl,
             idEl,
@@ -1200,6 +1273,8 @@
           rec.nodeEl.className = cls;
         }
       }
+
+      if (nodeFrag) graphNodes.appendChild(nodeFrag);
     }
 
     function renderRetired(retiredSteps) {
@@ -1273,7 +1348,27 @@
       return containerEl ? containerEl.clientWidth : 800;
     }
 
+    function isWidthInInvariantRange(layout, width) {
+      if (!layout) return false;
+      if (layout.availableWidth === width) return true;
+      return width >= layout.minFixedAvail &&
+        (layout.maxFixedInclusive ? width <= layout.maxFixedAvail : width < layout.maxFixedAvail);
+    }
+
     function renderGraph(availableWidth) {
+      const resolvedWidth = availableWidth != null ? availableWidth : readGraphContainerWidth();
+      if (
+        cachedLayout &&
+        cachedLayout.routeRef === route &&
+        cachedLayout.planStepsRef === currentPlan.steps &&
+        cachedLayout.executableOnly === executableOnly &&
+        cachedLayout.selectedStepId === selectedStepId &&
+        isWidthInInvariantRange(cachedLayout, resolvedWidth)
+      ) {
+        cachedLayout.availableWidth = resolvedWidth;
+        return;
+      }
+
       const allSteps = executableOnly ? currentPlan.steps : route.steps;
       // Retired steps are excluded from map DAG layout
       const activeSteps = [];
@@ -1301,9 +1396,8 @@
       graphEmpty.hidden = true;
       graphViewport.hidden = false;
 
-      const resolvedWidth = availableWidth != null ? availableWidth : readGraphContainerWidth();
       const topologyChanged = !isSameTopology(activeSteps, cachedLayout);
-      const widthChanged = !topologyChanged && cachedLayout.availableWidth !== resolvedWidth;
+      const widthChanged = !topologyChanged && !isWidthInInvariantRange(cachedLayout, resolvedWidth);
       let geometryChanged = topologyChanged;
 
       if (topologyChanged || widthChanged) {
@@ -1313,7 +1407,8 @@
           prevLayout.totalWidth !== computed.totalWidth ||
           prevLayout.totalHeight !== computed.totalHeight ||
           prevLayout.horizontal !== computed.horizontal ||
-          prevLayout.nodeWidth !== computed.nodeWidth;
+          prevLayout.nodeWidth !== computed.nodeWidth ||
+          prevLayout.fixedWidth !== computed.fixedWidth;
 
         const stepIds = topologyChanged ? activeSteps.map(s => s.id) : prevLayout.stepIds;
         const stepDeps = topologyChanged
@@ -1323,20 +1418,35 @@
           stepIds,
           stepDeps,
           availableWidth: computed.availableWidth,
+          minFixedAvail: computed.minFixedAvail,
+          maxFixedAvail: computed.maxFixedAvail,
+          maxFixedInclusive: computed.maxFixedInclusive,
           positions: geometryChanged ? computed.positions : prevLayout.positions,
           totalWidth: computed.totalWidth,
           totalHeight: computed.totalHeight,
           horizontal: computed.horizontal,
-          nodeWidth: computed.nodeWidth
+          nodeWidth: computed.nodeWidth,
+          fixedWidth: computed.fixedWidth,
+          routeRef: route,
+          planStepsRef: currentPlan.steps,
+          executableOnly,
+          selectedStepId
         };
 
         if (geometryChanged) {
+          graphViewport.dataset.fixedWidth = String(computed.fixedWidth);
           graphViewport.style.width = `${computed.totalWidth}px`;
           graphViewport.style.height = `${computed.totalHeight}px`;
           graphSvg.setAttribute('width', String(computed.totalWidth));
           graphSvg.setAttribute('height', String(computed.totalHeight));
           graphSvg.setAttribute('viewBox', `0 0 ${computed.totalWidth} ${computed.totalHeight}`);
         }
+      } else {
+        cachedLayout.availableWidth = resolvedWidth;
+        cachedLayout.routeRef = route;
+        cachedLayout.planStepsRef = currentPlan.steps;
+        cachedLayout.executableOnly = executableOnly;
+        cachedLayout.selectedStepId = selectedStepId;
       }
 
       renderEdges(activeSteps, cachedLayout.positions, cachedLayout.horizontal, topologyChanged, geometryChanged);
@@ -1390,6 +1500,7 @@
         nextRec.nodeEl.setAttribute('aria-pressed', 'true');
         nextRec.lastSelected = true;
       }
+      if (cachedLayout) cachedLayout.selectedStepId = stepId;
 
       if (retiredList && retiredList.children.length > 0) {
         const retiredItems = retiredList.querySelectorAll('.retired-item');
