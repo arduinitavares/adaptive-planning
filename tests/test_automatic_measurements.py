@@ -241,8 +241,8 @@ class AutomaticMeasurements(unittest.TestCase):
         self.f.store.write(seed_events)
 
         # Capture the actual trace SQL emitted by overview read_measurements(None) -> derive_batch(),
-        # verify its EXPLAIN QUERY PLAN ranks via covering index before PK payload lookup, and
-        # instrument payload reads to assert only the newest 40 per plan are decoded.
+        # verify its EXPLAIN QUERY PLAN uses per-plan reverse idx_events_plan seeks (zero temp B-trees),
+        # and instrument payload reads to assert only the newest 40 per plan are decoded.
         captured_trace_sql = []
         qplans = []
         decoded_markers = []
@@ -257,7 +257,7 @@ class AutomaticMeasurements(unittest.TestCase):
 
         def wrapped_derive_batch(db, *args, **kwargs):
             def on_sql(sql):
-                if "ROW_NUMBER()" in sql and "events" in sql:
+                if "FROM events WHERE plan_id=" in sql and "LIMIT 40" in sql:
                     captured_trace_sql.append(sql)
             db.set_trace_callback(on_sql)
             try:
@@ -274,10 +274,12 @@ class AutomaticMeasurements(unittest.TestCase):
         ):
             overview = self.f.service.read_measurements(None)
 
-        self.assertEqual(len(captured_trace_sql), 1)
-        self.assertEqual(len(qplans), 1)
-        self.assertTrue(any("COVERING INDEX idx_events_plan" in line for line in qplans[0]), qplans[0])
-        self.assertTrue(any("INTEGER PRIMARY KEY" in line for line in qplans[0]), qplans[0])
+        self.assertEqual(len(captured_trace_sql), 2)
+        self.assertEqual(len(qplans), 2)
+        for qp in qplans:
+            self.assertTrue(any("idx_events_plan" in line for line in qp), qp)
+            self.assertFalse(any("TEMP B-TREE" in line for line in qp), qp)
+        self.assertFalse(any("ROW_NUMBER()" in sql for sql in captured_trace_sql))
         self.assertEqual(len(decoded_markers), 80)  # 40 per plan, NOT 110
         by_id = {p["plan_id"]: p["lifecycle"]["trace"] for p in overview["plans"]}
         for pid in (p1, p2):

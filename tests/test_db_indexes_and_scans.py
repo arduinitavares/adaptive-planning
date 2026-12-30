@@ -35,26 +35,46 @@ def _eqp_text(db: sqlite3.Connection, sql: str, params=()) -> str:
 
 class TestCoreSqliteIndexes(unittest.TestCase):
     EXPECTED_INDEXES = (
+        "idx_plans_dup_obj",
+        "idx_plans_dup_fallback",
         "idx_plans_tab_cover",
         "idx_restore_attempt_origins_plan_att",
         "idx_capabilities_lookup",
         "idx_capabilities_active_orch",
+        "idx_capabilities_attempt_cancel",
+        "idx_capabilities_plan_attempt",
         "idx_events_plan_kind_seq",
+        "idx_events_plan_has_rev_seq",
         "idx_events_lifecycle",
-        "idx_events_host_work_declared_producer",
+        "idx_events_plan_history",
+        "idx_events_checkpoint_attempt",
+        "idx_events_plan_invalidation_id",
+        "idx_events_assign_attempt",
+        "idx_events_resolve_attempt",
         "idx_reviews_plan_step_attempt",
         "idx_reviews_plan_attempt_step",
         "idx_holds_plan_active",
+        "idx_holds_plan_active_source",
+        "idx_holds_plan_source",
+        "idx_events_host_work_declared_producer",
         "idx_holds_plan",
         "idx_requests_plan",
         "idx_store_hold_reasons_open",
         "idx_steps_unfinished",
+        "idx_steps_unfinished_state",
+        "idx_steps_plan_state",
+        "idx_steps_plan_bad_payload",
         "idx_attempts_live_plan",
+        "idx_attempts_meas_order",
+        "idx_attempts_meas_cover",
         "idx_resource_uses_nonreleased_plan",
         "idx_checkpoints_plan_seq",
+        "idx_checkpoints_plan_outcome_disp",
+        "idx_checkpoints_passed",
         "idx_imports_plan",
         "idx_imports_host_task",
         "idx_result_versions_plan_step",
+        "idx_resource_redirects_survivor",
         "idx_absent_host_work_anchor",
         "idx_host_work_declarations_work",
     )
@@ -84,9 +104,20 @@ class TestCoreSqliteIndexes(unittest.TestCase):
                     ("capabilities_active", "idx_capabilities_active_orch",
                      "SELECT payload FROM capabilities WHERE plan_id = ? AND role = 'orchestrator' AND revoked = 0 "
                      "ORDER BY rowid DESC LIMIT 1", (pid,)),
+                    ("capabilities_attempt_cancel", "idx_capabilities_attempt_cancel",
+                     "SELECT rowid, 0, capability_id, secret_hash, payload FROM capabilities "
+                     f"WHERE epoch = ? AND plan_id = ? AND role = 'attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) = ? "
+                     "UNION ALL "
+                     "SELECT rowid, 1, NULL, NULL, NULL FROM capabilities "
+                     f"WHERE epoch = ? AND plan_id = ? AND role = 'attempt' AND ({schema.CAPABILITIES_ATTEMPT_CANCEL_EXPR}) IS NULL "
+                     "ORDER BY 1", (epoch, pid, "att-1", epoch, pid)),
                     ("is_archived", "idx_events_lifecycle",
                      "SELECT kind FROM events WHERE plan_id = ? AND kind IN ('archive_plan', 'restore_plan') "
                      "ORDER BY sequence DESC LIMIT 1", (pid,)),
+                    ("events_plan_has_rev_seq", "idx_events_plan_has_rev_seq",
+                     "SELECT published_at, kind, payload FROM events "
+                     "WHERE plan_id = ?1 AND (plan_revision IS NOT NULL) = 1 AND plan_revision BETWEEN 1 AND ?2 "
+                     "ORDER BY sequence DESC LIMIT 100", (pid, 10)),
                     ("invalidations_count", "idx_events_plan_kind_seq",
                      "SELECT COUNT(*) FROM events WHERE plan_id = ? AND kind = 'invalidate_result'", (pid,)),
                     ("reviews_step_prefix", "idx_reviews_plan_step_attempt",
@@ -100,10 +131,18 @@ class TestCoreSqliteIndexes(unittest.TestCase):
                     ("store_is_held", "idx_store_hold_reasons_open",
                      "SELECT store_hold OR EXISTS(SELECT 1 FROM store_hold_reasons WHERE resolved = 0) "
                      "FROM installation WHERE id = 1", ()),
-                    ("steps_unfinished", "idx_steps_unfinished",
+                    ("steps_unfinished", "idx_steps_unfinished_state",
                      "SELECT 1 FROM steps WHERE plan_id = ? AND state NOT IN ('complete', 'retired')", (pid,)),
+                    ("steps_plan_state_group", "idx_steps_plan_state",
+                     "SELECT plan_id, state, COUNT(*) FROM steps WHERE plan_id IN (?) GROUP BY plan_id, state", (pid,)),
+                    ("steps_plan_bad_payload", "idx_steps_plan_bad_payload",
+                     f"SELECT DISTINCT plan_id FROM steps WHERE plan_id IN (?) AND {schema.STEPS_BAD_PAYLOAD_EXPR} = 1", (pid,)),
                     ("attempts_live", "idx_attempts_live_plan",
                      f"SELECT 1 FROM attempts WHERE plan_id = ? AND state IN ({plans._LIVE_SQL})", (pid,)),
+                    ("attempts_meas_cover", "idx_attempts_meas_cover",
+                     "SELECT rowid,plan_id,attempt_id,step_id,assignee,state,definition_version,"
+                     f"started_at,stopped_at,{schema.ATTEMPTS_RESULT_VERSION_EXPR} "
+                     "FROM attempts WHERE plan_id IN (?) AND typeof(attempt_id) <> 'null'", (pid,)),
                     ("uses_nonreleased", "idx_resource_uses_nonreleased_plan",
                      "SELECT COUNT(*) FROM resource_uses WHERE plan_id = ? AND status != 'released'", (pid,)),
                     ("checkpoints_plan_seq", "idx_checkpoints_plan_seq",
@@ -112,6 +151,8 @@ class TestCoreSqliteIndexes(unittest.TestCase):
                      "SELECT import_id FROM imports WHERE plan_id = ?", (pid,)),
                     ("result_versions_step", "idx_result_versions_plan_step",
                      "SELECT result_version FROM result_versions WHERE plan_id = ? AND step_id = ?", (pid, "a")),
+                    ("resource_redirects_survivor", "idx_resource_redirects_survivor",
+                     "SELECT retired_id FROM resource_redirects WHERE survivor_id = ?", ("res-1",)),
                 )
                 for label, expected_idx, sql, params in cases:
                     with self.subTest(label=label):
@@ -1013,12 +1054,18 @@ class TestReviewAndInvalidationFailClosedProvenance(unittest.TestCase):
                     "SELECT MAX(sequence) FROM events WHERE plan_id=? AND kind='record_review'", (pid,)).fetchone()[0]
                 through_review = db.execute(
                     "SELECT COUNT(*) FROM events WHERE plan_id=? AND sequence<=?", (pid, latest_review)).fetchone()[0]
+                through_review_provenance = db.execute(
+                    f"SELECT COUNT(*) FROM events WHERE plan_id=? AND sequence<=? "
+                    f"AND ({schema.EVENTS_BAD_JSON_EXPR} = 1 OR {schema.EVENTS_REVIEW_REF_EXPR} = 1)",
+                    (pid, latest_review),
+                ).fetchone()[0]
                 db.executemany("INSERT INTO events(plan_id, kind, published_at, payload) VALUES(?, 'heartbeat', ?, '{}')",
                                [(pid, f.clock().isoformat())] * 250)
                 with mock.patch.object(attempts, "_object", wraps=attempts._object) as decoded:
                     self.assertEqual(attempts._accepted_output(db, plans._load_plan(db, pid), "a", rv), cp.artifact)
                 audit_reads = sum(call.args[1] == "review audit event" for call in decoded.call_args_list)
-                self.assertEqual(audit_reads, through_review)
+                self.assertEqual(audit_reads, through_review_provenance)
+                self.assertLess(audit_reads, through_review)
             f.store.write(check_tail)
 
             # Duplicate invalidation_id in events must fail closed in _accepted_cycle.

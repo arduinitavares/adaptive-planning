@@ -287,7 +287,7 @@ def _projection_size_upper_bound(
         "  + LENGTH(CAST(payload AS BLOB)) + 128"
         "), 0) FROM ("
         "  SELECT published_at, kind, payload FROM events "
-        "  WHERE plan_id = ?1 AND plan_revision BETWEEN 1 AND ?2 "
+        "  WHERE plan_id = ?1 AND (plan_revision IS NOT NULL) = 1 AND plan_revision BETWEEN 1 AND ?2 "
         "  ORDER BY sequence DESC LIMIT 100"
         ")), "
         "(SELECT COALESCE(SUM("

@@ -243,6 +243,20 @@ class TestPlanTabsCoveringIndexAndParity(unittest.TestCase):
 
 
 class TestSharedGlobalOrphansAndOmittedTerminalPlans(unittest.TestCase):
+    def test_missing_orphan_declaration_fails_closed_for_list_and_single_plan(self):
+        with TemporaryDirectory() as td:
+            f, owner = _restored_fixture(self, Path(td))
+            work = HostWork("w-0", "actor-0", "running", (), (workspace("/synthetic/sh-0", 101),), checkpoint().evidence)
+            _run_inventory(f, owner, (work,), complete=True)
+            other = f.create(creation_id="another")
+            self.assertEqual(len(f.service.list_plans(include_terminal=True)), 2)
+            f.store.write(lambda db: db.execute("DELETE FROM host_work_declarations"))
+            with self.assertRaises(DomainError) as single:
+                f.service.read_plan(other.current_metadata.plan_id)
+            with self.assertRaises(DomainError) as listed:
+                f.service.list_plans(include_terminal=True)
+            self.assertEqual(listed.exception.code, single.exception.code)
+
     def test_iter_plan_views_computes_orphan_cohorts_once_and_preserves_immutability(self):
         with TemporaryDirectory() as td:
             f, owner = _restored_fixture(self, Path(td))
