@@ -311,6 +311,51 @@ _RESOURCE_V1 = f"""
                     '$.case_insensitive', '$.external_identity') = '{{}}'
 """
 
+# Exact 29 Python str.isspace() codepoints (10 ASCII + 19 non-ASCII Unicode whitespace).
+_PYTHON_ISSPACE_SQL: str = (
+    "char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, "
+    "133, 160, 5760, "
+    "8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, "
+    "8232, 8233, 8239, 8287, 12288)"
+)
+
+PLAN_DUP_OBJ_SQL: str = "json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.draft.objective')"
+PLAN_DUP_REFS_SQL: str = "json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.draft.workspace_refs')"
+PLAN_DUP_ESCAPED_NUL_SQL: str = "instr(replace(payload, char(92) || char(92), ''), char(92) || 'u0000') > 0"
+
+# Trimmed draft objective indexed for O(log N) duplicate-candidate lookups matching SQLite's
+# first-key json_extract semantics and Python's full 29-codepoint str.strip() whitespace set.
+PLAN_DUP_OBJECTIVE_EXPR: str = f"trim({PLAN_DUP_OBJ_SQL}, {_PYTHON_ISSPACE_SQL})"
+
+# Rows requiring full Python decode in _duplicate_candidates (malformed JSON, raw NUL, or
+# genuine \u0000 escapes). Valid plans (including workflow={"objective":...} and CJK/emoji) stay out.
+PLAN_DUP_FALLBACK_EXPR: str = f"""NOT json_valid(payload)
+    OR instr(CAST(payload AS BLOB), X'00') > 0
+    OR {PLAN_DUP_ESCAPED_NUL_SQL}
+    OR instr({PLAN_DUP_OBJ_SQL}, char(0)) > 0"""
+
+_HISTORY_DIGITS_16: str = "[0-9]" * 16
+
+# Precompute [summary, authorization_note] as compact JSON only when payload is clean printable
+# ASCII RFC 8259 JSON without NUL, \u escapes, duplicate keys, or potential >4300-digit ints.
+# Any other row stores NULL and falls back per row to Python json.loads(payload).
+PLAN_HISTORY_ENTRY_EXPR: str = f"""CASE
+    WHEN typeof(payload) = 'text'
+     AND instr(CAST(payload AS BLOB), X'00') = 0
+     AND payload NOT GLOB '*[^ -~]*'
+     AND instr(payload, char(92) || 'u') = 0
+     AND payload NOT GLOB '*"summary"*"summary"*'
+     AND payload NOT GLOB '*"authorization_note"*"authorization_note"*'
+     AND NOT (length(CAST(payload AS BLOB)) >= 4300 AND payload GLOB '*{_HISTORY_DIGITS_16}*')
+     AND json_valid(payload)
+    THEN CASE
+        WHEN json_type(payload) = 'object'
+         AND (json_type(payload, '$.summary') IS NULL OR json_type(payload, '$.summary') IN ('null', 'text'))
+         AND (json_type(payload, '$.authorization_note') IS NULL OR json_type(payload, '$.authorization_note') IN ('null', 'text'))
+        THEN json_array(json_extract(payload, '$.summary'), json_extract(payload, '$.authorization_note'))
+    END
+END"""
+
 _DIGITS_16 = "[0-9]" * 16
 
 # Flag any step payload that cannot safely use the SQLite short-circuit fast path:
@@ -481,6 +526,12 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     updated_at TEXT NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}'
 );""",
+    f"""CREATE INDEX IF NOT EXISTS idx_plans_dup_obj ON plans (
+    {PLAN_DUP_OBJECTIVE_EXPR},
+    created_at
+);""",
+    f"""CREATE INDEX IF NOT EXISTS idx_plans_dup_fallback ON plans (created_at)
+WHERE {PLAN_DUP_FALLBACK_EXPR};""",
     # 3. steps
     """CREATE TABLE IF NOT EXISTS steps (
     plan_id TEXT NOT NULL,
@@ -890,6 +941,16 @@ ON events (plan_id, (plan_revision IS NOT NULL), sequence DESC)
 WHERE (plan_revision IS NOT NULL) = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_events_lifecycle ON events (plan_id, sequence, kind)
 WHERE kind IN ('archive_plan', 'restore_plan');""",
+    f"""CREATE INDEX IF NOT EXISTS idx_events_plan_history ON events (
+    plan_id,
+    sequence DESC,
+    plan_revision,
+    published_at,
+    kind,
+    {PLAN_HISTORY_ENTRY_EXPR}
+)
+WHERE plan_revision IS NOT NULL;""",
+
     f"""CREATE INDEX IF NOT EXISTS idx_events_plan_use_audit ON events (plan_id, ({EVENTS_USE_AUDIT_EXPR}), sequence)
 WHERE ({EVENTS_USE_AUDIT_EXPR}) = 1;""",
     f"""CREATE INDEX IF NOT EXISTS idx_events_checkpoint_attempt
@@ -1034,6 +1095,16 @@ def ensure_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
             missing = {name for name, table in _NONUNIQUE_INDEX_TABLES.items()
                        if table == tbl and name in existing and (tbl, name) not in stats}
             if not missing:
+                continue
+            if "idx_plans_dup_fallback" in missing and connection.execute(
+                f"SELECT 1 FROM plans INDEXED BY idx_plans_dup_fallback WHERE {PLAN_DUP_FALLBACK_EXPR} LIMIT 1"
+            ).fetchone() is not None:
+                stale_stat1_tables.append(tbl)
+                continue
+            if "idx_events_plan_history" in missing and connection.execute(
+                "SELECT 1 FROM events INDEXED BY idx_events_plan_history WHERE plan_revision IS NOT NULL LIMIT 1"
+            ).fetchone() is not None:
+                stale_stat1_tables.append(tbl)
                 continue
             if any(row[1] in missing and (not row[4] or (row[1], tbl) in _FULL_COVERAGE_ANALYZE_INDEXES)
                    for row in connection.execute(f'PRAGMA index_list("{tbl}")')):

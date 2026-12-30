@@ -15,6 +15,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
@@ -22,6 +23,7 @@ from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import quote
 
+from adaptive_planning import core, schema
 from adaptive_planning.core import (
     MAX_FILE_BYTES,
     MAX_STEPS,
@@ -724,23 +726,42 @@ def _next_step_id(plan: _Plan) -> str | None:
 # --------------------------------------------------------------------------------------
 # Legacy snapshot projection
 # --------------------------------------------------------------------------------------
-def _history_for(connection: sqlite3.Connection, plan_id: PlanId, revision: int) -> list[dict[str, Any]]:
+_HISTORY_COVERING_SQL = f"""
+    SELECT sequence, plan_revision, published_at, kind, {schema.PLAN_HISTORY_ENTRY_EXPR}
+    FROM events
+    WHERE plan_id = ?1 AND plan_revision IS NOT NULL AND plan_revision BETWEEN 1 AND ?2
+    ORDER BY sequence DESC
+    LIMIT 100
+"""
+
+_HISTORY_STREAMING_SQL = """
+    WITH recent AS (
+        SELECT sequence, plan_revision FROM events
+        WHERE plan_id = ?1 AND plan_revision BETWEEN 1 AND ?2
+        ORDER BY sequence DESC LIMIT 100
+    )
+    SELECT plan_revision, published_at, kind, payload FROM events
+    WHERE sequence IN (SELECT sequence FROM recent)
+      AND EXISTS (SELECT 1 FROM recent WHERE plan_revision = ?2)
+    ORDER BY sequence
+"""
+
+_LATEST_SUMMARY_COVERING_SQL = f"""
+    SELECT sequence, kind, {schema.PLAN_HISTORY_ENTRY_EXPR}
+    FROM events
+    WHERE plan_id = ?1 AND plan_revision IS NOT NULL AND plan_revision = ?2
+    ORDER BY sequence DESC
+    LIMIT 1
+"""
+
+
+def _history_streaming_fallback(
+    connection: sqlite3.Connection, plan_id: PlanId, revision: int,
+) -> list[dict[str, Any]]:
     # Bound and check the window using only event IDs and revisions. Stream payloads
     # in chronological order so a missing revision wins over any JSON decode error.
     history = []
-    with contextlib.closing(connection.execute(
-        """
-        WITH recent AS (
-            SELECT sequence, plan_revision FROM events
-            WHERE plan_id = ?1 AND plan_revision BETWEEN 1 AND ?2
-            ORDER BY sequence DESC LIMIT 100
-        )
-        SELECT plan_revision, published_at, kind, payload FROM events
-        WHERE sequence IN (SELECT sequence FROM recent)
-          AND EXISTS (SELECT 1 FROM recent WHERE plan_revision = ?2)
-        ORDER BY sequence
-        """, (plan_id, revision),
-    )) as rows:
+    with contextlib.closing(connection.execute(_HISTORY_STREAMING_SQL, (plan_id, revision))) as rows:
         for rev, published_at, kind, payload in rows:
             data = json.loads(payload)
             entry = {"revision": rev, "timestamp": published_at, "summary": data.get("summary") or kind}
@@ -751,6 +772,69 @@ def _history_for(connection: sqlite3.Connection, plan_id: PlanId, revision: int)
     if not history:
         raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
     return history
+
+
+def _history_for(connection: sqlite3.Connection, plan_id: PlanId, revision: int) -> list[dict[str, Any]]:
+    # The covering index guards integer digit limits against Python's default 4300 threshold.
+    # If the runtime digit limit was lowered below 4300, fall back to full Python JSON decode.
+    int_limit = sys.get_int_max_str_digits()
+    if 0 < int_limit < 4300:
+        return _history_streaming_fallback(connection, plan_id, revision)
+    try:
+        cursor = connection.execute(_HISTORY_COVERING_SQL, (plan_id, revision))
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc).lower()
+        if "not authorized" in msg or "no such function" in msg:
+            return _history_streaming_fallback(connection, plan_id, revision)
+        raise
+
+    found_current = False
+    entries_desc: list[dict[str, Any] | None] = []
+    fallback_rows: list[tuple[int, int, int, Any, Any]] = []
+    was_in_tx = connection.in_transaction
+    try:
+        with contextlib.closing(cursor) as rows:
+            for seq, rev, published_at, kind, entry_json in rows:
+                if rev == revision:
+                    found_current = True
+                if entry_json is not None:
+                    summary, auth_note = json.loads(entry_json)
+                    entry: dict[str, Any] = {"revision": rev, "timestamp": published_at, "summary": summary or kind}
+                    if auth_note:
+                        entry["authorizationNote"] = auth_note
+                    entries_desc.append(entry)
+                else:
+                    fallback_rows.append((len(entries_desc), seq, rev, published_at, kind))
+                    entries_desc.append(None)
+    except sqlite3.OperationalError as exc:
+        if (
+            not (was_in_tx and not connection.in_transaction)
+            and getattr(exc, "sqlite_errorcode", None) is None
+            and "Could not decode to UTF-8 column" in str(exc)
+        ):
+            return _history_streaming_fallback(connection, plan_id, revision)
+        raise
+
+    if not found_current:
+        raise DomainError("history_incomplete", f"No event is recorded for revision {revision} of this plan")
+
+    if fallback_rows:
+        # Decode flagged rows one at a time in chronological (ascending sequence) order so
+        # decode errors and peak memory match the streaming reference path.
+        for idx, seq, rev, published_at, kind in reversed(fallback_rows):
+            with contextlib.closing(connection.execute(
+                "SELECT payload FROM events WHERE sequence = ?", (seq,)
+            )) as pcur:
+                payload = pcur.fetchone()[0]
+            data = json.loads(payload)
+            entry = {"revision": rev, "timestamp": published_at, "summary": data.get("summary") or kind}
+            if data.get("authorization_note"):
+                entry["authorizationNote"] = data["authorization_note"]
+            entries_desc[idx] = entry
+            del payload, data
+
+    entries_desc.reverse()
+    return entries_desc  # type: ignore[return-value]
 
 
 def _history(connection: sqlite3.Connection, plan: _Plan) -> list[dict[str, Any]]:
@@ -776,6 +860,24 @@ def _snapshot_proposal(plan: _Plan) -> dict[str, Any]:
 
 
 def _latest_change_summary(connection: sqlite3.Connection, plan: _Plan) -> str:
+    int_limit = sys.get_int_max_str_digits()
+    if not (0 < int_limit < 4300):
+        try:
+            row = connection.execute(_LATEST_SUMMARY_COVERING_SQL, (plan.plan_id, plan.revision)).fetchone()
+        except sqlite3.DatabaseError as exc:
+            msg = str(exc).lower()
+            if "not authorized" not in msg and "no such function" not in msg:
+                raise
+        else:
+            if row is None:
+                raise DomainError("history_incomplete", f"No event is recorded for revision {plan.revision} of this plan")
+            seq, kind, entry_json = row
+            if entry_json is not None:
+                summary, _ = json.loads(entry_json)
+                return summary or kind
+            payload = connection.execute("SELECT payload FROM events WHERE sequence = ?", (seq,)).fetchone()[0]
+            data = json.loads(payload)
+            return data.get("summary") or kind
     row = connection.execute(
         "SELECT kind, payload FROM events WHERE plan_id = ? AND plan_revision = ? ORDER BY sequence DESC LIMIT 1",
         (plan.plan_id, plan.revision)).fetchone()
@@ -799,23 +901,209 @@ def _proposal_for_plan(connection: sqlite3.Connection, plan: _Plan, status: str)
     }
 
 
-def _snapshot(connection: sqlite3.Connection, plan: _Plan, status: str) -> dict[str, Any]:
+def _build_snapshot(
+    plan: _Plan,
+    status: str,
+    history: list[dict[str, Any]],
+    next_step_id: str | None,
+    steps: list[dict[str, Any]],
+) -> dict[str, Any]:
     auth = plan.authorization
-    history = _history(connection, plan)
     return {
         "schemaVersion": 2, "generation": plan.generation, "revision": plan.revision,
         "updatedAt": plan.updated_at, "taskId": plan.plan_id, "objective": plan.draft_json["objective"],
         "status": status, "executionMode": auth.mode,
         "scope": {"mode": auth.mode, "sinceRevision": auth.since_revision,
                   "baseline": list(auth.baseline), "claimed": auth.claimed},
-        "nextStepId": _next_step_id(plan), "changeSummary": history[-1]["summary"],
-        "steps": _step_nodes(plan), "history": history,
+        "nextStepId": next_step_id, "changeSummary": history[-1]["summary"],
+        "steps": steps, "history": history,
     }
 
 
-def _publication(snapshot: dict[str, Any]) -> dict[str, Any] | None:
+def _snapshot(connection: sqlite3.Connection, plan: _Plan, status: str) -> dict[str, Any]:
+    return _build_snapshot(plan, status, _history(connection, plan), _next_step_id(plan), _step_nodes(plan))
+
+
+_BASE_V2_STEP_KEYS = frozenset(("id", "title", "status", "dependsOn", "check", "evidence"))
+_BASE_V2_HISTORY_KEYS = frozenset(("revision", "timestamp", "summary"))
+_AUTH_V2_HISTORY_KEYS = frozenset(("revision", "timestamp", "summary", "authorizationNote"))
+
+
+def _fast_clone_validated_v2(snapshot: dict[str, Any], max_file_bytes: int) -> dict[str, Any] | None:
+    """Clone an already-validated v2 snapshot while proving UTF-8 validity and size <= max_file_bytes."""
+    if type(snapshot) is not dict or snapshot.get("schemaVersion") != 2:
+        return None
     try:
-        _, wire = validate_published_snapshot(snapshot)
+        gen = snapshot["generation"]
+        rev = snapshot["revision"]
+        upd = snapshot["updatedAt"]
+        tid = snapshot["taskId"]
+        obj = snapshot["objective"]
+        st = snapshot["status"]
+        mode = snapshot["executionMode"]
+        nxt = snapshot["nextStepId"]
+        chg = snapshot["changeSummary"]
+        if (type(gen) is not str or type(rev) is not int or not 0 <= rev < (1 << 63)
+                or type(upd) is not str or type(tid) is not str or type(obj) is not str
+                or type(st) is not str or type(mode) is not str or type(chg) is not str
+                or (nxt is not None and type(nxt) is not str)):
+            return None
+        scope = snapshot["scope"]
+        if type(scope) is not dict:
+            return None
+        sc_mode = scope["mode"]
+        sc_since = scope["sinceRevision"]
+        sc_base = scope["baseline"]
+        sc_claimed = scope["claimed"]
+        if (type(sc_mode) is not str or type(sc_since) is not int or not 0 <= sc_since < (1 << 63)
+                or type(sc_base) is not list or (sc_claimed is not None and type(sc_claimed) is not str)):
+            return None
+
+        chunks: list[str] = [gen, upd, tid, obj, st, mode, chg, sc_mode]
+        if nxt is not None:
+            chunks.append(nxt)
+        if sc_claimed is not None:
+            chunks.append(sc_claimed)
+        overhead = 640
+        if sc_base:
+            for b in sc_base:
+                if type(b) is not str:
+                    return None
+            chunks.extend(sc_base)
+            overhead += 3 * len(sc_base)
+        scope_copy = {
+            "mode": sc_mode, "sinceRevision": sc_since,
+            "baseline": list(sc_base), "claimed": sc_claimed,
+        }
+
+        steps = snapshot["steps"]
+        if type(steps) is not list:
+            return None
+        steps_copy: list[dict[str, Any]] = []
+        append_step = steps_copy.append
+        append_chunk = chunks.append
+        extend_chunks = chunks.extend
+        known_step_keys = core._KNOWN_V2_STEP_KEYS
+        for s in steps:
+            if type(s) is not dict:
+                return None
+            if s.keys() == _BASE_V2_STEP_KEYS:
+                sid, title, sst, deps, chk, ev = (
+                    s["id"], s["title"], s["status"], s["dependsOn"], s["check"], s["evidence"],
+                )
+                if (type(sid) is not str or type(title) is not str or type(sst) is not str
+                        or type(chk) is not str or type(deps) is not list or type(ev) is not list):
+                    return None
+                extend_chunks((sid, title, sst, chk))
+                if deps:
+                    for d in deps:
+                        if type(d) is not str:
+                            return None
+                    extend_chunks(deps)
+                    overhead += 3 * len(deps)
+                if ev:
+                    for e in ev:
+                        if type(e) is not str:
+                            return None
+                    extend_chunks(ev)
+                    overhead += 3 * len(ev)
+                overhead += 160
+                append_step({
+                    "id": sid, "title": title, "status": sst,
+                    "dependsOn": list(deps), "check": chk, "evidence": list(ev),
+                })
+            else:
+                if not known_step_keys.issuperset(s):
+                    return None
+                s_copy: dict[str, Any] = {}
+                for k, v in s.items():
+                    if k in ("dependsOn", "evidence"):
+                        if type(v) is not list:
+                            return None
+                        for item in v:
+                            if type(item) is not str:
+                                return None
+                        extend_chunks(v)
+                        s_copy[k] = list(v)
+                        overhead += 20 + 3 * len(v)
+                    elif v is None:
+                        s_copy[k] = None
+                        overhead += 24
+                    elif type(v) is str:
+                        append_chunk(v)
+                        s_copy[k] = v
+                        overhead += 24
+                    else:
+                        return None
+                append_step(s_copy)
+
+        history = snapshot["history"]
+        if type(history) is not list:
+            return None
+        history_copy: list[dict[str, Any]] = []
+        append_hist = history_copy.append
+        known_hist_keys = core._KNOWN_V2_HISTORY_KEYS
+        for h in history:
+            if type(h) is not dict:
+                return None
+            hkeys = h.keys()
+            if hkeys == _BASE_V2_HISTORY_KEYS:
+                hrev, hts, hsum = h["revision"], h["timestamp"], h["summary"]
+                if (type(hrev) is not int or not 0 <= hrev < (1 << 63)
+                        or type(hts) is not str or type(hsum) is not str):
+                    return None
+                extend_chunks((hts, hsum))
+                overhead += 96
+                append_hist({"revision": hrev, "timestamp": hts, "summary": hsum})
+            elif hkeys == _AUTH_V2_HISTORY_KEYS:
+                hrev, hts, hsum, hnote = h["revision"], h["timestamp"], h["summary"], h["authorizationNote"]
+                if (type(hrev) is not int or not 0 <= hrev < (1 << 63)
+                        or type(hts) is not str or type(hsum) is not str or type(hnote) is not str):
+                    return None
+                extend_chunks((hts, hsum, hnote))
+                overhead += 128
+                append_hist({"revision": hrev, "timestamp": hts, "summary": hsum, "authorizationNote": hnote})
+            else:
+                if not known_hist_keys.issuperset(h):
+                    return None
+                h_rev = h["revision"]
+                if type(h_rev) is not int or not 0 <= h_rev < (1 << 63):
+                    return None
+                h_copy: dict[str, Any] = {}
+                for k, v in h.items():
+                    if k == "revision":
+                        h_copy[k] = v
+                        overhead += 40
+                    elif type(v) is str:
+                        append_chunk(v)
+                        h_copy[k] = v
+                        overhead += 28
+                    else:
+                        return None
+                append_hist(h_copy)
+
+        joined = "".join(chunks)
+        utf8_bytes = len(joined) if joined.isascii() else len(joined.encode("utf-8"))
+        if 6 * utf8_bytes + overhead > max_file_bytes:
+            return None
+        return {
+            "schemaVersion": 2, "generation": gen, "revision": rev, "updatedAt": upd,
+            "taskId": tid, "objective": obj, "status": st, "executionMode": mode,
+            "scope": scope_copy, "nextStepId": nxt, "changeSummary": chg,
+            "steps": steps_copy, "history": history_copy,
+        }
+    except UnicodeEncodeError:
+        return None
+
+
+def _publication(snapshot: dict[str, Any]) -> dict[str, Any] | None:
+    limit = core.MAX_FILE_BYTES
+    try:
+        core._validate_published_snapshot_no_wire(snapshot, max_file_bytes=limit)
+        cloned = _fast_clone_validated_v2(snapshot, limit)
+        if cloned is not None:
+            return cloned
+        wire = core._serialize_published_snapshot(snapshot, max_file_bytes=limit)
     except PlanValidationError:
         return None
     return json.loads(wire)
@@ -2090,16 +2378,31 @@ _PROPOSAL_KEYS = (
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _CommittedProjection:
-    """Lean write-commit result carrying metadata, derived status, snapshot, and lazy draft."""
+    """Lean write-commit result carrying metadata, derived status, proposal, and lazy draft/snapshot."""
     metadata: Metadata
     status: str
-    legacy_snapshot: dict[str, Any]
     proposal: dict[str, Any]
     _plan: _Plan = dataclasses.field(repr=False, compare=False)
+    _history: list[dict[str, Any]] = dataclasses.field(repr=False, compare=False)
+    _snapshot_cache: dict[str, Any] | None = dataclasses.field(default=None, repr=False, compare=False)
 
     @property
     def draft(self) -> PlanDraft:
         return self._plan.draft()
+
+    @property
+    def legacy_snapshot(self) -> dict[str, Any]:
+        snap = self._snapshot_cache
+        if snap is None:
+            snap = _build_snapshot(
+                self._plan,
+                self.status,
+                self._history,
+                self.proposal["nextStepId"],
+                self.proposal["steps"],
+            )
+            object.__setattr__(self, "_snapshot_cache", snap)
+        return snap
 
 
 def _validation_coordination(
@@ -2146,6 +2449,147 @@ def _previous_proposal(previous: PlanView | _CommittedProjection | Mapping[str, 
     raise TypeError(f"Unsupported previous projection: {type(previous).__name__}")
 
 
+_DRAFT_LIST_KEYS = (
+    "acceptance_criteria", "constraints", "facts", "assumptions", "documents", "workspace_refs",
+)
+_HISTORY_STANDARD_KEYS = frozenset(("revision", "timestamp", "summary", "authorizationNote"))
+
+
+def _draft_shape_is_standard(plan: _Plan) -> bool:
+    """Confirm stored draft_json/step containers have standard JSON list/dict shapes (no string expansion)."""
+    raw_draft = plan.draft_json
+    if type(raw_draft) is not dict:
+        return False
+    raw_auth = raw_draft.get("authorization")
+    if type(raw_auth) is not dict:
+        return False
+    if (type(raw_auth.get("mode")) is not str
+            or type(raw_auth.get("interval")) is not str
+            or type(raw_auth.get("note")) is not str
+            or type(raw_auth.get("since_revision")) is not int
+            or not 0 <= raw_auth["since_revision"] < (1 << 63)
+            or type(raw_auth.get("baseline")) is not list
+            or (raw_auth.get("claimed") is not None and type(raw_auth.get("claimed")) is not str)):
+        return False
+    for key in _DRAFT_LIST_KEYS:
+        if key in raw_draft and type(raw_draft[key]) is not list:
+            return False
+    roadmap = raw_draft.get("roadmap")
+    if roadmap is not None:
+        if type(roadmap) is not list:
+            return False
+        for stage in roadmap:
+            if type(stage) is not dict or type(stage.get("dependencies", [])) is not list:
+                return False
+    workflow = raw_draft.get("workflow")
+    if workflow is not None and type(workflow) is not dict:
+        return False
+    for step in plan.steps:
+        defn = step.definition
+        if (type(defn) is not dict
+                or type(defn.get("dependencies")) is not list
+                or type(step.evidence) is not list):
+            return False
+        doc = defn.get("document")
+        if doc is not None and type(doc) is not dict:
+            return False
+    return True
+
+
+def _snapshot_upper_bound(
+    plan: _Plan,
+    status: str,
+    history: list[dict[str, Any]],
+    next_step_id: str | None,
+    steps: list[dict[str, Any]],
+) -> int | None:
+    """Return a sound UTF-8 JSON byte upper bound for legacy_snapshot, or None to require exact serialization.
+
+    Validates exact standard primitive/container types and valid UTF-8 (rejecting lone surrogates
+    and sequence-from-string expansions like a string authorization baseline) across every snapshot field.
+    """
+    if not _draft_shape_is_standard(plan):
+        return None
+    raw_draft = plan.draft_json
+    raw_auth = raw_draft["authorization"]
+    obj = raw_draft.get("objective")
+    if (type(plan.generation) is not str or type(plan.revision) is not int or not 0 <= plan.revision < (1 << 63)
+            or type(plan.updated_at) is not str or type(plan.plan_id) is not str
+            or type(obj) is not str or type(status) is not str
+            or (next_step_id is not None and type(next_step_id) is not str)):
+        return None
+
+    mode = raw_auth["mode"]
+    chunks: list[str] = [plan.generation, plan.updated_at, plan.plan_id, obj, status, mode, mode]
+    append_chunk = chunks.append
+    extend_chunks = chunks.extend
+    if raw_auth.get("claimed") is not None:
+        append_chunk(raw_auth["claimed"])
+    if next_step_id is not None:
+        append_chunk(next_step_id)
+    baseline = raw_auth["baseline"]
+    for item in baseline:
+        if type(item) is not str:
+            return None
+    if baseline:
+        extend_chunks(baseline)
+    overhead = 640 + 3 * len(baseline)
+
+    for node in steps:
+        sid = node["id"]
+        title = node["title"]
+        sst = node["status"]
+        deps = node["dependsOn"]
+        chk = node["check"]
+        ev = node["evidence"]
+        if (type(sid) is not str or type(title) is not str or type(sst) is not str
+                or type(chk) is not str or type(deps) is not list or type(ev) is not list):
+            return None
+        extend_chunks((sid, title, sst, chk))
+        if deps:
+            for d in deps:
+                if type(d) is not str:
+                    return None
+            extend_chunks(deps)
+        if ev:
+            for e in ev:
+                if type(e) is not str:
+                    return None
+            extend_chunks(ev)
+        overhead += 160 + 3 * (len(deps) + len(ev))
+        if "retiredReason" in node:
+            ret = node["retiredReason"]
+            if ret is not None:
+                if type(ret) is not str:
+                    return None
+                append_chunk(ret)
+            overhead += 24
+
+    for entry in history:
+        if not _HISTORY_STANDARD_KEYS.issuperset(entry):
+            return None
+        ts_val = entry["timestamp"]
+        sum_val = entry["summary"]
+        rev_val = entry["revision"]
+        note_val = entry.get("authorizationNote")
+        if (type(ts_val) is not str or type(sum_val) is not str or type(rev_val) is not int
+                or not 0 <= rev_val < (1 << 63) or (note_val is not None and type(note_val) is not str)):
+            return None
+        extend_chunks((ts_val, sum_val))
+        if note_val is not None:
+            append_chunk(note_val)
+        overhead += 128
+
+    append_chunk(history[-1]["summary"])
+    overhead += 64
+    try:
+        joined = "".join(chunks)
+        utf8_bytes = len(joined) if joined.isascii() else len(joined.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
+    return 6 * utf8_bytes + overhead
+
+
 def _commit_projection(
     connection: sqlite3.Connection,
     plan_id: PlanId,
@@ -2155,10 +2599,19 @@ def _commit_projection(
     plan = _load_plan(connection, plan_id)
     facts = _status_facts(connection, plan)
     status = _derive_status(plan, facts)
-    snapshot = _snapshot(connection, plan, status)
-    snap_bytes = canonical_bytes(snapshot)
-    if len(snap_bytes) > MAX_FILE_BYTES:
-        raise DomainError("limit_exceeded", "Plan projection exceeds the 10MB limit")
+    history = _history(connection, plan)
+    next_step_id = _next_step_id(plan)
+    steps = _step_nodes(plan)
+    proposal = {
+        "schemaVersion": 2,
+        "taskId": plan.plan_id,
+        "objective": plan.draft_json["objective"],
+        "status": status,
+        "executionMode": plan.authorization.mode,
+        "nextStepId": next_step_id,
+        "changeSummary": history[-1]["summary"],
+        "steps": steps,
+    }
     actor, own_version = current_ownership(connection, plan_id)
     epoch = _installation_epoch(connection)
     rv_bytes = connection.execute(
@@ -2168,23 +2621,50 @@ def _commit_projection(
         _utf8_len(plan.generation) + _utf8_len(plan.updated_at)
         + (_utf8_len(facts.restore_cutoff) if facts.restore_cutoff else 0)
     )
-    # Conservative strict upper bound on PlanView envelope + empty coordination cursor.
-    # Worst-case JSON escaping is 6x UTF-8 bytes; ensure_ascii+base64 cursor adds 8x on epoch/plan_id.
-    # Only plans near MAX_PAGE_BYTES (or tests patching MAX_PAGE_BYTES down) pay the full PlanView check.
-    upper_bound = (
-        len(snap_bytes) * 2
-        + plan.raw_bytes
-        + 6 * rv_bytes
-        + 6 * _utf8_len(actor)
-        + 14 * _utf8_len(epoch)
-        + 26 * _utf8_len(plan_id)
-        + 6 * _utf8_len(_context().base_url)
-        + 6 * meta_bytes
-        + 16384
-    )
-    if upper_bound >= MAX_PAGE_BYTES:
-        _plan_view(connection, plan, _aggregates(connection, plan), status)
-    proposal = _proposal_shallow(snapshot)
+    plan_id_bytes = _utf8_len(plan_id)
+    actor_bytes = _utf8_len(actor)
+    epoch_bytes = _utf8_len(epoch)
+    base_url_bytes = _utf8_len(_context().base_url)
+
+    # Provably sound upper bounds on snapshot and PlanView envelope bytes.
+    # Avoids building full legacy_snapshot + canonical_bytes(snapshot) unless non-standard or near limits.
+    snapshot_upper = _snapshot_upper_bound(plan, status, history, next_step_id, steps)
+    snapshot: dict[str, Any] | None = None
+    if snapshot_upper is not None:
+        draft_upper = plan.raw_bytes + 256 * len(plan.steps) + 2048
+        view_upper = (
+            2 * snapshot_upper
+            + draft_upper
+            + 6 * rv_bytes
+            + 6 * actor_bytes
+            + 14 * epoch_bytes
+            + 26 * plan_id_bytes
+            + 6 * base_url_bytes
+            + 6 * meta_bytes
+            + 16384
+        )
+    else:
+        view_upper = MAX_PAGE_BYTES
+
+    if snapshot_upper is None or snapshot_upper > MAX_FILE_BYTES or view_upper >= MAX_PAGE_BYTES:
+        snapshot = _build_snapshot(plan, status, history, next_step_id, steps)
+        snap_bytes = canonical_bytes(snapshot)
+        if len(snap_bytes) > MAX_FILE_BYTES:
+            raise DomainError("limit_exceeded", "Plan projection exceeds the 10MB limit")
+        exact_view_upper = (
+            len(snap_bytes) * 2
+            + plan.raw_bytes
+            + 6 * rv_bytes
+            + 6 * actor_bytes
+            + 14 * epoch_bytes
+            + 26 * plan_id_bytes
+            + 6 * base_url_bytes
+            + 6 * meta_bytes
+            + 16384
+        )
+        if exact_view_upper >= MAX_PAGE_BYTES:
+            _plan_view(connection, plan, _aggregates(connection, plan), status)
+
     try:
         validate_service_graph(
             proposal, _previous_proposal(previous),
@@ -2192,12 +2672,17 @@ def _commit_projection(
     except PlanValidationError as error:
         raise DomainError("invalid", str(error)) from error
     connection.execute("UPDATE plans SET status = ? WHERE plan_id = ?", (status, plan_id))
+    metadata = Metadata(
+        epoch=epoch, plan_id=plan.plan_id, generation=plan.generation, revision=plan.revision,
+        ownership_version=plan.ownership_version, dashboard_url=f"{_context().base_url}/plans/{plan.plan_id}",
+    )
     return _CommittedProjection(
-        metadata=_metadata_for_plan(connection, plan),
+        metadata=metadata,
         status=status,
-        legacy_snapshot=snapshot,
         proposal=proposal,
         _plan=plan,
+        _history=history,
+        _snapshot_cache=snapshot,
     )
 
 
@@ -2250,37 +2735,33 @@ def _creation_replay(
     return MutationReceipt(committed, committed_metadata, current, True, current_private(connection, plan_id, private))
 
 
-_ASCII_WS_SQL = "char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32)"
-_PLAN_OBJ_SQL = "json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.draft.objective')"
-_PLAN_REFS_SQL = "json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.draft.workspace_refs')"
-_PLAN_OBJ_TRIM_SQL = f"trim({_PLAN_OBJ_SQL}, {_ASCII_WS_SQL})"
-# Remove escaped backslash pairs before checking for a JSON NUL escape so literal \\u0000 does not trigger fallback,
-# while genuine \u0000 in objective or workspace_refs always decodes in Python even on NUL-truncating SQLite builds.
-_ESCAPED_NUL_SQL = "instr(replace(payload, char(92) || char(92), ''), char(92) || 'u0000') > 0"
+_DUP_CANDIDATES_SQL = f"""
+    SELECT created_at, rowid FROM plans WHERE {schema.PLAN_DUP_OBJECTIVE_EXPR} = ?1
+    UNION
+    SELECT created_at, rowid FROM plans WHERE {schema.PLAN_DUP_FALLBACK_EXPR}
+    ORDER BY 1, 2
+"""
+
+_DUP_CANDIDATE_ROW_SQL = (
+    f"SELECT plan_id, {schema.PLAN_DUP_OBJ_SQL}, {schema.PLAN_DUP_REFS_SQL}, "
+    f"(NOT json_valid(payload) OR instr(CAST(payload AS BLOB), X'00') > 0 OR {schema.PLAN_DUP_ESCAPED_NUL_SQL}) "
+    f"FROM plans WHERE rowid = ?"
+)
 
 
 def _duplicate_candidates(connection: sqlite3.Connection, draft: PlanDraft) -> list[str]:
     objective = draft.objective.strip()
     refs = set(draft.workspace_refs)
-    found = []
-    # Pre-filter in SQL without touching steps: exact match after ASCII whitespace trim,
-    # plus a sound fallback whenever embedded/escaped NUL or leading/trailing non-ASCII characters could strip in Python.
-    rows = connection.execute(
-        f"SELECT plan_id, {_PLAN_OBJ_SQL}, {_PLAN_REFS_SQL}, "
-        f"       (NOT json_valid(payload) OR instr(payload, char(0)) > 0 OR {_ESCAPED_NUL_SQL}) "
-        f"FROM plans "
-        f"WHERE NOT json_valid(payload) "
-        f"   OR instr(payload, char(0)) > 0 "
-        f"   OR {_ESCAPED_NUL_SQL} "
-        f"   OR instr({_PLAN_OBJ_SQL}, char(0)) > 0 "
-        f"   OR {_PLAN_OBJ_TRIM_SQL} = ?1 "
-        f"   OR (instr({_PLAN_OBJ_SQL}, ?1) > 0 "
-        f"       AND (unicode(substr({_PLAN_OBJ_TRIM_SQL}, 1, 1)) > 127 "
-        f"            OR unicode(substr({_PLAN_OBJ_TRIM_SQL}, -1, 1)) > 127)) "
-        f"ORDER BY created_at, rowid",
-        (objective,),
-    ).fetchall()
-    for plan_id, raw_objective, raw_refs, needs_full_decode in rows:
+    found: list[str] = []
+    # Indexed 2-branch UNION ordered by (created_at, rowid) via idx_plans_dup_obj and
+    # idx_plans_dup_fallback; preserves base's exact SQLite first-key extraction and
+    # workspace_refs filtering before any Python full-payload decode.
+    candidate_rows = connection.execute(_DUP_CANDIDATES_SQL, (objective,)).fetchall()
+    for _, rowid in candidate_rows:
+        rows = connection.execute(_DUP_CANDIDATE_ROW_SQL, (rowid,)).fetchall()
+        if not rows:
+            continue
+        plan_id, raw_objective, raw_refs, needs_full_decode = rows[0]
         if (needs_full_decode or not isinstance(raw_objective, str) or not isinstance(raw_refs, str)
                 or "\x00" in raw_objective):
             plan = _load_plan(connection, plan_id)
