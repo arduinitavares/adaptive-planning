@@ -329,32 +329,32 @@ class TestIndexEQPAndEnsureIndexesAnalyze(unittest.TestCase):
             (
                 "restore_stage_holds_single_plan",
                 ("sqlite_autoindex_holds_1", "idx_holds_plan_source", "idx_holds_plan_source"),
-                "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                "SELECT h.hold_id, h.plan_id, h.reason, h.active "
                 "FROM (SELECT value AS k_hid FROM json_each(?)) kh "
                 "CROSS JOIN holds h WHERE h.hold_id = kh.k_hid AND h.plan_id = ? "
                 "UNION ALL "
-                "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                "SELECT h.hold_id, h.plan_id, h.reason, h.active "
                 "FROM (SELECT value AS k_sid FROM json_each(?)) s "
                 f"CROSS JOIN holds h WHERE h.plan_id = ? AND ({schema.HOLDS_SOURCE_ID_EXPR}) = s.k_sid "
                 "UNION ALL "
-                "SELECT rowid, hold_id, plan_id, reason, active FROM holds "
+                "SELECT hold_id, plan_id, reason, active FROM holds "
                 f"WHERE plan_id = ? AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL",
                 ('["h-1"]', pid, '["src-1"]', pid, pid),
             ),
             (
                 "restore_stage_holds_multi_plan",
                 ("sqlite_autoindex_holds_1", "idx_holds_plan_source", "idx_holds_plan_source"),
-                "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                "SELECT h.hold_id, h.plan_id, h.reason, h.active "
                 "FROM (SELECT value AS k_hid FROM json_each(?)) kh "
                 "CROSS JOIN holds h WHERE h.hold_id = kh.k_hid "
                 "AND h.plan_id IN (SELECT value FROM json_each(?)) "
                 "UNION ALL "
-                "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                "SELECT h.hold_id, h.plan_id, h.reason, h.active "
                 "FROM (SELECT json_extract(value, '$[0]') AS k_pid, json_extract(value, '$[1]') AS k_sid "
                 "      FROM json_each(?)) s "
                 f"CROSS JOIN holds h WHERE h.plan_id = s.k_pid AND ({schema.HOLDS_SOURCE_ID_EXPR}) = s.k_sid "
                 "UNION ALL "
-                "SELECT h.rowid, h.hold_id, h.plan_id, h.reason, h.active "
+                "SELECT h.hold_id, h.plan_id, h.reason, h.active "
                 "FROM (SELECT value AS k_pid FROM json_each(?)) lp "
                 f"CROSS JOIN holds h WHERE h.plan_id = lp.k_pid AND ({schema.HOLDS_SOURCE_ID_EXPR}) IS NULL",
                 ('["h-1"]', json.dumps([pid, "other-plan"]), json.dumps([[pid, "src-1"]]), json.dumps([pid, "other-plan"])),
@@ -1227,6 +1227,10 @@ class TestRecoveryAndRestoreDifferentialParity(unittest.TestCase):
                                    if "journal_mode" in s.lower() and "=" in s]
                 self.assertTrue(journal_changes)
                 self.assertEqual(set(journal_changes), {"delete"})
+                # Honor the host's memory budget for both sorting and page caching.
+                for pragma in ("temp_store", "cache_size"):
+                    self.assertFalse(any(pragma in s.lower() and "=" in s for s in pragmas_seen))
+                self.assertFalse(any("synchronous = OFF" in s for s in pragmas_seen))
                 self.assertTrue(any("synchronous = FULL" in s for s in pragmas_seen[-4:]), pragmas_seen)
                 for suffix in ("-wal", "-shm", "-journal"):
                     self.assertFalse(Path(str(stage_ok) + suffix).exists())
