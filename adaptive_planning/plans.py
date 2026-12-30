@@ -75,6 +75,7 @@ COORDINATION_PAGE_MAX = 500
 MAX_PAGE_BYTES = MAX_FILE_BYTES
 EVENTS_LIMIT_DEFAULT = 100
 EVENTS_LIMIT_MAX = 1000
+EVENTS_TAIL_LIMIT_DEFAULT = 250
 PLAN_INDEX_DEFAULT = 25
 PLAN_INDEX_MAX = 100
 PLAN_INDEX_CURSOR_MAX = 1024
@@ -1591,6 +1592,71 @@ def dashboard_plan_fence(connection: sqlite3.Connection, plan_id: PlanId) -> dic
     }
 
 
+def recovery_warnings_key(warnings_payload: Mapping[str, Any]) -> str:
+    """Compute a stable digest of semantic recovery warning membership (excludes observed_at/store_sequence)."""
+    key_data = {
+        "threshold_seconds": warnings_payload["threshold_seconds"],
+        "overdue": warnings_payload["overdue"],
+        "unassessable_activity": warnings_payload["unassessable_activity"],
+    }
+    return hashlib.sha256(canonical_bytes(key_data)).hexdigest()[:32]
+
+
+def _event_row_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "sequence": row[0],
+        "plan_revision": row[1],
+        "plan_id": row[2],
+        "kind": row[3],
+        "actor": row[4],
+        "origin_worker": row[5],
+        "relay": row[6],
+        "published_at": row[7],
+        "payload": json.loads(row[8]),
+    }
+
+
+def _latest_roadmap_revision_event(connection: sqlite3.Connection, plan_id: PlanId) -> dict[str, Any] | None:
+    """Return the latest roadmap-revising event via idx_events_plan_kind_seq without scanning history."""
+    revise_row = connection.execute(
+        "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+        "FROM events WHERE plan_id = ? AND kind = 'revise_plan' ORDER BY sequence DESC LIMIT 1",
+        (plan_id,),
+    ).fetchone()
+    revise_seq = revise_row[0] if revise_row is not None else 0
+    with contextlib.closing(connection.execute(
+        "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+        "FROM events WHERE plan_id = ? AND kind = 'resolve_reassessment' AND sequence > ? "
+        "ORDER BY sequence DESC",
+        (plan_id, revise_seq),
+    )) as cursor:
+        for row in cursor:
+            payload = json.loads(row[8])
+            if isinstance(payload, dict) and payload.get("decision") == "apply":
+                return {
+                    "sequence": row[0],
+                    "plan_revision": row[1],
+                    "plan_id": row[2],
+                    "kind": row[3],
+                    "actor": row[4],
+                    "origin_worker": row[5],
+                    "relay": row[6],
+                    "published_at": row[7],
+                    "payload": payload,
+                }
+    return _event_row_to_dict(revise_row) if revise_row is not None else None
+
+
+def _compact_roadmap_revision_event(event: dict[str, Any]) -> dict[str, Any]:
+    payload = event.get("payload")
+    compact_payload = (
+        {k: payload[k] for k in ("decision", "summary", "reason") if k in payload}
+        if isinstance(payload, dict)
+        else {}
+    )
+    return {**event, "payload": compact_payload}
+
+
 def dashboard_plan_bundle(
     connection: sqlite3.Connection,
     plan_id: PlanId,
@@ -1601,7 +1667,9 @@ def dashboard_plan_bundle(
     generation: str | None = None,
     known_fence: str | None = None,
     coordination_limit: int = COORDINATION_PAGE_MAX,
-    events_limit: int = EVENTS_LIMIT_MAX,
+    events_limit: int | None = None,
+    events_mode: str = "ascending",
+    include_warnings: bool = False,
     stale_seconds: int | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -1618,7 +1686,9 @@ def dashboard_plan_bundle(
 
     if type(coordination_limit) is not int or not 1 <= coordination_limit <= COORDINATION_PAGE_MAX:
         raise DomainError("invalid", f"coordination_limit must be an integer between 1 and {COORDINATION_PAGE_MAX}")
-    if type(events_limit) is not int or not 1 <= events_limit <= EVENTS_LIMIT_MAX:
+    if events_mode not in ("ascending", "tail"):
+        raise DomainError("invalid", "events_mode must be 'ascending' or 'tail'")
+    if events_limit is not None and (type(events_limit) is not int or not 1 <= events_limit <= EVENTS_LIMIT_MAX):
         raise DomainError("invalid", f"events_limit must be an integer between 1 and {EVENTS_LIMIT_MAX}")
 
     metadata = _metadata(connection, plan_id)
@@ -1630,9 +1700,30 @@ def dashboard_plan_bundle(
         "SELECT EXISTS(SELECT 1 FROM events WHERE plan_id = ? AND sequence > ?)", (plan_id, after)
     ).fetchone()[0])
     if same_history and known_fence == fence and not has_any_events:
-        # Only a fully consumed publication can skip projection. The dashboard
-        # refreshes time-based warnings separately for active attempts.
-        return {"unchanged": fence, "store_sequence": sequence}
+        if not include_warnings:
+            # Only a fully consumed publication can skip projection. Legacy callers
+            # refresh time-based warnings separately for active attempts.
+            return {"unchanged": fence, "store_sequence": sequence}
+        observed_now = _now() if now is None else now
+        threshold = DEFAULT_STALE_SECONDS if stale_seconds is None else stale_seconds
+        warnings_payload = recovery.recovery_warnings(connection, plan_id, observed_now, threshold)
+        return {
+            "unchanged": True,
+            "fence": fence,
+            "store_sequence": sequence,
+            "recovery_warnings": warnings_payload,
+            "warnings_key": recovery_warnings_key(warnings_payload),
+        }
+
+    use_tail = events_mode == "tail" and after == 0
+    if use_tail:
+        effective_events_limit = (
+            EVENTS_TAIL_LIMIT_DEFAULT
+            if events_limit is None
+            else min(events_limit, EVENTS_TAIL_LIMIT_DEFAULT)
+        )
+    else:
+        effective_events_limit = EVENTS_LIMIT_MAX if events_limit is None else events_limit
 
     plan = _load_plan(connection, plan_id)
     agg = _aggregates(connection, plan)
@@ -1657,6 +1748,9 @@ def dashboard_plan_bundle(
     observed_now = _now() if now is None else now
     threshold = DEFAULT_STALE_SECONDS if stale_seconds is None else stale_seconds
     warnings_payload: dict[str, Any] | None = recovery.recovery_warnings(connection, plan_id, observed_now, threshold)
+    warnings_key_value: str | None = (
+        recovery_warnings_key(warnings_payload) if (include_warnings and warnings_payload is not None) else None
+    )
 
     empty_coordination: dict[str, Any] = {
         "plan_id": plan_id,
@@ -1666,33 +1760,77 @@ def dashboard_plan_bundle(
         "next_cursor": None,
         "total_counts": dict(agg.counts),
     }
-    # Budget the exact minimum continuation envelope ("has_more":true is 4 bytes when events exist,
-    # "has_more":false is 5 bytes only when zero events exist) so an exact MAX_PAGE_BYTES response fits.
-    min_events: dict[str, Any] = {
-        "events": [],
-        "has_more": has_any_events,
-        "next_after": after,
-    }
 
-    def _envelope_bytes(warnings_value: dict[str, Any] | None) -> int:
+    total_count = 0
+    latest_seq = 0
+    latest_roadmap_rev: dict[str, Any] | None = None
+    if use_tail:
+        total_count = connection.execute(
+            "SELECT COUNT(*) FROM events WHERE plan_id = ?", (plan_id,)
+        ).fetchone()[0]
+        max_row = connection.execute(
+            "SELECT MAX(sequence) FROM events WHERE plan_id = ?", (plan_id,)
+        ).fetchone()
+        latest_seq = int(max_row[0]) if max_row and max_row[0] is not None else 0
+        latest_roadmap_rev = _latest_roadmap_revision_event(connection, plan_id)
+
+    def _make_min_events(rev_event: dict[str, Any] | None) -> dict[str, Any]:
+        if use_tail:
+            return {
+                "mode": "tail",
+                "events": [],
+                "has_more": False,
+                "has_older": total_count > 0,
+                "oldest_sequence": None,
+                "next_before": (latest_seq + 1) if total_count > 0 else None,
+                "next_after": latest_seq,
+                "total_count": total_count,
+                "latest_roadmap_revision_event": rev_event,
+            }
+        # Budget the exact minimum continuation envelope ("has_more":true is 4 bytes when events exist,
+        # "has_more":false is 5 bytes only when zero events exist) so an exact MAX_PAGE_BYTES response fits.
+        base_ev: dict[str, Any] = {
+            "events": [],
+            "has_more": has_any_events,
+            "next_after": after,
+        }
+        if events_mode == "tail":
+            return {"mode": "incremental", **base_ev}
+        return base_ev
+
+    min_events = _make_min_events(latest_roadmap_rev)
+
+    def _envelope_bytes(
+        warnings_value: dict[str, Any] | None,
+        wkey_value: str | None,
+        events_value: dict[str, Any],
+    ) -> int:
+        envelope: dict[str, Any] = {
+            "plan": plan_payload,
+            "coordination": empty_coordination,
+            "events": events_value,
+            "recovery_warnings": warnings_value,
+        }
+        if include_warnings and wkey_value is not None:
+            envelope["warnings_key"] = wkey_value
         return len(
             json.dumps(
-                {
-                    "plan": plan_payload,
-                    "coordination": empty_coordination,
-                    "events": min_events,
-                    "recovery_warnings": warnings_value,
-                },
+                envelope,
                 separators=(",", ":"),
                 ensure_ascii=False,
                 allow_nan=False,
             ).encode("utf-8")
         )
 
-    base_size = _envelope_bytes(warnings_payload)
+    base_size = _envelope_bytes(warnings_payload, warnings_key_value, min_events)
+    if base_size > MAX_PAGE_BYTES and use_tail and latest_roadmap_rev is not None:
+        latest_roadmap_rev = _compact_roadmap_revision_event(latest_roadmap_rev)
+        min_events = _make_min_events(latest_roadmap_rev)
+        base_size = _envelope_bytes(warnings_payload, warnings_key_value, min_events)
     if base_size > MAX_PAGE_BYTES and warnings_payload is not None:
         warnings_payload = None
-        base_size = _envelope_bytes(None)
+        warnings_key_value = None
+        base_size = _envelope_bytes(None, None, min_events)
     if base_size > MAX_PAGE_BYTES:
         raise DomainError("limit_exceeded", "The plan bundle exceeds the 10MB response limit")
 
@@ -1710,7 +1848,8 @@ def dashboard_plan_bundle(
         # Coordination rows exist and even the _START_KEY cursor could not fit alongside
         # recovery_warnings; defer recovery_warnings to free space before failing with 413.
         warnings_payload = None
-        base_size = _envelope_bytes(None)
+        warnings_key_value = None
+        base_size = _envelope_bytes(None, None, min_events)
         coord_items, next_cursor, used = first_page(base_size)
 
     coordination_payload: dict[str, Any] = {
@@ -1722,68 +1861,145 @@ def dashboard_plan_bundle(
         "total_counts": dict(agg.counts),
     }
 
-    non_events_bytes = used - len(canonical_bytes(min_events))
+    non_events_bytes = used - len(
+        json.dumps(min_events, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    )
 
-    has_more_events = False
-    included_events: list[dict[str, Any]] = []
-    included_events_bytes = 0
-    next_after = after
+    if use_tail:
+        has_older_events = False
+        included_events: list[dict[str, Any]] = []
+        included_events_bytes = 0
+        oldest_seq: int | None = None
+        if total_count > 0:
+            rev_json_bytes = len(
+                json.dumps(
+                    latest_roadmap_rev, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+                ).encode("utf-8")
+            )
+            event_cursor = connection.execute(
+                "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+                "FROM events WHERE plan_id = ? ORDER BY sequence DESC LIMIT ?",
+                (plan_id, effective_events_limit + 1),
+            )
+            try:
+                current_row = event_cursor.fetchone()
+                emitted = 0
+                while current_row is not None and emitted < effective_events_limit:
+                    next_row = event_cursor.fetchone()
+                    more_older = next_row is not None
+                    event_dict = _event_row_to_dict(current_row)
+                    event_size = len(
+                        json.dumps(event_dict, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    ) + (1 if included_events else 0)
+                    cand_next_before = str(current_row[0]) if more_older else "null"
+                    wrapper_size = (
+                        len(
+                            f'{{"mode":"tail","events":[],"has_more":false,'
+                            f'"has_older":{"true" if more_older else "false"},'
+                            f'"oldest_sequence":{current_row[0]},"next_before":{cand_next_before},'
+                            f'"next_after":{latest_seq},"total_count":{total_count},'
+                            f'"latest_roadmap_revision_event":}}'
+                        )
+                        + rev_json_bytes
+                    )
+                    if non_events_bytes + wrapper_size + included_events_bytes + event_size > MAX_PAGE_BYTES:
+                        has_older_events = True
+                        break
+                    included_events.append(event_dict)
+                    included_events_bytes += event_size
+                    oldest_seq = current_row[0]
+                    emitted += 1
+                    current_row = next_row
+                else:
+                    if current_row is not None:
+                        has_older_events = True
+            finally:
+                event_cursor.close()
+            included_events.reverse()
+        if included_events:
+            next_before = oldest_seq if has_older_events else None
+        elif total_count > 0:
+            has_older_events = True
+            next_before = latest_seq + 1
+        else:
+            next_before = None
+        events_payload: dict[str, Any] = {
+            "mode": "tail",
+            "events": included_events,
+            "has_more": False,
+            "has_older": has_older_events,
+            "oldest_sequence": oldest_seq,
+            "next_before": next_before,
+            "next_after": latest_seq,
+            "total_count": total_count,
+            "latest_roadmap_revision_event": latest_roadmap_rev,
+        }
+    else:
+        has_more_events = False
+        included_events = []
+        included_events_bytes = 0
+        next_after = after
+        mode_prefix = '"mode":"incremental",' if events_mode == "tail" else ""
 
-    if has_any_events:
-        # Stream events with a single SQLite cursor and 1-row lookahead so oversized histories
-        # stop immediately at the byte ceiling without materializing 1,001 payloads in RAM.
-        event_cursor = connection.execute(
-            "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
-            "FROM events WHERE plan_id = ? AND sequence > ? ORDER BY sequence LIMIT ?",
-            (plan_id, after, events_limit + 1),
+        if has_any_events:
+            # Stream events with a single SQLite cursor and 1-row lookahead so oversized histories
+            # stop immediately at the byte ceiling without materializing 1,001 payloads in RAM.
+            event_cursor = connection.execute(
+                "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+                "FROM events WHERE plan_id = ? AND sequence > ? ORDER BY sequence LIMIT ?",
+                (plan_id, after, effective_events_limit + 1),
+            )
+            try:
+                current_row = event_cursor.fetchone()
+                emitted = 0
+                while current_row is not None and emitted < effective_events_limit:
+                    next_row = event_cursor.fetchone()
+                    more_after = next_row is not None
+                    event_dict = _event_row_to_dict(current_row)
+                    event_size = len(
+                        json.dumps(event_dict, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    ) + (1 if included_events else 0)
+                    wrapper_size = len(
+                        f'{{{mode_prefix}"events":[],"has_more":{"true" if more_after else "false"},"next_after":{current_row[0]}}}'
+                    )
+                    if non_events_bytes + wrapper_size + included_events_bytes + event_size > MAX_PAGE_BYTES:
+                        has_more_events = True
+                        break
+                    included_events.append(event_dict)
+                    included_events_bytes += event_size
+                    next_after = current_row[0]
+                    emitted += 1
+                    current_row = next_row
+                else:
+                    if current_row is not None:
+                        has_more_events = True
+            finally:
+                event_cursor.close()
+
+        events_payload = (
+            {
+                "mode": "incremental",
+                "events": included_events,
+                "has_more": has_more_events,
+                "next_after": next_after,
+            }
+            if events_mode == "tail"
+            else {
+                "events": included_events,
+                "has_more": has_more_events,
+                "next_after": next_after,
+            }
         )
-        try:
-            current_row = event_cursor.fetchone()
-            emitted = 0
-            while current_row is not None and emitted < events_limit:
-                next_row = event_cursor.fetchone()
-                more_after = next_row is not None
-                event_dict = {
-                    "sequence": current_row[0],
-                    "plan_revision": current_row[1],
-                    "plan_id": current_row[2],
-                    "kind": current_row[3],
-                    "actor": current_row[4],
-                    "origin_worker": current_row[5],
-                    "relay": current_row[6],
-                    "published_at": current_row[7],
-                    "payload": json.loads(current_row[8]),
-                }
-                event_size = len(
-                    json.dumps(event_dict, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
-                ) + (1 if included_events else 0)
-                wrapper_size = len(
-                    f'{{"events":[],"has_more":{"true" if more_after else "false"},"next_after":{current_row[0]}}}'
-                )
-                if non_events_bytes + wrapper_size + included_events_bytes + event_size > MAX_PAGE_BYTES:
-                    has_more_events = True
-                    break
-                included_events.append(event_dict)
-                included_events_bytes += event_size
-                next_after = current_row[0]
-                emitted += 1
-                current_row = next_row
-            else:
-                if current_row is not None:
-                    has_more_events = True
-        finally:
-            event_cursor.close()
 
-    return {
+    result: dict[str, Any] = {
         "plan": plan_payload,
         "coordination": coordination_payload,
-        "events": {
-            "events": included_events,
-            "has_more": has_more_events,
-            "next_after": next_after,
-        },
+        "events": events_payload,
         "recovery_warnings": warnings_payload,
     }
+    if include_warnings and warnings_key_value is not None:
+        result["warnings_key"] = warnings_key_value
+    return result
 
 
 def list_plans(
@@ -2321,17 +2537,131 @@ def read_plan_index(
         "store_sequence": sequence}
 
 
-def read_events(connection: sqlite3.Connection, plan_id: PlanId, after: int, limit: int) -> tuple[Event, ...]:
-    if type(after) is not int or after < 0:
-        raise DomainError("invalid", "after must be a non-negative integer")
+def read_events(
+    connection: sqlite3.Connection,
+    plan_id: PlanId,
+    after: int = 0,
+    limit: int = EVENTS_LIMIT_DEFAULT,
+    *,
+    before: int | None = None,
+) -> tuple[Event, ...]:
     if type(limit) is not int or not 1 <= limit <= EVENTS_LIMIT_MAX:
         raise DomainError("invalid", f"limit must be an integer between 1 and {EVENTS_LIMIT_MAX}")
+    if before is not None:
+        if after != 0:
+            raise DomainError("invalid", "after and before are mutually exclusive")
+        if type(before) is not int or not 1 <= before <= 2**63 - 1:
+            raise DomainError("invalid", "before must be a positive integer")
+        if connection.execute("SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)).fetchone() is None:
+            raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
+        rows = connection.execute(
+            "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+            "FROM events WHERE plan_id = ? AND sequence < ? ORDER BY sequence DESC LIMIT ?",
+            (plan_id, before, limit),
+        ).fetchall()
+        rows.reverse()
+        return tuple(Event(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], json.loads(r[8])) for r in rows)
+    if type(after) is not int or not 0 <= after <= 2**63 - 1:
+        raise DomainError("invalid", "after must be a non-negative integer")
     if connection.execute("SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)).fetchone() is None:
         raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
     rows = connection.execute(
         "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
         "FROM events WHERE plan_id = ? AND sequence > ? ORDER BY sequence LIMIT ?", (plan_id, after, limit))
     return tuple(Event(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], json.loads(r[8])) for r in rows)
+
+
+def read_events_page(
+    connection: sqlite3.Connection,
+    plan_id: PlanId,
+    *,
+    after: int | None = None,
+    before: int | None = None,
+    limit: int = EVENTS_LIMIT_DEFAULT,
+    max_bytes: int | None = MAX_PAGE_BYTES,
+    epoch: str | None = None,
+    generation: str | None = None,
+) -> dict[str, Any]:
+    """Read an event slice directly as plain JSON-ready dicts, enforcing MAX_PAGE_BYTES without to_jsonable."""
+    if after is not None and before is not None:
+        raise DomainError("invalid", "after and before are mutually exclusive")
+    if type(limit) is not int or not 1 <= limit <= EVENTS_LIMIT_MAX:
+        raise DomainError("invalid", f"limit must be an integer between 1 and {EVENTS_LIMIT_MAX}")
+    if before is not None:
+        if type(before) is not int or not 1 <= before <= 2**63 - 1:
+            raise DomainError("invalid", "before must be a positive integer")
+    else:
+        after_val = 0 if after is None else after
+        if type(after_val) is not int or not 0 <= after_val <= 2**63 - 1:
+            raise DomainError("invalid", "after must be a non-negative integer")
+    row = connection.execute("SELECT generation FROM plans WHERE plan_id = ?", (plan_id,)).fetchone()
+    if row is None:
+        raise DomainError("not_found", f"Plan {plan_id!r} does not exist")
+    if epoch is not None or generation is not None:
+        if generation != row[0] or epoch != _installation_epoch(connection):
+            raise DomainError("conflict", "The plan changed during paging. Refresh to load its history.")
+
+    if before is not None:
+        events: list[dict[str, Any]] = []
+        has_more = False
+        running_bytes = 0
+        with contextlib.closing(connection.execute(
+            "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+            "FROM events WHERE plan_id = ? AND sequence < ? ORDER BY sequence DESC LIMIT ?",
+            (plan_id, before, limit + 1),
+        )) as cursor:
+            for row in cursor:
+                if len(events) >= limit:
+                    has_more = True
+                    break
+                ev = _event_row_to_dict(row)
+                if max_bytes is not None:
+                    ev_bytes = len(
+                        json.dumps(ev, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    ) + (1 if events else 0)
+                    running_bytes += ev_bytes
+                    # Strict lower bound on the non-empty before-page JSON wrapper
+                    # ({"events":[],"has_more":true,"oldest_sequence":1,"next_before":1} == 65 bytes)
+                    # so huge pages fail fast without ever rejecting exact-MAX_PAGE_BYTES responses.
+                    if running_bytes + 65 > max_bytes:
+                        raise DomainError("limit_exceeded", "The public result exceeds the response limit")
+                events.append(ev)
+        events.reverse()
+        oldest_sequence = events[0]["sequence"] if events else None
+        next_before = oldest_sequence if has_more else None
+        payload = {
+            "events": events,
+            "has_more": has_more,
+            "oldest_sequence": oldest_sequence,
+            "next_before": next_before,
+        }
+        if max_bytes is not None:
+            env_overhead = len(
+                json.dumps(
+                    {**payload, "events": []}, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+                ).encode("utf-8")
+            )
+            if running_bytes + env_overhead > max_bytes:
+                raise DomainError("limit_exceeded", "The public result exceeds the response limit")
+        return payload
+
+    events = []
+    running_bytes = len(b'{"events":[]}')
+    with contextlib.closing(connection.execute(
+        "SELECT sequence, plan_revision, plan_id, kind, actor, origin_worker, relay, published_at, payload "
+        "FROM events WHERE plan_id = ? AND sequence > ? ORDER BY sequence LIMIT ?",
+        (plan_id, 0 if after is None else after, limit),
+    )) as cursor:
+        for row in cursor:
+            ev = _event_row_to_dict(row)
+            if max_bytes is not None:
+                running_bytes += len(
+                    json.dumps(ev, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                ) + (1 if events else 0)
+                if running_bytes > max_bytes:
+                    raise DomainError("limit_exceeded", "The public result exceeds the response limit")
+            events.append(ev)
+    return {"events": events}
 
 
 def list_ready(connection: sqlite3.Connection, plan_id: PlanId) -> tuple[ReadyStep, ...]:

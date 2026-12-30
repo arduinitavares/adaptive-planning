@@ -47,16 +47,21 @@ class TestPlanBootstrapBundle(unittest.TestCase):
         html = body.decode("utf-8")
         self.assertEqual(dict(headers)["cache-control"], "no-store")
         expected_bundle_url = "/api/plans/" + quote(self.plan_id, safe="") + "/bundle"
+        expected_preload_url = expected_bundle_url + "?events_mode=tail&include_warnings=1"
 
         head_section, body_section = html.split("</head>", 1)
         self.assertIn('<script defer src="/app.js"></script>', head_section)
         self.assertNotIn("<script", body_section)
         self.assertIn(
-            f'<link rel="preload" as="fetch" href="{expected_bundle_url}" crossorigin="anonymous">',
+            f'<link rel="preload" as="fetch" href="{expected_bundle_url}?events_mode=tail&amp;include_warnings=1" crossorigin="anonymous">',
             head_section,
         )
 
         page = Page(html)
+        preload_attrs = next(
+            attrs for tag, attrs in page.tags if tag == "link" and attrs.get("rel") == "preload"
+        )
+        self.assertEqual(preload_attrs["href"], expected_preload_url)
         body_attrs = next(attrs for tag, attrs in page.tags if tag == "body")
         self.assertEqual(body_attrs["data-bundle-url"], expected_bundle_url)
         self.assertEqual(body_attrs["data-plan-url"], "/api/plans/" + self.plan_id + "?readiness=1")

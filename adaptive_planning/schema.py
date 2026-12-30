@@ -620,6 +620,7 @@ WHERE {STEPS_BAD_PAYLOAD_EXPR} = 1;""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_step_history ON attempts (plan_id, step_id);""",
     """CREATE INDEX IF NOT EXISTS idx_attempts_live_plan ON attempts (plan_id, state)
 WHERE state IN ('assigned', 'active', 'submitted', 'stale');""",
+    """CREATE INDEX IF NOT EXISTS idx_attempts_fence_cover ON attempts (plan_id, version, state, started_at, length(payload));""",
     # Isolate measurement ordering from the live and step-history queries.
     # SQLite orders equal index keys by rowid.
     """CREATE INDEX IF NOT EXISTS idx_attempts_meas_order ON attempts (plan_id)

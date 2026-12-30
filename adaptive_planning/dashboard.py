@@ -486,6 +486,20 @@ def _bounded_json(value, *, extra_headers: dict[str, str] | None = None) -> JSON
 
 
 _ETAG_TOKEN = re.compile(r'\s*(?:W/)?("(?:[\x21\x23-\x7e\x80-\xff]*)")\s*(?:,|$)')
+_SAFE_MOUNT_SEGMENT = re.compile(r"^[A-Za-z0-9._~-]+$")
+
+
+def _safe_mount_prefix(raw: object) -> str:
+    """Validate an ASGI root_path prefix as clean /segment(/segment)*, falling back to ''."""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    trimmed = raw.rstrip("/")
+    if not trimmed or not trimmed.startswith("/") or "//" in trimmed or "\\" in trimmed:
+        return ""
+    segments = trimmed[1:].split("/")
+    if not segments or any(seg in ("", ".", "..") or _SAFE_MOUNT_SEGMENT.fullmatch(seg) is None for seg in segments):
+        return ""
+    return trimmed
 
 
 def _make_etag(request, *parts, weak: bool = False) -> str:
@@ -624,24 +638,57 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             values = _query(request, {"limit", "after", "before", "tab"})
             tab = values.get("tab", "open")
             after, before, limit = _plan_index_arguments(values)
+            if tab not in TABS:
+                raise DomainError("invalid", "Unknown plan tab or invalid page size")
+            if type(limit) is not int or not 1 <= limit <= projections.PLAN_INDEX_MAX:
+                raise DomainError("invalid", f"limit must be an integer between 1 and {projections.PLAN_INDEX_MAX}")
+            if after is not None:
+                projections._decode_plan_index_cursor(after, "after")
+            elif before is not None:
+                projections._decode_plan_index_cursor(before, "before")
             chosen = limit if "limit" in values else None
             cursor = ("after", after) if after is not None else ("before", before) if before is not None else None
+            owner_controls = bool(request.scope.get("owner_controls", False))
+            root_path = request.scope.get("root_path", "")
+            wildcard, tags = _parse_if_none_match(request)
+
+            def run(db):
+                wm = projections.plan_index_watermark(db)
+                etag = _make_etag(
+                    request, "index-html", tab, after, before, limit, chosen, owner_controls, root_path,
+                    wm, service._base_url, projections.MAX_PAGE_BYTES,
+                )
+                if _concrete_etag_matches(tags, etag):
+                    return None, etag
+                return read_tab(db, tab, after, before, limit), etag
+
             try:
-                page = tab_page(tab, after, before, limit)
+                page, etag = service._run_read(run)
             except DomainError as error:
                 if error.code != "conflict":
                     raise
                 return HTMLResponse(render_plan_index_restart(tab, chosen, cursor), status_code=409, headers=HEADERS)
+            if page is None:
+                return _not_modified(etag)
             _bounded_json(page)  # Preserve the public response limit before rendering any subset.
-            return HTMLResponse(render_compact_plan_index(
-                page, chosen, cursor, owner_controls=request.scope.get("owner_controls", False)), headers=HEADERS)
+            if wildcard:
+                return _not_modified(etag)
+            response = HTMLResponse(
+                render_compact_plan_index(page, chosen, cursor, owner_controls=owner_controls),
+                headers={**HEADERS, "ETag": etag, "Vary": "Accept-Encoding"},
+            )
+            if request.method == "HEAD":
+                return Response(headers=dict(response.headers))
+            return response
         return _public_read(read)
 
     def plan_page(request):
         def read():
             plan_id = service.check_plan_shell(request.path_params["plan_id"])
-            base = "/api/plans/" + quote(plan_id, safe="")
+            prefix = _safe_mount_prefix(request.scope.get("root_path"))
+            base = prefix + "/api/plans/" + quote(plan_id, safe="")
             bundle_url = base + "/bundle"
+            bundle_bootstrap_url = bundle_url + "?events_mode=tail&include_warnings=1"
             attrs = {"mode": "service", "plan-id": plan_id, "plan-url": base + "?readiness=1",
                      "bundle-url": bundle_url,
                      "coordination-url": base + "/coordination", "events-url": base + "/events",
@@ -649,12 +696,16 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             body = "<body " + " ".join(f'data-{key}="{escape(value, quote=True)}"'
                                           for key, value in attrs.items()) + ">"
             template = _asset("index.html").decode("utf-8")
-            report = "/measurements?" + urlencode({"plan_id": plan_id})
+            report = prefix + "/measurements?" + urlencode({"plan_id": plan_id})
             template = template.replace('href="/measurements"', f'href="{escape(report, quote=True)}"', 1)
+            if prefix:
+                template = template.replace('href="/style.css"', f'href="{escape(prefix + "/style.css", quote=True)}"', 1)
+                template = template.replace('src="/app.js"', f'src="{escape(prefix + "/app.js", quote=True)}"', 1)
+                template = template.replace('href="/"', f'href="{escape(prefix + "/", quote=True)}"', 1)
             if "</head>" not in template:
                 raise RuntimeError("Packaged dashboard head marker is missing")
             preload = (
-                f'  <link rel="preload" as="fetch" href="{escape(bundle_url, quote=True)}" '
+                f'  <link rel="preload" as="fetch" href="{escape(bundle_bootstrap_url, quote=True)}" '
                 'crossorigin="anonymous">\n</head>'
             )
             template = template.replace("</head>", preload, 1)
@@ -763,10 +814,17 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
         def read():
             plan_id = request.path_params["plan_id"]
             poll_fields = {"after", "epoch", "generation"}
-            validators = {"known_fence", "known_sequence"}
-            values = _query(request, poll_fields | validators | {"coordination_limit", "events_limit", "fence"})
+            validators = {"known_fence", "known_sequence", "warnings_key"}
+            values = _query(
+                request,
+                poll_fields | validators | {"coordination_limit", "events_limit", "events_mode", "include_warnings", "fence"},
+            )
             if "fence" in values and values != {"fence": "1"}:
                 raise DomainError("invalid", "Unknown fence option")
+            if "events_mode" in values and values["events_mode"] not in ("ascending", "tail"):
+                raise DomainError("invalid", "Unknown events_mode option")
+            if "include_warnings" in values and values["include_warnings"] != "1":
+                raise DomainError("invalid", "Unknown include_warnings option")
             if (poll_fields | validators) & values.keys() and not all(values.get(k) for k in poll_fields):
                 raise DomainError("invalid", "An event watermark requires an epoch and generation")
             after = _integer(values, "after", 0)
@@ -775,8 +833,14 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
             known_sequence = _integer(values, "known_sequence", -1)
             if "known_sequence" in values and (not values.get("known_fence") or not after <= known_sequence <= 2**63 - 1):
                 raise DomainError("invalid", "Invalid cached publication")
+            warnings_key = values.get("warnings_key")
+            if "warnings_key" in values:
+                if not values.get("known_fence") or not re.fullmatch(r"[\x21-\x7e]{1,128}", warnings_key or ""):
+                    raise DomainError("invalid", "Invalid warnings validator")
+            include_warnings = (values.get("include_warnings") == "1") or ("warnings_key" in values)
+            events_mode = values.get("events_mode", "ascending")
             coord_limit = _integer(values, "coordination_limit", projections.COORDINATION_PAGE_MAX)
-            events_limit = _integer(values, "events_limit", projections.EVENTS_LIMIT_MAX)
+            events_limit = _integer(values, "events_limit", -1) if "events_limit" in values else None
 
             def run(db):
                 fence = projections.plan_fence(db, plan_id)
@@ -784,14 +848,47 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
                     return projections.dashboard_plan_fence(db, plan_id), fence
                 return projections.dashboard_plan_bundle(
                     db, plan_id, fence=fence, coordination_limit=coord_limit, events_limit=events_limit,
+                    events_mode=events_mode, include_warnings=include_warnings,
                     stale_seconds=service._stale_seconds, after=after, epoch=values.get("epoch"),
                     generation=values.get("generation"), known_fence=values.get("known_fence"),
                 ), fence
 
             data, fence = service._run_read(run)
             headers = {**HEADERS, "X-Plan-Fence": fence}
-            if data.get("unchanged") and data["store_sequence"] == known_sequence:
-                return Response(status_code=204, headers=headers)
+            if data.get("unchanged"):
+                if include_warnings:
+                    current_wkey = data["warnings_key"]
+                    headers["X-Warnings-Key"] = current_wkey
+                    if data["store_sequence"] == known_sequence and warnings_key is not None and warnings_key == current_wkey:
+                        return Response(status_code=204, headers=headers)
+                    encoded = json.dumps(
+                        data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                    ).encode("utf-8")
+                    if len(encoded) > projections.MAX_PAGE_BYTES:
+                        # Defer oversized warnings cleanly so the client can fall back to /recovery-warnings.
+                        fallback_data = {
+                            "unchanged": True,
+                            "fence": fence,
+                            "store_sequence": data["store_sequence"],
+                            "recovery_warnings": None,
+                        }
+                        headers.pop("X-Warnings-Key", None)
+                        encoded = json.dumps(
+                            fallback_data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                        ).encode("utf-8")
+                    if request.method == "HEAD":
+                        return Response(
+                            media_type="application/json",
+                            headers={**headers, "Content-Length": str(len(encoded))},
+                        )
+                    return Response(content=encoded, media_type="application/json", headers=headers)
+                if data["store_sequence"] == known_sequence:
+                    return Response(status_code=204, headers=headers)
+            elif isinstance(data.get("recovery_warnings"), dict):
+                wkey = data.get("warnings_key")
+                headers["X-Warnings-Key"] = (
+                    wkey if isinstance(wkey, str) else projections.recovery_warnings_key(data["recovery_warnings"])
+                )
             encoded = json.dumps(
                 data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
             ).encode("utf-8")
@@ -825,9 +922,33 @@ def dashboard_routes(service: PlanningService) -> list[BaseRoute]:
 
     def api_events(request):
         def read():
-            values = _query(request, {"after", "limit"})
-            return _bounded_json({"events": service.read_events(request.path_params["plan_id"],
-                                  after=_integer(values, "after", 0), limit=_integer(values, "limit", 100))})
+            values = _query(request, {"after", "before", "limit", "epoch", "generation"})
+            if "epoch" in values or "generation" in values:
+                if "before" not in values or not values.get("epoch") or not values.get("generation"):
+                    raise DomainError("invalid", "Older event pages require both epoch and generation when supplied")
+            if "after" in values and "before" in values:
+                raise DomainError("invalid", "after and before are mutually exclusive")
+            after = _integer(values, "after", 0) if "after" in values else None
+            before = _integer(values, "before", 0) if "before" in values else None
+            limit = _integer(values, "limit", 100)
+            plan_id = request.path_params["plan_id"]
+            data = service._run_read(
+                lambda db: projections.read_events_page(
+                    db, plan_id, after=after, before=before, limit=limit, max_bytes=projections.MAX_PAGE_BYTES,
+                    epoch=values.get("epoch"), generation=values.get("generation"),
+                )
+            )
+            encoded = json.dumps(
+                data, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
+            if len(encoded) > projections.MAX_PAGE_BYTES:
+                raise DomainError("limit_exceeded", "The public result exceeds the response limit")
+            if request.method == "HEAD":
+                return Response(
+                    media_type="application/json",
+                    headers={**HEADERS, "Content-Length": str(len(encoded))},
+                )
+            return Response(content=encoded, media_type="application/json", headers=HEADERS)
         return _public_read(read)
 
     def api_recovery_warnings(request):
