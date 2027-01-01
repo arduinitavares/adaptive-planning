@@ -5065,6 +5065,26 @@ function testVerticalDagFixedWidthResizeSkipAndFragmentMount() {
     assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
     return testCompactIndexLimit('/api/plan-index?limit=100', 100);
   }
+  if (process.argv[2] === '--case' && process.argv[3] === 'retired-initial') {
+    assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
+    return testRetiredInitial();
+  }
+  if (process.argv[2] === '--case' && process.argv[3] === 'retired-activation') {
+    assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
+    return testRetiredActivation();
+  }
+  if (process.argv[2] === '--case' && process.argv[3] === 'retired-rebuild') {
+    assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
+    return testRetiredRebuild();
+  }
+  if (process.argv[2] === '--case' && process.argv[3] === 'active-selection') {
+    assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
+    return testActiveSelection();
+  }
+  if (process.argv[2] === '--case' && process.argv[3] === 'retired-details') {
+    assert.equal(process.argv.length, 4, 'Unknown focused DOM scenario');
+    return testRetiredDetails();
+  }
   if (process.argv[2] === 'expanded-unchanged') return testExpandedDetailsUnchanged();
   if (process.argv[2] === 'expanded-unrelated') return testExpandedDetailsUnrelatedAddition();
   if (process.argv[2] === 'recovery-warnings') return testRecoveryWarnings();
@@ -5114,6 +5134,11 @@ function testVerticalDagFixedWidthResizeSkipAndFragmentMount() {
   await testMountedToolsPrefixLinks();
   testCavemanLinearParityAndPerformance();
   testVerticalDagFixedWidthResizeSkipAndFragmentMount();
+  testRetiredInitial();
+  testRetiredActivation();
+  testRetiredRebuild();
+  testActiveSelection();
+  testRetiredDetails();
 })().catch(error => {console.error(error); process.exitCode = 1;});
 
 async function testTailBootstrapBeforePaging413AndFocus(exerciseFailures = false) {
@@ -5803,4 +5828,369 @@ async function testMountedToolsPrefixLinks() {
   ]);
   assert.deepEqual(hIdx.errors, []);
   console.log('Mounted /tools prefix links (plan bundle, ?before= events, compact index nav) regressions passed');
+}
+
+function createRetiredSelectionFixture() {
+  const elements = new Map();
+  const el = id => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id);
+  };
+  let source;
+  class MockEventSource {
+    constructor(url) { assert.equal(url, '/events'); this.readyState = 1; this.listeners = {}; source = this; }
+    addEventListener(name, fn) { this.listeners[name] = fn; }
+    send(name, data) { this.listeners[name]({data}); }
+  }
+  const now = Date.parse('2026-10-03T10:00:00Z');
+  class Clock extends Date { constructor(...args) { super(...(args.length ? args : [now])); } static now() { return now; } }
+  const errors = [];
+  const body = new Element('body');
+  body.dataset = {mode: 'legacy'};
+  const context = {
+    document: {
+      body, readyState: 'complete', getElementById: el,
+      createElement: tag => new Element(tag),
+      createElementNS: (_, tag) => new Element(tag)
+    },
+    EventSource: MockEventSource,
+    Date: Clock,
+    console: {error: (...args) => errors.push(args)},
+    setInterval: (fn, delay) => { assert.equal(delay, 1000); return 1; },
+    setTimeout: () => 0
+  };
+  body.ownerDocument = context.document;
+  body.appendChild(el('graph-nodes'));
+  body.appendChild(el('retired-section'));
+  el('retired-section').appendChild(el('retired-list'));
+  body.appendChild(el('details-container'));
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../assets/dashboard/app.js'), 'utf8'), context);
+  source.onopen();
+
+  const initialPlan = {
+    schemaVersion: 2,
+    generation: 'g-retired-sel',
+    revision: 1,
+    taskId: 'retired-sel-task',
+    objective: 'Retired step selection semantics',
+    status: 'running',
+    executionMode: 'complete-task',
+    nextStepId: 'A',
+    changeSummary: 'Initial plan with active and retired steps',
+    updatedAt: '2026-10-03T10:00:00Z',
+    scope: {mode: 'complete-task', sinceRevision: 1, baseline: [], claimed: null},
+    steps: [
+      {
+        id: 'A', title: 'Active task', status: 'in-progress', dependsOn: [],
+        check: 'Check active A', evidence: ['Active evidence']
+      },
+      {
+        id: 'R1', title: 'Old approach one', status: 'retired', dependsOn: [],
+        check: 'Check R1', retiredReason: 'Replaced by active step',
+        evidence: ['R1 inspection note'], details: 'First retired detail text'
+      },
+      {
+        id: 'R2', title: 'Old approach two', status: 'retired', dependsOn: [],
+        check: 'Check R2', retiredReason: 'Out of scope',
+        evidence: ['R2 inspection note'], details: 'Second retired detail text'
+      }
+    ],
+    history: [{revision: 1, timestamp: '2026-10-03T10:00:00Z', summary: 'Initial plan'}]
+  };
+
+  const send = plan => source.send('plan', typeof plan === 'string' ? plan : JSON.stringify(plan));
+  send(initialPlan);
+
+  const activeButton = () => el('graph-nodes').children[0];
+  const retiredButtons = () => el('retired-list').children;
+  const detailsId = () => el('details-container').querySelector('.task-id-code').textContent;
+  const selectedButtons = () => [
+    ...el('graph-nodes').children.filter(n => n.classList.contains('step-node--selected')),
+    ...el('retired-list').children.filter(n => n.classList.contains('retired-item--selected'))
+  ];
+  const pressKey = (target, key) => {
+    let prevented = false;
+    target.listeners.keydown({key, preventDefault() { prevented = true; }});
+    return prevented;
+  };
+  return {el, context, errors, initialPlan, send, activeButton, retiredButtons, detailsId, selectedButtons, pressKey};
+}
+
+function testRetiredInitial() {
+  const h = createRetiredSelectionFixture();
+  assert.deepEqual(h.errors, []);
+  assert.equal(h.el('graph-nodes').children.length, 1);
+  const active = h.activeButton();
+  const retired = h.retiredButtons();
+  assert.equal(retired.length, 2);
+  assert.equal(h.el('retired-section').hidden, false);
+  assert.equal(h.el('retired-count').textContent, '2');
+
+  assert.ok(active.classList.contains('step-node--selected'));
+  assert.equal(active.getAttribute('aria-pressed'), 'true');
+  assert.equal(active.getAttribute('aria-controls'), 'details-container');
+  assert.equal(h.detailsId(), 'A');
+  assert.deepEqual(h.selectedButtons(), [active]);
+
+  for (const btn of retired) {
+    assert.ok(!btn.classList.contains('retired-item--selected'));
+    assert.equal(btn.getAttribute('aria-controls'), 'details-container', 'Retired button must control details-container');
+    assert.equal(btn.getAttribute('aria-pressed'), 'false', 'Unselected retired button must expose aria-pressed="false"');
+  }
+  console.log('PASS retired-initial');
+}
+
+function testRetiredActivation() {
+  const h = createRetiredSelectionFixture();
+  const active = h.activeButton();
+  const [r1, r2] = h.retiredButtons();
+
+  const assertSelection = (expectedId, expectedText) => {
+    const all = [
+      {id: 'A', el: active, cls: 'step-node--selected'},
+      {id: 'R1', el: r1, cls: 'retired-item--selected'},
+      {id: 'R2', el: r2, cls: 'retired-item--selected'}
+    ];
+    for (const item of all) {
+      const want = item.id === expectedId;
+      assert.equal(
+        item.el.getAttribute('aria-pressed'),
+        want ? 'true' : 'false',
+        `Step ${item.id} aria-pressed when ${expectedId} is selected`
+      );
+      assert.equal(
+        item.el.getAttribute('aria-controls'),
+        'details-container',
+        `Step ${item.id} must control details-container`
+      );
+      assert.equal(
+        item.el.classList.contains(item.cls),
+        want,
+        `Step ${item.id} highlight when ${expectedId} is selected`
+      );
+    }
+    assert.equal(h.selectedButtons().length, 1);
+    assert.equal(h.detailsId(), expectedId);
+    assert.ok(h.el('details-container').textContent.includes(expectedText));
+  };
+
+  r1.listeners.click();
+  assertSelection('R1', 'Replaced by active step');
+
+  assert.equal(h.pressKey(r2, 'Enter'), true);
+  assertSelection('R2', 'Out of scope');
+
+  assert.equal(h.pressKey(r1, ' '), true);
+  assertSelection('R1', 'Replaced by active step');
+
+  active.listeners.click();
+  assertSelection('A', 'Check active A');
+
+  assert.deepEqual(h.errors, []);
+  console.log('PASS retired-activation');
+}
+
+function testRetiredRebuild() {
+  const h = createRetiredSelectionFixture();
+  const [initialR1] = h.retiredButtons();
+
+  initialR1.listeners.click();
+  assert.equal(h.detailsId(), 'R1');
+
+  const rev2 = {
+    ...h.initialPlan,
+    revision: 2,
+    changeSummary: 'Update retired step title and reason',
+    updatedAt: '2026-10-03T10:01:00Z',
+    steps: [
+      h.initialPlan.steps[0],
+      {
+        ...h.initialPlan.steps[1],
+        title: 'Updated retired approach',
+        retiredReason: 'Superseded by revised design'
+      },
+      h.initialPlan.steps[2]
+    ],
+    history: [
+      ...h.initialPlan.history,
+      {revision: 2, timestamp: '2026-10-03T10:01:00Z', summary: 'Update retired step title and reason'}
+    ]
+  };
+  h.send(rev2);
+
+  const [rebuiltR1, rebuiltR2] = h.retiredButtons();
+  assert.notEqual(rebuiltR1, initialR1, 'Changed retired content must rebuild retired list');
+  assert.equal(rebuiltR1.classList.contains('retired-item--selected'), true);
+  assert.equal(
+    rebuiltR1.getAttribute('aria-pressed'),
+    'true',
+    'Rebuilt selected retired button must expose aria-pressed="true"'
+  );
+  assert.equal(
+    rebuiltR1.getAttribute('aria-controls'),
+    'details-container',
+    'Rebuilt selected retired button must control details-container'
+  );
+  assert.equal(rebuiltR1.getAttribute('aria-label'), 'Retired step R1: Updated retired approach');
+  assert.equal(rebuiltR2.classList.contains('retired-item--selected'), false);
+  assert.equal(
+    rebuiltR2.getAttribute('aria-pressed'),
+    'false',
+    'Rebuilt unselected retired button must expose aria-pressed="false"'
+  );
+  assert.equal(
+    rebuiltR2.getAttribute('aria-controls'),
+    'details-container',
+    'Rebuilt unselected retired button must control details-container'
+  );
+  assert.equal(h.activeButton().classList.contains('step-node--selected'), false);
+  assert.equal(h.activeButton().getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(h.selectedButtons(), [rebuiltR1]);
+  assert.equal(h.detailsId(), 'R1');
+  assert.ok(h.el('details-container').textContent.includes('Updated retired approach'));
+  assert.ok(h.el('details-container').textContent.includes('Superseded by revised design'));
+
+  // Subsequent revision leaving retired items unchanged must reuse retired nodes and keep ARIA state synchronized
+  const rev3 = {
+    ...rev2,
+    revision: 3,
+    changeSummary: 'Update active step only',
+    updatedAt: '2026-10-03T10:02:00Z',
+    steps: [
+      {...rev2.steps[0], status: 'blocked'},
+      rev2.steps[1],
+      rev2.steps[2]
+    ],
+    history: [
+      ...rev2.history,
+      {revision: 3, timestamp: '2026-10-03T10:02:00Z', summary: 'Update active step only'}
+    ]
+  };
+  h.send(rev3);
+  assert.equal(h.retiredButtons()[0], rebuiltR1, 'Unchanged retired list must reuse nodes');
+  assert.equal(h.retiredButtons()[1], rebuiltR2, 'Unchanged retired list must reuse nodes');
+  assert.equal(rebuiltR1.getAttribute('aria-pressed'), 'true');
+  assert.equal(rebuiltR1.getAttribute('aria-controls'), 'details-container');
+  assert.equal(rebuiltR2.getAttribute('aria-pressed'), 'false');
+
+  // Fallback selection to a retired step on subsequent render with unchanged retired content stays synchronized
+  h.activeButton().listeners.click();
+  assert.equal(rebuiltR1.getAttribute('aria-pressed'), 'false');
+  const rev4 = {
+    ...rev3,
+    revision: 4,
+    status: 'stopped',
+    nextStepId: null,
+    changeSummary: 'Remove active step leaving retired steps unchanged',
+    updatedAt: '2026-10-03T10:03:00Z',
+    steps: [rev3.steps[1], rev3.steps[2]],
+    history: [
+      ...rev3.history,
+      {revision: 4, timestamp: '2026-10-03T10:03:00Z', summary: 'Remove active step leaving retired steps unchanged'}
+    ]
+  };
+  h.send(rev4);
+  assert.equal(h.el('graph-nodes').children.length, 0);
+  assert.equal(h.retiredButtons()[0], rebuiltR1, 'Fallback selection must still reuse unchanged retired nodes');
+  assert.equal(rebuiltR1.classList.contains('retired-item--selected'), true);
+  assert.equal(rebuiltR1.getAttribute('aria-pressed'), 'true');
+  assert.equal(rebuiltR1.getAttribute('aria-controls'), 'details-container');
+  assert.equal(rebuiltR2.classList.contains('retired-item--selected'), false);
+  assert.equal(rebuiltR2.getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(h.selectedButtons(), [rebuiltR1]);
+  assert.equal(h.detailsId(), 'R1');
+
+  assert.deepEqual(h.errors, []);
+  console.log('PASS retired-rebuild');
+}
+
+function testActiveSelection() {
+  const h = createRetiredSelectionFixture();
+  const active = h.activeButton();
+  const [r1] = h.retiredButtons();
+
+  assert.equal(active.getAttribute('aria-controls'), 'details-container');
+  assert.equal(active.getAttribute('aria-pressed'), 'true');
+  assert.equal(active.classList.contains('step-node--selected'), true);
+  assert.equal(h.detailsId(), 'A');
+
+  r1.listeners.click();
+  assert.equal(active.getAttribute('aria-controls'), 'details-container');
+  assert.equal(active.getAttribute('aria-pressed'), 'false');
+  assert.equal(active.classList.contains('step-node--selected'), false);
+  assert.equal(h.detailsId(), 'R1');
+
+  assert.equal(h.pressKey(active, 'Enter'), true);
+  assert.equal(active.getAttribute('aria-controls'), 'details-container');
+  assert.equal(active.getAttribute('aria-pressed'), 'true');
+  assert.equal(active.classList.contains('step-node--selected'), true);
+  assert.equal(h.detailsId(), 'A');
+
+  r1.listeners.click();
+  assert.equal(active.getAttribute('aria-pressed'), 'false');
+  assert.equal(active.classList.contains('step-node--selected'), false);
+  active.listeners.click();
+  assert.equal(active.getAttribute('aria-pressed'), 'true');
+  assert.equal(active.classList.contains('step-node--selected'), true);
+  assert.equal(h.detailsId(), 'A');
+
+  assert.deepEqual(h.errors, []);
+  console.log('PASS active-selection');
+}
+
+function testRetiredDetails() {
+  const h = createRetiredSelectionFixture();
+  const active = h.activeButton();
+  const [r1, r2] = h.retiredButtons();
+
+  assert.equal(r1.getAttribute('aria-label'), 'Retired step R1: Old approach one');
+  assert.equal(r2.getAttribute('aria-label'), 'Retired step R2: Old approach two');
+  assert.equal(r1.getAttribute('role'), 'button');
+  assert.equal(r2.getAttribute('role'), 'button');
+  assert.equal(r1.getAttribute('tabindex'), '0');
+  assert.equal(r2.getAttribute('tabindex'), '0');
+  assert.equal(r1.querySelector('.task-id-code').textContent, 'R1');
+  assert.equal(r1.querySelector('.retired-item-title').textContent, 'Old approach one');
+  assert.equal(r1.querySelector('.retired-item-reason').textContent, 'Reason: Replaced by active step');
+
+  r1.focus();
+  assert.equal(h.context.document.activeElement, r1);
+  r2.focus();
+  assert.equal(h.context.document.activeElement, r2);
+
+  assert.equal(r1.classList.contains('retired-item--selected'), false);
+  assert.equal(r2.classList.contains('retired-item--selected'), false);
+
+  r1.listeners.click();
+  assert.equal(r1.classList.contains('retired-item--selected'), true);
+  assert.equal(r2.classList.contains('retired-item--selected'), false);
+  assert.equal(active.classList.contains('step-node--selected'), false);
+  assert.equal(h.detailsId(), 'R1');
+  assert.ok(h.el('details-container').textContent.includes('Old approach one'));
+  assert.ok(h.el('details-container').textContent.includes('Replaced by active step'));
+  assert.ok(h.el('details-container').textContent.includes('R1 inspection note'));
+  assert.ok(h.el('details-container').textContent.includes('First retired detail text'));
+  assert.ok(h.el('details-container').textContent.includes('Check R1'));
+
+  assert.equal(h.pressKey(r2, 'Enter'), true);
+  assert.equal(r1.classList.contains('retired-item--selected'), false);
+  assert.equal(r2.classList.contains('retired-item--selected'), true);
+  assert.equal(h.detailsId(), 'R2');
+  assert.ok(h.el('details-container').textContent.includes('Old approach two'));
+  assert.ok(h.el('details-container').textContent.includes('Out of scope'));
+  assert.ok(h.el('details-container').textContent.includes('R2 inspection note'));
+  assert.ok(h.el('details-container').textContent.includes('Second retired detail text'));
+  assert.ok(h.el('details-container').textContent.includes('Check R2'));
+
+  assert.equal(h.pressKey(r1, ' '), true);
+  assert.equal(r1.classList.contains('retired-item--selected'), true);
+  assert.equal(r2.classList.contains('retired-item--selected'), false);
+  assert.equal(h.detailsId(), 'R1');
+
+  assert.equal(h.pressKey(r2, 'Tab'), false);
+  assert.equal(r1.classList.contains('retired-item--selected'), true);
+  assert.equal(h.detailsId(), 'R1');
+
+  assert.deepEqual(h.errors, []);
+  console.log('PASS retired-details');
 }
