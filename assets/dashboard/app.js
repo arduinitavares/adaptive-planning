@@ -1277,13 +1277,36 @@
       if (nodeFrag) graphNodes.appendChild(nodeFrag);
     }
 
+    function syncRetiredSelection() {
+      if (!retiredList || retiredList.children.length === 0) return;
+      const retiredItems = retiredList.querySelectorAll('.retired-item');
+      retiredItems.forEach(el => {
+        const idTag = el.querySelector('.task-id-code');
+        const isSelected = Boolean(idTag && idTag.textContent === selectedStepId);
+        if (el.classList.contains('retired-item--selected') !== isSelected) {
+          if (isSelected) {
+            el.classList.add('retired-item--selected');
+          } else {
+            el.classList.remove('retired-item--selected');
+          }
+        }
+        const pressed = isSelected ? 'true' : 'false';
+        if (el.getAttribute('aria-pressed') !== pressed) {
+          el.setAttribute('aria-pressed', pressed);
+        }
+      });
+    }
+
     function renderRetired(retiredSteps) {
       if (!retiredSection || !retiredCount || !retiredList) return;
       if ((!retiredSteps || retiredSteps.length === 0) && renderedRetiredContent === '[]') return;
       const content = !retiredSteps || retiredSteps.length === 0
         ? '[]'
         : JSON.stringify(retiredSteps.map(step => [step.id, step.title, step.retiredReason || '']));
-      if (renderedRetiredContent === content) return;
+      if (renderedRetiredContent === content) {
+        syncRetiredSelection();
+        return;
+      }
       renderedRetiredContent = content;
 
       if (!retiredSteps || retiredSteps.length === 0) {
@@ -1299,11 +1322,14 @@
 
       retiredSteps.forEach(step => {
         const itemEl = document.createElement('div');
+        const isSelected = step.id === selectedStepId;
         itemEl.className = 'retired-item';
         itemEl.setAttribute('role', 'button');
         itemEl.setAttribute('tabindex', '0');
+        itemEl.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+        itemEl.setAttribute('aria-controls', 'details-container');
         itemEl.setAttribute('aria-label', `Retired step ${step.id}: ${step.title}`);
-        if (step.id === selectedStepId) {
+        if (isSelected) {
           itemEl.classList.add('retired-item--selected');
         }
 
@@ -1502,17 +1528,7 @@
       }
       if (cachedLayout) cachedLayout.selectedStepId = stepId;
 
-      if (retiredList && retiredList.children.length > 0) {
-        const retiredItems = retiredList.querySelectorAll('.retired-item');
-        retiredItems.forEach(el => {
-          const idTag = el.querySelector('.task-id-code');
-          if (idTag && idTag.textContent === stepId) {
-            el.classList.add('retired-item--selected');
-          } else {
-            el.classList.remove('retired-item--selected');
-          }
-        });
-      }
+      syncRetiredSelection();
 
       renderDetails();
     }
